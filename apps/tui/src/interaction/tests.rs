@@ -5,6 +5,9 @@ use crate::{
 };
 use ycoding_client::{Location, Scope};
 
+#[cfg(target_os = "macos")]
+mod stream;
+
 const FIRST: &str = "cf3aa01e-85ca-42fd-af3a-dd706075cb34";
 const SECOND: &str = "b6559809-6be6-4483-a5a1-5c6046cdfd7b";
 const NARROW: (usize, usize) = (80, 24);
@@ -79,6 +82,34 @@ fn paused() -> Value {
 fn leader(app: &mut App, key: char) {
     app.press(Key::Ctrl('x'), NARROW);
     app.press(Key::Char(key), NARROW);
+}
+
+#[test]
+fn background_window_pause_names_the_recovery_without_claiming_takeover() {
+    let mut app = session("ses_live");
+    let mut status = paused();
+    status["reason"] = json!("foreground_required");
+    let mut explicit = status.clone();
+    explicit["control"] = json!("background");
+    assert_eq!(
+        read_status(&explicit).unwrap().instruction().as_deref(),
+        Some("Switch away from the app, then Resume")
+    );
+    read_with(&mut app, status);
+    for size in [WIDE, NARROW] {
+        let footer = footer_row(&app, size);
+        assert!(footer.contains("Window needs attention"), "{footer}");
+        app.modal = Modal::Interaction;
+        let body = text(&app, size);
+        assert!(
+            body.contains("Switch away from the app, then Resume"),
+            "{body}"
+        );
+        assert!(body.contains("x Stop control") && body.contains("r Resume"));
+        assert!(!body.contains("You have control") && !body.contains("bring the target"));
+        app.modal = Modal::None;
+    }
+    assert!(due(&mut app).is_none());
 }
 
 #[test]
@@ -706,4 +737,189 @@ fn a_remote_runtime_and_a_reconnect_send_no_pill_request() {
     leader_free_open(&mut app);
     assert!(due(&mut app).is_none());
     assert!(text(&app, WIDE).contains("only on the Mac"));
+}
+
+#[cfg(target_os = "macos")]
+mod microphone {
+    use super::*;
+
+    fn background(state: &str) -> Value {
+        let mut status =
+            json!({"state":state,"platform":"macos","generation":FIRST,"label":"Build Settings"});
+        if state == "paused" {
+            status["reason"] = json!("user_takeover");
+        }
+        status
+    }
+
+    fn attached(name: &str, status: &Value) -> App {
+        let mut app = session("ses_live");
+        app.interaction.claims = Some(claims(name));
+        app.capabilities = crate::meeting::Capabilities::from_value(json!({
+            "voice_enabled":true, "voice_configured":true,
+            "voice_provider":"google", "voice_profile":"chat-only"
+        }));
+        app.draft.insert("keep my typed draft");
+        read_with(&mut app, status.clone());
+        assert!(due(&mut app).is_none());
+        app
+    }
+
+    fn next(app: &mut App, status: &Value) -> Option<Job> {
+        assert!(
+            !take_listen(app),
+            "a pill press must never start cloud voice chat"
+        );
+        assert!(!app.voice.is_active());
+        let job = due(app)?;
+        if job.call.operation != "session.interaction.status" {
+            return Some(job);
+        }
+        assert_eq!(job.call.scope, Scope::Session("ses_live".into()));
+        assert_eq!(job.call.request, json!({"params":{"sessionID":"ses_live"}}));
+        settle(app, job, status.clone());
+        assert!(!take_listen(app));
+        due(app)
+    }
+
+    fn press(app: &mut App, status: &Value) -> Job {
+        observe(app, &changed("listen"));
+        let job =
+            next(app, status).expect("the attached mic must resolve local speech without a reveal");
+        assert_eq!(
+            call(&job),
+            (
+                "session.interaction.capabilities",
+                &Scope::Session("ses_live".into()),
+                &json!({"params":{"sessionID":"ses_live"}})
+            )
+        );
+        job
+    }
+
+    #[test]
+    fn attached_mic_active_and_paused_press_once_without_reveal_or_cloud_chat() {
+        for state in ["active", "paused"] {
+            let status = background(state);
+            let mut app = attached(&format!("mic-{state}"), &status);
+            assert!(!opened_here(&app));
+            let capabilities = press(&mut app, &status);
+            observe(&mut app, &changed("listen"));
+            assert!(
+                next(&mut app, &status).is_none(),
+                "duplicate startup for {state}"
+            );
+            settle(
+                &mut app,
+                capabilities,
+                json!({"pill":true,"speech":{"input":"off","output":"silent"}}),
+            );
+            let failure =
+                next(&mut app, &status).expect("the pill must explain why speech cannot start");
+            let (operation, scope, request) = call(&failure);
+            assert_eq!(operation, "session.interaction.request");
+            assert_eq!(scope, &Scope::Session("ses_live".into()));
+            let reason = request["pillAudio"]["text"].as_str().unwrap();
+            assert!(
+                reason.to_ascii_lowercase().contains("off") && reason.chars().count() <= 160,
+                "{reason}"
+            );
+            assert_eq!(
+                request,
+                &json!({"params":{"sessionID":"ses_live"},"payload":{"platform":"macos","control":"attended"},"pillAudio":{"generation":FIRST,"phase":"failed","text":reason}})
+            );
+            settle(&mut app, failure, status.clone());
+            assert!(next(&mut app, &status).is_none());
+            assert_eq!(app.draft.text(), "keep my typed draft");
+            assert!(matches!(app.modal, Modal::None));
+            if state == "paused" {
+                app.modal = Modal::Interaction;
+                for size in [NARROW, WIDE] {
+                    let shown = text(&app, size);
+                    assert!(
+                        shown.contains("macOS control paused")
+                            && shown.contains("r Resume")
+                            && shown.contains("x Stop control"),
+                        "{shown}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attached_mic_stop_preempts_startup_and_late_capabilities_do_not_replay() {
+        let status = background("paused");
+        let mut app = attached("mic-stop", &status);
+        let pending = press(&mut app, &status);
+        assert_stop_is_sendable(&mut app);
+        settle(
+            &mut app,
+            pending,
+            json!({"pill":true,"speech":{"input":"off","output":"silent"}}),
+        );
+        assert!(due(&mut app).is_none());
+        disconnected(&mut app);
+        read_with(&mut app, status.clone());
+        assert!(next(&mut app, &status).is_none());
+        assert_eq!(app.draft.text(), "keep my typed draft");
+    }
+
+    #[test]
+    fn attached_mic_rejects_stale_pending_remote_unrelated_and_competing_presses() {
+        for case in [
+            "stale",
+            "pending",
+            "remote",
+            "unrelated",
+            "expired",
+            "competing",
+        ] {
+            let status = match case {
+                "pending" => json!({"state":"pending","platform":"macos","generation":FIRST}),
+                "expired" => {
+                    json!({"state":"stopped","platform":"macos","generation":FIRST,"reason":"expired","cleanup":"complete"})
+                }
+                _ => background("active"),
+            };
+            let mut app = attached(&format!("mic-{case}"), &status);
+            let mut event = changed("listen");
+            match case {
+                "stale" => event["data"]["generation"] = json!(SECOND),
+                "remote" => app.remote_runtime = true,
+                "unrelated" => event["data"]["sessionID"] = json!("ses_other"),
+                "competing" => ycoding_client::interaction::claim_pill(
+                    app.interaction.claims.as_deref().unwrap(),
+                    "ses_live",
+                    "desktop:1",
+                )
+                .unwrap(),
+                _ => {}
+            }
+            observe(&mut app, &event);
+            assert!(
+                next(&mut app, &status).is_none(),
+                "unexpected mic request: {case}"
+            );
+            assert_eq!(app.draft.text(), "keep my typed draft");
+        }
+    }
+
+    #[test]
+    fn attached_mic_an_opener_claim_never_authorizes_a_previous_generation() {
+        let status = background("active");
+        let mut app = attached("mic-opener", &json!({"state":"unavailable"}));
+        open(&mut app, json!({"pill":true}));
+        let reveal = due(&mut app).unwrap();
+        assert_eq!(reveal.call.request["revealOnly"], true);
+        settle(&mut app, reveal, json!({"state":"unavailable"}));
+        assert!(opened_here(&app));
+        invalidate(&mut app, None);
+        read_with(&mut app, status.clone());
+        let mut stale = changed("listen");
+        stale["data"]["generation"] = json!(SECOND);
+        observe(&mut app, &stale);
+        assert!(next(&mut app, &status).is_none());
+        assert_eq!(app.probe(Key::Char('v'), NARROW), "voice start");
+    }
 }

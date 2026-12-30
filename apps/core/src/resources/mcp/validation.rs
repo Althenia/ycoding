@@ -3,19 +3,34 @@ use serde_json::Value;
 use url::Url;
 
 pub(crate) fn loopback_redirect(value: &str) -> bool {
-    Url::parse(value).ok().is_some_and(|url| {
-        !["http", "https"].contains(&url.scheme())
-            || match url.host_str() {
-                Some("localhost" | "[::1]") => true,
-                Some(host) => {
-                    host.ends_with(".localhost")
-                        || host
-                            .parse::<std::net::Ipv4Addr>()
-                            .is_ok_and(|ip| ip.is_loopback())
-                }
-                None => false,
-            }
-    })
+    Url::parse(value)
+        .ok()
+        .is_some_and(|url| !["http", "https"].contains(&url.scheme()) || loopback(&url))
+}
+
+fn loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+pub(super) fn endpoint(value: &str) -> Result<Url, Error> {
+    let url = Url::parse(value).map_err(|_| Error::Discovery)?;
+    if (url.scheme() != "https" && !(url.scheme() == "http" && loopback(&url)))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::Discovery);
+    }
+    Ok(url)
+}
+
+fn endpoint_field(value: &Value) -> bool {
+    value.as_str().is_some_and(|value| endpoint(value).is_ok())
 }
 
 fn strings(value: &Value) -> bool {
@@ -31,7 +46,7 @@ fn optional(value: &Value, fields: &[&str], valid: impl Fn(&Value) -> bool) -> b
 fn safe(value: &Value) -> bool {
     value.as_str().is_some_and(|value| safe_url(value).is_ok())
 }
-pub(crate) fn safe_url(value: &str) -> Result<Url, Error> {
+fn safe_url(value: &str) -> Result<Url, Error> {
     let url = Url::parse(value).map_err(|_| Error::Discovery)?;
     if ["javascript", "data", "vbscript"].contains(&url.scheme()) {
         return Err(Error::Discovery);
@@ -41,8 +56,8 @@ pub(crate) fn safe_url(value: &str) -> Result<Url, Error> {
 pub(crate) fn authorization(value: &Value, oidc: bool) -> Result<(), Error> {
     if !value.is_object()
         || !value["issuer"].is_string()
-        || !safe(&value["authorization_endpoint"])
-        || !safe(&value["token_endpoint"])
+        || !endpoint_field(&value["authorization_endpoint"])
+        || !endpoint_field(&value["token_endpoint"])
         || !strings(&value["response_types_supported"])
         || !optional(
             value,
@@ -56,10 +71,13 @@ pub(crate) fn authorization(value: &Value, oidc: bool) -> Result<(), Error> {
             ],
             strings,
         )
-        || !optional(value, &["registration_endpoint"], safe)
+        || !optional(value, &["registration_endpoint"], endpoint_field)
         || !optional(
             value,
-            &["client_id_metadata_document_supported"],
+            &[
+                "client_id_metadata_document_supported",
+                "authorization_response_iss_parameter_supported",
+            ],
             Value::is_boolean,
         )
     {
@@ -177,12 +195,14 @@ pub(crate) fn protected(value: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(crate) fn client(mut value: Value) -> Result<Value, Error> {
+pub(crate) fn client(mut value: Value, redirect: &str) -> Result<Value, Error> {
     if !value.is_object()
-        || !value["client_id"].is_string()
-        || !value["redirect_uris"]
-            .as_array()
-            .is_some_and(|values| values.iter().all(safe))
+        || value["client_id"]
+            .as_str()
+            .is_none_or(|id| id.trim().is_empty())
+        || !value["redirect_uris"].as_array().is_some_and(|values| {
+            values.iter().all(safe) && values.iter().any(|uri| uri == redirect)
+        })
         || !optional(
             &value,
             &[
@@ -249,4 +269,27 @@ pub(crate) fn client(mut value: Value) -> Result<Value, Error> {
         .contains(&field.as_str())
     });
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn issuer_field_shape_accepts_opaque_strings_but_not_non_strings() {
+        let mut value = json!({
+            "issuer": "opaque-issuer",
+            "authorization_endpoint": "https://auth.example/authorize",
+            "token_endpoint": "https://auth.example/token",
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"]
+        });
+        assert!(
+            authorization(&value, false).is_ok(),
+            "SDK issuer strings do not require URL syntax"
+        );
+        value["issuer"] = json!(1);
+        assert_eq!(authorization(&value, false), Err(Error::Discovery));
+    }
 }

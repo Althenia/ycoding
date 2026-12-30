@@ -35,6 +35,30 @@ final class Notices: @unchecked Sendable {
     func states(_ state: String) -> [[String: Any]] {
         lock.withLock { parsed.filter { $0["state"] as? String == state } }
     }
+
+    func reply(id: UInt32, generation: UUID) -> [String: Any]? {
+        messages.first {
+            $0["id"] as? UInt32 == id && ($0["generation"] as? String).flatMap(UUID.init(uuidString:)) == generation
+        }
+    }
+
+    enum AttachReceipt: Equatable {
+        case attached(UUID), refused(String), invalid, timedOut
+    }
+
+    func waitForAttach(id: UInt32, generation: UUID, timeout: Duration = .seconds(2), pump: () -> Void) -> AttachReceipt {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while true {
+            if let response = reply(id: id, generation: generation) {
+                if response["state"] as? String == "refused" { return .refused(response["code"] as? String ?? "no code") }
+                guard response["state"] as? String == "ok", let raw = response["lease"] as? String,
+                      let lease = UUID(uuidString: raw) else { return .invalid }
+                return .attached(lease)
+            }
+            guard ContinuousClock.now < deadline else { return .timedOut }
+            pump()
+        }
+    }
 }
 
 final class Launched: @unchecked Sendable {
@@ -144,6 +168,38 @@ struct ServiceWiringTests {
                 if failures == 1, let observed { print("  STATE: \(observed())") }
             }
         }
+        func delayedAttachReceipt() {
+            let sample = Notices()
+            let generation = UUID()
+            let lease = UUID()
+            let ok = "\"state\":\"ok\",\"lease\":\"\(lease.uuidString)\""
+            func reply(_ id: Int, _ owner: UUID, _ fields: String) -> Data {
+                Data("{\"id\":\(id),\"generation\":\"\(owner.uuidString)\",\(fields)}\n".utf8)
+            }
+            sample.append(reply(1, generation, "\"state\":\"ok\""))
+            check(sample.waitForAttach(id: 2, generation: generation, timeout: .zero) {} == .timedOut,
+                  "hello alone satisfied the attach wait")
+            sample.append(reply(3, generation, ok))
+            sample.append(reply(2, UUID(), ok))
+            check(sample.waitForAttach(id: 2, generation: generation, timeout: .zero) {} == .timedOut,
+                  "an unrelated reply satisfied the attach wait")
+            let delayed = reply(2, generation, ok)
+            var reads = 0
+            let received = sample.waitForAttach(id: 2, generation: generation) {
+                reads += 1
+                if reads == 1 { sample.append(delayed.dropLast()) }
+                if reads == 2 { sample.append(Data([10])) }
+            }
+            check(received == .attached(lease) && reads == 2, "did not wait for the complete delayed attach receipt")
+            sample.append(reply(4, generation, "\"state\":\"ok\""))
+            check(sample.waitForAttach(id: 4, generation: generation, timeout: .zero) {} == .invalid,
+                  "an ok reply borrowed a lease from another message")
+            sample.append(reply(5, generation, "\"state\":\"refused\",\"code\":\"notAuthorized\""))
+            check(sample.waitForAttach(id: 5, generation: generation, timeout: .zero) {} == .refused("notAuthorized"),
+                  "a matching attach refusal did not settle immediately")
+        }
+        delayedAttachReceipt()
+        if failures > 0 { exit(1) }
         guard AXIsProcessTrusted() else {
             unavailable("this process has no Accessibility trust, which the real Service requires before it attaches")
         }
@@ -216,20 +272,24 @@ struct ServiceWiringTests {
         func command(_ id: Int, _ fields: String) throws -> Command {
             try JSONDecoder().decode(Command.self, from: Data("{\"id\":\(id),\"generation\":\"\(generation.uuidString)\",\(fields)}".utf8))
         }
+        let receipt: Notices.AttachReceipt
         do {
             let hello = try command(1, "\"operation\":\"hello\",\"ownerPID\":\(getpid()),\"version\":3,\"maxVersion\":4")
             let attach = try command(2, "\"operation\":\"attach\",\"control\":\"attended\",\"target\":{\"pid\":\(target.pid),\"started\":\"\(target.started)\",\"bundleID\":\"\(target.bundleID)\",\"windowID\":\(target.windowID)}")
             drive { await service.accept(hello) }
             drive { await service.accept(attach) }
+            receipt = notices.waitForAttach(id: attach.id, generation: attach.generation) { pump(0.001) }
         } catch {
             finish("commands did not decode: \(error)")
         }
         if approval.prompts != 0 { finish("attaching to the exact window prompted for approval") }
-        if let refusal = notices.states("refused").first {
-            unavailable("the real Service refused to attach (\(refusal["code"] ?? "no code")): console session awake \(WindowHost.awake()), pill visible \(service.pill?.visible as Any) panels \(service.pill?.panels.map { "\($0.title) shown=\($0.isVisible) occlusion=\($0.occlusionState.rawValue) frame=\($0.frame)" } ?? []), Accessibility trusted \(AXIsProcessTrusted())")
+        if case .refused(let code) = receipt {
+            unavailable("the real Service refused to attach (\(code)): console session awake \(WindowHost.awake()), pill visible \(service.pill?.visible as Any) panels \(service.pill?.panels.map { "\($0.title) shown=\($0.isVisible) occlusion=\($0.occlusionState.rawValue) frame=\($0.frame)" } ?? []), Accessibility trusted \(AXIsProcessTrusted())")
         }
-        guard let pill = service.pill, notices.states("ok").count >= 2, notices.messages.contains(where: { $0["lease"] != nil }) else {
-            finish("the real Service did not attach the synthetic target: \(notices.messages)")
+        guard case .attached = receipt, notices.states("refused").isEmpty,
+              notices.reply(id: 1, generation: generation)?["state"] as? String == "ok",
+              let pill = service.pill, notices.states("ok").count >= 2, notices.messages.contains(where: { $0["lease"] != nil }) else {
+            finish("the real Service did not attach the synthetic target (\(receipt)): \(notices.messages)")
         }
 
         for _ in 0..<50 where WindowHost.placement(target) == nil { pump(0.1) }

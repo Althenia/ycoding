@@ -1,6 +1,11 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!(
+            "cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift,-weak-lswift_Concurrency,-weak_framework,Speech"
+        );
+    }
     let design_path = "DESIGN.md";
     println!("cargo:rerun-if-changed={design_path}");
     let design = fs::read_to_string(design_path).expect("Desktop DESIGN.md is required");

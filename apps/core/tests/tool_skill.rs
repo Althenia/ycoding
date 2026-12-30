@@ -252,14 +252,18 @@ mod served {
     pub struct Loopback {
         pub url: String,
         task: JoinHandle<()>,
+        pub requests: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
     }
     impl Loopback {
         pub async fn start() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = requests.clone();
             let task = ycoding_core::exec::spawn_local(async move {
                 loop {
                     let (mut stream, _) = listener.accept().await.unwrap();
+                    let log = log.clone();
                     ycoding_core::exec::spawn_local(async move {
                         let mut request = Vec::new();
                         let end = loop {
@@ -299,6 +303,7 @@ mod served {
                         };
                         let (status, response) =
                             if headers.starts_with("POST") && body.get("id").is_some() {
+                                log.lock().unwrap().push((body["method"].as_str().unwrap().to_owned(),body["params"]["uri"].clone()));
                                 (200, reply(&body).to_string())
                             } else {
                                 (
@@ -320,7 +325,11 @@ mod served {
                     .detach();
                 }
             });
-            Self { url, task }
+            Self {
+                url,
+                task,
+                requests,
+            }
         }
         pub fn entry(&self) -> Value {
             json!({"uri":"skill://a/SKILL.md","frontmatter":{"name":"a","description":"d"},"resources":[{"uri":"skill://a/SKILL.md","digest":mcp_skills::digest(SKILL_MD.as_bytes()),"size":SKILL_MD.len()}]})
@@ -351,6 +360,8 @@ mod served {
     }
     fn reply(body: &Value) -> Value {
         let entry = json!({"uri":"skill://a/SKILL.md","frontmatter":{"name":"a","description":"d"},"resources":[{"uri":"skill://a/SKILL.md","digest":mcp_skills::digest(SKILL_MD.as_bytes()),"size":SKILL_MD.len()}]});
+        let hidden = "---\nname: issue-triage\ndescription: Route a ticket.\nmetadata:\n  owner: Support\n---\nUse references/routing.md.\n";
+        let reference = "Login → Identity.\r\n";
         let result = match body["method"].as_str().unwrap() {
             "initialize" => Ok(
                 json!({"protocolVersion":"2025-11-25","serverInfo":{"name":"loopback","version":"1"},"capabilities":{"tools":{},"prompts":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{"directoryRead":true}}}}),
@@ -362,11 +373,26 @@ mod served {
             "skills/list" => Ok(
                 json!({"resultType":"complete","ttlMs":0,"cacheScope":"server","skills":[entry]}),
             ),
+            "skills/get" if body["params"]["uri"] == "skill://support/issue-triage/SKILL.md" => {
+                Ok(json!({
+                "resultType":"complete","ttlMs":0,"cacheScope":"private","skill":{
+                    "uri":body["params"]["uri"],"frontmatter":{"metadata":{"owner":"Support"},"name":"issue-triage","description":"Route a ticket."},
+                    "resources":[{"uri":body["params"]["uri"],"digest":mcp_skills::digest(hidden.as_bytes()),"size":hidden.len()},
+                        {"uri":"skill://support/issue-triage/references/routing.md","digest":mcp_skills::digest(reference.as_bytes()),"size":reference.len()}]
+                }}))
+            }
+            "skills/get" if body["params"]["uri"] != "skill://a/SKILL.md" => Err(-32602),
             "skills/get" => {
                 Ok(json!({"resultType":"complete","ttlMs":0,"cacheScope":"server","skill":entry}))
             }
             "resources/read" => {
-                Ok(json!({"contents":[{"uri":body["params"]["uri"],"text":SKILL_MD}]}))
+                let text = match body["params"]["uri"].as_str().unwrap() {
+                    "skill://a/SKILL.md" => SKILL_MD,
+                    "skill://support/issue-triage/SKILL.md" => hidden,
+                    "skill://support/issue-triage/references/routing.md" => reference,
+                    _ => panic!("unlisted resource read"),
+                };
+                Ok(json!({"contents":[{"uri":body["params"]["uri"],"text":text}]}))
             }
             _ => Err(-32601),
         };
@@ -494,6 +520,16 @@ mod served {
         id: &str,
         output: &JsonValue,
     ) {
+        record_input(sessions, assistant, now, json!({"id":id}), output).await;
+    }
+
+    pub async fn record_input(
+        sessions: &Sessions,
+        assistant: &str,
+        now: i64,
+        input: Value,
+        output: &JsonValue,
+    ) {
         let steps: [(&str, &str, JsonValue); 5] = [
             (
                 "session.step.started.1",
@@ -514,7 +550,7 @@ mod served {
             (
                 "session.tool.called.1",
                 "called",
-                parse_json(&format!(r#"{{"input":{{"id":"{id}"}},"executed":false}}"#)).unwrap(),
+                parse_json(&json!({"input":input,"executed":false}).to_string()).unwrap(),
             ),
             ("session.tool.success.1", "success", {
                 let mut data = JsonObject::new();
@@ -591,10 +627,14 @@ async fn skill_tool_is_advertised_with_the_ts_contract_and_follows_the_permissio
         .unwrap();
     assert_eq!(
         definition.description.as_str().unwrap(),
-        "Load a specialized skill when the task at hand matches one of the available skills in the instructions.\n\nUse this tool to inject the skill's instructions and resources into the current conversation. The output may contain detailed workflow guidance as well as references to scripts, files, etc. in the same directory as the skill.\n\nThe skill ID must match one of the available skills in the instructions."
+        "Load a specialized skill when the task at hand matches one of the available skills in the instructions.\n\nUse this tool to inject the skill's instructions and resources into the current conversation. The output may contain detailed workflow guidance as well as references to scripts, files, etc. in the same directory as the skill.\n\nThe skill ID must match one of the available skills in the instructions. For an MCP skill, you can instead supply its configured server and full SKILL.md URI, even if it is not listed."
     );
     let schema = ycoding_schema::stringify_json(&definition.input_schema);
     assert!(schema.contains(r#""required":["id"]"#), "{schema}");
+    assert!(
+        schema.contains(r#""required":["server","uri"]"#),
+        "{schema}"
+    );
     assert!(schema.contains("The ID of the skill from the available skills list"));
     assert!(schema.contains("Supporting file path for an active skill."));
     assert!(
@@ -878,7 +918,9 @@ async fn skill_tool_loads_an_mcp_served_skill_under_a_content_bound_approval_and
     .unwrap();
     assert_eq!(
         text(&resource),
-        format!("<skill_resource uri=\"skill://a/SKILL.md\">\n{SKILL_MD}\n</skill_resource>")
+        format!(
+            "<skill_resource uri=\"skill://a/SKILL.md\" origin=\"loopback\">\n{SKILL_MD}\n</skill_resource>"
+        )
     );
     assert_eq!(flag(&resource, "alreadyActive"), Some(true));
     for reference in ["other.md", "../b/SKILL.md"] {
@@ -906,6 +948,123 @@ async fn skill_tool_loads_an_mcp_served_skill_under_a_content_bound_approval_and
         ),
         format!("Unable to read SKILL.md for skill {id}")
     );
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn mcp_uri_loads_unlisted_entry_and_reopens_with_the_same_catalog_identity() {
+    use serde_json::json;
+    use served::*;
+    use ycoding_core::{resources::mcp::skills, session::skill_status};
+    let fixture = ToolFixture::new();
+    let server = Loopback::start().await;
+    let uri = "skill://support/issue-triage/SKILL.md";
+    let id = skills::id(&"loopback".into(), &uri.into());
+    let mcp = Arc::new(server.service(fixture.root.clone()));
+    let subject = tool(&fixture, catalog(&fixture, vec![]), &mcp);
+    let address = json!({"server":"loopback","uri":uri});
+    let loaded = call(&subject, fixture.context(), address.clone())
+        .await
+        .unwrap();
+    assert!(text(&loaded).contains("origin=\"loopback\""));
+    assert!(text(&loaded).contains("Use references/routing.md."));
+    assert!(!text(&loaded).contains("Identity"));
+    assert_eq!(string(&loaded, "skillID").as_deref(), Some(id.as_str()));
+    let reads = || {
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method.starts_with("skills/") || method == "resources/read")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        reads(),
+        vec![
+            ("skills/get".into(), json!(uri)),
+            ("resources/read".into(), json!(uri))
+        ]
+    );
+    record_input(
+        &subject.sessions,
+        "unlisted",
+        100,
+        address,
+        &loaded.structured,
+    )
+    .await;
+    let reopened = tool(&fixture, catalog(&fixture, vec![]), &mcp);
+    let messages = reopened
+        .sessions
+        .context(&fixture.context().session_id)
+        .unwrap();
+    let active = skill_status::mcp_activation(&messages, &id.clone().into()).unwrap();
+    assert_eq!(active.entry.uri.as_str(), Some(uri));
+    let again = call(&reopened, fixture.context(), json!({"id":id}))
+        .await
+        .unwrap();
+    assert_eq!(flag(&again, "alreadyActive"), Some(true));
+    let resource = call(
+        &reopened,
+        fixture.context(),
+        json!({"server":"loopback","uri":uri,"resource":"references/routing.md"}),
+    )
+    .await
+    .unwrap();
+    assert!(text(&resource).contains("Login → Identity.\r\n"));
+    assert!(text(&resource).contains("loopback"));
+    assert_eq!(
+        reads()
+            .iter()
+            .filter(|(method, _)| method == "resources/read")
+            .count(),
+        2
+    );
+    mcp.shutdown().await.unwrap();
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn mcp_uri_rejects_ambiguous_or_untrusted_targets_without_reading() {
+    use serde_json::json;
+    use served::*;
+    use ycoding_core::resources::mcp::skills;
+    let fixture = ToolFixture::new();
+    let server = Loopback::start().await;
+    let mcp = Arc::new(server.service(fixture.root.clone()));
+    let subject = tool(&fixture, catalog(&fixture, vec![]), &mcp);
+    let uri = "skill://a/SKILL.md";
+    let id = skills::id(&"loopback".into(), &uri.into());
+    for input in [
+        json!({"server":"loopback"}),
+        json!({"uri":uri}),
+        json!({"id":id,"server":"loopback"}),
+        json!({"id":id,"server":"loopback","uri":uri}),
+        json!({"server":"loopback","uri":"skill://a/%2e%2e/a/SKILL.md"}),
+        json!({"server":"loopback","uri":uri,"resource":"SKILL.md"}),
+    ] {
+        failure(call(&subject, fixture.context(), input).await);
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
+    fixture.deny("skill", &id);
+    for input in [
+        json!({"server":"loopback","uri":uri}),
+        json!({"server":"loopback","uri":"skill://missing/SKILL.md"}),
+        json!({"server":"unknown","uri":uri}),
+    ] {
+        failure(call(&subject, fixture.context(), input).await);
+    }
+    assert!(
+        !server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, _)| method == "resources/read")
+    );
+    mcp.shutdown().await.unwrap();
     fixture.cleanup();
 }
 

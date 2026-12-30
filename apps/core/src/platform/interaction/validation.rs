@@ -113,50 +113,53 @@ pub(super) fn pause_reason(reason: &str) -> bool {
             | "planner_offline"
     )
 }
+pub(super) fn allows_bundle(bundle: &str) -> bool {
+    let bundle = bundle.to_ascii_lowercase();
+    !bundle.is_empty()
+        && ![
+            "com.apple.systempreferences",
+            "com.apple.keychainaccess",
+            "com.apple.securityagent",
+            "com.apple.loginwindow",
+            "com.1password",
+            "com.bitwarden",
+            "com.dashlane",
+            "app.ycoding",
+            "com.google.chrome",
+            "org.chromium",
+            "com.apple.safari",
+            "com.apple.safaritechnologypreview",
+            "com.apple.safariviewservice",
+            "org.mozilla.firefox",
+            "org.mozilla.firefoxdeveloperedition",
+            "org.mozilla.nightly",
+            "com.microsoft.edgemac",
+            "com.brave.browser",
+            "com.operasoftware.opera",
+            "com.operasoftware.operagx",
+            "com.vivaldi.vivaldi",
+            "company.thebrowser.browser",
+            "company.thebrowser.dia",
+            "com.duckduckgo.macos.browser",
+            "org.torproject.torbrowser",
+            "com.kagi.kagimacos",
+            "app.zen-browser",
+            "org.mozilla.zen",
+            "io.gitlab.librewolf-community",
+            "com.openai.atlas",
+            "ai.perplexity.comet",
+        ]
+        .iter()
+        .any(|p| bundle == *p || bundle.starts_with(&format!("{p}.")))
+        && super::super::computer::policy::evaluate(&bundle, &[]).decision
+            == super::super::computer::policy::Decision::Allowed
+}
 pub(super) fn allows_target(platform: &str, target: &Value) -> bool {
     if !valid("Target", target) {
         return false;
     }
     if target["kind"] == "macos-window" {
-        let bundle = text(target, "bundleID").to_ascii_lowercase();
-        return platform == "macos"
-            && ![
-                "com.apple.systempreferences",
-                "com.apple.keychainaccess",
-                "com.apple.securityagent",
-                "com.apple.loginwindow",
-                "com.1password",
-                "com.bitwarden",
-                "com.dashlane",
-                "app.ycoding",
-                "com.google.chrome",
-                "org.chromium",
-                "com.apple.safari",
-                "com.apple.safaritechnologypreview",
-                "com.apple.safariviewservice",
-                "org.mozilla.firefox",
-                "org.mozilla.firefoxdeveloperedition",
-                "org.mozilla.nightly",
-                "com.microsoft.edgemac",
-                "com.brave.browser",
-                "com.operasoftware.opera",
-                "com.operasoftware.operagx",
-                "com.vivaldi.vivaldi",
-                "company.thebrowser.browser",
-                "company.thebrowser.dia",
-                "com.duckduckgo.macos.browser",
-                "org.torproject.torbrowser",
-                "com.kagi.kagimacos",
-                "app.zen-browser",
-                "org.mozilla.zen",
-                "io.gitlab.librewolf-community",
-                "com.openai.atlas",
-                "ai.perplexity.comet",
-            ]
-            .iter()
-            .any(|p| bundle == *p || bundle.starts_with(&format!("{p}.")))
-            && super::super::computer::policy::evaluate(&bundle, &[]).decision
-                == super::super::computer::policy::Decision::Allowed;
+        return platform == "macos" && allows_bundle(text(target, "bundleID"));
     }
     platform == "chrome"
         && Url::parse(text(target, "origin"))

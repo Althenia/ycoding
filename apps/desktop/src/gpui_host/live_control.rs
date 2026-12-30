@@ -416,7 +416,7 @@ pub(super) fn pill_status_copy(view: &View) -> String {
             None => "You have control".into(),
         },
         Read::Ready(Status::Paused { reason, .. }) => match reason {
-            PauseReason::ForegroundRequired => "Paused · Waiting for window focus".into(),
+            PauseReason::ForegroundRequired => "Paused · Window needs attention".into(),
             PauseReason::FileChooser => "Paused · File picker needs you".into(),
             PauseReason::Dialog => "Paused · Dialog needs you".into(),
             PauseReason::Captcha => "Paused · CAPTCHA needs you".into(),
@@ -455,7 +455,8 @@ pub(super) fn pill_status_copy(view: &View) -> String {
 #[derive(Clone)]
 pub(super) enum Action {
     Toggle,
-    Listen(Owner),
+    Listen(Owner, Generation, u64),
+    VoiceSettings(Owner, Generation, u64),
     EndVoice,
     Escape,
     StopKey,
@@ -486,20 +487,143 @@ pub(super) enum Action {
 pub(super) enum Voice {
     #[default]
     Off,
+    Starting,
     Listening,
     Speaking,
     Failed(String),
 }
 
+#[derive(Clone)]
+struct VoiceTarget {
+    owner: Owner,
+    generation: Generation,
+    attached: bool,
+    sequence: u64,
+}
+
+impl VoiceTarget {
+    fn replaced(&self, view: &View) -> bool {
+        view.pill_action
+            .as_ref()
+            .is_none_or(|(sequence, action)| action == "listen" && *sequence != self.sequence)
+    }
+
+    fn current(&self, view: &View) -> bool {
+        self.owner == view.owner
+            && view.pill_generation() == Some(&self.generation)
+            && view.controlled().is_some() == self.attached
+    }
+
+    fn refreshing(&self, view: &View) -> bool {
+        self.attached
+            && self.owner == view.owner
+            && view.local
+            && matches!(view.status, Read::Loading)
+            && view.stoppable() == Some(&self.generation)
+            && view.busy != Some(Mutation::Stop)
+            && view.pill_action.is_some()
+    }
+
+    fn audio(&self, phase: &str, text: &str, level: Option<f64>) -> Intent {
+        let mut text: String = view::safe_text(text)
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(PILL_CAPTION)
+            .collect();
+        if phase == "listening" && text.trim().is_empty() {
+            text = "Listening…".into();
+        }
+        let command = Command::ActiveAudio(self.generation.clone(), phase.into(), text, level);
+        Intent::Interaction(self.owner.clone(), command)
+    }
+}
+
+struct VoiceAdmission {
+    claim: std::sync::Weak<ycoding_client::interaction::PillVoiceClaim>,
+    start: futures_channel::oneshot::Sender<async_channel::Receiver<LiveVoiceEvent>>,
+}
+
+enum VoiceSignal {
+    Claimed(VoiceAdmission),
+    Device(LiveVoiceEvent),
+}
+
+async fn watch_microphone(
+    target: VoiceTarget,
+    sender: Sender<VoiceSignal>,
+    executor: gpui::BackgroundExecutor,
+) {
+    use futures_util::{FutureExt as _, select_biased};
+    let claim =
+        match crate::interaction::claim_microphone(&target.owner.session.id, &target.generation) {
+            Ok(Some(claim)) => std::sync::Arc::new(claim),
+            Ok(None) => return,
+            Err(message) => {
+                let _ = sender
+                    .send(VoiceSignal::Device(LiveVoiceEvent::Failed(message.into())))
+                    .await;
+                return;
+            }
+        };
+    let (start, started) = futures_channel::oneshot::channel();
+    let admission = VoiceAdmission {
+        claim: std::sync::Arc::downgrade(&claim),
+        start,
+    };
+    if !claim.is_current() || sender.send(VoiceSignal::Claimed(admission)).await.is_err() {
+        return;
+    }
+    let events = select_biased! {
+        _ = sender.closed().fuse() => return,
+        events = started.fuse() => match events {
+            Ok(events) => events,
+            Err(_) => return,
+        },
+    };
+    let deadline = executor.now() + Duration::from_secs(12);
+    let mut ready = false;
+    loop {
+        let event = select_biased! {
+            _ = sender.closed().fuse() => return,
+            event = events.recv().fuse() => Some(event),
+            _ = executor.timer(Duration::from_millis(250)).fuse() => None,
+        };
+        if !claim.is_current() {
+            return;
+        }
+        if !ready && executor.now() >= deadline {
+            let _ = sender
+                .send(VoiceSignal::Device(LiveVoiceEvent::Failed(
+                    "Microphone startup timed out. Check Mac speech access and try again.".into(),
+                )))
+                .await;
+            sender.closed().await;
+            return;
+        }
+        let Some(event) = event else { continue };
+        let event = event.unwrap_or_else(|_| {
+            LiveVoiceEvent::Failed("The voice device disconnected. Start listening again.".into())
+        });
+        ready |= matches!(event, LiveVoiceEvent::Listening);
+        let done = matches!(
+            event,
+            LiveVoiceEvent::Ended | LiveVoiceEvent::Failed(_) | LiveVoiceEvent::StopPhrase
+        );
+        if sender.send(VoiceSignal::Device(event)).await.is_err() {
+            return;
+        }
+        if done {
+            sender.closed().await;
+            return;
+        }
+    }
+}
+
 struct Active {
     route: Option<crate::voice_audio::VoiceRoute>,
-    owner: Owner,
     listening: Box<dyn Listening>,
     narrator: crate::live_control::Narrator,
-    grant: Option<Generation>,
-    paused: bool,
     ready: bool,
-    _reader: gpui::Task<()>,
 }
 
 #[derive(Clone, Debug)]
@@ -517,6 +641,8 @@ pub(super) struct Panel {
     pub(super) transcript: Transcript,
     escapes: Escapes,
     active: Option<Active>,
+    target: Option<VoiceTarget>,
+    reader: Option<gpui::Task<()>>,
     generation: u64,
     voice_request: Option<bool>,
     pill_seen: Option<(Owner, u64)>,
@@ -566,12 +692,12 @@ impl Panel {
         if let Some(active) = self.active.take() {
             active.listening.end();
         }
+        self.target = None;
+        self.reader = None;
         self.generation = self.generation.wrapping_add(1);
         self.transcript
             .observe(self.generation, &LiveVoiceEvent::Ended);
-        if !matches!(self.voice, Voice::Failed(_)) {
-            self.voice = Voice::Off;
-        }
+        self.voice = Voice::Off;
     }
 
     fn set_drawing(&mut self, enabled: bool, window: &mut Window, cx: &mut App) {
@@ -626,16 +752,23 @@ impl Panel {
 
     fn sync_target(&mut self, view: Option<&View>) -> bool {
         let owner = view.map(|view| view.owner.clone());
-        let grant = view.and_then(View::engaged).cloned();
-        let paused =
-            view.is_some_and(|view| matches!(view.status, Read::Ready(Status::Paused { .. })));
+        let grant = view.and_then(View::stoppable).cloned();
+        let paused = view.is_some_and(|view| {
+            matches!(view.status, Read::Ready(Status::Paused { .. }))
+                || matches!(view.status, Read::Loading)
+                    && self.last_paused
+                    && grant == self.last_grant
+        });
         let missing = view.is_some_and(|view| !view.missing_control_access().is_empty());
         let interrupted = (paused && !self.last_paused) || (missing && !self.last_missing_caps);
         let changed = self.last_grant != grant;
         if self.last_owner != owner || changed && self.last_grant.is_some() || interrupted {
             self.clear_annotations();
+            if matches!(self.voice, Voice::Failed(_)) {
+                self.voice = Voice::Off;
+            }
         }
-        if interrupted && self.active.is_some() {
+        if interrupted && self.target.is_some() {
             self.end_voice();
         }
         self.last_owner = owner;
@@ -692,7 +825,7 @@ fn entry_tooltip(view: &View, voice_ready: bool, voice_issue: &str) -> String {
     if !pill_available(view) && view.controlled().is_none() {
         return format!("{ENTRY_LABEL}. {}", pill_unavailable_reason(view));
     }
-    if !voice_ready {
+    if !voice_ready && !view.background_pill() {
         return format!("{ENTRY_LABEL}. {voice_issue}");
     }
     ENTRY_LABEL.to_owned()
@@ -946,7 +1079,7 @@ impl Desktop {
     }
 
     pub(super) fn live_holds_voice(&self) -> bool {
-        self.live.active.is_some() || self.live_view().and_then(View::stoppable).is_some()
+        self.live.target.is_some() || self.live_view().and_then(View::stoppable).is_some()
     }
 
     pub(super) fn open_screen(
@@ -993,107 +1126,151 @@ impl Desktop {
         }
     }
 
-    pub(super) fn sync_live(&mut self, _window: &mut Window, _cx: &mut App) {
+    pub(super) fn sync_live(&mut self, _window: &mut Window, cx: &mut App) {
         let view = self.live_view().cloned();
+        let prior = self.live.target.clone();
+        let listening = self.live.active.is_some();
         if self.live.sync_target(view.as_ref()) {
             self.notice = self.live.send_highlights();
         }
-
-        if self.live.active.as_ref().is_some_and(|active| {
-            view.as_ref().map(|view| &view.owner) != Some(&active.owner)
-                || active.route.as_ref().is_some_and(|route| {
-                    !self
-                        .voice_capabilities()
-                        .is_some_and(|caps| route.available(caps))
-                })
-        }) {
-            self.live.end_voice();
-        }
         let Some(view) = view else {
+            if self.live.target.is_some() {
+                self.live.end_voice();
+            }
             self.live.voice_request = None;
             return;
         };
-        let mut cue = None;
-        if let Some(active) = &mut self.live.active {
-            if let Some(generation) = view.controlled() {
-                if active
-                    .grant
-                    .as_ref()
-                    .is_some_and(|grant| grant != generation)
-                {
-                    self.live.end_voice();
-                } else {
-                    active.grant = Some(generation.clone());
-                    let paused = matches!(view.status, Read::Ready(Status::Paused { .. }));
-                    if paused && !active.paused {
-                        cue = Some(crate::voice_audio::CueKind::Pause);
-                    }
-                    active.paused = paused;
-                    let task = view.live.as_ref().and_then(|live| live.task.as_ref());
-                    let running = matches!(view.status, Read::Ready(Status::Active { .. }));
-                    for speech in active.narrator.next(Some(generation), running, task) {
-                        let said = match speech {
-                            crate::live_control::Speech::Cut => {
-                                active.listening.cut();
-                                Ok(())
-                            }
-                            crate::live_control::Speech::Say {
-                                text,
-                                generation,
-                                intent,
-                            } => active.listening.say(&text, &generation, intent),
-                        };
-                        if let Err(reason) = said {
-                            self.live.voice = Voice::Failed(view::safe_text(&reason));
-                        }
-                    }
+        if let Some(target) = prior
+            && self.live.target.is_none()
+            && target.current(&view)
+            && !target.replaced(&view)
+        {
+            if listening {
+                self.dispatch(target.audio("idle", "", None));
+                if matches!(view.status, Read::Ready(Status::Paused { .. })) {
+                    self.cue(crate::voice_audio::CueKind::Pause);
                 }
-            } else if active.grant.is_some()
-                && matches!(
-                    view.status,
-                    Read::Ready(Status::Stopped { .. } | Status::Unavailable)
-                )
-            {
-                self.live.end_voice();
-                cue = Some(crate::voice_audio::CueKind::Done);
+            } else {
+                self.dispatch(Intent::Interaction(
+                    target.owner,
+                    Command::VoiceEnded(target.generation),
+                ));
             }
         }
-        if let Some(cue) = cue {
-            self.cue(cue);
+        if let Some(target) = &self.live.target {
+            let blocked = self.live.active.is_some()
+                && (view.report.as_ref().is_some_and(|report| {
+                    matches!(
+                        report.access(Capability::Microphone),
+                        Access::Missing | Access::Unsupported
+                    ) || report.speech().is_err()
+                }) || view
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.task.as_ref())
+                    .is_some_and(|task| task.decisions > 0));
+            let lost_route = self
+                .live
+                .active
+                .as_ref()
+                .and_then(|active| active.route.as_ref())
+                .is_some_and(|route| {
+                    !self
+                        .voice_capabilities()
+                        .is_some_and(|caps| route.available(caps))
+                });
+            if (!target.current(&view) && !target.refreshing(&view))
+                || self.live.active.is_some() && self.voice_scope().is_none()
+                || !view.report.as_ref().is_some_and(|report| report.pill)
+                || target.replaced(&view)
+                || blocked
+                || lost_route
+                || view.notice == Some(crate::interaction::AUDIO_UNAVAILABLE)
+            {
+                let done = target.attached
+                    && matches!(
+                        view.status,
+                        Read::Ready(Status::Stopped { .. } | Status::Unavailable)
+                    );
+                if target.current(&view) && !target.replaced(&view) && self.live.active.is_some() {
+                    self.end_listening();
+                } else {
+                    self.live.end_voice();
+                }
+                if done {
+                    self.cue(crate::voice_audio::CueKind::Done);
+                }
+            }
         }
         let voice_request = view
             .live
             .as_ref()
             .and_then(|live| live.task.as_ref())
             .and_then(|task| task.voice);
-        if voice_request.is_some() && voice_request != self.live.voice_request {
+        if voice_request != self.live.voice_request {
             self.live.voice_request = voice_request;
-            if voice_request == Some(false) {
-                self.live.end_voice();
+            if voice_request == Some(false) && self.live.target.is_some() {
+                self.end_listening();
             }
         }
         if let Some((sequence, action)) = &view.pill_action
-            && self.live.pill_seen.as_ref() != Some(&(view.owner.clone(), *sequence))
+            && self
+                .live
+                .pill_seen
+                .as_ref()
+                .is_none_or(|(owner, seen)| owner != &view.owner || sequence > seen)
         {
             self.live.pill_seen = Some((view.owner.clone(), *sequence));
-            let action = match action.as_str() {
-                _ if !crate::interaction::takes_pill_actions(&view.owner.session.id) => None,
-                "listen" => Some(HostAction::Live(Action::Listen(view.owner.clone()))),
-                "end_voice" => Some(HostAction::Live(Action::EndVoice)),
-                "settings" => Some(HostAction::Voice(super::voice::Action::Lab(
-                    super::voice_lab::Action::Open,
-                ))),
-                _ => None,
+            let Some(generation) = view.pill_generation() else {
+                return;
             };
-            if let Some(action) = action {
-                let _ = self.sender.try_send(action);
+            match action.as_str() {
+                "listen" if self.live.target.is_none() => {
+                    let _ = self.sender.try_send(HostAction::Live(Action::Listen(
+                        view.owner.clone(),
+                        generation.clone(),
+                        *sequence,
+                    )));
+                }
+                "end_voice" => self.end_listening(),
+                "settings" => {
+                    let session = view.owner.session.id.clone();
+                    let action =
+                        Action::VoiceSettings(view.owner.clone(), generation.clone(), *sequence);
+                    let sender = self.sender.clone();
+                    let owns = cx
+                        .background_executor()
+                        .spawn(async move { crate::interaction::takes_pill_actions(&session) });
+                    cx.spawn(async move |_| {
+                        if owns.await {
+                            let _ = sender.try_send(HostAction::Live(action));
+                        }
+                    })
+                    .detach();
+                }
+                _ => {}
             }
         }
-        if view.controlled().is_none()
-            && self.live.active.is_some()
-            && matches!(view.status, Read::Failed(_))
+        if let Some(active) = &mut self.live.active
+            && active.ready
+            && let Some(generation) = view.controlled()
         {
-            self.live.end_voice();
+            let task = view.live.as_ref().and_then(|live| live.task.as_ref());
+            let running = matches!(view.status, Read::Ready(Status::Active { .. }));
+            for speech in active.narrator.next(Some(generation), running, task) {
+                match speech {
+                    crate::live_control::Speech::Cut => active.listening.cut(),
+                    crate::live_control::Speech::Say {
+                        text,
+                        generation,
+                        intent,
+                    } => {
+                        if let Err(reason) = active.listening.say(&text, &generation, intent) {
+                            self.live.voice = Voice::Failed(view::safe_text(&reason));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1203,10 +1380,18 @@ impl Desktop {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     if let Some(view) = view {
-                        if self.live.active.is_some() {
+                        if self.live.target.is_some() {
                             self.live_action(Action::EndVoice, window, cx);
+                        } else if let Some(generation) = view.pill_generation().cloned() {
+                            let command =
+                                if view.notice == Some(crate::interaction::AUDIO_PREPARING) {
+                                    Command::VoiceEnded(generation)
+                                } else {
+                                    Command::Listen(generation)
+                                };
+                            self.dispatch(Intent::Interaction(view.owner, command));
                         } else {
-                            self.start_listening(view.owner, window, cx);
+                            self.notice = Some(pill_unavailable_reason(&view).into());
                         }
                     }
                     return;
@@ -1301,25 +1486,39 @@ impl Desktop {
                 }
                 cx.notify();
             }
-            Action::Listen(owner)
-                if self.live.active.is_none()
-                    && view.as_ref().is_some_and(|view| view.owner == owner) =>
-            {
-                self.start_listening(owner, window, cx)
-            }
-            Action::EndVoice => {
-                self.live.end_voice();
-                if let Some(view) = view {
-                    self.dispatch(Intent::Interaction(
-                        view.owner,
-                        Command::PillAudio {
-                            phase: "idle".into(),
-                            text: String::new(),
-                            level: None,
+            Action::Listen(owner, generation, sequence) => {
+                if self.live.target.is_none()
+                    && let Some(view) = &view
+                    && view.owner == owner
+                    && view.pill_generation() == Some(&generation)
+                    && matches!(&view.pill_action, Some((seq, action)) if *seq == sequence && action == "listen")
+                {
+                    self.start_listening(
+                        VoiceTarget {
+                            owner,
+                            generation,
+                            attached: view.controlled().is_some(),
+                            sequence,
                         },
-                    ));
+                        window,
+                        cx,
+                    );
                 }
             }
+            Action::VoiceSettings(owner, generation, sequence) => {
+                if let Some(view) = &view
+                    && view.owner == owner
+                    && view.pill_generation() == Some(&generation)
+                    && matches!(&view.pill_action, Some((seq, action)) if *seq == sequence && action == "settings")
+                {
+                    self.voice_action(
+                        super::voice::Action::Lab(super::voice_lab::Action::Open),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Action::EndVoice => self.end_listening(),
             Action::Escape => {
                 let closed_more = self.live.close_more();
                 if closed_more {
@@ -1351,264 +1550,314 @@ impl Desktop {
                     self.live_action(Action::Stop(view.owner, generation), window, cx);
                 }
             }
-            _ => {}
         }
     }
 
-    fn start_listening(&mut self, owner: Owner, window: &mut Window, cx: &mut Context<Root>) {
-        if self
-            .live_view()
-            .and_then(|view| view.report.as_ref())
-            .is_some_and(|report| report.access(Capability::Microphone) == Access::Missing)
-        {
-            let error = "Mac access is off: Microphone. Last uncertain action is not replayed.";
-            self.live.voice = Voice::Failed(error.into());
+    fn start_listening(
+        &mut self,
+        target: VoiceTarget,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        if self.voice_scope().is_none_or(|scope| {
+            scope.session != target.owner.session.id || scope.revision != target.owner.revision
+        }) {
+            self.live.voice =
+                Voice::Failed("Select the local root Session to use the microphone.".into());
             self.dispatch(Intent::Interaction(
-                owner,
-                Command::PillAudio {
-                    phase: "failed".into(),
-                    text: error.into(),
-                    level: None,
-                },
+                target.owner,
+                Command::VoiceEnded(target.generation),
             ));
             return;
         }
-        if !self.voice_ready() {
-            let error = self.voice_setup_issue().to_owned();
-            self.live.voice = Voice::Failed(error.clone());
-            self.dispatch(Intent::Interaction(
-                owner,
-                Command::PillAudio {
-                    phase: "failed".into(),
-                    text: view::safe_text(&error),
-                    level: None,
-                },
-            ));
-            return;
+        self.live.generation = self.live.generation.wrapping_add(1);
+        let generation = self.live.generation;
+        self.live.voice = Voice::Starting;
+        self.live.target = Some(target.clone());
+        let (sender, signals) = async_channel::bounded(1);
+        let executor = cx.background_executor().clone();
+        executor
+            .spawn(watch_microphone(target, sender, executor.clone()))
+            .detach();
+        self.live.reader = Some(cx.spawn_in(window, async move |root, cx| {
+            loop {
+                let signal = signals.recv().await;
+                let mut opening = None;
+                let accepted = root.update_in(cx, |root, window, cx| {
+                    let Some(desktop) = &mut root.0 else {
+                        return false;
+                    };
+                    desktop.refresh(window, cx);
+                    if desktop.live.generation != generation {
+                        return false;
+                    }
+                    let Some(target) = desktop.live.target.clone() else {
+                        return false;
+                    };
+                    if desktop
+                        .live_view()
+                        .is_some_and(|view| target.refreshing(view))
+                        && let Ok(VoiceSignal::Device(event)) = &signal
+                        && !matches!(
+                            event,
+                            LiveVoiceEvent::Ended
+                                | LiveVoiceEvent::Failed(_)
+                                | LiveVoiceEvent::StopPhrase
+                                | LiveVoiceEvent::SpeechFailed(_)
+                        )
+                    {
+                        return true;
+                    }
+                    let Some(view) = desktop
+                        .live_view()
+                        .filter(|view| target.current(view) && !target.replaced(view))
+                        .cloned()
+                    else {
+                        desktop.end_listening();
+                        cx.notify();
+                        return false;
+                    };
+                    match signal {
+                        Ok(VoiceSignal::Claimed(admission)) => {
+                            match desktop.open_listener(&view, admission.claim, cx.background_executor().clone()) {
+                                Ok(start) => opening = Some((target, admission.start, start)),
+                                Err(error) => desktop.voice_failure(&target, &error),
+                            }
+                        }
+                        Ok(VoiceSignal::Device(event)) => desktop.heard(&target, event),
+                        Err(_) => {
+                            desktop.live.end_voice();
+                            desktop.dispatch(Intent::Interaction(
+                                target.owner,
+                                Command::VoiceEnded(target.generation),
+                            ));
+                        }
+                    }
+                    cx.notify();
+                    desktop.live.generation == generation
+                });
+                if !matches!(accepted, Ok(true)) {
+                    break;
+                }
+                if let Some((target, start, opening)) = opening {
+                    let result = opening.await;
+                    let admitted = root.update_in(cx, |root, window, cx| {
+                        let Some(desktop) = &mut root.0 else { return false };
+                        desktop.refresh(window, cx);
+                        if desktop.live.generation != generation {
+                            return false;
+                        }
+                        if !desktop.live_view().is_some_and(|view| target.current(view)
+                            && matches!(&view.pill_action, Some((seq, action)) if *seq == target.sequence && action == "listen"))
+                            || desktop.voice_scope().is_none()
+                        {
+                            desktop.end_listening();
+                            return false;
+                        }
+                        match result {
+                            Ok(active) => {
+                                if start.send(active.listening.events()).is_err() {
+                                    active.listening.end();
+                                    desktop.live.end_voice();
+                                    return false;
+                                }
+                                desktop.live.active = Some(active);
+                            }
+                            Err(error) => desktop.voice_failure(&target, &error),
+                        }
+                        cx.notify();
+                        desktop.live.generation == generation
+                    });
+                    if !matches!(admitted, Ok(true)) {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    fn open_listener(
+        &mut self,
+        view: &View,
+        claim: std::sync::Weak<ycoding_client::interaction::PillVoiceClaim>,
+        executor: gpui::BackgroundExecutor,
+    ) -> Result<impl Future<Output = Result<Active, String>> + use<>, String> {
+        let report = view
+            .report
+            .as_ref()
+            .filter(|report| report.pill)
+            .ok_or("Live control is unavailable. Check the Mac helper and try again.")?;
+        let scope = self
+            .voice_scope()
+            .ok_or("Select the local root Session to use the microphone.")?;
+        if let Some((message, _)) = missing_capability_notice(view) {
+            return Err(message);
         }
-        let Some(scope) = crate::voice::Scope::current(&self.state) else {
-            self.live.voice = Voice::Failed("Voice needs the selected root Session.".into());
-            return;
-        };
-        if self
-            .live_view()
-            .and_then(|view| view.live.as_ref()?.task.as_ref()?.voice)
-            == Some(false)
-        {
-            self.live.voice = Voice::Failed(
+        if matches!(
+            report.access(Capability::Microphone),
+            Access::Missing | Access::Unsupported
+        ) {
+            return Err("Microphone access is off. Check System Settings → Privacy & Security → Microphone.".into());
+        }
+        let task = view.live.as_ref().and_then(|live| live.task.as_ref());
+        if task.is_some_and(|task| task.decisions > 0) {
+            return Err("Resolve the pending decision before starting the microphone.".into());
+        }
+        if task.and_then(|task| task.voice) == Some(false) && !view.background_pill() {
+            return Err(
                 "This task turned voice off. Type a correction, or start a new task to talk."
                     .into(),
             );
-            return;
         }
-        self.stop_auditions();
         if self.voice.open() {
-            let error = "End voice chat before starting Live control speech.";
-            self.live.voice = Voice::Failed(error.into());
-            self.dispatch(Intent::Interaction(
-                owner,
-                Command::PillAudio {
-                    phase: "failed".into(),
-                    text: error.into(),
-                    level: None,
-                },
-            ));
-            return;
-        }
-        if self.voice.prefs.live_selection().is_some() {
-            let blocked = match self.gate_for(false) {
-                crate::voice_audio::Gate::Wait => {
-                    self.load_voice_integrations();
-                    Some("Checking the API key profile. Start listening again in a moment.".into())
-                }
-                crate::voice_audio::Gate::Blocked(message) => Some(message),
-                _ => None,
-            };
-            if let Some(error) = blocked {
-                self.live.voice = Voice::Failed(error.clone());
-                self.dispatch(Intent::Interaction(
-                    owner,
-                    Command::PillAudio {
-                        phase: "failed".into(),
-                        text: view::safe_text(&error),
-                        level: None,
-                    },
-                ));
-                return;
-            }
+            return Err("End voice chat before starting Live control speech.".into());
         }
         let mut prefs = self.voice.prefs.clone();
-        let active_route = if prefs.live_cloud {
-            let Some(route) = self.voice_route() else {
-                self.live.voice =
-                    Voice::Failed("Choose an available account in Voice & audio.".into());
-                return;
-            };
+        if view.background_pill() {
+            prefs.set_live_cloud(false);
+        } else if !self.voice_ready() {
+            return Err(self.voice_setup_issue().to_owned());
+        }
+        report.speech_for(&prefs)?;
+        let route = if prefs.live_selection().is_some() {
+            match self.gate_for(false) {
+                crate::voice_audio::Gate::Wait => {
+                    self.load_voice_integrations();
+                    return Err(
+                        "Checking the API key profile. Start listening again in a moment.".into(),
+                    );
+                }
+                crate::voice_audio::Gate::Blocked(message) => return Err(message),
+                _ => {}
+            }
+            let route = self
+                .voice_route()
+                .ok_or("Choose an available account in Voice & audio.")?;
             if route.token != prefs.route_token || prefs.source.cloud() != Some(route.cloud) {
-                self.live.voice = Voice::Failed(
+                return Err(
                     "Confirm the current account for Live Control in Voice & audio.".into(),
                 );
-                return;
             }
             prefs.bind_route(&route);
             Some(route)
         } else {
             None
         };
-        let listening = match self.application.start_live_voice(&scope, &prefs) {
-            Ok(listening) => listening,
-            Err(error) => {
-                self.live.voice = Voice::Failed(view::safe_text(&error));
-                self.dispatch(Intent::Interaction(
-                    owner,
-                    Command::PillAudio {
-                        phase: "failed".into(),
-                        text: view::safe_text(&error),
-                        level: None,
-                    },
-                ));
-                return;
-            }
+        self.stop_auditions();
+        let listening = if view.background_pill() {
+            self.application
+                .start_pill_voice(&scope, view, &prefs, executor, claim)
+        } else {
+            Box::pin(std::future::ready(
+                self.application.start_live_voice(&scope, &prefs),
+            ))
         };
-        self.live.generation = self.live.generation.wrapping_add(1);
-        let generation = self.live.generation;
-        let events = listening.events();
-        let reader = cx.spawn_in(window, async move |root, cx| {
-            loop {
-                let event = events.recv().await.unwrap_or_else(|_| {
-                    LiveVoiceEvent::Failed(
-                        "The voice device disconnected. Start listening again.".into(),
-                    )
-                });
-                let terminal = matches!(event, LiveVoiceEvent::Ended | LiveVoiceEvent::Failed(_));
-                let accepted = root.update_in(cx, |root, _, cx| {
-                    let Some(desktop) = &mut root.0 else {
-                        return false;
-                    };
-                    if desktop.live.generation != generation {
-                        return false;
-                    }
-                    desktop.heard(event);
-                    cx.notify();
-                    true
-                });
-                if terminal || !matches!(accepted, Ok(true)) {
-                    break;
-                }
-            }
-        });
-        self.live.voice = Voice::Off;
-        let grant = self.live_view().and_then(|v| v.controlled()).cloned();
-        let narrator = self
-            .live_view()
-            .map(|v| {
-                crate::live_control::Narrator::after(
-                    v.controlled(),
-                    v.live.as_ref().and_then(|live| live.task.as_ref()),
-                )
+        let narrator = crate::live_control::Narrator::after(view.controlled(), task);
+        Ok(async move {
+            Ok(Active {
+                route,
+                narrator,
+                ready: false,
+                listening: listening.await?,
             })
-            .unwrap_or_default();
-        self.live.active = Some(Active {
-            route: active_route,
-            narrator,
-            grant,
-            paused: false,
-            ready: false,
-            owner,
-            listening,
-            _reader: reader,
-        });
+        })
     }
 
-    fn heard(&mut self, event: LiveVoiceEvent) {
+    fn end_listening(&mut self) {
+        let target = self.live.target.clone();
+        let listening = self.live.active.is_some();
+        self.live.end_voice();
+        if let Some(target) = target
+            && let Some(view) = self.live_view()
+            && !target.replaced(view)
+        {
+            if listening && target.current(view) {
+                self.dispatch(target.audio("idle", "", None));
+            } else if target.current(view) || target.refreshing(view) {
+                self.dispatch(Intent::Interaction(
+                    target.owner,
+                    Command::VoiceEnded(target.generation),
+                ));
+            }
+        }
+    }
+
+    fn voice_failure(&mut self, target: &VoiceTarget, message: &str) {
+        let mut message = crate::meeting::safe_status(message);
+        if message.is_empty() {
+            message = "Voice could not start. Check the microphone and try again.".into();
+        }
+        self.live.end_voice();
+        self.dispatch(target.audio("failed", &message, None));
+        self.live.voice = Voice::Failed(message);
+    }
+
+    fn heard(&mut self, target: &VoiceTarget, event: LiveVoiceEvent) {
+        if let LiveVoiceEvent::Failed(error) | LiveVoiceEvent::SpeechFailed(error) = &event {
+            self.voice_failure(target, error);
+            return;
+        }
+        if matches!(event, LiveVoiceEvent::Ended | LiveVoiceEvent::StopPhrase) {
+            self.end_listening();
+            return;
+        }
+        let Some(active) = self.live.active.as_mut() else {
+            return;
+        };
+        if !active.ready && !matches!(event, LiveVoiceEvent::Listening) {
+            return;
+        }
+        let heard = self.live.transcript.observe(self.live.generation, &event);
         let feedback = match &event {
             LiveVoiceEvent::Listening => {
-                if self
-                    .live
-                    .active
-                    .as_mut()
-                    .is_some_and(|a| !std::mem::replace(&mut a.ready, true))
-                {
+                if !std::mem::replace(&mut active.ready, true) {
                     self.cue(crate::voice_audio::CueKind::Listen);
                 }
                 self.live.voice = Voice::Listening;
-                Some(("listening", String::new()))
+                Some(("listening", "", None))
             }
             LiveVoiceEvent::Speaking => {
                 self.stop_auditions();
                 self.live.voice = Voice::Speaking;
-                Some(("speaking", String::new()))
-            }
-            LiveVoiceEvent::Failed(message) => {
-                self.live.voice = Voice::Failed(view::safe_text(message));
-                self.live.active = None;
-                Some(("failed", view::safe_text(message)))
-            }
-            LiveVoiceEvent::SpeechFailed(message) => {
-                self.live.voice = Voice::Failed(view::safe_text(message));
-                Some(("failed", view::safe_text(message)))
+                Some(("speaking", "", None))
             }
             LiveVoiceEvent::Onset => {
                 self.stop_auditions();
                 None
             }
-            LiveVoiceEvent::StopPhrase => {
-                self.live.end_voice();
-                Some(("idle", String::new()))
-            }
-            LiveVoiceEvent::Ended => {
-                self.live.voice = Voice::Off;
-                self.live.active = None;
-                Some(("idle", String::new()))
-            }
             LiveVoiceEvent::Instruction { text, .. }
                 if text.chars().count() > crate::live_control::MAX_INSTRUCTION =>
             {
-                Some((
-                    "failed",
-                    "Instruction is too long. Give a shorter instruction or type a correction."
-                        .into(),
-                ))
+                self.voice_failure(
+                    target,
+                    "Instruction is too long. Give a shorter instruction or type a correction.",
+                );
+                return;
             }
-            LiveVoiceEvent::Partial { text, .. } => Some(("listening", text.clone())),
-            LiveVoiceEvent::Level(_) => match self.live.voice {
-                Voice::Listening => Some(("listening", self.live.transcript.partial().to_owned())),
-                Voice::Speaking => Some(("speaking", String::new())),
-                _ => None,
-            },
+            LiveVoiceEvent::Partial { .. } => {
+                Some(("listening", self.live.transcript.partial(), None))
+            }
+            LiveVoiceEvent::Level(value) => {
+                let level = Some(f64::from(*value) / 255.0);
+                match self.live.voice {
+                    Voice::Listening => Some(("listening", self.live.transcript.partial(), level)),
+                    Voice::Speaking => Some(("speaking", "", level)),
+                    _ => None,
+                }
+            }
             _ => None,
         };
-        let heard = self.live.transcript.observe(self.live.generation, &event);
-        let Some(view) = self.live_view().cloned() else {
-            return;
-        };
-        if let Some((phase, text)) = feedback {
-            self.dispatch(Intent::Interaction(
-                view.owner.clone(),
-                Command::PillAudio {
-                    phase: phase.into(),
-                    text: text.chars().take(PILL_CAPTION).collect(),
-                    level: if let LiveVoiceEvent::Level(value) = &event {
-                        Some(f64::from(*value) / 255.0)
-                    } else {
-                        None
-                    },
-                },
-            ));
+        if let Some((phase, text, level)) = feedback {
+            self.dispatch(target.audio(phase, text, level));
         }
-        let Some(text) = heard else {
-            return;
-        };
-        let command = match view.controlled() {
-            Some(generation) => Command::Steer {
-                generation: generation.clone(),
-                text,
-                spoken: true,
-            },
-            None if view.can_request() => Command::FirstSpoken(text),
-            None => return,
-        };
-        self.dispatch(Intent::Interaction(view.owner.clone(), command));
+        let Some(text) = heard else { return };
+        if !target.attached {
+            self.live.end_voice();
+        }
+        self.dispatch(Intent::Interaction(
+            target.owner.clone(),
+            Command::PillSpeech(target.generation.clone(), target.sequence, text),
+        ));
     }
 
     pub(super) fn live_entry_hint(&self) -> Option<String> {
@@ -1693,11 +1942,40 @@ impl Desktop {
         let shown_title = view
             .as_ref()
             .map_or_else(|| status_text.clone(), pill_title);
+        let voice_status = match &self.live.voice {
+            Voice::Off => view.as_ref().and_then(|view| view.notice),
+            Voice::Starting => Some("Starting microphone…"),
+            Voice::Listening => Some("Listening"),
+            Voice::Speaking => Some("Speaking"),
+            Voice::Failed(reason) => Some(reason.as_str()),
+        };
+        let paused = matches!(visual, PillVisual::Paused | PillVisual::Takeover);
+        let status_text = match voice_status {
+            Some(label) => format!("{status_text} · {label}"),
+            None => status_text,
+        };
+        let free = view.as_ref().is_some_and(|view| {
+            view.busy.is_none()
+                && view
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.task.as_ref())
+                    .is_none_or(|task| task.decisions == 0)
+        });
+        let shown_title = match voice_status {
+            Some(label) if paused => format!("{shown_title} · {label}"),
+            Some(label) if visual == PillVisual::Active && free => {
+                format!("{label} · {shown_title}")
+            }
+            _ => shown_title,
+        };
         let draw_mode = self.live.draw_mode;
         let strokes = self.live.ink.strokes.clone();
         let is_dragging = self.live.drag.is_some();
         let is_drawing = self.live.ink.drawing;
-        let voice_listening = matches!(self.live.voice, Voice::Listening);
+        let voice_listening = matches!(self.live.voice, Voice::Listening | Voice::Speaking);
+        let voice_starting = matches!(self.live.voice, Voice::Starting)
+            || voice_status == Some(crate::interaction::AUDIO_PREPARING);
         let sender = self.sender.clone();
         let animate = gpui_view::frame_motion();
         let placeholder = if is_open {
@@ -1856,6 +2134,8 @@ impl Desktop {
         };
         let right_label = if has_draft {
             "Send"
+        } else if voice_starting {
+            "Cancel microphone startup"
         } else if voice_listening {
             "Stop listening"
         } else {
@@ -1969,6 +2249,7 @@ impl Desktop {
                 .debug_selector(|| "live-pill-status".into())
                 .role(Role::Status)
                 .aria_label(status_text.clone())
+                .tooltip(super::icons::hint(&status_text, palette))
                 .flex_1()
                 .min_h_0()
                 .mx(px(10.))
@@ -2984,6 +3265,135 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod microphone_tests {
+    use super::*;
+    use crate::interaction::{Call, Flow, Output, claim_microphone};
+
+    fn paused(session: &str) -> (Flow, VoiceTarget) {
+        let owner = Owner {
+            revision: 7,
+            session: crate::session_tools::Session {
+                id: session.into(),
+                directory: "/synthetic".into(),
+                workspace_id: None,
+                parent_id: None,
+                btw: false,
+                standalone: false,
+            },
+        };
+        let generation = Generation("cf3aa01e-85ca-42fd-af3a-dd706075cb34".into());
+        let mut flow = Flow::new(owner.clone(), true);
+        let status = flow.next().unwrap();
+        let paused = Status::Paused {
+            platform: Platform::Macos,
+            generation: generation.clone(),
+            label: "Selected window".into(),
+            reason: PauseReason::UserTakeover,
+        };
+        flow.finish(status, Output::Status(Ok((paused, None))));
+        assert!(flow.view.pill_action.is_none() && flow.next().is_none());
+        flow.pill_notice(&generation, "listen", Some("evt_press"));
+        let Some(read @ Call::Capabilities) = flow.next() else {
+            panic!("expected the speech settings read");
+        };
+        let report = Report::parse(&serde_json::json!({
+            "pill":true, "speech":{"input":"system","output":"silent"}
+        }));
+        flow.finish(read, Output::Capabilities(Some(report)));
+        let (sequence, action) = flow.view.pill_action.clone().unwrap();
+        assert_eq!(action, "listen");
+        let target = VoiceTarget {
+            owner,
+            generation,
+            attached: true,
+            sequence,
+        };
+        assert!(target.current(&flow.view) && flow.view.background_pill());
+        assert_eq!(pill_visual_state(&flow.view), PillVisual::Takeover);
+        (flow, target)
+    }
+
+    fn watch(
+        cx: &gpui::TestAppContext,
+        target: &VoiceTarget,
+    ) -> async_channel::Receiver<VoiceSignal> {
+        let (sender, signals) = async_channel::bounded(1);
+        cx.executor()
+            .spawn(watch_microphone(target.clone(), sender, cx.executor()))
+            .detach();
+        cx.run_until_parked();
+        signals
+    }
+
+    fn available(target: &VoiceTarget) -> bool {
+        claim_microphone(&target.owner.session.id, &target.generation)
+            .unwrap()
+            .is_some()
+    }
+
+    #[gpui::test]
+    fn attached_mic_cancel_before_admission_releases_the_voice_lease(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, target) = paused("ses_cancel_mic");
+        let signals = watch(cx, &target);
+        assert_eq!(signals.len(), 1);
+        assert!(!available(&target), "startup must already own the lease");
+        drop(signals);
+        cx.run_until_parked();
+        assert!(
+            available(&target),
+            "cancel left the claim held before device admission"
+        );
+    }
+
+    #[gpui::test]
+    fn attached_mic_paused_feedback_keeps_listening_visible_and_never_resumes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (mut flow, target) = paused("ses_paused_mic");
+        let signals = watch(cx, &target);
+        let VoiceSignal::Claimed(VoiceAdmission { start, .. }) = signals.try_recv().unwrap() else {
+            panic!("missing listener claim");
+        };
+        let (device, events) = async_channel::bounded(2);
+        assert!(start.send(events).is_ok());
+        cx.run_until_parked();
+        assert!(signals.is_empty() && !available(&target));
+        device.try_send(LiveVoiceEvent::Listening).unwrap();
+        cx.run_until_parked();
+        assert!(matches!(
+            signals.try_recv(),
+            Ok(VoiceSignal::Device(LiveVoiceEvent::Listening))
+        ));
+        for level in [None, Some(0.25)] {
+            let Intent::Interaction(owner, audio) = target.audio("listening", "", level) else {
+                panic!()
+            };
+            assert_eq!(owner, flow.view.owner);
+            flow.command(audio);
+            let Some(Call::Mutation(Command::ActiveAudio(sent, phase, text, meter))) = flow.next()
+            else {
+                panic!("missing feedback")
+            };
+            assert_eq!(sent, target.generation);
+            assert_eq!(phase, "listening");
+            assert_eq!(meter, level);
+            assert!(
+                text.contains("Listening"),
+                "the paused Mac pill prints the caption verbatim"
+            );
+            assert!(flow.next().is_none());
+        }
+        assert_eq!(pill_visual_state(&flow.view), PillVisual::Takeover);
+        assert!(!available(&target), "listening released the lease early");
+        drop(signals);
+        cx.run_until_parked();
+        assert!(device.is_closed() && available(&target));
+    }
+}
 
 #[cfg(test)]
 mod system_access_tests {

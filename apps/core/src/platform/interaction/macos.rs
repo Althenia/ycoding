@@ -279,20 +279,19 @@ impl Authority {
             return Err(Error("invalid"));
         }
         let adapter = self.mac_adapter().ok_or(Error("unsupported"))?;
-        let mut body = json!({"status":{"phase":phase,"text":caption,"level":level}});
+        let mut body = json!({"status":{"phase":phase,"text":caption,"level":level,"voice":true}});
         let link = if let Some(generation) = generation {
             let lease = {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = state
                     .entries
                     .get(session)
-                    .filter(|e| {
-                        e.key == "macos"
-                            && e.current(generation)
-                            && e.control != super::Control::Background
-                    })
+                    .filter(|e| e.key == "macos" && e.current(generation))
                     .ok_or(Error("stale"))?;
-                if entry.pending_decisions() > 0 || entry.status["state"] == "paused" {
+                if entry.pending_decisions() > 0
+                    || (entry.control != super::Control::Background
+                        && entry.status["state"] == "paused")
+                {
                     return Err(Error("busy"));
                 }
                 entry.lease.clone().ok_or(Error("stale"))?
@@ -426,10 +425,16 @@ struct Claim {
     streaming: AtomicBool,
     update: Mutex<Option<Value>>,
 }
+#[derive(Clone, PartialEq, Eq)]
+struct ObservedControl {
+    path: String,
+    actionable: bool,
+}
+
 #[derive(Default)]
 struct ClaimState {
     last: u64,
-    revision: Option<(u64, String, HashMap<String, String>)>,
+    revision: Option<(u64, String, HashMap<String, ObservedControl>)>,
     elements: HashMap<String, String>,
     paused: Option<String>,
     confirmation: Option<(Value, u64, Value, String, u64)>,
@@ -843,7 +848,7 @@ impl Adapter {
                 .detach();
             }
             _ => {
-                native.stop(
+                let retired = native.stop(
                     &lease,
                     if event["state"] == "stopped" {
                         "stopped"
@@ -851,7 +856,9 @@ impl Adapter {
                         "target_lost"
                     },
                 );
-                claim.link.close();
+                if !retired && native.owner(&lease).is_some() {
+                    claim.link.close();
+                }
             }
         }
     }
@@ -1055,7 +1062,7 @@ impl Adapter {
                     .min(60_000),
             ),
         );
-        let mut cancel = scope.cancel.subscribe();
+        let cancel = scope.cancel.subscribe();
         let Some(native) = self
             .native
             .lock()
@@ -1107,9 +1114,21 @@ impl Adapter {
                     .clone()
                     .ok_or(Error("stale"))?;
                 let (number, stamp, controls) = &revision;
+                let current = || {
+                    !*cancel.borrow()
+                        && !*claim.link.cancel.borrow()
+                        && native.owner(&claim.lease).is_some()
+                        && claim
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .revision
+                            .as_ref()
+                            == Some(&revision)
+                };
                 if request["revision"] != *number
                     || request["action"]["platform"] != "macos"
-                    || *claim.link.cancel.borrow()
+                    || !current()
                 {
                     return Err(Error("stale").into());
                 }
@@ -1131,28 +1150,23 @@ impl Adapter {
                     {
                         let mut sleep_fut =
                             pin!(crate::exec::sleep(Duration::from_millis(delay)).fuse());
-                        let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+                        let mut stop = cancel.clone();
+                        let mut cancel_fut = pin!(stop.wait_for(|v| *v).fuse());
                         futures_util::select! {
                             () = sleep_fut => {},
                             _ = cancel_fut => return Err(Error("stale").into()),
                         }
                     }
-                    if *cancel.borrow()
-                        || *claim.link.cancel.borrow()
-                        || claim
-                            .state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .revision
-                            .as_ref()
-                            != Some(&revision)
-                    {
+                    if !current() {
                         return Err(Error("stale").into());
                     }
                     reply = claim
                         .link
                         .request("authorize", wire.clone(), cancel.clone())
                         .await;
+                }
+                if !current() {
+                    return Err(Error("stale").into());
                 }
                 let reply = reply.inspect_err(|error| {
                     if error.0 == "staleRevision" {
@@ -1164,18 +1178,6 @@ impl Adapter {
                         native.reject_stale(candidate);
                     }
                 })?;
-                if *cancel.borrow()
-                    || *claim.link.cancel.borrow()
-                    || claim
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .revision
-                        .as_ref()
-                        != Some(&revision)
-                {
-                    return Err(Error("stale").into());
-                }
                 if !validation::id(&text(&reply, "authorization").to_ascii_lowercase()) {
                     return Err(Error("invalid_reply").into());
                 }
@@ -1305,6 +1307,8 @@ impl Adapter {
         cancel: watch::Receiver<bool>,
     ) -> Result<Value, Error> {
         if op == Operation::Inventory {
+            let launch = input["purpose"] == "launch";
+            let discovery = launch || input["purpose"] == "windows";
             let mut windows = HashMap::new();
             let mut cached = None;
             let mut first = None;
@@ -1342,7 +1346,29 @@ impl Adapter {
                 } else {
                     self.start(cancel.clone()).await?
                 };
-                let result = match link.request("inventory", json!({}), cancel.clone()).await {
+                let bundle = input
+                    .get("bundleID")
+                    .or_else(|| input["selection"].get("bundleID"));
+                if launch
+                    && (!link.session_grants.load(Ordering::Acquire)
+                        || !link.live.load(Ordering::Acquire)
+                        || !bundle
+                            .and_then(Value::as_str)
+                            .is_some_and(validation::allows_bundle))
+                {
+                    link.close();
+                    link.join().await?;
+                    return Err(Error("unsupported"));
+                }
+                let body = bundle.map_or_else(|| json!({}), |id| json!({"bundleID":id}));
+                let result = match link
+                    .request(
+                        if launch { "launch" } else { "inventory" },
+                        body,
+                        cancel.clone(),
+                    )
+                    .await
+                {
                     Ok(reply) => reply,
                     Err(error) => {
                         link.close();
@@ -1390,9 +1416,13 @@ impl Adapter {
                         }
                     };
                     let target = json!({"kind":"macos-window","id":id,"bundleID":window["bundleID"],"label":label(&format!("{} · Window {}",text(entry,"label"),window["windowID"]))});
-                    windows.insert(id, (target, window.clone()));
+                    if windows.insert(id, (target, window.clone())).is_some() {
+                        link.close();
+                        link.join().await?;
+                        return Err(Error("unavailable"));
+                    }
                 }
-                if input["purpose"] == "windows"
+                if discovery
                     || windows.is_empty()
                     || *cancel.borrow()
                     || *self.cancel.borrow()
@@ -1405,7 +1435,7 @@ impl Adapter {
                 }
             }
             let result = windows.values().map(|(t, _)| t.clone()).collect::<Vec<_>>();
-            if input["purpose"] == "windows" {
+            if discovery {
                 return Ok(json!(result));
             }
             let mut stale = Vec::new();
@@ -1559,8 +1589,9 @@ impl Adapter {
                         Some(id) => id.clone(),
                         None => uuid()?,
                     };
-                    element_ids.insert(native.to_owned(), id.clone());
-                    mapping.insert(id.clone(), native.into());
+                    if element_ids.insert(native.to_owned(), id.clone()).is_some() {
+                        return Err(Error("unavailable"));
+                    }
                     let actions = control["actions"]
                         .as_array()
                         .ok_or(Error("unavailable"))?
@@ -1571,7 +1602,18 @@ impl Adapter {
                             _ => Err(Error("unavailable")),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let mut element = json!({"id":id,"role":label(text(control,"role")),"label":label(text(control,"label")),"editable":actions.contains(&"setValue"),"actions":actions});
+                    let mut element = json!({"id":id,"role":label(text(control,"role")),"label":label(text(control,"label")),"editable":actions.contains(&"setValue")});
+                    let actionable = !actions.is_empty();
+                    mapping.insert(
+                        id,
+                        ObservedControl {
+                            path: native.to_owned(),
+                            actionable,
+                        },
+                    );
+                    if actionable {
+                        element["actions"] = json!(actions);
+                    }
                     if let Some(value) = control["value"].as_str() {
                         element["value"] = json!(label(value));
                     }
@@ -1605,7 +1647,10 @@ impl Adapter {
                             && a == action
                             && *expires > now()
                     });
-                let mut fields = wire_action(action, &controls)?;
+                let mut fields = match wire_action(action, &controls) {
+                    Ok(fields) => fields,
+                    Err(error) => return Ok(refused(refusal(error.0))),
+                };
                 fields["target"] = claim.window.clone();
                 fields["lease"] = json!(id);
                 fields["revision"] = json!(stamp);
@@ -1768,7 +1813,7 @@ impl Adapter {
                 Some(element) => Some(
                     controls
                         .get(element.as_str().unwrap_or_default())
-                        .cloned()
+                        .map(|control| control.path.clone())
                         .ok_or(Error("stale"))?,
                 ),
                 None => None,
@@ -2506,7 +2551,10 @@ impl Drop for Link {
         let _ = self.cancel.send_replace(true);
     }
 }
-fn wire_action(action: &Value, controls: &HashMap<String, String>) -> Result<Value, Error> {
+fn wire_action(
+    action: &Value,
+    controls: &HashMap<String, ObservedControl>,
+) -> Result<Value, Error> {
     if action["platform"] != "macos" {
         return Err(Error("policy"));
     }
@@ -2516,6 +2564,10 @@ fn wire_action(action: &Value, controls: &HashMap<String, String>) -> Result<Val
     let control = controls
         .get(text(action, "elementID"))
         .ok_or(Error("staleRevision"))?;
+    if !control.actionable {
+        return Err(Error("unsupported"));
+    }
+    let control = &control.path;
     let mut fields = match text(action, "type") {
         verb @ ("press" | "click") => json!({"action":verb,"controlID":control}),
         "setValue" => json!({"action":"replaceText","controlID":control,"text":action["text"]}),
@@ -2858,7 +2910,13 @@ done"#,
     #[test]
     fn background_actions_are_exact_and_window_scoped() {
         let id = "10000000-0000-4000-8000-000000000004";
-        let controls = HashMap::from([(id.to_owned(), "0.1".to_owned())]);
+        let controls = HashMap::from([(
+            id.to_owned(),
+            ObservedControl {
+                path: "0.1".into(),
+                actionable: true,
+            },
+        )]);
         for (action, wire) in [
             (json!({"type":"click"}), json!({"action":"click"})),
             (
@@ -2938,6 +2996,10 @@ if [ '{mode}' = pointer ]; then
   case "$line" in *'"action":"click"'*'"controlID":"0.1"'*) ;; *) exit 1;; esac
 fi
 authorized=$((authorized + 1))
+if [ '{mode}' = stopped_in_flight ]; then
+  printf '{{"generation":"%s","state":"stopped","lease":"10000000-0000-4000-8000-000000000001"}}\n' "$generation"
+  continue
+fi
 if [ '{mode}' = stopped ] || [ '{mode}' = revision ]; then state=refused; fields=',"code":"unverified"'
 elif [ '{mode}' = cold ] && [ "$authorized" -eq 1 ]; then state=refused; fields=',"code":"unverified"'
 elif [ '{mode}' = cold ] && [ "$authorized" -eq 2 ]; then state=refused; fields=',"code":"busy"'
@@ -3047,7 +3109,10 @@ done"#,
             .await;
         if approved.is_ok() {
             assert_eq!(result["outcome"], "applied");
-        } else if matches!(mode, "stopped" | "revision" | "drifted") {
+        } else if matches!(
+            mode,
+            "stopped" | "stopped_in_flight" | "revision" | "drifted"
+        ) {
             assert_eq!(result["reason"], "stale");
         } else {
             assert_eq!(result["reason"], "confirmation_required");
@@ -3206,10 +3271,15 @@ done"#,
     }
     #[compio::test]
     async fn confirmation_does_not_retry_after_lease_or_revision_changes() {
-        for mode in ["stopped", "revision"] {
+        for mode in ["stopped", "revision", "stopped_in_flight"] {
             let (approved, operations) = confirm_fixture(mode).await;
-            assert_eq!(approved, Err(ConsentError("stale".into())));
+            assert_eq!(
+                approved,
+                Err(ConsentError("stale".into())),
+                "{mode}: {operations:?}"
+            );
             assert_eq!(operations.iter().filter(|op| *op == "authorize").count(), 1);
+            assert!(!operations.iter().any(|op| op == "perform"));
         }
     }
     #[compio::test]
@@ -3332,6 +3402,17 @@ done"#,
         live_helper_holding(version, log, false)
     }
     fn live_helper_holding(version: u32, log: &Path, hold_observe: bool) -> PathBuf {
+        observed_helper(
+            version,
+            log,
+            hold_observe,
+            json!([
+                {"id":"0.1","role":"AXSlider","label":"Parallel jobs","actions":["drag"],"value":"4"}
+            ]),
+        )
+    }
+    fn observed_helper(version: u32, log: &Path, hold_observe: bool, controls: Value) -> PathBuf {
+        assert!(!controls.to_string().contains('\''));
         let hold = if hold_observe { 1 } else { 0 };
         let hello = if version >= 4 {
             r#","version":4,"capabilities":{"modes":["background","attended","show_me"],"overlay":true,"visual":true,"permissions":{"accessibility":"granted","screenRecording":"missing"}}"#
@@ -3361,7 +3442,7 @@ block)
 hello) fields='{hello}';;
 inventory) fields=',"targets":[{{"target":{{"pid":4100,"started":"100:21","bundleID":"local.synthetic.BuildSettings","windowID":72}},"label":"Synthetic"}}]';;
 attach|resume|present) fields=',"lease":"10000000-0000-4000-8000-000000000001","shown":true';;
-observe) if [ {hold} -eq 1 ]; then pending=$id; continue; fi; fields=',"lease":"10000000-0000-4000-8000-000000000001","observation":{{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","controls":[{{"id":"0.1","role":"AXSlider","label":"Parallel jobs","actions":["drag"],"value":"4"}}]}}';;
+observe) if [ {hold} -eq 1 ]; then pending=$id; continue; fi; fields=',"lease":"10000000-0000-4000-8000-000000000001","observation":{{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","controls":{controls}}}';;
 authorize) fields=',"authorization":"10000000-0000-4000-8000-000000000002"';;
 frame) fields=',"frame":{{"sequence":3,"capturedAt":777000,"capturedAtMs":1700000000000,"width":4,"height":4,"jpeg":"AAAA"}},"dropped":0,"pictureRequiredAfter":1';;
 esac
@@ -3717,6 +3798,185 @@ done"#,
             )
             .await
             .unwrap();
+    }
+    #[compio::test]
+    async fn background_pill_audio_is_bound_to_one_live_generation_even_while_paused() {
+        let (authority, adapter, native, log, executable, status) =
+            live_fixture(4, super::super::Control::Background, Default::default()).await;
+        *authority.platforms.lock().unwrap() = Some(super::super::Platforms {
+            macos: Some(adapter.clone()),
+            macos_probe: None,
+            profiles: Default::default(),
+            chrome: None,
+        });
+        let generation = text(&status, "generation");
+        granted(&adapter, &native).await;
+        let show = |phase| authority.pill_audio("ses_live", Some(generation), phase, "Voice", None);
+        assert!(
+            authority
+                .pill_audio("ses_other", Some(generation), "listening", "", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            authority
+                .pill_audio("ses_live", Some("wrong"), "listening", "", None)
+                .await
+                .is_err()
+        );
+        assert!(show("unrecognized").await.is_err());
+        let preparing = show("preparing").await;
+        let lease = adapter
+            .claims
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        assert!(native.pause(&lease, "user_takeover"));
+        let listening = show("listening").await;
+        let failed = show("failed").await;
+        let paused = authority.status("ses_live");
+        assert_eq!(paused["state"], "paused");
+        assert_eq!(paused["reason"], "user_takeover");
+        assert!(authority.observe("ses_live", generation).await.is_err());
+        assert!(authority.stop("ses_live", generation));
+        authority.drain().await.unwrap();
+        assert!(show("listening").await.is_err());
+        authority.shutdown().await.unwrap();
+        let sent = wire(&log);
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(executable).unwrap();
+        assert_eq!([preparing, listening, failed], [Ok(()), Ok(()), Ok(())]);
+        let updates = sent
+            .iter()
+            .filter(|r| r["operation"] == "status")
+            .collect::<Vec<_>>();
+        assert_eq!(updates.len(), 3);
+        assert!(updates.iter().all(|r| r["lease"] == lease));
+        assert!(
+            !sent
+                .iter()
+                .any(|r| matches!(text(r, "operation"), "resume" | "perform" | "observe"))
+        );
+    }
+    #[compio::test]
+    async fn helper_stop_keeps_the_link_until_detach_and_releases_the_window() {
+        let (authority, adapter, native, log, executable, status) =
+            live_fixture(4, super::super::Control::Background, Default::default()).await;
+        granted(&adapter, &native).await;
+        let lease = adapter
+            .claims
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        adapter.event(json!({"state":"stopped","lease":lease}));
+        let stopped = authority.status("ses_live");
+        assert_eq!(stopped["generation"], status["generation"]);
+        assert_eq!(stopped["state"], "stopped");
+        assert!(
+            authority
+                .observe("ses_live", text(&status, "generation"))
+                .await
+                .is_err()
+        );
+        authority.drain().await.unwrap();
+        let settled = authority.status("ses_live");
+        let released = authority.state.lock().unwrap().targets.is_empty();
+        let requests = wire(&log);
+        authority.shutdown().await.unwrap();
+        adapter.shutdown().await.unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(executable).unwrap();
+        assert_eq!(settled["cleanup"], "complete");
+        assert!(released);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r["operation"] == "detach" && r["lease"] == lease)
+                .count(),
+            1
+        );
+    }
+    #[compio::test]
+    async fn background_window_read_only_controls_reach_the_session_without_input_authority() {
+        for (role, label, controls) in [
+            (
+                "AXStaticText",
+                "Ready",
+                json!([
+                    {"id":"0.1","role":"AXButton","label":"Export","actions":["press"]},
+                    {"id":"0.2","role":"AXStaticText","label":"Ready","actions":[]}
+                ]),
+            ),
+            (
+                "AXWindow",
+                "Project notes",
+                json!([
+                    {"id":"0","role":"AXWindow","label":"Project notes","actions":[]}
+                ]),
+            ),
+        ] {
+            let log = std::env::temp_dir().join(format!("ycoding-read-only-{}", uuid().unwrap()));
+            let executable = observed_helper(4, &log, false, controls);
+            let adapter = Adapter::new(Options {
+                application: PathBuf::from("/synthetic/YCoding Interaction.app"),
+                executable: executable.clone(),
+                verify: Arc::new(|_, _| Box::pin(async { true })),
+            });
+            let authority = Authority::new(Default::default());
+            let native = authority
+                .register("macos", Arc::new(MacDriver(Arc::downgrade(&adapter))))
+                .unwrap();
+            *adapter.native.lock().unwrap() = Some(native.clone());
+            let status = authority
+                .request("ses_live", json!({"platform":"macos"}))
+                .unwrap();
+            let generation = text(&status, "generation");
+            granted(&adapter, &native).await;
+            let observed = authority
+                .observe("ses_live", generation)
+                .await
+                .expect("readable controls must not retire the grant");
+            assert_eq!(authority.status("ses_live")["state"], "active");
+            let elements = observed["elements"].as_array().unwrap();
+            let row = elements.last().unwrap();
+            assert_eq!(row["role"], role);
+            assert_eq!(row["label"], label);
+            assert_eq!(row["editable"], false);
+            assert!(row.get("actions").is_none());
+            if role == "AXStaticText" {
+                assert_eq!(elements.len(), 2);
+                assert_eq!(elements[0]["actions"], json!(["press"]));
+            } else {
+                assert_eq!(elements.len(), 1);
+            }
+            let action = json!({"platform":"macos","type":"setValue","elementID":row["id"],"text":"do not send"});
+            let result = authority
+                .perform(
+                    "ses_live",
+                    generation,
+                    1,
+                    "10000000-0000-4000-8000-000000000003",
+                    action,
+                )
+                .await;
+            assert_eq!(result, refused("unsupported"));
+            assert_eq!(authority.status("ses_live")["state"], "active");
+            assert!(
+                !wire(&log)
+                    .iter()
+                    .any(|call| matches!(text(call, "operation"), "authorize" | "perform"))
+            );
+            authority.shutdown().await.unwrap();
+            adapter.shutdown().await.unwrap();
+            std::fs::remove_file(log).unwrap();
+            std::fs::remove_file(executable).unwrap();
+        }
     }
     #[compio::test]
     async fn the_same_control_keeps_its_element_id_across_observations() {

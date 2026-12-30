@@ -708,7 +708,7 @@ fn status_label(view: &View) -> String {
             "{} · {}",
             control(*platform, "paused", label),
             match reason {
-                PauseReason::ForegroundRequired => "Waiting for window focus",
+                PauseReason::ForegroundRequired => "Window needs attention",
                 PauseReason::FileChooser => "File picker needs you",
                 PauseReason::Dialog => "Dialog needs you",
                 PauseReason::Captcha => "CAPTCHA needs you",

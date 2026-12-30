@@ -860,6 +860,111 @@ fn live_failed_onsets_and_a_re_enabled_voice_are_suppressed_in_three_frames_over
 }
 
 #[cfg(target_os = "macos")]
+pub(super) mod microphone {
+    use super::*;
+    use crate::voice_device::LiveVoice;
+    use std::{
+        cell::Cell,
+        sync::{Arc, Mutex, atomic::AtomicI32},
+    };
+
+    thread_local! {
+        pub(in crate::voice_device) static NEXT: Cell<Option<Arc<Input>>> = const { Cell::new(None) };
+    }
+
+    #[derive(Default)]
+    pub(in crate::voice_device) struct Input {
+        access: AtomicI32,
+        after_recognition: i32,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl Input {
+        pub(in crate::voice_device) fn recognize(&self, settings: &LiveVoiceSettings, rate: u16) {
+            assert_eq!(settings.input, SpeechInput::System);
+            assert_eq!(settings.output, SpeechOutput::Silent);
+            assert_eq!(rate, 105);
+            self.calls.lock().unwrap().push("recognize");
+            self.access.store(self.after_recognition, Ordering::Release);
+        }
+
+        pub(in crate::voice_device) fn status(&self) -> i32 {
+            self.calls.lock().unwrap().push("read");
+            self.access.load(Ordering::Acquire)
+        }
+
+        pub(in crate::voice_device) fn request(&self) {
+            self.calls.lock().unwrap().push("request");
+            self.access.store(1, Ordering::Release);
+        }
+
+        pub(in crate::voice_device) fn open(&self) {
+            self.calls.lock().unwrap().push("open");
+        }
+    }
+
+    fn exercise(after_recognition: i32, manual: bool) -> (LiveVoiceEvent, Vec<&'static str>) {
+        let input = Arc::new(Input {
+            access: AtomicI32::new(1),
+            after_recognition,
+            ..Default::default()
+        });
+        assert_eq!(input.status(), 1, "synthetic preflight");
+        NEXT.set(Some(input.clone()));
+        let settings = LiveVoiceSettings {
+            input: SpeechInput::System,
+            output: SpeechOutput::Silent,
+            language: "en-US".into(),
+            stop_phrases: vec!["stop control".into()],
+        };
+        let authority = Arc::new(Authority::default());
+        let voice = if manual {
+            LiveVoice::start_at_rate(settings, 105, authority.clone())
+        } else {
+            LiveVoice::start_granted_at_rate(settings, 105, authority.clone())
+        }
+        .unwrap();
+        let events = voice.events();
+        let event = events.recv_blocking().unwrap();
+        assert!(events.recv_blocking().is_err(), "no second capture attempt");
+        assert_eq!(authority.counts(), (0, 0));
+        let calls = input.calls.lock().unwrap().clone();
+        (event, calls)
+    }
+
+    #[test]
+    fn background_voice_never_prompts_when_access_becomes_undetermined_before_open() {
+        let (event, calls) = exercise(0, false);
+        assert_eq!(
+            calls,
+            ["read", "recognize", "read"],
+            "a background press cannot request access or open a device"
+        );
+        assert!(matches!(event, LiveVoiceEvent::Failed(message) if message.contains("Microphone")));
+    }
+
+    #[test]
+    fn background_voice_refuses_revocation_and_opens_only_with_existing_access() {
+        let (event, calls) = exercise(-1, false);
+        assert!(matches!(event, LiveVoiceEvent::Failed(message) if message.contains("Microphone")));
+        assert_eq!(calls, ["read", "recognize", "read"]);
+        let (event, calls) = exercise(1, false);
+        assert_eq!(event, LiveVoiceEvent::Ended);
+        assert_eq!(calls, ["read", "recognize", "read", "open"]);
+    }
+
+    #[test]
+    fn manual_live_voice_can_still_request_access_once() {
+        let (event, calls) = exercise(0, true);
+        assert_eq!(event, LiveVoiceEvent::Ended);
+        assert_eq!(
+            calls,
+            ["read", "recognize", "read", "request", "read", "open"]
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn live_voice_start_reports_a_missing_local_model_through_events_and_stops() {
     let model = tempfile::tempdir().unwrap();

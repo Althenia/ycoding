@@ -11,6 +11,7 @@ private func copy(_ message: String, _ buffer: UnsafeMutablePointer<CChar>?, _ l
     buffer[bytes.count] = 0
 }
 
+@available(macOS 26.0, *)
 private func blocking<T>(_ operation: @escaping () async -> T) -> T {
     let done = DispatchSemaphore(value: 0)
     var value: T?
@@ -22,11 +23,13 @@ private func blocking<T>(_ operation: @escaping () async -> T) -> T {
     return value!
 }
 
+@available(macOS 26.0, *)
 private enum Prepared {
     case ready(SpeechTranscriber, AVAudioFormat)
     case failed(String)
 }
 
+@available(macOS 26.0, *)
 private func prepare(_ identifier: String, install: Bool) async -> Prepared {
     guard SpeechTranscriber.isAvailable else {
         return .failed("On-device SpeechTranscriber is not available on this Mac. Choose the sherpa-onnx speech route.")
@@ -57,6 +60,7 @@ private func prepare(_ identifier: String, install: Bool) async -> Prepared {
     return .ready(transcriber, format)
 }
 
+@available(macOS 26.0, *)
 private final class AppleSpeech: @unchecked Sendable {
     let analyzer: SpeechAnalyzer
     let input: AsyncStream<AnalyzerInput>.Continuation
@@ -131,6 +135,7 @@ private struct Failure: Error {
     let message: String
 }
 
+@available(macOS 26.0, *)
 private func open(_ identifier: String) async -> Result<AppleSpeech, Failure> {
     let transcriber: SpeechTranscriber
     let format: AVAudioFormat
@@ -161,6 +166,7 @@ private func open(_ identifier: String) async -> Result<AppleSpeech, Failure> {
     return .success(speech)
 }
 
+@available(macOS 26.0, *)
 @_cdecl("yc_apple_speech_status")
 public func yc_apple_speech_status(_ locale: UnsafePointer<CChar>, _ install: Bool, _ error: UnsafeMutablePointer<CChar>?, _ length: Int) -> Int32 {
     let identifier = String(cString: locale)
@@ -172,6 +178,7 @@ public func yc_apple_speech_status(_ locale: UnsafePointer<CChar>, _ install: Bo
     }
 }
 
+@available(macOS 26.0, *)
 @_cdecl("yc_apple_speech_open")
 public func yc_apple_speech_open(_ locale: UnsafePointer<CChar>, _ error: UnsafeMutablePointer<CChar>?, _ length: Int) -> UnsafeMutableRawPointer? {
     let identifier = String(cString: locale)
@@ -183,18 +190,21 @@ public func yc_apple_speech_open(_ locale: UnsafePointer<CChar>, _ error: Unsafe
     }
 }
 
+@available(macOS 26.0, *)
 @_cdecl("yc_apple_speech_accept")
 public func yc_apple_speech_accept(_ handle: UnsafeMutableRawPointer, _ samples: UnsafePointer<Int16>, _ count: UInt32) -> Bool {
     let speech = Unmanaged<AnyObject>.fromOpaque(handle).takeUnretainedValue() as! AppleSpeech
     return speech.accept(samples, count)
 }
 
+@available(macOS 26.0, *)
 @_cdecl("yc_apple_speech_poll")
 public func yc_apple_speech_poll(_ handle: UnsafeMutableRawPointer, _ text: UnsafeMutablePointer<CChar>?, _ length: Int) -> Int32 {
     let speech = Unmanaged<AnyObject>.fromOpaque(handle).takeUnretainedValue() as! AppleSpeech
     return speech.poll(text, length)
 }
 
+@available(macOS 26.0, *)
 @_cdecl("yc_apple_speech_finish")
 public func yc_apple_speech_finish(_ handle: UnsafeMutableRawPointer) {
     let speech = Unmanaged<AnyObject>.fromOpaque(handle).takeUnretainedValue() as! AppleSpeech
@@ -205,6 +215,7 @@ public func yc_apple_speech_finish(_ handle: UnsafeMutableRawPointer) {
     }
 }
 
+@available(macOS 26.0, *)
 @_cdecl("yc_apple_speech_close")
 public func yc_apple_speech_close(_ handle: UnsafeMutableRawPointer) {
     let speech = Unmanaged<AnyObject>.fromOpaque(handle).takeRetainedValue() as! AppleSpeech
@@ -216,13 +227,5 @@ public func yc_apple_speech_close(_ handle: UnsafeMutableRawPointer) {
     }
 }
 #else
-@_cdecl("yc_apple_speech_status")
-public func yc_apple_speech_status(_ locale: UnsafePointer<CChar>, _ install: Bool, _ error: UnsafeMutablePointer<CChar>?, _ length: Int) -> Int32 {
-    let message = Array("This build has no SpeechAnalyzer support. Choose the sherpa-onnx speech route.".utf8.prefix(max(length - 1, 0)))
-    if let error, length > 0 {
-        for (index, byte) in message.enumerated() { error[index] = CChar(bitPattern: byte) }
-        error[message.count] = 0
-    }
-    return 0
-}
+#error("YCoding speech requires Swift 6.2 or later and the macOS 26 SDK or newer.")
 #endif

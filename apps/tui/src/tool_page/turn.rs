@@ -1,5 +1,5 @@
 use super::{Act, Block, Cursor, buttons, item, safe};
-use crate::{palette::Command, session::App, wire::field};
+use crate::{message, palette::Command, session::App, wire::field};
 use serde_json::Value;
 
 pub(super) fn goal(app: &App) -> Vec<Block> {
@@ -155,6 +155,8 @@ pub(super) fn tool_details(app: &App, cursor: &Cursor) -> Vec<Block> {
     };
     let older = tools.next().and_then(|call| call.target());
     let part = call.part;
+    let name = field(part, "name").unwrap_or("tool");
+    let protected = message::protected_tool(part);
     let state = &part["state"];
     let time = |key: &str| {
         part["time"][key]
@@ -166,36 +168,46 @@ pub(super) fn tool_details(app: &App, cursor: &Cursor) -> Vec<Block> {
         .zip(time("ran").or_else(|| time("created")))
         .and_then(|(end, start)| end.checked_sub(start))
         .map_or_else(|| "duration not reported".into(), |ms| format!("{ms} ms"));
-    let mut blocks = vec![
-        Block::Head(safe(field(part, "name").unwrap_or("tool"))),
-        Block::Soft(format!(
-            "{} · {duration}",
-            safe(field(state, "status").unwrap_or("status not reported"))
-        )),
-        Block::Soft(format!("{} · {}", safe(call.message), safe(call.id))),
-        Block::Gap,
-    ];
+    let mut blocks = vec![Block::Head(if name == "decision" {
+        message::tool_label(part)
+    } else {
+        safe(name)
+    })];
+    blocks.push(Block::Soft(format!(
+        "{} · {duration}",
+        safe(message::tool_status(part))
+    )));
+    if !protected {
+        blocks.push(Block::Soft(format!(
+            "{} · {}",
+            safe(call.message),
+            safe(call.id)
+        )));
+    }
     let input = &state["input"];
     let path = field(input, "filePath")
         .or_else(|| field(input, "path"))
         .filter(|path| !path.is_empty());
-    blocks.push(Block::Head("Input".into()));
-    if let Some(command) = field(input, "command") {
-        blocks.push(Block::Text(format!("$ {}", safe(command))));
-    } else if let Some(path) = path {
-        blocks.push(Block::Text(safe(path)));
-    } else if input.is_object() {
-        blocks.push(Block::Text(safe(&input.to_string())));
-    } else {
-        blocks.push(Block::Soft("Input not reported".into()));
+    if name != "decision" {
+        blocks.push(Block::Gap);
+        blocks.push(Block::Head("Input".into()));
+        if !protected && let Some(command) = field(input, "command") {
+            blocks.push(Block::Text(format!("$ {}", safe(command))));
+        } else if !protected && let Some(path) = path {
+            blocks.push(Block::Text(safe(path)));
+        } else if protected || input.is_object() {
+            blocks.push(Block::Text(message::tool_label(part)));
+        } else {
+            blocks.push(Block::Soft("Input not reported".into()));
+        }
+        blocks.push(Block::Head("Output".into()));
     }
-    blocks.push(Block::Head("Output".into()));
     let mut entries = Vec::new();
-    let text = crate::message::output_of(part)
+    let text = message::output_of(part)
         .filter(|text| !text.is_empty())
         .or_else(|| {
             field(state, "output")
-                .filter(|value| !value.is_empty())
+                .filter(|value| !protected && !value.is_empty())
                 .map(str::to_owned)
         });
     if let Some(text) = text {
@@ -204,10 +216,15 @@ pub(super) fn tool_details(app: &App, cursor: &Cursor) -> Vec<Block> {
                 .map(|line| Block::Text(crate::terminal::safe(line))),
         );
         entries.push(("Copy output".into(), Act::Copy(text)));
-    } else {
-        blocks.push(Block::Soft("No text output reported".into()));
+    } else if name != "decision" {
+        blocks.push(Block::Soft(if protected {
+            "No public result reported".into()
+        } else {
+            "No text output reported".into()
+        }));
     }
-    if let (Some(owner), Some(id)) = (&app.id, field(&state["structured"], "shellID"))
+    if !protected
+        && let (Some(owner), Some(id)) = (&app.id, field(&state["structured"], "shellID"))
         && app
             .shells
             .iter()
@@ -219,7 +236,7 @@ pub(super) fn tool_details(app: &App, cursor: &Cursor) -> Vec<Block> {
         ));
     }
     if let Some(path) = path
-        && matches!(field(part, "name"), Some("read" | "edit" | "write"))
+        && matches!(name, "read" | "edit" | "write")
     {
         entries.push(("Source file".into(), Act::Source(path.to_owned())));
     }
@@ -298,4 +315,128 @@ pub(super) fn recall(app: &App, cursor: &Cursor) -> Vec<Block> {
         ("Session library", Act::Run(Command::Sessions)),
     ]));
     blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Act;
+    use crate::{
+        browse,
+        terminal::Key,
+        testing,
+        tool_page::{Kind, Page},
+    };
+    use serde_json::{Value, json};
+
+    fn details(part: Value, size: (usize, usize)) -> (String, Option<Act>) {
+        let mut app = browse::sample();
+        app.transcript.messages =
+            vec![json!({"id":"msg_opaque","type":"assistant","content":[part]})];
+        let mut page = Page::open(Kind::ToolDetails);
+        page.pin_latest_tool(&app);
+        let body = testing::grid(&crate::tool_page::frame(&app, &page, size, 0))
+            .rows()
+            .join("\n");
+        (body, page.key(&app, &Key::Enter, size))
+    }
+
+    #[test]
+    fn tool_display_details_use_the_safe_request_and_copy_only_the_public_result() {
+        let reply = json!({"type":"status","status":{"state":"paused","platform":"macos",
+            "generation":"opaque","label":"hidden title","reason":"dialog"}});
+        let part = json!({"type":"tool","name":"interaction","id":"call_opaque","state":{
+            "status":"completed","input":{"operation":"perform","generation":"opaque","revision":15,
+                "action":{"platform":"macos","type":"setValue","text":"hidden","elementID":"opaque"}},
+            "structured":reply,"content":[{"type":"text","text":reply.to_string()}],"output":"hidden fallback"}});
+        for size in [(80, 24), (110, 50)] {
+            let (text, action) = details(part.clone(), size);
+            for visible in [
+                "Interaction · Perform · macOS set value",
+                "paused · dialog",
+                "Copy output",
+            ] {
+                assert!(text.contains(visible), "{visible}\n{text}");
+            }
+            for private in [
+                "hidden",
+                "opaque",
+                "generation",
+                "revision",
+                "{\"",
+                "[object Object]",
+            ] {
+                assert!(!text.contains(private), "{private}\n{text}");
+            }
+            assert_eq!(action, Some(Act::Copy("paused · dialog".into())));
+        }
+    }
+
+    #[test]
+    fn tool_display_details_never_recover_private_content_from_fallback_output() {
+        for (tool, input, structured, expected) in [
+            (
+                "interaction",
+                json!({"operation":"observe","generation":"opaque"}),
+                json!({}),
+                "Interaction · Observe",
+            ),
+            (
+                "decision",
+                json!({"provider":"agent","request":{"questions":[{"name":"hidden"}]}}),
+                json!({}),
+                "Decision · agent · 1 question",
+            ),
+            (
+                "execute",
+                json!({"code":"hidden"}),
+                json!({"toolCalls":[{"tool":"interaction","name":"interaction","status":"running","input":{"operation":"run","script":{"mode":"code","source":"hidden"}}}]}),
+                "Interaction · Run code",
+            ),
+        ] {
+            let part = json!({"type":"tool","id":"call_opaque","name":tool,"state":{"status":"completed",
+                "input":input,"structured":structured,"content":[],"output":"hidden fallback"}});
+            let (text, action) = details(part, (80, 24));
+            assert!(
+                !text.contains("hidden") && !text.contains("opaque"),
+                "{text}"
+            );
+            assert!(text.contains(expected), "{expected}\n{text}");
+            assert!(!text.contains("Copy output"), "{text}");
+            assert_eq!(action, None);
+        }
+    }
+
+    #[test]
+    fn tool_display_details_retain_read_path_and_exact_copy() {
+        let part = json!({"type":"tool","id":"call_read","name":"read","state":{"status":"completed",
+            "input":{"path":"src/lib.rs"},"content":[{"type":"text","text":"first\n  second"}]}});
+        let (text, action) = details(part, (80, 24));
+        for visible in [
+            "src/lib.rs",
+            "first",
+            "  second",
+            "Source file",
+            "Copy output",
+        ] {
+            assert!(text.contains(visible), "{visible}\n{text}");
+        }
+        assert_eq!(action, Some(Act::Copy("first\n  second".into())));
+    }
+
+    #[test]
+    fn tool_display_details_keep_unrelated_output_fallback_and_prefer_the_real_result() {
+        for (content, expected) in [
+            (json!([]), "reported fallback"),
+            (
+                json!([{"type":"text","text":"original result"}]),
+                "original result",
+            ),
+        ] {
+            let part = json!({"type":"tool","id":"call_audit","name":"project_audit","state":{"status":"completed",
+                "input":{"scope":"public"},"content":content,"output":"reported fallback"}});
+            let (text, action) = details(part, (80, 24));
+            assert!(text.contains(expected), "{text}");
+            assert_eq!(action, Some(Act::Copy(expected.into())));
+        }
+    }
 }

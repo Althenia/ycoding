@@ -575,6 +575,7 @@ struct State {
 }
 pub struct Authority {
     platforms: Mutex<Option<Platforms>>,
+    launching: async_lock::Mutex<()>,
     state: Mutex<State>,
     options: Options,
     pending: async_broadcast::Sender<(String, Value)>,
@@ -617,6 +618,7 @@ impl Authority {
         let _pending_inactive = pending_rx.deactivate();
         Arc::new(Self {
             platforms: Mutex::new(None),
+            launching: async_lock::Mutex::new(()),
             state: Mutex::new(State::default()),
             options,
             pending,

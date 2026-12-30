@@ -28,9 +28,19 @@ use ycoding_schema::{
 };
 
 const FILE_LIMIT: usize = 10;
-const DESCRIPTION: &str = "Load a specialized skill when the task at hand matches one of the available skills in the instructions.\n\nUse this tool to inject the skill's instructions and resources into the current conversation. The output may contain detailed workflow guidance as well as references to scripts, files, etc. in the same directory as the skill.\n\nThe skill ID must match one of the available skills in the instructions.";
-const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"id":{"type":"string","description":"The ID of the skill from the available skills list"},"resource":{"type":"string","description":"Supporting file path for an active skill. Relative paths resolve from its base directory; local skills also accept absolute paths inside that directory."}},"required":["id"],"additionalProperties":false}"#;
-const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"directory":{"type":"string"},"output":{"type":"string"},"alreadyActive":{"type":"boolean"},"conflicts":{"type":"object","properties":{"skills":{"type":"array","items":{"type":"string"}},"instructions":{"type":"array","items":{"type":"string"}}},"required":["skills","instructions"],"additionalProperties":false},"entry":{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"},"frontmatter":{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"}},"required":["name","description"]},"resources":{"anyOf":[{"type":"array","items":{"type":"object","properties":{"uri":{"type":"string"},"digest":{"type":"string","pattern":"^sha256:[a-f0-9]{64}$"},"size":{"type":"integer","minimum":0}},"required":["uri","digest","size"],"additionalProperties":false}},{"const":"dynamic"}]}},"required":["server","uri","frontmatter","resources"],"additionalProperties":false}},"required":["name","directory","output"],"additionalProperties":false}"#;
+const DESCRIPTION: &str = "Load a specialized skill when the task at hand matches one of the available skills in the instructions.\n\nUse this tool to inject the skill's instructions and resources into the current conversation. The output may contain detailed workflow guidance as well as references to scripts, files, etc. in the same directory as the skill.\n\nThe skill ID must match one of the available skills in the instructions. For an MCP skill, you can instead supply its configured server and full SKILL.md URI, even if it is not listed.";
+const INPUT_SCHEMA: &str = r#"{
+  "type":"object",
+  "properties":{
+    "id":{"type":"string","description":"The ID of the skill from the available skills list"},
+    "server":{"type":"string","minLength":1,"description":"Configured MCP server name. Pair with uri instead of id."},
+    "uri":{"type":"string","minLength":1,"description":"MCP skill entry URI, for example skill://issue-triage/SKILL.md. Use with server, not id."},
+    "resource":{"type":"string","description":"Supporting file path for an active skill. Relative paths resolve from its base directory; local skills also accept absolute paths inside that directory."}
+  },
+  "oneOf":[{"required":["id"],"not":{"anyOf":[{"required":["server"]},{"required":["uri"]}]}},{"required":["server","uri"],"not":{"required":["id"]}}],
+  "additionalProperties":false
+}"#;
+const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"skillID":{"type":"string"},"name":{"type":"string"},"directory":{"type":"string"},"output":{"type":"string"},"alreadyActive":{"type":"boolean"},"conflicts":{"type":"object","properties":{"skills":{"type":"array","items":{"type":"string"}},"instructions":{"type":"array","items":{"type":"string"}}},"required":["skills","instructions"],"additionalProperties":false},"entry":{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"},"frontmatter":{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"}},"required":["name","description"]},"resources":{"anyOf":[{"type":"array","items":{"type":"object","properties":{"uri":{"type":"string"},"digest":{"type":"string","pattern":"^sha256:[a-f0-9]{64}$"},"size":{"type":"integer","minimum":0}},"required":["uri","digest","size"],"additionalProperties":false}},{"const":"dynamic"}]}},"required":["server","uri","frontmatter","resources"],"additionalProperties":false}},"required":["name","directory","output"],"additionalProperties":false}"#;
 
 pub struct SkillTool {
     pub skills: Arc<maitake_sync::Mutex<crate::resources::skill::Service>>,
@@ -61,7 +71,26 @@ impl Tool for SkillTool {
     fn settle(&self, input: JsonValue, context: Context) -> ToolFuture<'_> {
         Box::pin(async move {
             let input = decode(&input)?;
-            let id: skill::Id = input.field("id").map_err(invalid)?;
+            let id: skill::Id = match (
+                input.optional("id").map_err(invalid)?,
+                input
+                    .optional::<LosslessString>("server")
+                    .map_err(invalid)?,
+                input.optional::<LosslessString>("uri").map_err(invalid)?,
+            ) {
+                (Some(id), None, None) => id,
+                (None, Some(server), Some(uri))
+                    if server.as_str().is_some_and(|name| !name.trim().is_empty())
+                        && mcp_skills::location(&uri).is_some() =>
+                {
+                    mcp_skills::id(&server, &uri).into()
+                }
+                _ => {
+                    return Err(Failure::message(
+                        "Supply a skill id or both the configured MCP server and its SKILL.md URI.",
+                    ));
+                }
+            };
             let resource: Option<LosslessString> = input.optional("resource").map_err(invalid)?;
             let output = self.run(id, resource, context).await?;
             Ok(ToolOutput {
@@ -84,9 +113,11 @@ impl SkillTool {
         if !self.skills.lock().await.allows(&id) {
             return Err(unable(&id));
         }
-        let messages = self
-            .sessions
-            .context(&context.session_id)
+        let sessions = self.sessions.clone();
+        let session_id = context.session_id.clone();
+        let messages = crate::exec::spawn_read_blocking(move || sessions.context(&session_id))
+            .await
+            .map_err(|_| unable(&id))?
             .map_err(|_| unable(&id))?;
         let active = skill_status::list(&messages, &[])
             .into_iter()
@@ -168,6 +199,7 @@ impl SkillTool {
         context: &Context,
     ) -> Result<Output, Failure> {
         let mcp = self.mcp.upgrade().ok_or_else(|| unable(id))?;
+        mcp_skills::location(uri).ok_or_else(|| unable(id))?;
         let entry = mcp
             .get_skill(&text(server), &text(uri))
             .await
@@ -272,6 +304,8 @@ impl SkillTool {
             return Err(unable(id));
         }
         let resource = mcp_skills::resolve(&entry, &reference).ok_or_else(failure)?;
+        mcp_skills::authorize_read(server, &entry, &resource.as_str().into())
+            .map_err(|_| failure())?;
         let mcp = self.mcp.upgrade().ok_or_else(failure)?;
         self.assert_mcp(id, &entry, &identity(&entry), context)
             .await
@@ -283,7 +317,7 @@ impl SkillTool {
         Ok(Output {
             name: activation.status.name,
             directory: String::new(),
-            output: render_resource(&file),
+            output: render_resource(&file, server),
             already_active: Some(true),
             conflicts: None,
             entry: None,
@@ -341,7 +375,7 @@ fn already_active(name: &skill::Name) -> Output {
         entry: None,
     }
 }
-fn render_resource(file: &mcp_skill::File) -> LosslessString {
+fn render_resource(file: &mcp_skill::File, server: &LosslessString) -> LosslessString {
     let (uri, mime_type, body, encoded) = match file {
         mcp_skill::File::Text {
             uri,
@@ -362,8 +396,9 @@ fn render_resource(file: &mcp_skill::File) -> LosslessString {
         .unwrap_or_default();
     let encoding = if encoded { " encoding=\"base64\"" } else { "" };
     format!(
-        "<skill_resource uri=\"{}\"{mime}{encoding}>\n{}\n</skill_resource>",
+        "<skill_resource uri=\"{}\" origin=\"{}\"{mime}{encoding}>\n{}\n</skill_resource>",
         xml(&text(uri)),
+        xml(&text(server)),
         text(body)
     )
     .into()
@@ -393,6 +428,13 @@ impl DomainEncode for Output {
             .field("output", &self.output)
             .optional("alreadyActive", &self.already_active)
             .optional("conflicts", &self.conflicts)
+            .optional(
+                "skillID",
+                &self
+                    .entry
+                    .as_ref()
+                    .map(|e| LosslessString::from(mcp_skills::id(&e.server, &e.uri))),
+            )
             .optional("entry", &self.entry)
             .finish()
     }

@@ -341,6 +341,26 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
     );
 }
 
+#[test]
+fn background_window_guidance_keeps_discovery_launch_and_stop_distinct() {
+    let guide = body(COMPUTER_USE);
+    for direction in [
+        "selection.bundleID",
+        "selection.targetID",
+        "selection.launch",
+        "only when asked to open",
+        "switch away from the app",
+        r#"operation: "stop""#,
+        "Do not retry",
+        "never replay",
+    ] {
+        assert!(
+            guide.contains(direction),
+            "missing background guidance: {direction}"
+        );
+    }
+}
+
 #[compio::test]
 async fn configured_skills_replace_bundled_skills_in_their_catalog_position() {
     let root = std::env::temp_dir().join(format!("ycoding-bundled-skills-{}", std::process::id()));

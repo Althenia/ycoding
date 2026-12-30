@@ -1,5 +1,6 @@
 use super::{
-    AuditionEvent, Control, Device, FRAME_SAMPLES, Link, Provider, Publish, Transport, drive,
+    AuditionEvent, Control, Device, FRAME_SAMPLES, Link, LiveCapture, MicrophoneAccess, Provider,
+    Publish, Transport, drive,
 };
 use crate::Client;
 use async_channel::Receiver;
@@ -13,6 +14,7 @@ use std::{
 use ycoding_schema::voice::{VoiceEvent, VoiceOptions, VoiceStart};
 
 static DEVICE_LEASE: AtomicBool = AtomicBool::new(false);
+const MICROPHONE_REQUIRED: &str = "Microphone access is not granted. Check System Settings → Privacy & Security → Microphone, then start voice again.";
 
 pub(super) struct Lease;
 
@@ -35,6 +37,7 @@ unsafe extern "C" {
     fn yc_voice_request_permission();
     fn yc_voice_open(issue: *mut i32) -> *mut c_void;
     fn yc_voice_open_live(issue: *mut i32) -> *mut c_void;
+    fn yc_voice_open_live_granted(issue: *mut i32) -> *mut c_void;
     fn yc_voice_open_output() -> *mut c_void;
     fn yc_voice_running(handle: *mut c_void) -> bool;
     fn yc_voice_mute(handle: *mut c_void, muted: bool);
@@ -60,8 +63,40 @@ impl Audio {
             })
     }
 
-    pub(super) fn open_live() -> Result<Self, String> {
-        Self::from(yc_voice_open_live)
+    pub(super) async fn open_live(
+        capture: &LiveCapture,
+        stopped: &Receiver<()>,
+    ) -> Result<Option<Self>, String> {
+        #[cfg(test)]
+        let mic = capture.synthetic.as_ref();
+        let status = || {
+            #[cfg(test)]
+            if let Some(mic) = mic {
+                return mic.status();
+            }
+            unsafe { yc_voice_permission() }
+        };
+        let request = || {
+            #[cfg(test)]
+            if let Some(mic) = mic {
+                return mic.request();
+            }
+            request_microphone();
+        };
+        if !permission_with(stopped, capture.access, status, request).await? || stopped.is_closed()
+        {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        if let Some(mic) = mic {
+            mic.open();
+            return Ok(None);
+        }
+        Self::from(match capture.access {
+            MicrophoneAccess::GrantedOnly => yc_voice_open_live_granted,
+            MicrophoneAccess::RequestIfNeeded => yc_voice_open_live,
+        })
+        .map(Some)
     }
 
     fn from(open: unsafe extern "C" fn(*mut i32) -> *mut c_void) -> Result<Self, String> {
@@ -82,6 +117,7 @@ impl Audio {
             4 => {
                 "Cannot start microphone capture. Check the input in macOS Sound settings and restart voice."
             }
+            6 => MICROPHONE_REQUIRED,
             _ => {
                 "macOS could not start duplex audio. Try the built-in microphone and speakers in Sound settings, then restart voice."
             }
@@ -137,22 +173,38 @@ pub(super) fn request_microphone() {
     unsafe { yc_voice_request_permission() }
 }
 
-pub(super) async fn permission(stopped: &Receiver<()>) -> Result<bool, String> {
-    match unsafe { yc_voice_permission() } {
+async fn permission(stopped: &Receiver<()>) -> Result<bool, String> {
+    permission_with(
+        stopped,
+        MicrophoneAccess::RequestIfNeeded,
+        || unsafe { yc_voice_permission() },
+        request_microphone,
+    )
+    .await
+}
+
+async fn permission_with(
+    stopped: &Receiver<()>,
+    access: MicrophoneAccess,
+    status: impl Fn() -> i32,
+    request: impl FnOnce(),
+) -> Result<bool, String> {
+    match status() {
         1 => return Ok(!stopped.is_closed()),
+        _ if access == MicrophoneAccess::GrantedOnly => return Err(MICROPHONE_REQUIRED.into()),
         0 => {}
         _ => return Err(super::MICROPHONE_DENIED.into()),
     }
     if stopped.is_closed() {
         return Ok(false);
     }
-    unsafe { yc_voice_request_permission() };
+    request();
     loop {
         select_biased! {
             _ = stopped.recv().fuse() => return Ok(false),
             _ = compio::time::sleep(Duration::from_millis(75)).fuse() => {},
         }
-        match unsafe { yc_voice_permission() } {
+        match status() {
             1 => return Ok(true),
             0 => {}
             _ => return Err(super::MICROPHONE_DENIED.into()),

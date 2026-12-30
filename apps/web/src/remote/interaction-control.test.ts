@@ -7,6 +7,12 @@ const attended = {
   task: { intent: 3, step: "highlight", outcome: "verified", summary: "Parallel jobs slider highlighted", anchor: { messageID: "msg_live", agent: "zeus" }, pendingDecisions: 1 },
 } as const
 
+test("a background window pause never claims a takeover or asks for window focus", () => {
+  const status = readInteractionStatus({ ...attended, state: "paused", reason: "foreground_required", control: "background" })
+  if (!status) throw new Error("paused")
+  expect(interactionViewLabel(status)).toBe("macOS control paused · Selected macOS window · Work in background · Window needs attention")
+})
+
 test("live-control status reads mode, machine, step, outcome and pending decisions", () => {
   const status = readInteractionStatus(attended)
   expect(status).toEqual(attended)

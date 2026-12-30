@@ -14,6 +14,7 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 
 | Path | Responsibility |
 | --- | --- |
+| `build.rs` | macOS system speech framework and Swift runtime link options for the CLI |
 | `src/main.rs`, `src/launch.rs`, `src/launch/` | Argument parsing, `VERSION`, subcommand dispatch, managed, private or repair runtime startup, `config`, `service` and `update` (`launch/unix/update.rs` embeds `script/install.sh`) |
 | `src/updates.rs` | App-scoped terminal release checks, update notice, explicit install confirmation and completion; the embedded installer in `launch/unix/update.rs` owns selection and verification |
 | `src/session/destinations.rs`, `src/session/destinations/` | Screen identities, contextual targets and actions for the terminal finder |
@@ -51,6 +52,7 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 | `src/context_page.rs` | The Context page: measured ring, turn history, the five category rows with their children, and the step details |
 | `src/manage.rs` | The System overview (`/system`) and Machine manager (`/machines`) pages |
 | `src/machine_menu.rs` | The Team page’s machine menu, limited to the connected runtime |
+| `src/interaction.rs`, `src/interaction/voice.rs` | Mac window status and the local microphone for an attached grant. Only a fresh press can start listening. A status read or reconnect cannot start the microphone. |
 | `src/voice.rs` | Session-local conversational voice controls and device-state presentation; audio and transport belong to `ycoding-client` |
 | `src/account.rs` | Account & devices, Sign in, Workspace invitation and Pair a device pages, and the relay enrollment rules shared with `ycoding remote` |
 | `src/attention.rs` | Terminal notification dispatch: apply event preferences and content privacy before OSC 9 output. Host authorization and lock-screen presentation belong to the terminal and operating system. |

@@ -258,6 +258,7 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     private var home: String?
     private var drag: (pointer: NSPoint, origin: NSPoint, moved: Bool)?
     private var linger: Timer?
+    private var voiceDeadline: Timer?
     private var morph: Timer?
     private var chord = EscapeChord()
     private var screens: NSObjectProtocol?
@@ -653,7 +654,9 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
 
     private func announce() {
         let resumed = wasPaused && !model.paused && model.grant != nil
+        let stillPaused = wasPaused && model.paused
         wasPaused = model.paused
+        if stillPaused && (model.listening || model.startingVoice) && model.status?.decision != true { return }
         let line = resumed ? model.grant.map { PresenceCopy.status(model.phase, mode: $0) } ?? model.line : model.line
         let meaningful: Bool
         if model.paused || resumed {
@@ -803,6 +806,8 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     }
 
     func close() {
+        clearVoiceStart()
+        model.listening = false
         morph?.invalidate()
         morph = nil
         linger?.invalidate()
@@ -819,6 +824,8 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     }
 
     func bind(_ mode: ControlMode) {
+        clearVoiceStart()
+        model.listening = false
         linger?.invalidate()
         linger = nil
         model.grant = mode
@@ -829,6 +836,7 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     }
 
     func unbind(announce: Bool) {
+        clearVoiceStart()
         let wasGranted = model.grant != nil
         model.grant = nil
         model.listening = false
@@ -841,6 +849,13 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
 
     func apply(_ update: PillStatus) {
         guard let update = update.sanitized else { return }
+        if model.grant == .background {
+            if update.voice == true && model.status?.decision == true { return }
+            if update.phase == .listening && update.voice == true && !model.startingVoice && !model.listening { return }
+            if update.decision == true && (model.startingVoice || model.listening) { endVoice() }
+            if update.decision == false && (model.startingVoice || model.listening || model.status?.voice == true && model.status?.phase == .failed) { return }
+        }
+        if [.listening, .idle, .failed].contains(update.phase) { clearVoiceStart() }
         linger?.invalidate()
         linger = nil
         model.status = update.phase == .idle && update.text.isEmpty ? nil : update
@@ -870,6 +885,7 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     }
 
     func listening(_ enabled: Bool) {
+        clearVoiceStart()
         model.listening = enabled
         render()
     }
@@ -999,11 +1015,30 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     }
 
     @objc private func micClicked() {
-        guard model.listening else { return actions.voice(true) }
-        endVoice()
+        if model.listening { return endVoice() }
+        guard !model.startingVoice, model.status?.decision != true else { return }
+        model.startingVoice = true
+        if model.grant == .background { render() }
+        let timer = Timer(timeInterval: 15, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.model.startingVoice else { return }
+                self.actions.voice(false)
+                self.apply(PillStatus(phase: .failed, text: "Voice didn’t start. Open this Session on this Mac and check Voice & audio.", level: nil, voice: true))
+            }
+        }
+        voiceDeadline = timer
+        RunLoop.main.add(timer, forMode: .common)
+        actions.voice(true)
+    }
+
+    private func clearVoiceStart() {
+        voiceDeadline?.invalidate()
+        voiceDeadline = nil
+        model.startingVoice = false
     }
 
     private func endVoice() {
+        clearVoiceStart()
         model.listening = false
         if model.status?.phase == .listening { model.status = nil }
         render()

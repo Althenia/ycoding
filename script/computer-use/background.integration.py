@@ -45,8 +45,9 @@ def interaction_inventory(root, helper, target):
 
             hello = call(1, "hello", version=3, ownerPID=os.getpid())
             assert hello["state"] == "ok" and hello["sessionGrants"] is False
-            inventory = call(2, "inventory")
-            assert inventory["state"] == "ok"
+            inventory = call(2, "inventory", bundleID=target["bundleID"])
+            assert inventory["state"] == "ok", (inventory["state"], inventory.get("code"), (root / "events").read_text())
+            assert all(item["target"]["bundleID"] == target["bundleID"] for item in inventory["targets"])
             matches = [item["target"] for item in inventory["targets"] if all(
                 item["target"][key] == target[key] for key in ("bundleID", "pid", "windowID"))]
             assert len(matches) == 1 and matches[0]["started"]

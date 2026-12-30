@@ -204,6 +204,20 @@ pub struct LiveVoice {
     events: Receiver<LiveVoiceEvent>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MicrophoneAccess {
+    RequestIfNeeded,
+    GrantedOnly,
+}
+
+#[cfg(target_os = "macos")]
+struct LiveCapture {
+    rate: u16,
+    access: MicrophoneAccess,
+    #[cfg(test)]
+    synthetic: Option<std::sync::Arc<live_tests::microphone::Input>>,
+}
+
 impl LiveVoice {
     pub fn readiness(settings: &LiveVoiceSettings) -> Result<(), String> {
         #[cfg(target_os = "macos")]
@@ -237,7 +251,21 @@ impl LiveVoice {
         rate: u16,
         control: std::sync::Arc<dyn LiveControl>,
     ) -> Result<Self, String> {
-        Self::start_speaking(settings, rate, None, control)
+        Self::start_speaking(
+            settings,
+            rate,
+            None,
+            control,
+            MicrophoneAccess::RequestIfNeeded,
+        )
+    }
+
+    pub fn start_granted_at_rate(
+        settings: LiveVoiceSettings,
+        rate: u16,
+        control: std::sync::Arc<dyn LiveControl>,
+    ) -> Result<Self, String> {
+        Self::start_speaking(settings, rate, None, control, MicrophoneAccess::GrantedOnly)
     }
 
     pub fn start_with_cloud(
@@ -261,7 +289,13 @@ impl LiveVoice {
             .options
             .check(cloud.provider)
             .map_err(|error| voice_error(error).to_owned())?;
-        Self::start_speaking(settings, 100, Some(cloud), control)
+        Self::start_speaking(
+            settings,
+            100,
+            Some(cloud),
+            control,
+            MicrophoneAccess::RequestIfNeeded,
+        )
     }
 
     fn start_speaking(
@@ -269,17 +303,31 @@ impl LiveVoice {
         rate: u16,
         cloud: Option<LiveCloud>,
         control: std::sync::Arc<dyn LiveControl>,
+        access: MicrophoneAccess,
     ) -> Result<Self, String> {
         if !(75..=130).contains(&rate) || !rate.is_multiple_of(5) {
             return Err("Choose a speech speed from 0.75× to 1.30× in steps of 0.05×.".into());
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (settings, cloud, control);
+            let _ = (settings, cloud, control, access);
             Err(UNSUPPORTED.into())
         }
         #[cfg(target_os = "macos")]
         {
+            let capture = LiveCapture {
+                rate,
+                access,
+                #[cfg(test)]
+                synthetic: live_tests::microphone::NEXT.take(),
+            };
+            #[cfg(test)]
+            let lease = capture
+                .synthetic
+                .is_none()
+                .then(macos::reserve)
+                .transpose()?;
+            #[cfg(not(test))]
             let lease = macos::reserve()?;
             let (commands, input) = async_channel::bounded(8);
             let (end, ended) = async_channel::bounded(1);
@@ -291,7 +339,7 @@ impl LiveVoice {
                         .map_err(|_| "Could not start the live voice worker.".to_owned())
                         .and_then(|runtime| {
                             runtime.block_on(speech::conversation(
-                                settings, rate, cloud, control, input, ended, &events,
+                                settings, capture, cloud, control, input, ended, &events,
                             ))
                         });
                     drop(lease);

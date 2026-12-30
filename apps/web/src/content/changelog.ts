@@ -22,6 +22,46 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.5.0-alpha.5",
+    date: "2026-12-30",
+    title: "Pre-release: MCP skills and background Mac controls on Apple Silicon",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Load an MCP skill by server name and full SKILL.md URI, even when the skill isn’t listed.",
+      },
+      {
+        tag: "Added",
+        text: "Ask Interaction to open a supported Mac app in the background without switching away from your work.",
+      },
+      {
+        tag: "Added",
+        text: "Use the floating microphone to steer an active or paused Mac task without starting Voice Chat.",
+      },
+      {
+        tag: "Changed",
+        text: "YCoding negotiates MCP 2026-07-28 with newer servers and still connects to older servers.",
+      },
+      {
+        tag: "Changed",
+        text: "Interaction reads more labels and controls in covered windows and distinguishes read-only text from available actions.",
+      },
+      {
+        tag: "Fixed",
+        text: "The terminal shows the app and action instead of “[object Object]” for Interaction requests.",
+      },
+      {
+        tag: "Fixed",
+        text: "A Mac window that needs attention no longer reports that you took over.",
+      },
+      {
+        tag: "Fixed",
+        text: "Stopping Interaction prevents a late confirmation from acting on the window.",
+      },
+    ],
+  },
+  {
     version: "0.5.0-alpha.4",
     date: "2026-12-30",
     title: "Pre-release: Engineering Meetings and longer subagent tasks on Apple Silicon",

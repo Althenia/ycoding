@@ -10,8 +10,13 @@ use compio::{
 };
 use futures_util::FutureExt;
 use see::sync as watch;
-use serde_json::Value;
 use url::Url;
+
+#[derive(Clone)]
+pub(super) struct Issuer {
+    pub value: String,
+    pub required: bool,
+}
 
 pub(crate) struct Callback {
     code: watch::Receiver<Option<Result<String, Error>>>,
@@ -19,12 +24,12 @@ pub(crate) struct Callback {
     task: Option<TaskHandle<Result<(), Error>>>,
 }
 impl Callback {
-    pub(crate) fn new(
+    pub(super) fn new(
         listener: TcpListener,
         redirect: Url,
         state: String,
         provider: String,
-        metadata: Option<Value>,
+        issuer: Issuer,
     ) -> Self {
         let (code, receiver) = watch::channel(None);
         let (stop, stopping) = watch::channel(false);
@@ -64,9 +69,9 @@ impl Callback {
                             let state = state.clone();
                             let provider = provider.clone();
                             let code = code.clone();
-                            let metadata = metadata.clone();
+                            let issuer = issuer.clone();
                             requests.spawn_local(async move {
-                                serve(stream, redirect, state, provider, code, metadata).await
+                                serve(stream, redirect, state, provider, code, issuer).await
                             });
                         }
                         Step::Completed(completed) => match completed {
@@ -134,13 +139,54 @@ fn settle(sender: &watch::Sender<Option<Result<String, Error>>>, result: Result<
         true
     });
 }
+fn callback_target(request: &[u8], redirect: &Url) -> Option<Url> {
+    let mut lines = std::str::from_utf8(request).ok()?.split("\r\n");
+    let mut line = lines.next()?.split_ascii_whitespace();
+    if line.next()? != "GET" {
+        return None;
+    }
+    let target = line.next()?;
+    if !matches!(line.next()?, "HTTP/1.0" | "HTTP/1.1")
+        || line.next().is_some()
+        || !target.starts_with('/')
+        || target.starts_with("//")
+        || target.contains(['\\', '#'])
+    {
+        return None;
+    }
+    let mut host = None;
+    let mut origin = None;
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (name, value) = line.split_once(':')?;
+        if name.trim() != name || name.is_empty() {
+            return None;
+        }
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("host") && host.replace(value).is_some()
+            || name.eq_ignore_ascii_case("origin") && origin.replace(value).is_some()
+        {
+            return None;
+        }
+    }
+    let authority = &redirect[url::Position::BeforeHost..url::Position::AfterPort];
+    if !host?.eq_ignore_ascii_case(authority)
+        || origin.is_some_and(|value| {
+            !value.eq_ignore_ascii_case(&redirect.origin().ascii_serialization())
+        })
+    {
+        return None;
+    }
+    let callback = redirect.join(target).ok()?;
+    (callback.origin() == redirect.origin()).then_some(callback)
+}
+
 async fn serve(
     mut stream: TcpStream,
     redirect: Url,
     state: String,
     provider: String,
     code: watch::Sender<Option<Result<String, Error>>>,
-    metadata: Option<Value>,
+    issuer: Issuer,
 ) -> Result<(), Error> {
     let mut request = Vec::new();
     let mut buffer = Vec::with_capacity(1024);
@@ -154,12 +200,16 @@ async fn serve(
         }
         request.extend_from_slice(&buffer[..len]);
     }
-    let target = std::str::from_utf8(&request)
-        .ok()
-        .and_then(|request| request.lines().next())
-        .and_then(|line| line.split_whitespace().nth(1))
-        .ok_or(Error::Callback)?;
-    let callback = redirect.join(target).map_err(|_| Error::Callback)?;
+    let Some(callback) = callback_target(&request, &redirect) else {
+        return stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .as_slice(),
+            )
+            .await
+            .0
+            .map_err(|_| Error::Callback);
+    };
     if callback.path() != redirect.path() {
         return stream
             .write_all(
@@ -170,40 +220,44 @@ async fn serve(
             .0
             .map_err(|_| Error::Callback);
     }
-    let params = callback
-        .query_pairs()
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let error = params
-        .get("error_description")
-        .or_else(|| params.get("error"))
-        .filter(|error| !error.is_empty());
-    let issuer = params.get("iss").map(|value| value.as_ref());
-    let verified = metadata.as_ref().is_none_or(|metadata| match issuer {
-        Some(issuer) => Some(issuer) == metadata["issuer"].as_str(),
-        None => metadata["authorization_response_iss_parameter_supported"] != true,
-    });
-    let (result, detail) =
-        if params.get("state").map(|value| value.as_ref()) != Some(state.as_str()) {
-            (
-                Err(Error::StateMismatch),
-                Some("OAuth state mismatch".into()),
-            )
-        } else if !verified || (error.is_some() && metadata.is_none()) {
-            (
-                Err(Error::IssuerMismatch),
-                Some("OAuth issuer mismatch".into()),
-            )
-        } else if let Some(error) = error {
-            (Err(Error::Rejected), Some(error.to_string()))
-        } else {
-            match params.get("code").filter(|value| !value.is_empty()) {
-                Some(code) => (Ok(code.to_string()), None),
-                None => (
-                    Err(Error::CodeRequired),
-                    Some("Missing authorization code".into()),
-                ),
-            }
-        };
+    let mut params = std::collections::BTreeMap::new();
+    for (name, value) in callback.query_pairs() {
+        params
+            .entry(name)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(value));
+    }
+    let unique = |name: &str| params.get(name).and_then(Option::as_deref);
+    let (result, detail) = if unique("state") != Some(state.as_str()) {
+        (
+            Err(Error::StateMismatch),
+            Some("OAuth state mismatch".into()),
+        )
+    } else if (issuer.required || params.contains_key("iss"))
+        && unique("iss") != Some(issuer.value.as_str())
+    {
+        (
+            Err(Error::IssuerMismatch),
+            Some("OAuth issuer mismatch".into()),
+        )
+    } else if params.contains_key("error")
+        || params.contains_key("error_description")
+        || params.contains_key("error_uri")
+    {
+        let error = unique("error_description")
+            .filter(|text| !text.is_empty())
+            .or_else(|| unique("error").filter(|text| !text.is_empty()))
+            .unwrap_or("Authorization denied");
+        (Err(Error::Rejected), Some(error.to_owned()))
+    } else {
+        match unique("code").filter(|value| !value.is_empty()) {
+            Some(code) => (Ok(code.to_owned()), None),
+            None => (
+                Err(Error::CodeRequired),
+                Some("Missing authorization code".into()),
+            ),
+        }
+    };
     let (status, body) = match detail {
         Some(detail) => (400, page::error(&detail, Some(&provider))),
         None => (200, page::success(Some(&provider), true)),

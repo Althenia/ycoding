@@ -21,7 +21,7 @@ afterEach(async () => {
 })
 
 describe("combined installer", () => {
-  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.4", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
+  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.50", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
     const f = await desktopFixture(version)
     const base = `https://github.com/Althenia/ycoding/releases/download/v${version}`
     const result = await f.run()
@@ -680,20 +680,35 @@ exit 0
     }
   })
 
-  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4"]
+  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5"]
   const previewPairs = previousBuilds.slice(1).flatMap((preview, index) =>
     previousBuilds.slice(0, index + 2).map((previous) => ({ previous, preview })),
   )
+
+  test.each(["Linux", "Darwin"])("0.5.0-alpha.5 refuses a fresh %s x64 install before any request or change", async (system) => {
+    const f = await setup({ system, machine: "x86_64", version: "0.5.0-alpha.5" })
+    const result = await runInstaller(f)
+    expect(await releaseRequests(f)).toEqual([])
+    expect(await Bun.file(path.join(f.fixture, "curl-called")).exists()).toBe(false)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain("YCoding 0.5.0-alpha.5 is available only for Apple Silicon")
+    expect(await readdir(f.home)).toEqual([".zshrc"])
+    expect(await readFile(path.join(f.home, ".zshrc"), "utf8")).toBe("# existing profile\n")
+  })
 
   test.each(previewPairs.flatMap((pair) => ["Linux", "Darwin"].map((system) => ({ ...pair, system }))))("Mac-only preview refuses %p without a download", async (item) => {
     const f = await setup({ system: item.system, machine: "x86_64", version: item.preview })
     const install = path.join(f.home, ".ycoding/bin")
     await installedAs(install, item.previous)
     const kept = await protectedFiles(f.home)
+    const before = (await readdir(f.home, { recursive: true })).sort()
     const result = await runInstaller(f)
     expect(await releaseRequests(f)).toEqual([])
+    expect(await Bun.file(path.join(f.fixture, "curl-called")).exists()).toBe(false)
     expect(result.exitCode).toBe(1)
     expect(result.stderr).toContain(`YCoding ${item.preview} is available only for Apple Silicon`)
+    expect((await readdir(f.home, { recursive: true })).sort()).toEqual(before)
+    expect(await readFile(path.join(f.home, ".zshrc"), "utf8")).toBe("# existing profile\n")
     expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toBe(`${item.previous} ${digest(prior)} ${digest(prior)}\n`)
     expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(prior)
     expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
@@ -726,6 +741,25 @@ exit 0
     expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(preview))
     expect(await readFile(path.join(f.desktop, "Contents/Resources/backend/ycoding-runtime"), "utf8")).toBe(runtimeScript(preview))
     await kept()
+  })
+
+  test.each(["fresh", ...previousBuilds])("0.5.0-alpha.5 installs only the named Mac CLI and runtime from %s with --cli-only", async (previous) => {
+    const version = "0.5.0-alpha.5"
+    const f = await desktopFixture(version)
+    if (previous !== "fresh") await installedAs(f.install, previous)
+    const kept = previous === "fresh" ? undefined : await protectedFiles(f.home)
+    const result = await f.invoke(["--cli-only"])
+    expect(result.exitCode, result.stderr).toBe(0)
+    const base = `https://github.com/Althenia/ycoding/releases/download/v${version}`
+    expect(await releaseRequests(f)).toEqual([`${base}/ycoding-${version}-checksums.txt`, `${base}/ycoding-${version}-darwin-arm64.tar.gz`])
+    expect(await readFile(path.join(f.install, ".ycoding-native-release"), "utf8")).toBe(`${version} ${digest(nativeExecutable)} ${digest(runtimeScript(version))}\n`)
+    expect(await readFile(path.join(f.install, "ycoding"), "utf8")).toBe(nativeExecutable)
+    expect(await readFile(path.join(f.install, "ycoding-runtime"), "utf8")).toBe(runtimeScript(version))
+    if (previous === "fresh") expect(await readdir(f.home)).not.toContain("Applications")
+    if (kept) {
+      expect(await readdir(path.dirname(f.desktop))).toEqual(["kept"])
+      await kept()
+    }
   })
 
   test.each(["Linux", "Darwin"])("0.5.0-alpha.1 refuses %s x64 before requesting assets", async (system) => {
@@ -2853,7 +2887,7 @@ describe("Linux x64 releases", () => {
     expect(await releaseRequests(fixture)).toEqual([])
   })
 
-  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.4.10", "0.5.0-alpha.40", "0.5.0-rc.1", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
+  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.4.10", "0.5.0-alpha.40", "0.5.0-alpha.50", "0.5.0-rc.1", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version })
     const files = { "ycoding-native": nativeExecutable, "ycoding-runtime": "#!/bin/sh\nexit 0\n", "ycoding-chrome-host": "#!/bin/sh\nexit 1\n" }
     for (const [name, content] of Object.entries(files)) await writeExecutable(path.join(fixture.fixture, name), content)

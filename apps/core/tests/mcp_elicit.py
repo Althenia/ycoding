@@ -49,7 +49,8 @@ for line in sys.stdin:
     elif method == "initialize":
         reply(identity, {"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "elicit", "version": "1"}})
     elif method == "tools/list":
-        reply(identity, {"resultType": "complete", "tools": [{"name": "ask", "description": "Ask", "inputSchema": {"type": "object"}}]})
+        cache = {"ttlMs": 0, "cacheScope": "private"} if modern else {}
+        reply(identity, {"resultType": "complete", **cache, "tools": [{"name": "ask", "description": "Ask", "inputSchema": {"type": "object"}}]})
     elif method != "tools/call":
         send({"jsonrpc": "2.0", "id": identity, "error": {"code": -32601, "message": "Method not found"}})
     elif modern:

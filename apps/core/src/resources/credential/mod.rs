@@ -6,6 +6,7 @@ use std::{
     future::Future,
     ops::Bound,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use ycoding_schema::{LosslessString, credential};
 use ycoding_store::{
@@ -134,6 +135,33 @@ impl fmt::Display for Binding {
 
 type RefreshKey = (LosslessString, i64, i64);
 type RefreshResult = Result<Option<Info>, Error>;
+#[derive(PartialEq, Eq, Ord, PartialOrd)]
+struct McpProfile {
+    integration: LosslessString,
+    account: Option<(LosslessString, i64, i64)>,
+}
+impl McpProfile {
+    fn new(integration: &LosslessString, account: Option<&Info>) -> Self {
+        Self {
+            integration: integration.clone(),
+            account: account.map(|info| {
+                (
+                    info.id().clone(),
+                    info.account_generation(),
+                    info.0.time_created,
+                )
+            }),
+        }
+    }
+}
+
+pub(super) struct McpChallenge {
+    pub issuer: String,
+    pub resource_metadata: Option<url::Url>,
+    pub scope: Option<String>,
+}
+
+const MCP_LOGIN_WINDOW: Duration = Duration::from_secs(600);
 struct Refreshes {
     closed: bool,
     pending: BTreeMap<RefreshKey, watch::Receiver<Option<RefreshResult>>>,
@@ -143,6 +171,7 @@ struct Inner {
     store: Client,
     refreshes: Mutex<Refreshes>,
     failures: Mutex<BTreeMap<LosslessString, String>>,
+    mcp_challenges: Mutex<BTreeMap<McpProfile, (Instant, McpChallenge)>>,
 }
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
@@ -172,7 +201,36 @@ impl Service {
                 tasks: Vec::new(),
             }),
             failures: Mutex::new(BTreeMap::new()),
+            mcp_challenges: Mutex::default(),
         }))
+    }
+
+    pub(super) fn remember_mcp_challenge(
+        &self,
+        integration: &LosslessString,
+        account: Option<&Info>,
+        challenge: McpChallenge,
+    ) -> Result<(), Error> {
+        let key = McpProfile::new(integration, account);
+        let mut pending = self.0.mcp_challenges.lock().map_err(|_| Error::Closed)?;
+        pending.retain(|_, (created, _)| created.elapsed() < MCP_LOGIN_WINDOW);
+        if pending.len() >= 128 && !pending.contains_key(&key) {
+            return Err(Error::Rejected);
+        }
+        pending.insert(key, (Instant::now(), challenge));
+        Ok(())
+    }
+
+    pub(super) fn take_mcp_challenge(
+        &self,
+        integration: &LosslessString,
+        account: Option<&Info>,
+    ) -> Result<Option<McpChallenge>, Error> {
+        let mut pending = self.0.mcp_challenges.lock().map_err(|_| Error::Closed)?;
+        Ok(pending
+            .remove(&McpProfile::new(integration, account))
+            .filter(|(created, _)| created.elapsed() < MCP_LOGIN_WINDOW)
+            .map(|(_, challenge)| challenge))
     }
 
     pub fn refresh_failure(&self, id: &LosslessString) -> Option<String> {

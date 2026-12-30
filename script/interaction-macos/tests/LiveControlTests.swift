@@ -227,6 +227,7 @@ struct LiveControlTests {
         check(PresenceCopy.status(.connecting, mode: .attended) == "Getting ready", "Connecting copy")
         check(PresenceCopy.status(.working, mode: .attended) == "Working", "Working copy")
         check(PresenceCopy.status(.working, mode: .showMe) == "Showing you", "Show me copy")
+        check(PresenceCopy.status(.paused(.foregroundRequired), mode: .background) == "Window needs attention", "Background window recovery copy")
         check(PresenceCopy.status(.paused(.userTakeover), mode: .attended) == "Paused. You have control", "Takeover copy")
         check(PresenceCopy.status(.paused(.protected), mode: .attended) == "Protected app needs you", "Protected copy")
         check(PresenceCopy.status(.stopped, mode: .background) == "Stopped", "Stopped copy")

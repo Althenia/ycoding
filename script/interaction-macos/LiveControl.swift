@@ -297,7 +297,7 @@ enum PresenceCopy {
         case .working: mode == .showMe ? "Showing you" : "Working"
         case .stopped: "Stopped"
         case .paused(.userTakeover): "Paused. You have control"
-        case .paused(.foregroundRequired): "Waiting for window focus"
+        case .paused(.foregroundRequired): "Window needs attention"
         case .paused(.dialog): "Dialog needs you"
         case .paused(.captcha): "CAPTCHA needs you"
         case .paused(.sensitive): "Private field needs you"
@@ -362,18 +362,20 @@ struct PillStatus: Decodable, Equatable, Sendable {
     let text: String
     let level: Double?
     let decision: Bool?
+    let voice: Bool?
 
-    init(phase: PillPhase, text: String, level: Double?, decision: Bool? = nil) {
+    init(phase: PillPhase, text: String, level: Double?, decision: Bool? = nil, voice: Bool? = nil) {
         self.phase = phase
         self.text = text
         self.level = level
         self.decision = decision
+        self.voice = voice
     }
 
     var sanitized: PillStatus? {
         let clean = OverlayShape.sanitized(text).replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
         guard clean.count <= Self.textLimit, level.map({ $0.isFinite && (0...1).contains($0) }) ?? true else { return nil }
-        return PillStatus(phase: phase, text: clean, level: level, decision: decision)
+        return PillStatus(phase: phase, text: clean, level: level, decision: decision, voice: voice)
     }
 }
 
@@ -386,6 +388,7 @@ struct PillModel: Equatable, Sendable {
     var phase = PresencePhase.connecting
     var status: PillStatus?
     var listening = false
+    var startingVoice = false
     var draft = false
     var focused = false
     private(set) var open = false
@@ -399,6 +402,14 @@ struct PillModel: Equatable, Sendable {
     var paused: Bool { if case .paused = phase { grant != nil } else { false } }
 
     var line: String {
+        if grant == .background {
+            let prefix = paused ? "Paused. " : ""
+            if let status, status.decision == true { return prefix + status.text }
+            if startingVoice { return prefix + "Starting voice…" }
+            if let status, status.phase == .listening || status.phase == .failed {
+                return prefix + status.text
+            }
+        }
         if paused, let grant { return PresenceCopy.status(phase, mode: grant) }
         if let status, !status.text.isEmpty { return status.text }
         if let grant { return PresenceCopy.status(phase, mode: grant) }

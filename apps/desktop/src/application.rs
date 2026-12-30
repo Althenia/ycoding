@@ -51,6 +51,8 @@ struct TranscriptCopy {
 
 #[derive(Clone, Default)]
 struct Snapshot {
+    #[cfg(all(test, target_os = "macos"))]
+    microphone: Arc<live_voice_tests::Microphone>,
     copy: Arc<Mutex<Option<TranscriptCopy>>>,
     state: Arc<Mutex<Arc<ui::State>>>,
     windows: Arc<Mutex<workspace::transcript_paging::Windows>>,
@@ -557,23 +559,147 @@ impl Application for DesktopApplication {
         #[cfg(not(target_os = "macos"))]
         let cloud: Option<ycoding_client::voice_device::LiveCloud> = None;
         let commands = lock(&self.commands).clone().ok_or("Desktop is closing.")?;
-        let rate = if prefs.source == crate::voice_audio::Source::Device {
-            prefs.speed.hundredths()
-        } else {
-            100
-        };
+        let rate = live_voice_rate(prefs);
         let control = Arc::new(LiveSessionControl {
             grant: Mutex::new(grant),
+            press: None,
             scope: scope.clone(),
             snapshot: self.snapshot.clone(),
             commands,
             safety: self.safety.clone(),
         });
+        #[cfg(all(test, target_os = "macos"))]
+        if cloud.is_none() {
+            return self
+                .snapshot
+                .microphone
+                .start(settings, rate, control, false);
+        }
         let voice = match cloud {
             Some(cloud) => crate::voice::LiveVoice::start_with_cloud(settings, cloud, control)?,
             None => crate::voice::LiveVoice::start_at_rate(settings, rate, control)?,
         };
         Ok(Box::new(voice))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_pill_voice(
+        &self,
+        scope: &crate::voice::Scope,
+        pressed: &interaction::View,
+        prefs: &crate::voice_audio::Prefs,
+        executor: gpui::BackgroundExecutor,
+        claim: std::sync::Weak<ycoding_client::interaction::PillVoiceClaim>,
+    ) -> ui::PillVoiceStart {
+        use crate::live_control::{Access, Capability};
+        const CHANGED: &str = "The Live control target changed. Start listening again.";
+        const MICROPHONE: &str = "Microphone access is off. Allow YCoding Desktop in System Settings → Privacy & Security → Microphone, then try again.";
+        let scope = scope.clone();
+        let pressed = pressed.clone();
+        let prefs = prefs.clone();
+        let snapshot = self.snapshot.clone();
+        let workspace = self.workspace.clone();
+        let safety = self.safety.clone();
+        let commands = lock(&self.commands).clone();
+        Box::pin(async move {
+            let commands = commands.ok_or("Desktop is closing.")?;
+            let generation = pressed
+                .controlled()
+                .filter(|_| pressed.background_pill())
+                .ok_or(CHANGED)?;
+            let Some((sequence, action)) = &pressed.pill_action else {
+                return Err(CHANGED.into());
+            };
+            if action != "listen" || !pressed.owner.local(&workspace) {
+                return Err(CHANGED.into());
+            }
+            let lease = workspace
+                .lease(Some(scope.revision), true)
+                .map_err(|_| CHANGED)?;
+            let current = |state: &ui::State| {
+                !commands.is_closed()
+                    && !lease.cancel.is_cancelled()
+                    && crate::voice::Scope::current(state).as_ref() == Some(&scope)
+                    && interaction::Owner::current(state).as_ref() == Some(&pressed.owner)
+                    && state.interaction.as_ref().is_some_and(|view| {
+                        view.owner == pressed.owner
+                            && view.background_pill()
+                            && view.controlled() == Some(generation)
+                            && view.pill_action == pressed.pill_action
+                            && view.report == pressed.report
+                            && view.missing_control_access().is_empty()
+                            && !view
+                                .live
+                                .as_ref()
+                                .and_then(|live| live.task.as_ref())
+                                .is_some_and(|task| task.decisions > 0)
+                    })
+            };
+            if !current(&lock(&snapshot)) || safety.stopped(generation) {
+                return Err(CHANGED.into());
+            }
+            let report = pressed
+                .report
+                .as_ref()
+                .filter(|report| report.pill)
+                .ok_or(interaction::AUDIO_UNAVAILABLE)?;
+            if matches!(
+                report.access(Capability::Microphone),
+                Access::Missing | Access::Unsupported
+            ) {
+                return Err(MICROPHONE.into());
+            }
+            let settings = report.speech_for(&prefs)?;
+            #[cfg(test)]
+            let microphone = snapshot.microphone.clone();
+            let settings = executor
+                .spawn(async move {
+                    let owned = || claim.upgrade().is_some_and(|claim| claim.is_current());
+                    if !owned() {
+                        return Err(CHANGED.to_owned());
+                    }
+                    #[cfg(test)]
+                    let granted = microphone.granted();
+                    #[cfg(not(test))]
+                    let granted = ycoding_client::voice_device::microphone_granted();
+                    if !granted {
+                        return Err(MICROPHONE.to_owned());
+                    }
+                    #[cfg(test)]
+                    microphone.ready()?;
+                    #[cfg(not(test))]
+                    crate::voice::LiveVoice::readiness(&settings)?;
+                    owned()
+                        .then_some(settings)
+                        .ok_or_else(|| CHANGED.to_owned())
+                })
+                .await?;
+            let state = lock(&snapshot);
+            if !current(&state) {
+                return Err(CHANGED.into());
+            }
+            let control = Arc::new(LiveSessionControl {
+                grant: Mutex::new(Some(generation.clone())),
+                press: Some((pressed.owner.clone(), *sequence, lease.cancel.clone())),
+                scope,
+                snapshot: snapshot.clone(),
+                commands,
+                safety: safety.clone(),
+            });
+            let rate = live_voice_rate(&prefs);
+            workspace
+                .while_current(&lease, || {
+                    safety.while_running(generation, || {
+                        #[cfg(test)]
+                        return snapshot.microphone.start(settings, rate, control, true);
+                        #[cfg(not(test))]
+                        crate::voice::LiveVoice::start_granted_at_rate(settings, rate, control)
+                            .map(|voice| Box::new(voice) as Box<dyn crate::live_control::Listening>)
+                    })
+                })
+                .map_err(|_| CHANGED)?
+                .ok_or(CHANGED)?
+        })
     }
 
     fn shutdown(&self) {
@@ -599,8 +725,17 @@ impl Drop for DesktopApplication {
     }
 }
 
+fn live_voice_rate(prefs: &crate::voice_audio::Prefs) -> u16 {
+    if prefs.source == crate::voice_audio::Source::Device {
+        prefs.speed.hundredths()
+    } else {
+        100
+    }
+}
+
 struct LiveSessionControl {
     grant: Mutex<Option<interaction::Generation>>,
+    press: Option<(interaction::Owner, u64, crate::client::Cancellation)>,
     scope: crate::voice::Scope,
     snapshot: Snapshot,
     commands: async_channel::Sender<Intent>,
@@ -617,6 +752,15 @@ impl LiveSessionControl {
             return None;
         }
         let view = state.interaction.as_ref()?;
+        if let Some((owner, sequence, connection)) = &self.press
+            && (connection.is_cancelled()
+                || !view.local
+                || &view.owner != owner
+                || interaction::Owner::current(&state).as_ref() != Some(owner)
+                || !matches!(&view.pill_action, Some((seq, action)) if seq == sequence && action == "listen"))
+        {
+            return None;
+        }
         let current = pick(view)?;
         let mut grant = lock(&self.grant);
         if grant.get_or_insert_with(|| current.clone()) != current {
@@ -699,6 +843,7 @@ fn release(
                 interaction::Command::Pause(generation)
                 | interaction::Command::Resume(generation)
                 | interaction::Command::StopAction(generation)
+                | interaction::Command::ActiveAudio(generation, ..)
                 | interaction::Command::Inhibit(generation),
             )
             | interaction::Call::Inhibit(generation) => safety.stopped(generation),
@@ -5169,7 +5314,18 @@ async fn window_loop(
                                             .as_ref()
                                             .and_then(|v| v["data"]["pillAction"].as_str()),
                                     ) {
-                                        flow.pill_event(generation, action);
+                                        if view.selected.as_deref()
+                                            == Some(&flow.view.owner.session.id)
+                                            && !safety.stopped(generation)
+                                            && let Some(event) = value.as_ref()
+                                            && event.get("durable").is_none()
+                                        {
+                                            flow.pill_notice(
+                                                generation,
+                                                action,
+                                                event["id"].as_str(),
+                                            );
+                                        }
                                     } else {
                                         flow.changed(generation.as_ref());
                                     }
@@ -33138,6 +33294,7 @@ mod live_voice_tests {
         let (commands, received) = async_channel::bounded(4);
         let (safety, _woken) = crate::live_control::Safety::new();
         let control = LiveSessionControl {
+            press: None,
             grant: Mutex::new(Some(Generation(LIVE.into()))),
             scope,
             snapshot: snapshot.clone(),
@@ -33169,6 +33326,7 @@ mod live_voice_tests {
         let (safety, woken) = crate::live_control::Safety::new();
         crate::runtime::spawn(serve_safety(workspace.clone(), safety.clone(), woken)).detach();
         let control = LiveSessionControl {
+            press: None,
             grant: Mutex::new(Some(Generation(LIVE.into()))),
             scope,
             snapshot: snapshot.clone(),
@@ -33229,6 +33387,7 @@ mod live_voice_tests {
                     None,
                 ))),
                 interaction::Call::Capabilities => interaction::Output::Capabilities(None),
+                interaction::Call::PillDetail(..) => panic!("released a pill read after Stop"),
                 interaction::Call::Preview(_) => interaction::Output::Preview(None),
                 interaction::Call::Steer(_) => panic!("released correction after Stop"),
                 interaction::Call::Mutation(command) => {
@@ -33288,6 +33447,7 @@ mod live_voice_tests {
         let (commands, sent) = async_channel::unbounded();
         let (safety, _woken) = crate::live_control::Safety::new();
         let control = LiveSessionControl {
+            press: None,
             grant: Mutex::new(Some(Generation(LIVE.into()))),
             scope,
             snapshot: snapshot.clone(),
@@ -33357,6 +33517,7 @@ mod live_voice_tests {
         let (commands, closed) = async_channel::bounded(64);
         drop(closed);
         let control = LiveSessionControl {
+            press: None,
             grant: Mutex::new(Some(generation.clone())),
             scope,
             snapshot,
@@ -33438,6 +33599,370 @@ mod live_voice_tests {
         };
         assert!(refused.contains("Voice & audio"), "{refused}");
         assert!(script.calls().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    use crate::{live_control::Listening, voice::LiveVoiceSettings, voice_audio::Prefs};
+
+    #[cfg(target_os = "macos")]
+    type Readiness = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+    #[cfg(target_os = "macos")]
+    #[derive(Default)]
+    pub(super) struct Microphone {
+        granted: std::sync::atomic::AtomicBool,
+        readiness: Mutex<Option<Readiness>>,
+        calls: Mutex<Vec<&'static str>>,
+        opened: Mutex<Option<(LiveVoiceSettings, u16)>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Microphone {
+        pub(super) fn granted(&self) -> bool {
+            lock(&self.calls).push("permission");
+            self.granted.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        pub(super) fn ready(&self) -> Result<(), String> {
+            lock(&self.calls).push("readiness");
+            if let Some(check) = lock(&self.readiness).take() {
+                return check();
+            }
+            Ok(())
+        }
+
+        pub(super) fn start(
+            &self,
+            settings: LiveVoiceSettings,
+            rate: u16,
+            _control: Arc<dyn LiveControl>,
+            granted_only: bool,
+        ) -> Result<Box<dyn Listening>, String> {
+            lock(&self.calls).push(if granted_only {
+                "granted only"
+            } else {
+                "manual"
+            });
+            assert!(lock(&self.opened).replace((settings, rate)).is_none());
+            Ok(Box::new(SyntheticListener))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct SyntheticListener;
+
+    #[cfg(target_os = "macos")]
+    impl Listening for SyntheticListener {
+        fn say(&self, _: &str, _: &Generation, _: u64) -> Result<(), String> {
+            panic!("no speech before device readiness")
+        }
+        fn cut(&self) {
+            panic!("nothing to interrupt")
+        }
+        fn events(&self) -> async_channel::Receiver<crate::voice::LiveVoiceEvent> {
+            async_channel::bounded(1).1
+        }
+        fn end(&self) {}
+    }
+
+    #[cfg(target_os = "macos")]
+    struct LocalRuntime(url::Url);
+
+    #[cfg(target_os = "macos")]
+    impl crate::client::Client for LocalRuntime {
+        fn origin(&self) -> Option<&url::Url> {
+            Some(&self.0)
+        }
+        fn request(
+            &self,
+            _: ycoding_protocol::v5::Request,
+            _: crate::client::Cancellation,
+        ) -> crate::client::ClientFuture<
+            '_,
+            Result<ycoding_protocol::v5::Result, crate::client::ClientError>,
+        > {
+            panic!("no backend request at the microphone boundary")
+        }
+        fn read_attachment<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: crate::client::Cancellation,
+        ) -> crate::client::ClientFuture<
+            'a,
+            Result<crate::client::AttachmentAsset, crate::client::ClientError>,
+        > {
+            panic!("no attachment request")
+        }
+        fn next_event(
+            &self,
+            _: crate::client::Cancellation,
+        ) -> crate::client::ClientFuture<
+            '_,
+            Result<Option<crate::client::ClientEvent>, crate::client::ClientError>,
+        > {
+            panic!("no subscription")
+        }
+        fn close(&self) -> crate::client::ClientFuture<'_, Result<(), crate::client::ClientError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct Press {
+        app: DesktopApplication,
+        scope: crate::voice::Scope,
+        pressed: View,
+        claim: Arc<ycoding_client::interaction::PillVoiceClaim>,
+        commands: async_channel::Receiver<Intent>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Press {
+        fn new(id: &str, paused: bool) -> Self {
+            let (snapshot, owner) = controlled(id);
+            update(&snapshot, |state| {
+                state.chat.tool_session = Some(owner.session.clone());
+                let view = state.interaction.as_mut().unwrap();
+                if paused {
+                    view.status = ui::Read::Ready(Status::Paused {
+                        platform: Platform::Macos,
+                        generation: Generation(LIVE.into()),
+                        label: "Selected macOS window".into(),
+                        reason: interaction::PauseReason::UserTakeover,
+                    });
+                }
+                view.pill_action = Some((7, "listen".into()));
+                view.report = Some(crate::live_control::Report::parse(&json!({
+                    "pill": true,
+                    "speech": {"input":"local", "local_model":"/synthetic/speech", "output":"system", "language":"th-TH", "stop_phrases":["stop here"]}
+                })));
+            });
+            let scope = crate::voice::Scope::current(&lock(&snapshot)).unwrap();
+            let pressed = lock(&snapshot).interaction.clone().unwrap();
+            let claim = interaction::claim_microphone(id, pressed.controlled().unwrap())
+                .unwrap()
+                .unwrap();
+            let workspace = Workspace::default();
+            workspace
+                .connect(
+                    4,
+                    Arc::new(LocalRuntime("http://127.0.0.1:1234".parse().unwrap())),
+                )
+                .unwrap();
+            let (send, commands) = async_channel::bounded(4);
+            let app = DesktopApplication {
+                meeting: None,
+                commands: Mutex::new(Some(send)),
+                snapshot,
+                workspace,
+                safety: crate::live_control::Safety::new().0,
+                worker: Mutex::new(None),
+            };
+            Self {
+                app,
+                scope,
+                pressed,
+                claim: Arc::new(claim),
+                commands,
+            }
+        }
+
+        fn mic(&self) -> &Microphone {
+            &self.app.snapshot.microphone
+        }
+
+        fn start(&self, cx: &gpui::TestAppContext, prefs: &Prefs) -> ui::PillVoiceStart {
+            self.app.start_pill_voice(
+                &self.scope,
+                &self.pressed,
+                prefs,
+                cx.executor(),
+                Arc::downgrade(&self.claim),
+            )
+        }
+
+        fn grant(&self) {
+            self.mic()
+                .granted
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn attached_mic_adapter_requires_existing_access_without_prompting(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let press = Press::new("ses_mic_permission", false);
+        let failure = press
+            .start(cx, &Prefs::default())
+            .await
+            .err()
+            .expect("no device may open with undetermined microphone access");
+        assert!(
+            failure.contains("Microphone") && failure.contains("System Settings"),
+            "{failure}"
+        );
+        assert_eq!(*lock(&press.mic().calls), ["permission"]);
+        assert!(press.commands.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn attached_mic_adapter_rechecks_press_and_stop_before_device_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for change in [
+            "grant",
+            "owner",
+            "sequence",
+            "end",
+            "stop",
+            "disconnect",
+            "remote",
+            "pending",
+        ] {
+            let press = Press::new("ses_mic_binding", true);
+            press.grant();
+            update(&press.app.snapshot, |state| {
+                let view = state.interaction.as_mut().unwrap();
+                match change {
+                    "grant" => {
+                        view.status = ui::Read::Ready(Status::Active {
+                            platform: Platform::Macos,
+                            generation: Generation("61c4ea38-867b-4241-b897-b43f384130ce".into()),
+                            label: "Replacement".into(),
+                        })
+                    }
+                    "owner" => view.owner.session.directory = "/elsewhere".into(),
+                    "sequence" => view.pill_action = Some((8, "listen".into())),
+                    "end" => view.pill_action = Some((8, "end_voice".into())),
+                    "stop" => press
+                        .app
+                        .safety
+                        .stop(&view.owner, view.controlled().unwrap()),
+                    "disconnect" => press.app.workspace.disconnect(),
+                    "remote" => view.local = false,
+                    "pending" => {
+                        view.status = ui::Read::Ready(Status::Pending {
+                            platform: Platform::Macos,
+                            generation: Generation(LIVE.into()),
+                        })
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            assert!(
+                press.start(cx, &Prefs::default()).await.is_err(),
+                "{change} must retire the original press"
+            );
+            assert!(
+                lock(&press.mic().calls).is_empty(),
+                "{change} reached the microphone"
+            );
+            assert!(press.commands.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn attached_mic_adapter_checks_local_readiness_then_admits_only_the_same_press(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for change in ["assets", "end", "stop", "disconnect"] {
+            let press = Press::new("ses_mic_readiness", false);
+            press.grant();
+            let state = press.app.snapshot.clone();
+            let workspace = press.app.workspace.clone();
+            let safety = press.app.safety.clone();
+            *lock(&press.mic().readiness) = Some(Box::new(move || {
+                match change {
+                    "assets" => return Err("Install the on-device speech assets first.".into()),
+                    "end" => update(&state, |state| {
+                        state.interaction.as_mut().unwrap().pill_action = None
+                    }),
+                    "stop" => {
+                        let view = lock(&state).interaction.clone().unwrap();
+                        safety.stop(&view.owner, view.controlled().unwrap());
+                    }
+                    "disconnect" => workspace.disconnect(),
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }));
+            let result = press.start(cx, &Prefs::default()).await;
+            lock(&press.mic().readiness).take();
+            let failure = result
+                .err()
+                .expect("a failed or cancelled preflight cannot start capture");
+            if change == "assets" {
+                assert!(failure.contains("speech assets"), "{failure}");
+            }
+            assert_eq!(
+                *lock(&press.mic().calls),
+                ["permission", "readiness"],
+                "{change}"
+            );
+            assert!(press.commands.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn attached_mic_adapter_uses_resolved_local_speech_for_active_and_paused(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let prefs = Prefs {
+            source: crate::voice_audio::Source::GeminiLive,
+            live_cloud: true,
+            ..Default::default()
+        };
+        assert!(prefs.live_selection().is_some());
+        for paused in [false, true] {
+            let press = Press::new("ses_mic_local", paused);
+            press.grant();
+            let listening = press
+                .start(cx, &prefs)
+                .await
+                .expect("a background grant does not require cloud voice");
+            assert_eq!(
+                *lock(&press.mic().calls),
+                ["permission", "readiness", "granted only"]
+            );
+            let (settings, rate) = lock(&press.mic().opened).take().unwrap();
+            assert_eq!(
+                settings.input,
+                crate::voice::SpeechInput::Local {
+                    model: "/synthetic/speech".into()
+                }
+            );
+            assert_eq!(settings.language, "th-TH");
+            assert_eq!(settings.stop_phrases, ["stop here"]);
+            assert_eq!(rate, 100);
+            assert_eq!(
+                &press.app.snapshot().interaction.as_ref().unwrap().status,
+                &press.pressed.status
+            );
+            assert!(
+                press.commands.is_empty(),
+                "no automatic Resume or correction"
+            );
+            listening.end();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn attached_mic_adapter_preserves_explicit_manual_voice() {
+        let press = Press::new("ses_mic_manual", false);
+        let listening = press
+            .app
+            .start_live_voice(&press.scope, &Prefs::default())
+            .unwrap();
+        assert_eq!(*lock(&press.mic().calls), ["manual"]);
+        assert!(press.commands.is_empty());
+        listening.end();
     }
 
     #[compio::test]

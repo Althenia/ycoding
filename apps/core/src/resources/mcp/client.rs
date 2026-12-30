@@ -420,6 +420,7 @@ pub struct Connection {
     _notifications_inactive: broadcast::InactiveReceiver<Notification>,
     handler: Handler,
     renewal: Arc<AtomicBool>,
+    pub(super) credential_revoked: CancellationToken,
     app_session_expired: Arc<AtomicBool>,
     pub instructions: Option<String>,
     pub skills: Option<mcp_skill::Capability>,
@@ -490,6 +491,7 @@ impl Connection {
         let mut capabilities = json!({
             "roots": {},
             "extensions": {
+                (mcp_skill::EXTENSION_ID): {},
                 "io.modelcontextprotocol/ui": {
                     "mimeTypes": ["text/html;profile=mcp-app"]
                 }
@@ -499,7 +501,11 @@ impl Connection {
         if hooks.elicitation.is_some() {
             capabilities["elicitation"] = json!({"form":{"applyDefaults":true},"url":{}});
         }
-        let info:ClientConfig=serde_json::from_value(json!({"protocolVersion":SUPPORTED_VERSIONS[0],"capabilities":capabilities,"clientInfo":{"name":"ycoding","version":version}})).map_err(|_|Error::Connect("Invalid MCP client capabilities".into()))?;
+        let info: ClientConfig = serde_json::from_value(json!({
+            "protocolVersion":SUPPORTED_VERSIONS[0],"capabilities":capabilities,
+            "clientInfo":{"name":"ycoding","version":version}
+        }))
+        .map_err(|_| Error::Connect("Invalid MCP client capabilities".into()))?;
         let handler = Handler {
             calls: Calls::default(),
             server: server.into(),
@@ -515,11 +521,10 @@ impl Connection {
             ServerConfig::Local(config) => config.timeout.as_ref(),
             ServerConfig::Remote(config) => config.timeout.as_ref(),
         };
-        let startup = Duration::from_millis(
-            timeout
-                .and_then(|timeout| timeout.startup)
-                .map_or(30_000, |value| value.get() as u64),
-        );
+        let configured_startup = timeout
+            .and_then(|timeout| timeout.startup)
+            .map(|value| Duration::from_millis(value.get() as u64));
+        let startup = configured_startup.unwrap_or(Duration::from_secs(30));
         let catalog_timeout = Duration::from_millis(
             timeout
                 .and_then(|timeout| timeout.catalog)
@@ -531,6 +536,7 @@ impl Connection {
         };
         let mut process_id = None;
         let renewal = Arc::new(AtomicBool::new(false));
+        let credential_revoked = CancellationToken::new();
         let app_session_expired = Arc::new(AtomicBool::new(false));
         let running = match config {
             ServerConfig::Local(config) => {
@@ -602,7 +608,12 @@ impl Connection {
                     let probed = {
                         let process = transport.control();
                         let mut probing = std::pin::pin!(
-                            probe(&mut transport, startup.min(PROBE_TIMEOUT), &handler.info).fuse()
+                            probe(
+                                &mut transport,
+                                configured_startup.unwrap_or(PROBE_TIMEOUT),
+                                &handler.info
+                            )
+                            .fuse()
                         );
                         let mut gone = std::pin::pin!(failed_and_drained(&process).fuse());
                         let probed = futures_util::select_biased! {
@@ -718,9 +729,14 @@ impl Connection {
                 }
                 let enabled = !matches!(config.oauth, Some(ycoding_schema::mcp::OAuth::Disabled));
                 let http = Renewal::new(
-                    super::http::Http::new(server, config, handler.hooks.credentials.as_ref())
-                        .await
-                        .map_err(|_| Error::Storage)?,
+                    super::http::Http::new(
+                        server,
+                        config,
+                        handler.hooks.credentials.as_ref(),
+                        credential_revoked.clone(),
+                    )
+                    .await
+                    .map_err(|_| Error::Storage)?,
                     renewal.clone(),
                     app_session_expired.clone(),
                 );
@@ -785,7 +801,7 @@ impl Connection {
             &parse_json(&capabilities.to_string())
                 .map_err(|_| Error::InvalidResult("capabilities"))?,
         );
-        let resources = capabilities.get("resources").is_some();
+        let resources = capabilities["resources"].is_object();
         let listener = if protocol_version == MODERN_VERSION {
             listen(
                 running.peer(),
@@ -807,6 +823,7 @@ impl Connection {
             _notifications_inactive: notifications_inactive,
             handler,
             renewal,
+            credential_revoked,
             app_session_expired,
             instructions: info
                 .instructions
@@ -871,6 +888,7 @@ impl Connection {
     pub(super) fn app_available(&self) -> bool {
         self.capabilities["resources"].is_object()
             && !self.is_closed()
+            && !self.credential_revoked.is_cancelled()
             && !self.renewal.load(Ordering::SeqCst)
             && !self.app_session_expired.load(Ordering::Acquire)
     }
@@ -933,6 +951,7 @@ impl Connection {
                 )
                 .await
             {
+                Err(error @ Error::NeedsAuth(_)) => return Err(error),
                 Err(_) if self.renewal.load(Ordering::SeqCst) => {
                     let _ = self.close().await;
                     return Err(Error::Closed);
@@ -940,7 +959,15 @@ impl Connection {
                 result => result?,
             };
             if result["resultType"] != "input_required" {
+                self.validate_complete(method, &result)?;
                 return Ok(result);
+            }
+            if !ASKING_METHODS.contains(&method)
+                || result
+                    .get("inputRequests")
+                    .is_some_and(|requests| !requests.is_object())
+            {
+                return Err(Error::InvalidResult("inputRequests"));
             }
             if method == "tools/call" && self.handler.hooks.single_use_tool_grants {
                 return Err(Error::InvalidResult(
@@ -1030,6 +1057,9 @@ impl Connection {
         if signal.as_ref().is_some_and(|signal| *signal.borrow()) {
             return Err(Error::Cancelled);
         }
+        if self.credential_revoked.is_cancelled() {
+            return Err(Error::NeedsAuth(self.server.clone()));
+        }
         let id = self.peer.alloc_id();
         let _call = (!app_read && ASKING_METHODS.contains(&method))
             .then(|| self.handler.calls.begin(id.clone(), asker.cloned()));
@@ -1046,7 +1076,8 @@ impl Connection {
         let response = {
             let mut resp_fut = std::pin::pin!(handle.await_response().fuse());
             let mut cancel_fut = std::pin::pin!(cancelled(signal).fuse());
-            futures_util::select! {
+            futures_util::select_biased! {
+                () = self.credential_revoked.cancelled().fuse() => Err(Error::NeedsAuth(self.server.clone())),
                 result = resp_fut => result.map_err(service_error),
                 _ = cancel_fut => Err(Error::Cancelled),
             }
@@ -1057,13 +1088,42 @@ impl Connection {
         response.map(|result| (id, result))
     }
 
+    fn validate_complete(&self, method: &str, result: &Value) -> Result<(), Error> {
+        let modern = self.protocol_version == MODERN_VERSION;
+        let skills = matches!(method, mcp_skill::LIST_METHOD | mcp_skill::GET_METHOD);
+        let cacheable = skills
+            || matches!(
+                method,
+                "tools/list"
+                    | "prompts/list"
+                    | "resources/list"
+                    | "resources/templates/list"
+                    | "resources/read"
+                    | mcp_skill::DIRECTORY_READ_METHOD
+            );
+        let scope = match result["cacheScope"].as_str() {
+            Some("public" | "private") => true,
+            Some(_) => !modern,
+            None => false,
+        };
+        if !self.complete_app_response(result)
+            || (skills || modern && cacheable) && (!result["ttlMs"].is_u64() || !scope)
+        {
+            return Err(Error::InvalidResult(if cacheable {
+                "resultType/ttlMs/cacheScope"
+            } else {
+                "resultType"
+            }));
+        }
+        Ok(())
+    }
+
     async fn list(
         &self,
         method: &str,
         key: &'static str,
         params: Value,
         timeout: Duration,
-        cache_fields: bool,
     ) -> Result<Catalog, Error> {
         let mut collected = Catalog::default();
         let mut cursors = BTreeSet::new();
@@ -1072,16 +1132,6 @@ impl Connection {
             let result = self
                 .request(method, params.clone(), timeout, None, None)
                 .await?;
-            if cache_fields
-                && (result["resultType"] != "complete"
-                    || !result["ttlMs"].is_number()
-                    || !result["cacheScope"].is_string())
-            {
-                return Err(Error::InvalidResult("resultType/ttlMs/cacheScope"));
-            }
-            if method == mcp_skill::DIRECTORY_READ_METHOD && result["resultType"] != "complete" {
-                return Err(Error::InvalidResult("resultType"));
-            }
             if cursors.is_empty() {
                 collected.first_page_meta = result
                     .get("_meta")
@@ -1100,9 +1150,7 @@ impl Connection {
             };
             let cursor = cursor.as_str().ok_or(Error::InvalidResult("nextCursor"))?;
             if !cursors.insert(cursor.to_string()) {
-                return Err(Error::Connect(format!(
-                    "MCP list returned duplicate cursor: {cursor}"
-                )));
+                return Err(Error::Connect("MCP list returned duplicate cursor".into()));
             }
             params["cursor"] = json!(cursor);
         }
@@ -1117,13 +1165,7 @@ impl Connection {
             return Ok((Vec::new(), 0));
         }
         let listed = self
-            .list(
-                "tools/list",
-                "tools",
-                json!({}),
-                self.catalog_timeout,
-                false,
-            )
+            .list("tools/list", "tools", json!({}), self.catalog_timeout)
             .await?;
         let total = listed.items.len();
         let items = listed
@@ -1143,13 +1185,7 @@ impl Connection {
             return Ok(Catalog::default());
         }
         let tools = self
-            .list(
-                "tools/list",
-                "tools",
-                json!({}),
-                self.catalog_timeout,
-                false,
-            )
+            .list("tools/list", "tools", json!({}), self.catalog_timeout)
             .await?;
         let mut schemas = BTreeMap::new();
         let previous = self
@@ -1178,13 +1214,7 @@ impl Connection {
             return Ok(Vec::new());
         }
         let prompts = self
-            .list(
-                "prompts/list",
-                "prompts",
-                json!({}),
-                self.catalog_timeout,
-                false,
-            )
+            .list("prompts/list", "prompts", json!({}), self.catalog_timeout)
             .await?
             .items;
         if prompts.iter().any(|prompt| !prompt["name"].is_string()) {
@@ -1255,7 +1285,6 @@ impl Connection {
                 },
                 json!({}),
                 self.catalog_timeout,
-                false,
             )
             .await
             .map(|catalog| catalog.items)
@@ -1277,7 +1306,7 @@ impl Connection {
         uri: &str,
         signal: Option<watch::Receiver<bool>>,
     ) -> Result<Option<Value>, Error> {
-        if self.capabilities.get("resources").is_none() {
+        if !self.capabilities["resources"].is_object() {
             return Ok(None);
         }
         let mut result = self
@@ -1295,6 +1324,9 @@ impl Connection {
         for part in contents {
             if !part["uri"].is_string() {
                 return Err(Error::InvalidResult("contents.uri"));
+            }
+            if part.get("text").is_some() && part.get("blob").is_some() {
+                return Err(Error::InvalidResult("contents.text/blob"));
             }
             let (kind, keys) = if part["text"].is_string() {
                 ("text", ["uri", "text", "mimeType"])
@@ -1424,7 +1456,6 @@ impl Connection {
                 "skills",
                 json!({}),
                 self.catalog_timeout,
-                true,
             )
             .await?
             .items
@@ -1449,12 +1480,6 @@ impl Connection {
                 None,
             )
             .await?;
-        if result["resultType"] != "complete"
-            || !result["ttlMs"].is_number()
-            || !result["cacheScope"].is_string()
-        {
-            return Err(Error::InvalidResult("resultType/ttlMs/cacheScope"));
-        }
         if result["skill"]["uri"]
             .as_str()
             .is_some_and(|actual| actual != uri)
@@ -1481,7 +1506,6 @@ impl Connection {
             "resources",
             json!({"uri":uri}),
             self.execution_timeout,
-            false,
         )
         .await
         .map(|entries| {
@@ -1509,40 +1533,47 @@ impl Connection {
             )
             .await?
             .ok_or(Error::Skill(mcp_skill::Reason::ExtensionUnsupported))?;
-        let part = result["contents"]
-            .as_array()
-            .and_then(|parts| {
-                parts
-                    .iter()
-                    .find(|part| part["uri"].as_str() == uri.as_str())
+        let entry = entry.clone();
+        crate::exec::spawn_blocking(move || {
+            let mut matching = result["contents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["uri"].as_str() == uri.as_str());
+            let part = matching
+                .next()
+                .ok_or(Error::Skill(mcp_skill::Reason::UnlistedResource))?;
+            if matching.next().is_some() {
+                return Err(Error::Skill(mcp_skill::Reason::DecodeError));
+            }
+            let raw_text = part["text"].as_str();
+            let raw_blob = part["blob"].as_str();
+            let decoded;
+            let bytes = match (raw_text, raw_blob) {
+                (Some(text), None) => text.as_bytes(),
+                (None, Some(blob)) => {
+                    decoded = openssl::base64::decode_block(blob)
+                        .map_err(|_| Error::Skill(mcp_skill::Reason::DecodeError))?;
+                    if openssl::base64::encode_block(&decoded) != blob {
+                        return Err(Error::Skill(mcp_skill::Reason::DecodeError));
+                    }
+                    &decoded[..]
+                }
+                _ => return Err(Error::Skill(mcp_skill::Reason::DecodeError)),
+            };
+            skills::file(&skills::FileInput {
+                entry: &entry,
+                uri: &uri,
+                size: bytes.len(),
+                digest: skills::digest(bytes),
+                mime_type: part["mimeType"].as_str().map(LosslessString::from).as_ref(),
+                text: raw_text.map(LosslessString::from).as_ref(),
+                blob: raw_blob.map(LosslessString::from).as_ref(),
             })
-            .ok_or(Error::Skill(mcp_skill::Reason::UnlistedResource))?;
-        let text = part["text"].as_str().map(LosslessString::from);
-        let bytes = match &text {
-            Some(text) => text
-                .to_utf8()
-                .map_err(|_| Error::Skill(mcp_skill::Reason::DecodeError))?
-                .into_bytes(),
-            None => skills::decode_base64(
-                part["blob"]
-                    .as_str()
-                    .ok_or(Error::Skill(mcp_skill::Reason::DecodeError))?,
-            ),
-        };
-        let blob = text
-            .is_none()
-            .then(|| LosslessString::from(skills::encode_base64(&bytes, false)));
-        let mime_type = part["mimeType"].as_str().map(LosslessString::from);
-        skills::file(&skills::FileInput {
-            entry,
-            uri: &uri,
-            size: bytes.len(),
-            digest: skills::digest(&bytes),
-            mime_type: mime_type.as_ref(),
-            text: text.as_ref(),
-            blob: blob.as_ref(),
+            .map_err(Error::Skill)
         })
-        .map_err(Error::Skill)
+        .await
+        .map_err(|_| Error::Closed)?
     }
 }
 
@@ -1616,17 +1647,33 @@ async fn probe(transport: &mut Stdio, timeout: Duration, info: &ClientConfig) ->
             continue;
         }
         if let Some(result) = message.get("result") {
-            return if result["supportedVersions"]
-                .as_array()
-                .is_some_and(|versions| versions.iter().any(|version| version == MODERN_VERSION))
-                && serde_json::from_value::<DiscoverResult>(result.clone()).is_ok()
+            if result.get("supportedVersions").is_none() && result.get("resultType").is_none() {
+                return Probe::Legacy;
+            }
+            let Ok(discovery) = serde_json::from_value::<DiscoverResult>(result.clone()) else {
+                return Probe::Unsupported("Invalid MCP discovery result".into());
+            };
+            if !discovery.capabilities.is_object() || discovery.supported_versions.is_empty() {
+                return Probe::Unsupported("Invalid MCP discovery result".into());
+            }
+            return if discovery
+                .supported_versions
+                .iter()
+                .any(|v| v == MODERN_VERSION)
             {
                 Probe::Modern(result.clone())
-            } else {
+            } else if legacy_only(&discovery.supported_versions) {
                 Probe::Legacy
+            } else {
+                Probe::Unsupported("Unsupported protocol version in MCP discovery".into())
             };
         }
         let error = &message["error"];
+        if matches!(error["code"].as_i64(), Some(-32020 | -32021)) {
+            return Probe::Unsupported(
+                "MCP discovery rejected routing or client capabilities".into(),
+            );
+        }
         return if error["code"] == -32022
             && error["data"]["supported"]
                 .as_array()
@@ -1644,18 +1691,28 @@ async fn probe(transport: &mut Stdio, timeout: Duration, info: &ClientConfig) ->
     }
 }
 
+fn legacy_only(versions: &[String]) -> bool {
+    versions
+        .iter()
+        .any(|version| SUPPORTED_VERSIONS.contains(&version.as_str()))
+        && versions
+            .iter()
+            .all(|version| version.as_str() < MODERN_VERSION)
+}
+
 fn legacy_answer(error: &ClientInitializeError) -> bool {
     match error {
         ClientInitializeError::JsonRpcError(data) => !matches!(
             data.code,
             ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY | ErrorCode::HEADER_MISMATCH
         ),
-        ClientInitializeError::ExpectedInitResult(_) => true,
+        ClientInitializeError::ExpectedInitResult(Some(raw)) => {
+            raw.get("supportedVersions").is_none() && raw.get("resultType").is_none()
+        }
+        ClientInitializeError::ExpectedInitResult(None) => true,
         ClientInitializeError::NoCompatibleProtocolVersion {
             server_supported, ..
-        } => !server_supported
-            .iter()
-            .any(|version| version.as_str() >= MODERN_VERSION),
+        } => legacy_only(server_supported),
         _ => false,
     }
 }

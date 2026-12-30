@@ -59,7 +59,7 @@ pub async fn execute(
                 metadata,
             )
             .await?;
-            return request_window(authority, session, selection).await;
+            return request_window(authority, policy, context, selection).await;
         }
         let _held = if url.is_some() {
             Some(Held(
@@ -83,8 +83,45 @@ pub async fn execute(
         );
     }
     let generation = text(&input, "generation");
-    let current = authority.status(session);
-    if current["state"] == "paused" && current["generation"] == generation {
+    if operation == "stop" {
+        let bundle = {
+            let state = authority.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = state
+                .entries
+                .get(session)
+                .filter(|entry| {
+                    entry.key == "macos"
+                        && entry.control == Control::Background
+                        && entry.current(generation)
+                })
+                .ok_or("No background Mac window matches this generation")?;
+            entry
+                .target
+                .as_ref()
+                .and_then(|t| t["bundleID"].as_str())
+                .ok_or("Missing Mac window")?
+                .to_owned()
+        };
+        let metadata = json!({"operation":"stop","operationDigest":digest(&input)});
+        permission(
+            policy,
+            context,
+            "interaction",
+            vec!["macos".into(), bundle.clone()],
+            metadata.clone(),
+        )
+        .await?;
+        permission(policy, context, "computer", vec![bundle], metadata).await?;
+        if !authority.stop(session, generation) {
+            return Err("The Mac window grant changed before Stop".into());
+        }
+        return Ok(json!({"type":"status","status":authority.status(session)}));
+    }
+    let paused_status = || {
+        let status = authority.status(session);
+        (status["state"] == "paused" && status["generation"] == generation).then_some(status)
+    };
+    if let Some(current) = paused_status() {
         return Ok(if operation == "run" {
             json!({"type":"script","result":{"outcome":"paused","reason":current["reason"]}})
         } else {
@@ -197,10 +234,14 @@ pub async fn execute(
     }
     match text(&input, "operation") {
         "observe" => {
-            let observed = authority
-                .observe(session, generation)
-                .await
-                .map_err(|_| "Interaction observation was withheld or became stale")?;
+            let result = authority.observe(session, generation).await;
+            if let Err(Error("paused")) = result
+                && let Some(status) = paused_status()
+            {
+                return Ok(json!({"type":"status","status":status}));
+            }
+            let observed =
+                result.map_err(|_| "Interaction observation was withheld or became stale")?;
             let mut observation = json!({"revision":observed["revision"],"elements":observed["elements"],"intent":observed["intent"]});
             if let Some(postcondition) = observed.get("postcondition") {
                 observation["postcondition"] = postcondition.clone();
@@ -281,9 +322,26 @@ pub async fn execute(
 }
 async fn request_window(
     authority: &Arc<Authority>,
-    session: &str,
+    policy: &dyn Policy,
+    context: &Context,
     selection: &Value,
 ) -> Result<Value, String> {
+    let session = &context.owner.session_id;
+    let bundle = text(selection, "bundleID");
+    if !validation::allows_bundle(bundle) {
+        return Ok(json!({"type":"windows","windows":[]}));
+    }
+    let launch = selection["launch"] == true;
+    let _launch = if launch {
+        Some(
+            authority
+                .launching
+                .try_lock()
+                .ok_or("A Mac app launch is already in progress")?,
+        )
+    } else {
+        None
+    };
     let driver = authority
         .state
         .lock()
@@ -294,41 +352,99 @@ async fn request_window(
     let Some(driver) = driver else {
         return Ok(json!({"type":"status","status":{"state":"unavailable"}}));
     };
-    let discovery = json!({"purpose":"windows","selection":selection});
-    let result = crate::exec::timeout(
-        authority.options.timeout,
-        driver.call(Operation::Inventory, discovery, super::signal()),
-    )
-    .await
-    .map_err(|_| "Mac window discovery timed out")?
-    .map_err(|e| e.to_string())?;
-    if !authority.usable(session) {
-        return Err("Interaction is unavailable for this Session".into());
-    }
-    let mut windows = result
-        .as_array()
-        .filter(|rows| rows.len() <= 64)
-        .ok_or("Invalid Mac window inventory")?
-        .iter()
-        .filter(|window| {
-            window["bundleID"] == selection["bundleID"]
-                && validation::allows_target("macos", window)
-        })
-        .collect::<Vec<_>>();
-    windows.sort_by_key(|w| text(w, "id"));
-    if windows
-        .windows(2)
-        .any(|pair| pair[0]["id"] == pair[1]["id"])
-    {
-        return Err("Duplicate Mac window identity".into());
+    let inventory = async |purpose: &str| -> Result<Vec<Value>, String> {
+        let discovery =
+            json!({"purpose":purpose,"selection":{"platform":"macos","bundleID":bundle}});
+        let result = crate::exec::timeout(
+            authority.options.timeout,
+            driver.call(Operation::Inventory, discovery, super::signal()),
+        )
+        .await
+        .map_err(|_| {
+            if purpose == "launch" {
+                "Mac app launch outcome unknown; do not retry"
+            } else {
+                "Mac window discovery timed out"
+            }
+        })?
+        .map_err(|e| e.to_string())?;
+        let state = authority.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed
+            || !state
+                .drivers
+                .get("macos")
+                .is_some_and(|live| Arc::ptr_eq(live, &driver))
+        {
+            return Err("Mac window discovery was disconnected".into());
+        }
+        drop(state);
+        if !authority.usable(session) {
+            return Err("Interaction is unavailable for this Session".into());
+        }
+        let mut windows = result
+            .as_array()
+            .filter(|rows| rows.len() <= 64)
+            .ok_or("Invalid Mac window inventory")?
+            .iter()
+            .filter(|window| {
+                window["bundleID"] == selection["bundleID"]
+                    && validation::allows_target("macos", window)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        windows.sort_by(|a, b| text(a, "id").cmp(text(b, "id")));
+        if windows
+            .windows(2)
+            .any(|pair| pair[0]["id"] == pair[1]["id"])
+        {
+            return Err("Duplicate Mac window identity".into());
+        }
+        Ok(windows)
+    };
+    let mut windows = inventory("windows").await?;
+    if launch && windows.is_empty() {
+        let available = || {
+            let status = authority.status(session);
+            status["state"] == "unavailable"
+                || (status["state"] == "stopped" && status["cleanup"] == "complete")
+        };
+        if !available() {
+            return Err("Stop the current Interaction before launching another app".into());
+        }
+        let resource = format!("macos.bundle_id/{bundle}/launch");
+        let metadata = json!({"operation":"launch","operationDigest":digest(selection),"platform":"macos","identity":{"kind":"macos.bundle_id","value":bundle}});
+        permission(
+            policy,
+            context,
+            "computer",
+            vec![resource.clone()],
+            metadata.clone(),
+        )
+        .await?;
+        let _held = Held(
+            policy
+                .review(
+                    context,
+                    Review {
+                        action: "computer".into(),
+                        resources: vec![resource],
+                        metadata,
+                        skip_review: false,
+                    },
+                )
+                .await?,
+        );
+        if !available() || !authority.usable(session) {
+            return Err("Interaction changed before Mac app launch".into());
+        }
+        windows = inventory("launch").await?;
     }
     let target = match (selection.get("targetID"), windows.as_slice()) {
         (Some(id), _) => windows
             .iter()
-            .copied()
             .find(|w| w["id"] == *id)
             .ok_or("The requested Mac window is not available")?,
-        (None, [window]) => *window,
+        (None, [window]) => window,
         (None, _) => {
             let choices = windows
                 .iter()

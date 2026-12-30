@@ -739,3 +739,638 @@ async fn directory_reads_are_gated_paginated_and_project_the_contract_fields() {
     assert_eq!(table.requests("resources/directory/read").len(), 2);
     connection.close().await.unwrap();
 }
+
+const MODERN: &str = "2026-07-28";
+const TRIAGE_URI: &str = "skill://issue-triage/SKILL.md";
+const TRIAGE_TEXT: &str = "---\nname: issue-triage\ndescription: d\n---\nConsult routing.md.\n";
+const ROUTING_URI: &str = "skill://issue-triage/routing.md";
+
+fn triage() -> Value {
+    skill_files(
+        "issue-triage",
+        &[("SKILL.md", TRIAGE_TEXT), ("routing.md", "A")],
+    )
+}
+
+fn complete(mut result: Value) -> Value {
+    result["resultType"] = json!("complete");
+    result["ttlMs"] = json!(0);
+    result["cacheScope"] = json!("private");
+    result
+}
+
+fn exchange(method: &str, params: Value, result: Value) -> Value {
+    json!({"method":method,"params":params,"result":result})
+}
+
+fn discovery(capabilities: Value) -> Value {
+    complete(json!({
+        "supportedVersions":[MODERN],"capabilities":capabilities,
+        "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"untrusted-alias","version":"1"}}
+    }))
+}
+
+fn modern(capabilities: Value, replies: impl IntoIterator<Item = Value>) -> Table {
+    let script = std::iter::once(exchange(
+        "server/discover",
+        json!({}),
+        discovery(capabilities),
+    ))
+    .chain(replies)
+    .collect::<Vec<_>>();
+    Table::new(json!({"modern":script}))
+}
+
+fn get(skill: &Value) -> Value {
+    exchange(
+        "skills/get",
+        json!({"uri":skill["uri"]}),
+        complete(json!({"skill":skill})),
+    )
+}
+
+fn read(uri: &str, contents: Value) -> Value {
+    exchange(
+        "resources/read",
+        json!({"uri":uri}),
+        complete(json!({"contents":contents})),
+    )
+}
+
+fn requests(table: &Table) -> Vec<Value> {
+    fs::read_to_string(table.directory.join("requests.log"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[compio::test]
+async fn mcp_wire_discovery_advertises_skills_per_request_without_a_handshake_or_prefetch() {
+    let entry = triage();
+    let table = modern(
+        extension_capabilities(true),
+        [
+            exchange("skills/list", json!({}), listing(json!([]), Some(""))),
+            exchange(
+                "skills/list",
+                json!({"cursor":""}),
+                listing(json!([entry]), None),
+            ),
+            exchange(
+                "resources/directory/read",
+                json!({"uri":"skill://issue-triage"}),
+                complete(json!({"resources":[],"nextCursor":""})),
+            ),
+            exchange(
+                "resources/directory/read",
+                json!({"uri":"skill://issue-triage","cursor":""}),
+                complete(json!({"resources":[{"uri":ROUTING_URI,"name":"routing.md"}]})),
+            ),
+            get(&entry),
+            read(TRIAGE_URI, json!([{"uri":TRIAGE_URI,"text":TRIAGE_TEXT}])),
+        ],
+    );
+    let connection = table.connect().await;
+    assert_eq!(connection.protocol_version(), MODERN);
+    let listed = connection.skill_entries().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].server.as_str(), Some("skills"));
+    assert_eq!(listed[0].uri.as_str(), Some(TRIAGE_URI));
+    assert!(table.requests("skills/get").is_empty());
+    assert_eq!(
+        connection
+            .read_resource_directory("skill://issue-triage")
+            .await
+            .unwrap()
+            .unwrap(),
+        [json!({"uri":ROUTING_URI,"name":"routing.md"})]
+    );
+    let held = connection.skill_entry(TRIAGE_URI).await.unwrap();
+    assert_eq!(held, listed[0]);
+    assert!(table.requests("resources/read").is_empty());
+    let file = connection
+        .read_skill_resource(&held, TRIAGE_URI)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert!(matches!(file, File::Text { text, .. } if text.as_str() == Some(TRIAGE_TEXT)));
+    let messages = requests(&table);
+    assert_eq!(
+        messages
+            .iter()
+            .map(|request| request["method"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "server/discover",
+            "skills/list",
+            "skills/list",
+            "resources/directory/read",
+            "resources/directory/read",
+            "skills/get",
+            "resources/read"
+        ]
+    );
+    for request in messages {
+        let meta = &request["params"]["_meta"];
+        assert_eq!(meta["io.modelcontextprotocol/protocolVersion"], MODERN);
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientInfo"],
+            json!({"name":"ycoding","version":"1.0.0"})
+        );
+        let caps = &meta["io.modelcontextprotocol/clientCapabilities"];
+        assert!(
+            caps["extensions"][EXTENSION].is_object(),
+            "{} omitted the Skills extension",
+            request["method"]
+        );
+        assert!(caps["extensions"]["io.modelcontextprotocol/ui"].is_object());
+    }
+}
+
+#[compio::test]
+async fn mcp_wire_uri_only_get_reads_one_verified_file_without_listing_or_directory_support() {
+    let not_found = json!({"method":"skills/get","params":{"uri":"skill://unknown/SKILL.md"},
+        "error":{"code":-32602,"message":"Unknown skill"}});
+    let table = modern(
+        extension_capabilities(false),
+        [
+            not_found,
+            get(&triage()),
+            read(ROUTING_URI, json!([{"uri":ROUTING_URI,"blob":"QQ=="}])),
+        ],
+    );
+    let connection = table.connect().await;
+    assert!(matches!(
+        connection.skill_entry("skill://unknown/SKILL.md").await,
+        Err(Error::Rpc { code: -32602, .. })
+    ));
+    assert!(
+        connection
+            .read_resource_directory("skill://issue-triage")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let held = connection.skill_entry(TRIAGE_URI).await.unwrap();
+    assert_eq!(held.uri.as_str(), Some(TRIAGE_URI));
+    assert_eq!(held.server.as_str(), Some("skills"));
+    assert!(table.requests("resources/read").is_empty());
+    let file = connection
+        .read_skill_resource(&held, ROUTING_URI)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert!(
+        matches!(file,File::Blob{server,uri,size,blob,..} if server == held.server && uri.as_str() == Some(ROUTING_URI) && size.get() == 1 && blob.as_str() == Some("QQ=="))
+    );
+    assert_eq!(requests(&table).len(), 4);
+    assert!(table.requests("skills/list").is_empty());
+    assert!(table.requests("resources/directory/read").is_empty());
+}
+
+#[compio::test]
+async fn mcp_wire_invalid_resources_cannot_authorize_skills_or_directory_requests() {
+    for invalid in [Value::Null, json!(false), json!([]), json!({"subscribe":1})] {
+        let mut capabilities = extension_capabilities(true);
+        capabilities["resources"] = invalid;
+        let table = modern(capabilities, []);
+        let connection = table.connect().await;
+        assert!(connection.skills.is_none());
+        assert!(connection.skill_entries().await.unwrap().is_empty());
+        assert_eq!(
+            connection.skill_entry(TRIAGE_URI).await,
+            Err(Error::Skill(Reason::ExtensionUnsupported))
+        );
+        assert!(
+            connection
+                .read_resource_directory("skill://issue-triage")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        connection.close().await.unwrap();
+        assert_eq!(requests(&table).len(), 1);
+    }
+}
+
+#[compio::test]
+async fn mcp_wire_legacy_omits_result_type_but_preserves_skill_cache_fields_and_initialize() {
+    let skill = triage();
+    let table = Table::new(json!({
+        "capabilities":extension_capabilities(false),
+        "responses":{
+            "skills/list":{"":{"ttlMs":0,"cacheScope":"private","skills":[skill]}},
+            "skills/get":{TRIAGE_URI:{"ttlMs":0,"cacheScope":"public","skill":skill}},
+            "resources/read":{TRIAGE_URI:{"contents":[{"uri":TRIAGE_URI,"text":TRIAGE_TEXT}]}},
+        }
+    }));
+    let connection = table.connect().await;
+    assert_eq!(connection.protocol_version(), "2025-11-25");
+    let listed = connection.skill_entries().await.unwrap();
+    let held = connection.skill_entry(TRIAGE_URI).await.unwrap();
+    assert_eq!(listed.as_slice(), std::slice::from_ref(&held));
+    let file = connection
+        .read_skill_resource(&held, TRIAGE_URI)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert!(matches!(file,File::Text{text,..} if text.as_str() == Some(TRIAGE_TEXT)));
+    assert_eq!(table.requests("server/discover").len(), 1);
+    assert_eq!(table.requests("initialize").len(), 1);
+    assert_eq!(table.requests("notifications/initialized").len(), 1);
+    assert_eq!(table.requests("skills/list")[0]["params"], json!({}));
+    assert_eq!(
+        table.requests("skills/get")[0]["params"],
+        json!({"uri":TRIAGE_URI})
+    );
+    assert_eq!(
+        table.requests("resources/read")[0]["params"],
+        json!({"uri":TRIAGE_URI})
+    );
+}
+
+#[compio::test]
+async fn mcp_wire_512_files_at_16_mib_are_lazy_and_the_last_blob_round_trips_in_full() {
+    let mut entry = skill_files("issue-triage", &[("SKILL.md", TRIAGE_TEXT)]);
+    let resources = entry["resources"].as_array_mut().unwrap();
+    let empty_digest = skills::digest(b"");
+    for index in 0..510 {
+        resources.push(json!({"uri":format!("skill://issue-triage/assets/{index}"),"size":0,"digest":empty_digest}));
+    }
+    let uri = "skill://issue-triage/assets/packet.bin";
+    let size = 16 * 1024 * 1024 - TRIAGE_TEXT.len();
+    let bytes = vec![0xfa; size];
+    resources.push(json!({"uri":uri,"size":size,"digest":skills::digest(&bytes)}));
+    let mut blob = read(
+        uri,
+        json!([{"uri":uri,"mimeType":"application/octet-stream"}]),
+    );
+    blob["blobSize"] = json!(size);
+    let table = modern(extension_capabilities(false), [get(&entry), blob]);
+    let connection = table.connect().await;
+    let held = connection.skill_entry(TRIAGE_URI).await.unwrap();
+    let Resources::Entries(files) = &held.resources else {
+        panic!("static manifest lost")
+    };
+    assert_eq!(files.len(), 512);
+    assert_eq!(
+        files.iter().map(|file| file.size.get()).sum::<i64>(),
+        16 * 1024 * 1024
+    );
+    assert!(table.requests("resources/read").is_empty());
+    let file = connection.read_skill_resource(&held, uri).await;
+    connection.close().await.unwrap();
+    assert_eq!(table.requests("resources/read").len(), 1);
+    let File::Blob {
+        blob,
+        size: received,
+        mime_type,
+        ..
+    } = file.unwrap()
+    else {
+        panic!("binary file returned as text")
+    };
+    assert_eq!(received.get() as usize, size);
+    assert_eq!(
+        mime_type.unwrap().as_str(),
+        Some("application/octet-stream")
+    );
+    assert!(openssl::base64::decode_block(blob.as_str().unwrap()).unwrap() == bytes);
+}
+
+fn malformed_results(valid: &Value) -> Vec<(&'static str, Value)> {
+    [
+        ("resultType", None),
+        ("resultType", Some(json!("unknown"))),
+        ("ttlMs", None),
+        ("ttlMs", Some(json!("0"))),
+        ("ttlMs", Some(json!(-1))),
+        ("ttlMs", Some(json!(0.5))),
+        ("cacheScope", None),
+        ("cacheScope", Some(json!("server"))),
+        ("cacheScope", Some(json!(null))),
+    ]
+    .into_iter()
+    .map(|(field, value)| {
+        let mut result = valid.clone();
+        if let Some(value) = value {
+            result[field] = value;
+        } else {
+            result.as_object_mut().unwrap().remove(field);
+        }
+        (field, result)
+    })
+    .collect()
+}
+
+#[compio::test]
+async fn mcp_wire_explicit_startup_budget_covers_cold_modern_discovery() {
+    let mut first = exchange(
+        "server/discover",
+        json!({}),
+        discovery(extension_capabilities(false)),
+    );
+    first["coldStart"] = json!(5.3);
+    let table = Table::new(json!({"modern":[first,get(&triage())]}));
+    let result = Connection::connect(
+        "skills",
+        &table.config(json!({"timeout":{"startup":12000}})),
+        &table.directory,
+        "1.0.0",
+        &BTreeMap::new(),
+        Hooks::default(),
+    )
+    .await;
+    assert_eq!(
+        table.requests("initialize").len(),
+        0,
+        "a slow modern peer must not be classified as legacy within its configured budget"
+    );
+    let connection = result.unwrap();
+    assert_eq!(connection.protocol_version(), MODERN);
+    assert_eq!(
+        connection
+            .skill_entry(TRIAGE_URI)
+            .await
+            .unwrap()
+            .uri
+            .as_str(),
+        Some(TRIAGE_URI)
+    );
+    connection.close().await.unwrap();
+}
+
+#[compio::test]
+async fn mcp_wire_modern_routing_failures_and_broken_version_lists_are_not_legacy() {
+    for code in [-32020, -32021] {
+        let table = Table::new(
+            json!({"modern":[{"method":"server/discover","params":{},"error":{"code":code,"message":"routing failure"}}]}),
+        );
+        assert!(
+            Connection::connect(
+                "skills",
+                &table.config(json!({})),
+                &table.directory,
+                "1.0.0",
+                &BTreeMap::new(),
+                Hooks::default()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            table.requests("initialize").len(),
+            0,
+            "modern error {code} triggered downgrade"
+        );
+    }
+    for versions in [json!(null), json!([]), json!([42]), json!("2026-07-28")] {
+        let mut result = discovery(extension_capabilities(false));
+        result["supportedVersions"] = versions;
+        let table = Table::new(json!({"modern":[exchange("server/discover",json!({}),result)]}));
+        assert!(
+            Connection::connect(
+                "skills",
+                &table.config(json!({})),
+                &table.directory,
+                "1.0.0",
+                &BTreeMap::new(),
+                Hooks::default()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            table.requests("initialize").len(),
+            0,
+            "malformed version list triggered downgrade"
+        );
+    }
+}
+
+#[compio::test]
+async fn mcp_wire_invalid_modern_discovery_never_downgrades_to_initialize() {
+    for (field, discovery) in malformed_results(&discovery(extension_capabilities(false))) {
+        let table = Table::new(json!({"modern":[exchange("server/discover",json!({}),discovery)]}));
+        let result = Connection::connect(
+            "skills",
+            &table.config(json!({})),
+            &table.directory,
+            "1.0.0",
+            &BTreeMap::new(),
+            Hooks::default(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(Error::Connect(_) | Error::InvalidResult(_))),
+            "accepted invalid discovery {field}"
+        );
+        assert_eq!(table.requests("server/discover").len(), 1);
+        assert!(
+            table.requests("initialize").is_empty(),
+            "modern discovery {field} triggered downgrade"
+        );
+    }
+}
+
+#[compio::test]
+async fn mcp_wire_modern_skills_and_resources_require_complete_and_valid_cache_fields() {
+    let get = get(&triage());
+    let calls = [
+        exchange("skills/list", json!({}), listing(json!([triage()]), None)),
+        get.clone(),
+        read(ROUTING_URI, json!([{"uri":ROUTING_URI,"text":"A"}])),
+        exchange(
+            "resources/directory/read",
+            json!({"uri":"skill://issue-triage"}),
+            complete(json!({"resources":[]})),
+        ),
+        exchange(
+            "resources/list",
+            json!({}),
+            complete(json!({"resources":[]})),
+        ),
+        exchange(
+            "resources/templates/list",
+            json!({}),
+            complete(json!({"resourceTemplates":[]})),
+        ),
+        exchange("tools/list", json!({}), complete(json!({"tools":[]}))),
+        exchange("prompts/list", json!({}), complete(json!({"prompts":[]}))),
+    ];
+    let mut replies = vec![get];
+    let mut checks = Vec::new();
+    for call in &calls {
+        for (field, result) in malformed_results(&call["result"]) {
+            let method = call["method"].as_str().unwrap();
+            checks.push((method, field));
+            replies.push(exchange(method, call["params"].clone(), result));
+        }
+    }
+    replies.push(calls[0].clone());
+    let mut capabilities = extension_capabilities(true);
+    capabilities["tools"] = json!({});
+    capabilities["prompts"] = json!({});
+    let table = modern(capabilities, replies);
+    let connection = table.connect().await;
+    let held = connection.skill_entry(TRIAGE_URI).await.unwrap();
+    let mut accepted = Vec::new();
+    for (method, field) in &checks {
+        let error = match *method {
+            "skills/list" => connection.skill_entries().await.err(),
+            "skills/get" => connection.skill_entry(TRIAGE_URI).await.err(),
+            "resources/read" => connection
+                .read_skill_resource(&held, ROUTING_URI)
+                .await
+                .err(),
+            "resources/directory/read" => connection
+                .read_resource_directory("skill://issue-triage")
+                .await
+                .err(),
+            "resources/list" => connection.resources().await.err(),
+            "resources/templates/list" => connection.resource_templates().await.err(),
+            "tools/list" => connection.tools().await.err(),
+            "prompts/list" => connection.prompts().await.err(),
+            _ => unreachable!(),
+        };
+        match error {
+            None => accepted.push((method, field)),
+            Some(Error::InvalidResult(_)) => (),
+            Some(other) => panic!("{method} {field}: wrong error {other}"),
+        }
+    }
+    let recovered = connection.skill_entries().await.unwrap();
+    connection.close().await.unwrap();
+    assert_eq!(recovered, [held]);
+    assert_eq!(requests(&table).len(), checks.len() + 3);
+    assert!(
+        accepted.is_empty(),
+        "accepted malformed fields: {accepted:?}"
+    );
+}
+
+#[compio::test]
+async fn mcp_wire_skill_read_refuses_noncanonical_blobs_or_ambiguous_matching_content() {
+    let valid = json!({"uri":ROUTING_URI,"text":"A"});
+    let cases = [
+        (
+            "illegal character",
+            json!([{"uri":ROUTING_URI,"blob":"Q!Q=="}]),
+        ),
+        ("missing padding", json!([{"uri":ROUTING_URI,"blob":"QQ"}])),
+        (
+            "nonzero pad bits",
+            json!([{"uri":ROUTING_URI,"blob":"QR=="}]),
+        ),
+        (
+            "after padding",
+            json!([{"uri":ROUTING_URI,"blob":"QQ==ignored"}]),
+        ),
+        (
+            "blob and text",
+            json!([{"uri":ROUTING_URI,"text":"A","blob":"QQ=="}]),
+        ),
+        ("two matches", json!([valid,{"uri":ROUTING_URI,"text":"B"}])),
+        ("duplicate", json!([valid, valid])),
+        (
+            "wrong URI",
+            json!([{"uri":"skill://other/routing.md","text":"A"}]),
+        ),
+    ];
+    let mut script = vec![get(&triage())];
+    script.extend(
+        cases
+            .iter()
+            .map(|(_, contents)| read(ROUTING_URI, contents.clone())),
+    );
+    script.push(read(
+        ROUTING_URI,
+        json!([{"uri":ROUTING_URI,"blob":"QQ=="}]),
+    ));
+    let table = modern(extension_capabilities(false), script);
+    let connection = table.connect().await;
+    let held = connection.skill_entry(TRIAGE_URI).await.unwrap();
+    let mut accepted = Vec::new();
+    for (case, _) in cases {
+        match connection.read_skill_resource(&held, ROUTING_URI).await {
+            Ok(_) => accepted.push(case),
+            Err(
+                Error::InvalidResult(_)
+                | Error::Skill(Reason::DecodeError | Reason::UriMismatch | Reason::UnlistedResource),
+            ) => (),
+            Err(error) => panic!("{case}: wrong error {error}"),
+        }
+    }
+    let recovered = connection
+        .read_skill_resource(&held, ROUTING_URI)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert!(matches!(recovered,File::Blob{blob,..} if blob.as_str() == Some("QQ==")));
+    assert!(
+        accepted.is_empty(),
+        "accepted malformed skill files: {accepted:?}"
+    );
+}
+
+#[compio::test]
+async fn mcp_wire_foreign_get_and_changed_files_cannot_use_a_retained_manifest() {
+    let original = triage();
+    let changed = skill_files(
+        "issue-triage",
+        &[("SKILL.md", TRIAGE_TEXT), ("routing.md", "B")],
+    );
+    let foreign = skill_files("other", &[("SKILL.md", "# Other\n")]);
+    let received = json!([{"uri":ROUTING_URI,"text":"B"}]);
+    let table = modern(
+        extension_capabilities(false),
+        [
+            exchange(
+                "skills/get",
+                json!({"uri":TRIAGE_URI}),
+                complete(json!({"skill":foreign})),
+            ),
+            get(&original),
+            read(ROUTING_URI, received.clone()),
+            get(&changed),
+            read(ROUTING_URI, received),
+        ],
+    );
+    let connection = table.connect().await;
+    assert_eq!(
+        connection.skill_entry(TRIAGE_URI).await,
+        Err(Error::Skill(Reason::UriMismatch))
+    );
+    let held = connection.skill_entry(TRIAGE_URI).await.unwrap();
+    let mut other = held.clone();
+    other.server = "untrusted-alias".into();
+    assert_eq!(
+        connection.read_skill_resource(&other, ROUTING_URI).await,
+        Err(Error::Skill(Reason::OriginMismatch))
+    );
+    assert_eq!(
+        connection
+            .read_skill_resource(&held, "skill://issue-triage/secret")
+            .await,
+        Err(Error::Skill(Reason::UnlistedResource))
+    );
+    assert!(table.requests("resources/read").is_empty());
+    assert_eq!(
+        connection.read_skill_resource(&held, ROUTING_URI).await,
+        Err(Error::Skill(Reason::DigestMismatch))
+    );
+    let refreshed = connection.skill_entry(TRIAGE_URI).await.unwrap();
+    assert_ne!(
+        skills::identity_by(&held, Ord::cmp),
+        skills::identity_by(&refreshed, Ord::cmp)
+    );
+    let file = connection
+        .read_skill_resource(&refreshed, ROUTING_URI)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert!(matches!(file,File::Text{text,..} if text.as_str() == Some("B")));
+    assert_eq!(table.requests("resources/read").len(), 2);
+    assert!(table.requests("skills/list").is_empty());
+}

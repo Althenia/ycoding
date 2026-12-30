@@ -984,3 +984,189 @@ fn mac_takeover_with_revoked_access_rejects_resume_and_steering_but_keeps_stop()
     flow.command(Command::Stop(generation.clone()));
     assert!(matches!(flow.next(), Some(Call::Mutation(Command::Stop(sent))) if sent == generation));
 }
+
+fn mic_report() -> Output {
+    Output::Capabilities(Some(crate::live_control::Report::parse(&json!({
+        "pill":true, "speech":{"input":"system","output":"silent","language":"th-TH"},
+        "capabilities":{"accessibility":"granted","screenRecording":"granted","helperAttended":"granted"}
+    }))))
+}
+
+fn mic_paused() -> Status {
+    Status::Paused {
+        generation: Generation(GENERATION.into()),
+        platform: Platform::Macos,
+        label: "Build Settings".into(),
+        reason: PauseReason::UserTakeover,
+    }
+}
+
+fn mic_audio() -> Command {
+    Command::PillAudio {
+        phase: "listening".into(),
+        text: "Ready".into(),
+        level: Some(0.25),
+    }
+}
+
+#[test]
+fn attached_mic_resolves_local_speech_once_on_active_or_paused_without_a_reveal() {
+    let generation = Generation(GENERATION.into());
+    for status in [active(generation.clone()), mic_paused()] {
+        let mut flow = ready(status.clone());
+        assert!(flow.next().is_none());
+        assert!(flow.view.pill_action.is_none());
+        flow.pill_event(&generation, "listen");
+        flow.pill_event(&generation, "listen");
+        assert!(
+            flow.view.pill_action.is_none(),
+            "do not open a listener before readiness"
+        );
+        let Some(call @ Call::Capabilities) = flow.next() else {
+            panic!("a mic press with no cached report must resolve local speech");
+        };
+        assert!(flow.next().is_none());
+        flow.finish(call, mic_report());
+        assert_eq!(flow.view.status, Read::Ready(status));
+        assert_eq!(flow.view.controlled(), Some(&generation));
+        assert!(flow.view.revealed.is_none());
+        assert_eq!(
+            flow.view
+                .report
+                .as_ref()
+                .unwrap()
+                .speech()
+                .unwrap()
+                .language,
+            "th-TH"
+        );
+        let action = flow
+            .view
+            .pill_action
+            .clone()
+            .expect("deliver the original press once");
+        assert_eq!(action.1, "listen");
+        flow.pill_event(&generation, "listen");
+        assert_eq!(
+            flow.view.pill_action.as_ref(),
+            Some(&action),
+            "duplicate listen"
+        );
+        assert!(
+            flow.next().is_none(),
+            "neither resume nor request another grant"
+        );
+        flow.pill_event(&generation, "end_voice");
+        assert!(
+            matches!(&flow.view.pill_action, Some((seq, name)) if *seq != action.0 && name == "end_voice")
+        );
+    }
+}
+
+#[test]
+fn attached_mic_a_failed_audio_update_is_visible_and_never_resent() {
+    let mut flow = ready(mic_paused());
+    flow.finish(Call::Capabilities, mic_report());
+    flow.command(mic_audio());
+    let call = flow.next().unwrap();
+    assert!(
+        matches!(&call, Call::Mutation(Command::ActiveAudio(g, phase, text, Some(level))) if g.0.as_str() == Some(GENERATION) && phase == "listening" && text == "Ready" && *level == 0.25)
+    );
+    let error = "Live control is no longer available. Reopen the control.";
+    flow.finish(call, Output::Mutation(Err(error)));
+    assert_eq!(flow.view.notice, Some(error));
+    assert!(flow.view.visible());
+    assert_eq!(flow.view.status, Read::Ready(mic_paused()));
+    assert!(flow.view.busy.is_none() && flow.next().is_none());
+    flow.command(Command::Stop(Generation(GENERATION.into())));
+    assert!(
+        matches!(flow.next(), Some(Call::Mutation(Command::Stop(g))) if g.0.as_str() == Some(GENERATION))
+    );
+}
+
+#[test]
+fn attached_mic_stale_audio_failure_does_not_replace_a_new_grants_notice() {
+    let mut flow = ready(mic_paused());
+    flow.finish(Call::Capabilities, mic_report());
+    flow.command(mic_audio());
+    let audio = flow.next().unwrap();
+    let other = Generation(OTHER.into());
+    flow.changed(Some(&other));
+    let status = assert_status(flow.next());
+    flow.finish(status, Output::Status(Ok((active(other.clone()), None))));
+    flow.command(Command::Pause(other));
+    let pause = flow.next().unwrap();
+    let current = "Pause was not confirmed. Check the reported status.";
+    flow.finish(pause, Output::Mutation(Err(current)));
+    flow.finish(audio, Output::Mutation(Err("Retired microphone")));
+    assert_eq!(flow.view.notice, Some(current));
+    assert_status(flow.next());
+    assert!(flow.next().is_none());
+}
+
+#[test]
+fn attached_mic_rejects_pending_expired_stale_loading_and_remote_notices() {
+    let generation = Generation(GENERATION.into());
+    for status in [
+        pending(),
+        Status::Stopped {
+            generation: generation.clone(),
+            platform: Platform::Macos,
+            reason: StopReason::Expired,
+            cleanup: Cleanup::Complete,
+        },
+    ] {
+        let mut flow = ready(status);
+        flow.finish(Call::Capabilities, mic_report());
+        flow.pill_event(&generation, "listen");
+        assert!(
+            flow.view.pill_action.is_none(),
+            "{:?} is not a grant",
+            flow.view.status
+        );
+    }
+    let mut flow = ready(mic_paused());
+    flow.finish(Call::Capabilities, mic_report());
+    let other = Generation(OTHER.into());
+    flow.pill_event(&other, "listen");
+    assert!(flow.view.pill_action.is_none());
+    flow.changed(Some(&other));
+    flow.pill_event(&generation, "listen");
+    assert!(
+        flow.view.pill_action.is_none(),
+        "old press during replacement"
+    );
+    let status = assert_status(flow.next());
+    flow.finish(status, Output::Status(Ok((active(other), None))));
+    assert!(flow.view.pill_action.is_none() && flow.next().is_none());
+    let mut remote = Flow::new(owner(), false);
+    let status = assert_status(remote.next());
+    remote.finish(status, Output::Status(Ok((mic_paused(), None))));
+    remote.pill_event(&generation, "listen");
+    assert!(remote.view.pill_action.is_none() && remote.next().is_none());
+}
+
+#[test]
+fn attached_mic_replacement_drops_unsent_audio_and_spoken_instead_of_retargeting() {
+    let other = Generation(OTHER.into());
+    for command in [
+        mic_audio(),
+        Command::Steer {
+            generation: Generation(GENERATION.into()),
+            text: "Check the build".into(),
+            spoken: true,
+        },
+    ] {
+        let mut flow = ready(mic_paused());
+        flow.finish(Call::Capabilities, mic_report());
+        flow.command(command);
+        flow.changed(Some(&other));
+        let read = assert_status(flow.next());
+        flow.finish(read, Output::Status(Ok((active(other.clone()), None))));
+        assert_eq!(flow.view.controlled(), Some(&other));
+        assert!(
+            flow.next().is_none(),
+            "old microphone data must not leave the client"
+        );
+    }
+}

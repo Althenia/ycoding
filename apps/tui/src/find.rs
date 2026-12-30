@@ -190,7 +190,9 @@ pub(crate) fn settled(app: &mut App, session: &str, place: &Place, page: &Value)
             Place::Before(cursor.to_owned())
         }
     });
-    if let Some(message) = field(page, "found") {
+    if let Some(message) = field(page, "found")
+        && visible_hit(app, page, message, forward, text)
+    {
         let epoch = app.epoch.clone();
         if app.transcript.place(session, &epoch, place, page)? == Placed::Again {
             return Ok(());
@@ -220,6 +222,34 @@ pub(crate) fn settled(app: &mut App, session: &str, place: &Place, page: &Value)
         }
     }
     Ok(())
+}
+
+fn visible_hit(app: &App, page: &Value, message: &str, forward: bool, query: &str) -> bool {
+    let Some(rows) = page["messages"].as_array() else {
+        return true;
+    };
+    let Some(from) = rows
+        .iter()
+        .position(|row| field(row, "id") == Some(message))
+    else {
+        return false;
+    };
+    let root = app.transcript.info["parentID"].is_null();
+    let query = query.to_lowercase();
+    let visible = |row: &Value| {
+        let mut found = false;
+        entries(row, root, |_, text| {
+            if !found {
+                found = text.to_lowercase().contains(&query);
+            }
+        });
+        found
+    };
+    if forward {
+        rows[from..].iter().any(visible)
+    } else {
+        rows[..=from].iter().rev().any(visible)
+    }
 }
 
 pub(crate) fn failed(app: &mut App, place: &Place) {
@@ -389,7 +419,6 @@ pub(crate) fn matches(app: &App) -> Rc<Matches> {
 
 /// Visits the parts of a message a person can see, one text at a time.
 fn entries(message: &Value, root: bool, mut visit: impl FnMut(String, &str)) {
-    let text = |value: &'_ Value| value.as_str().unwrap_or_default().to_owned();
     match field(message, "type") {
         Some("user") => visit(
             "message".into(),
@@ -415,18 +444,10 @@ fn entries(message: &Value, root: bool, mut visit: impl FnMut(String, &str)) {
                         texts += 1;
                     }
                     Some("tool") if crate::message::tool_visible(part, root) => {
-                        let input = &part["state"]["input"];
-                        let summary = crate::message::primitive_summary(if input.is_string() {
-                            &Value::Null
-                        } else {
-                            input
-                        });
-                        let label = [text(&part["name"]), summary]
-                            .into_iter()
-                            .filter(|item| !item.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        visit(text(&part["id"]), &label);
+                        visit(
+                            field(part, "id").unwrap_or_default().to_owned(),
+                            &crate::message::tool_label(part),
+                        );
                     }
                     _ => {}
                 }
@@ -808,6 +829,140 @@ mod tests {
                 ("msg_shell".to_owned(), "message".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn tool_display_find_matches_visible_titles_not_private_arguments() {
+        let parts = serde_json::json!([
+            {"type":"tool","name":"interaction","id":"mac","state":{"status":"running","input":{
+                "operation":"request","selection":{"platform":"macos","bundleID":"org.test.Draw","targetID":"private-target"}}}},
+            {"type":"tool","name":"interaction","id":"browser","state":{"status":"completed","input":{
+                "operation":"perform","generation":"private-generation","revision":7742,
+                "action":{"platform":"chrome","type":"fill","elementID":"private-id","text":"private-text"}},"output":"private-fallback"}},
+            {"type":"tool","name":"execute","id":"nested","state":{"status":"completed","input":{"code":"private-script"},
+                "structured":{"toolCalls":[{"tool":"interaction","status":"completed","input":{"operation":"run","script":{"mode":"script","source":"private-body"}}}]}}},
+            {"type":"tool","name":"decision","id":"judgment","state":{"status":"completed","input":{
+                "provider":"agent","request":{"questions":[{"name":"private-name"}]}},"content":[{"type":"text","text":"private-result"}]}},
+            {"type":"tool","name":"inspect","id":"custom","state":{"status":"completed","input":{
+                "token":"private-token","items":[{"text":"private-object"}],"scope":"public-scope"}}}
+        ]);
+        for (query, expected) in [
+            ("private-", None),
+            ("7742", None),
+            ("org.test.Draw", Some("mac")),
+            ("Chrome fill", Some("browser")),
+            ("Run script", Some("nested")),
+            ("1 question", Some("judgment")),
+            ("items=1 item", Some("custom")),
+            ("public-scope", Some("custom")),
+        ] {
+            let mut app = sample();
+            app.transcript.messages =
+                vec![serde_json::json!({"id":"msg_tools","type":"assistant","content":parts})];
+            let size = (110, 50);
+            open(&mut app);
+            app.press(Key::Paste(query.into()), size);
+            let grid = crate::testing::grid(&crate::view::frame(&app, size)).rows();
+            let status = if expected.is_some() {
+                "1 of 1"
+            } else {
+                "No matches"
+            };
+            assert!(
+                grid.iter()
+                    .any(|row| row.contains("Find ") && row.contains(status)),
+                "{query}: {grid:?}"
+            );
+            assert_eq!(
+                active(&app).map(|found| found.part),
+                expected.map(str::to_owned),
+                "{query}"
+            );
+            if expected.is_some() {
+                assert!(
+                    grid.iter()
+                        .any(|row| row.contains(query) && !row.contains("Find ")),
+                    "{query}: {grid:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_display_find_a_raw_only_service_hit_cannot_move_the_reader() {
+        let mut app = sample();
+        let id = app.id.clone().unwrap();
+        app.epoch = "epoch".into();
+        app.transcript.bounded = true;
+        let snapshot = |message: Value| {
+            serde_json::json!({"sourceEpoch":"epoch","session":{"id":id},
+            "watermark":{"aggregateID":id,"seq":1},"messages":[message]})
+        };
+        let mut head = snapshot(
+            serde_json::json!({"type":"user","id":"msg_head","text":"Keep this position"}),
+        );
+        head["before"] = "head".into();
+        app.transcript.latest(&id, "epoch", head).unwrap();
+        open(&mut app);
+        key(&mut app, &Key::Paste("private-script".into()));
+        let place = app.transcript.next_read().unwrap();
+        let mut page = snapshot(
+            serde_json::json!({"type":"assistant","id":"msg_private","content":[{
+            "type":"tool","id":"call_1","name":"interaction","state":{"status":"completed",
+            "input":{"operation":"run","script":{"mode":"script","source":"private-script"}}}}]}),
+        );
+        page["found"] = "msg_private".into();
+        page["after"] = "newer".into();
+        settled(&mut app, &id, &place, &page).unwrap();
+        let screen = crate::testing::grid(&crate::view::frame(&app, (80, 24)))
+            .rows()
+            .join("\n");
+        assert!(
+            screen.contains("No matches") && screen.contains("Keep this position"),
+            "{screen}"
+        );
+        assert!(!app.transcript.away());
+        assert!(active(&app).is_none());
+        assert!(app.transcript.next_read().is_none());
+    }
+
+    #[test]
+    fn tool_display_find_a_public_hit_on_the_same_page_still_navigates() {
+        let mut app = sample();
+        let id = app.id.clone().unwrap();
+        app.epoch = "epoch".into();
+        app.transcript.bounded = true;
+        let page = |messages: Value| {
+            serde_json::json!({"sourceEpoch":"epoch","session":{"id":id},
+            "watermark":{"aggregateID":id,"seq":1},"messages":messages})
+        };
+        let mut head = page(serde_json::json!([{"type":"user","id":"msg_head","text":"Current"}]));
+        head["before"] = "head".into();
+        app.transcript.latest(&id, "epoch", head).unwrap();
+        open(&mut app);
+        key(&mut app, &Key::Paste("visible title".into()));
+        let place = app.transcript.next_read().unwrap();
+        let mut results = page(serde_json::json!([
+            {"type":"user","id":"msg_older","text":"First visible title"},
+            {"type":"assistant","id":"msg_private","content":[{"type":"tool","id":"call_1","name":"interaction",
+              "state":{"status":"completed","input":{"operation":"run","script":{"mode":"script","source":"visible title"}}}}]},
+            {"type":"user","id":"msg_newer","text":"Second visible title"}
+        ]));
+        results["found"] = "msg_private".into();
+        results["after"] = "newer".into();
+        settled(&mut app, &id, &place, &results).unwrap();
+        for (key, message, count) in [
+            (None, "msg_older", "1 of 2+"),
+            (Some(Key::Enter), "msg_newer", "2 of 2+"),
+            (Some(Key::Up), "msg_older", "1 of 2+"),
+        ] {
+            if let Some(key) = key {
+                app.press(key, (110, 50));
+            }
+            assert_eq!(active(&app).unwrap().message, message);
+            assert_eq!(app.transcript.anchor.as_ref().unwrap().id, message);
+            assert!(bar(&app, 110).unwrap().0[0].text.contains(count));
+        }
     }
 
     #[test]

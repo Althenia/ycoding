@@ -457,53 +457,73 @@ server status and prompt snapshots remain nonblocking. Lifecycle operations
 serialize per server, and obsolete connection callbacks cannot replace live
 catalogs. Call `shutdown().await` to join owned work and finish transport cleanup.
 
-The client uses the in-repo MCP protocol and session implementation (`apps/core/src/resources/mcp/{protocol.rs, session.rs, http.rs, stdio.rs, transport.rs, client.rs, oauth.rs}`), advertises `ycoding` and the supplied version,
-and supplies the Location as its workspace root. Local stdio and remote
-Streamable HTTP connections first offer `2026-07-28` through `server/discover`.
-Modern connections omit initialization and carry protocol-version, client-info,
-and client-capabilities request metadata; HTTP requests also carry
-`MCP-Protocol-Version`, `Mcp-Method`, and applicable `Mcp-Name` headers. A legacy
-answer selects `initialize`/`notifications/initialized`, offering `2025-11-25`
-and accepting `2025-06-18`, `2025-03-26`, `2024-11-05`, and `2024-10-07`.
-An unsupported-version error advertising only unsupported modern revisions fails
-without legacy initialization. Stdio probes run in the connection's process:
-an answer permits handover in place; exit or silence stops that process and starts
-one fresh process for initialization. The probe is bounded by 5 seconds or the
-shorter startup timeout; initialization has its own startup timeout. A successfully
-connected legacy configuration skips discovery on subsequent connections within
-the process, until a connection failure clears that knowledge. Local servers use
-`platform::process`, newline JSON-RPC framing, Location-relative `cwd`, inherited
-environment plus explicit overrides, and process-tree shutdown. Stderr is drained
-without logging. Remote servers use Streamable HTTP with JSON or SSE POST
-responses and SDK session/stream handling; no legacy SSE transport is selected.
-An expired legacy HTTP session is reinitialized and its request retried once;
-requests abandoned during renewal are not resent, and failed renewal closes the
-connection. Modern list changes use one `subscriptions/listen` stream for the
-advertised tool, prompt, and resource `listChanged` capabilities. Subscription
-failure does not fail startup; an ended stream stays ended until reconnection.
-Modern connections do not subscribe to server logs. Modern `input_required`
-tool, prompt, and resource results dispatch the same caller-owned elicitation
-handler and retry with input responses and the opaque request state, with a
-maximum of ten fulfillment rounds.
-Catalog requests omit progress metadata; tool calls retain progress tokens while
-enforcing a hard wall-clock execution timeout. Defaults are 30 seconds for startup
-and catalogs and 12 hours for execution. Cancellation signals and dropped request
-futures send cancellation notifications without closing unrelated requests.
+The [configured MCP client](../../docs/configuration.md#mcp) uses the in-repo
+protocol and session modules. Local servers use `platform::process`, newline
+JSON-RPC, Location-relative `cwd`, inherited environment plus overrides, and
+process-tree shutdown. Stderr is drained without logging. Streamable HTTP
+accepts JSON or SSE POST responses; there is no separate legacy SSE transport.
 
-Tools, prompts, resources, templates, and declared Skills extension operations
-use cursor pagination with duplicate-cursor rejection.
-Resource and template listings, resource content parts, and Skills directory
-entries project exactly the contract fields (`name`, `uri` or `uriTemplate`,
-`description`, `mimeType`; content `type`, `uri`, `text` or `blob`, `mimeType`;
-directory `uri`, `name`, `mimeType`) and drop server-specific extras.
-`Service::read_resource` adds the `server` and requested `uri` to the result.
-`Error::NeedsAuth` carries the server name and renders as `MCP server requires
-authentication: <server>`. Unsupported resource list
-methods are remembered independently for resources and templates. RPC errors,
-tool `isError`, structured content, text, image/audio, resource links, and embedded
-resources retain distinct outcomes. The raw MCP client does not grant tool or
-skill permission, register Session tools, or bypass guardrails; `builtin::mcp`
-registers the catalog as registry tools.
+### Discovery and requests
+
+On `2026-07-28`, `server/discover` replaces `initialize`. Every request,
+including discovery, supplies `io.modelcontextprotocol/protocolVersion`,
+`io.modelcontextprotocol/clientInfo` and `io.modelcontextprotocol/clientCapabilities`
+in `params._meta`. The client identifies itself as `ycoding` with the supplied
+version. It advertises the Location root, `io.modelcontextprotocol/skills` and
+`io.modelcontextprotocol/ui`, plus form and URL elicitation when a handler is
+present. HTTP mirrors the version and method in `MCP-Protocol-Version` and
+`Mcp-Method`. `Mcp-Name` carries the name for `tools/call` or `prompts/get` and
+the URI for `resources/read`. Valid top-level `x-mcp-header` annotations map
+string, integer or boolean tool arguments to `Mcp-Param-*`.
+Modern HTTP does not use `Mcp-Session-Id`.
+
+The stdio probe defaults to 5 seconds. HTTP discovery and initialization each
+default to 30 seconds. An explicit `startup` replaces each default. A legacy
+reply such as `-32601` lets the same local process initialize; exit or silence
+starts one fresh process for initialization. `initialize` offers
+`2025-11-25` and also accepts `2025-06-18`, `2025-03-26`, `2024-11-05` and
+`2024-10-07`, followed by `notifications/initialized`. A process-local cache
+remembers up to 1,024 legacy directory/configuration pairs until eviction or
+connection failure. An expired legacy HTTP session can reinitialize and retry
+once; abandoned requests and App view fetches are not replayed.
+
+Discovery requires a `capabilities` object and a nonempty `supportedVersions`
+list. A valid list with a supported older revision and no modern revision
+selects `initialize`. For a discovery HTTP 4xx other than 401 or 403, the client
+uses the returned JSON-RPC error or treats a non-RPC rejection as `-32600`.
+Malformed modern results, a routing mismatch (`-32020`), a missing required
+capability (`-32021`) or an unsupported-version error (`-32022`) listing only
+incompatible modern revisions fail rather than falling back.
+
+Modern final results require `resultType: "complete"`. Discovery, tool, prompt,
+resource, template and skill lists, `skills/get`, ordinary `resources/read` and
+`resources/directory/read` also require a nonnegative integer `ttlMs` and
+`cacheScope` of `public` or `private`. Legacy replies may omit `resultType`;
+legacy `skills/list` and `skills/get` still need `ttlMs` and a string
+`cacheScope`. Lists follow `nextCursor` until absent, rejecting repeated cursors.
+
+One optional `subscriptions/listen` stream covers advertised tool, prompt and
+resource `listChanged` notifications. Subscription failure does not fail startup;
+an ended stream stays ended until reconnect. The client does not request logs,
+individual resource subscriptions or argument completion. It offers neither
+model sampling nor MCP tasks.
+
+Only `tools/call`, `prompts/get` and `resources/read` can continue an
+`input_required` result. Up to 10 rounds send the answers in `inputResponses`
+and echo `requestState` when supplied. A state-only round waits 250 ms.
+Single-use tool grants do not authorize continuations. `Service` supplies a
+fallback that declines questions; `builtin::mcp` binds Forms to the calling
+Session. An empty form accepts an empty answer. URL replies carry only the action.
+
+Catalog requests default to 30 seconds and omit progress tokens. Tool calls
+retain progress tokens and default to a 12-hour execution timeout. Cancellation
+and dropped request futures cancel the request without closing unrelated calls.
+Unsupported resource and template list methods are remembered independently.
+`Service::read_resource` adds the server and requested URI. RPC errors, invalid
+results and tool `isError` remain distinct. `Error::NeedsAuth` renders as
+`MCP server requires authentication: <server>`, without challenge headers.
+The raw client grants no permissions; `builtin::mcp` registers tools with the
+Session registry.
 
 Tool output validation uses `jsonschema` 0.58.6 with offline reference resolution.
 An absent or non-string `$schema` selects draft 2020-12; declared 2019-09 selects
@@ -534,132 +554,115 @@ transport rejects lone UTF-16 surrogates in schemas, keys, and instances rather
 than replacing them; domain `JsonValue` retains those code units losslessly.
 Valid surrogate pairs are preserved and string lengths count Unicode code points.
 
-Skills discovery retrieves metadata only. Static manifests validate names, URI
-containment, unique resources, inclusion of `SKILL.md`, the 512-resource limit,
-and the 16 MiB total limit. Reads verify the held server origin, membership, byte
-size, and SHA-256 digest before returning text or canonical base64. Dynamic
-manifests are not loadable. Frontmatter comparison includes every field and
-compares nested objects independently of insertion order. Origin IDs are
-canonical base64url encodings of the server/URI pair. Content-bound approval
-identities include the complete manifest. These producers do not activate skills
-or persist Session instruction epochs. Instruction summaries use existing tool
-permissions, normalize line endings and trailing whitespace, and cap each server
-at 2048 UTF-8 bytes without splitting characters; supply the host locale comparator
-to the `*_by` producers.
+### MCP skills
 
-Browser launch and background tool-job/Session delivery remain caller-owned.
-The optional elicitation callback is caller-owned; the service does not create
-Forms or manage URL-completion acknowledgements. The shipped runtime sets no
-callback, so it advertises no `elicitation` capability and answers input requests
-as unavailable. Service catalog ordering is
-lexical.
+`Service::skill_catalog` collects metadata from servers declaring both Resources
+and the Skills extension. It sorts by configured server and entry URI, skipping
+invalid entries. `Service::get_skill` uses `skills/get` without a prior list,
+mapping `-32601` to an unsupported extension and `-32602` to a missing skill.
+`resources/directory/read` requires `directoryRead: true`; it is not needed to
+load a skill. Dynamic manifests are discoverable but cannot be loaded.
 
-Run the focused checks from the repository root with
-`cargo test --locked -p ycoding-core --test 'mcp_*'`.
+The `skill` tool accepts a catalog `id` or the pair `server` and `uri`. Both use
+the same `mcp:` ID (canonical base64url of the server/URI pair). Permission
+also covers a digest of the complete fixed manifest, server and URI. Limits are
+512 files and 16 MiB in total, including `SKILL.md`. The client verifies the
+origin, exact URI, raw byte length and SHA-256 of each requested file and rejects
+ambiguous contents or noncanonical base64. The tool compares every parsed
+frontmatter field, ignoring object key order. The completed tool message holds
+the activation and manifest for later [supporting reads](../../docs/repository-resources.md#loading-an-mcp-skill).
+Neither manifests nor verified content grant authority.
+
+Server instruction summaries are separate: they honor tool permissions,
+normalize line endings and trailing whitespace, and cap each server at 2,048
+UTF-8 bytes without splitting characters.
+
+Run the protocol and skill checks from the repository root with
+`cargo test --locked -p ycoding-core --test mcp_protocol --test mcp_http --test mcp_table --test mcp_skills --test tool_skill`.
 `mcp_table` drives a table-configured Python stdio server (`tests/mcp_table.py`)
 for resource, Skills extension, list-changed, and Service lifecycle behavior; it
 needs `python3` only. The SDK subprocess checks require Bun and workspace-installed
 `@modelcontextprotocol/server` 2.3.1; set `YCODING_MCP_SERVER_ROOT` to an existing
-installation when the workspace package is unavailable. `extract-fixture.mjs`
-copies the named peer from `tests/mcp_*.ts` or `tests/mcp_timeout.mjs`, rewrites
-server package import locations, and installs nothing. HTTP tests use real
-isolated loopback servers for JSON and SSE responses.
+installation when the workspace package is unavailable. The fixture generator
+`src/resources/mcp/extract-fixture.mjs` copies the named peer from
+`tests/mcp_*.ts` or `tests/mcp_timeout.mjs`, rewrites server package import
+locations and installs nothing. HTTP tests use isolated loopback servers for
+JSON and SSE responses.
 
 ### MCP OAuth
 
-`resources::mcp::oauth::authorize` returns a caller-owned authorization attempt
-with a browser URL and an independently running loopback callback server.
-Callbacks validate state before interpreting the callback, then validate `iss`
-against the held authorization-server metadata before redeeming a code or
-displaying callback error text. An issuer is required when metadata advertises
-`authorization_response_iss_parameter_supported`; a supplied issuer must match
-exactly. Callbacks serve the existing branded HTML pages.
-`finish` exchanges the PKCE verifier, returns a credential-store `Secret`, and
-joins callback-server cleanup; `cancel` joins cleanup without an exchange.
-Dropping the attempt requests cancellation. The caller owns browser launch and
-attempt expiry.
-Callback binding uses `callback_port`, then the explicit `redirect_uri` port,
-then an ephemeral port. State and the S256 verifier use independent secure
-random values. Wrong callback paths return 404; rejected state never reaches
-the token endpoint.
+`client::Hooks::credentials` supplies the shared credential service. With
+`client::Hooks::integrations`, each permitted OAuth-enabled remote server
+registers a sign-in method even if disconnected. Replacement, removal and
+shutdown dispose of the registration. Credential changes reconnect enabled
+servers under their own lock. The integration ID is `mcp_` plus the first 16
+hex digits of SHA-1 over server name, NUL and URL. `Service::servers` reads
+connection metadata synchronously and propagates errors.
 
-Discovery supports path-aware protected-resource metadata, root discovery after
-a client-error response, OAuth authorization-server metadata, and both OIDC
-well-known path forms. The advertised resource must contain the configured
-server URL on the same origin. Registration uses the TypeScript client metadata,
-including the `ycoding` name, authorization-code and refresh-token grants, and
-public-client authentication. Registration declares `application_type: native`
-for loopback or custom-scheme redirect URIs and `web` otherwise. Static client
-configuration skips registration.
-Requested scopes take precedence over resource scopes; supported
-`offline_access` adds explicit consent. Token authentication honors the
-registration method, then server-supported Basic, POST, or public-client
-authentication. Credentials preserve the complete dynamic registration, server
-URL, token type, scope, and authorization-server issuer; expiry zero represents
-unknown or non-expiring tokens. Issuer-stamped refresh tokens and dynamic client
-information are not presented to a different authorization server. Unstamped
-credentials acquire the discovered issuer when their tokens are saved; stored
-issuer comparison tolerates a single trailing slash, while callback comparison
-uses exact string equality.
+Discovery uses the Bearer challenge’s `resource_metadata` URL when supplied;
+a failed advertised lookup is fatal. Otherwise it tries path-aware protected
+resource metadata, then the root on a client error. If unavailable, it uses
+the server origin as issuer and the MCP URL as resource. An advertised resource
+must cover the configured path on the same origin. Authorization and token
+requests both include `resource`. OAuth and OIDC discovery require an exact
+issuer match, without URL normalization. Discovery checks the OAuth well-known
+endpoint before trying the OIDC forms for the issuer path. OAuth endpoints
+require HTTPS except on loopback and reject userinfo and fragments. The OAuth
+client follows no redirects and bounds JSON responses at 1 MiB.
 
-Supply `client::Hooks::credentials` to present and refresh persisted credentials
-on HTTP requests. Supply `client::Hooks::integrations` with the shared Integration
-registry to register OAuth methods for remote servers, including disabled ones.
-Registration disposal follows server replacement, removal, and service shutdown.
-Credential-change events reconnect current enabled registrations under their
-server lock; obsolete identities cannot reconnect a replacement. Integration
-identity matches
-`packages/core/src/mcp/index.ts:262–270`: SHA-1 of the server name, a NUL, and URL,
-with the first 16 hexadecimal digits prefixed by `mcp_`. A connection binds to the
-integration's active OAuth profile and reads that credential row at the start of
-every request, so tokens another connection or process refreshed are presented
-without a new exchange. Initialization presents the stored credential without
-proactive refresh. An authentication challenge refreshes and replays the request
-with a per-request authentication loop guard, so concurrent requests on one
-connection each recover from one rejection. Different 403 scope challenges permit distinct upscoping attempts;
-repeated identical challenges stop. A refresh token is exchanged once per process: identical in-flight refreshes
-share one exchange, and a response that rotated the token stays reusable for
-requests still presenting the exchanged token until a request presents the
-rotated token. A refresh rejected after the stored token was replaced retries
-once with the replacement and keeps the stored row; a rejection of the token
-still stored removes that credential, then repeats discovery/registration before
-reporting that authorization is needed. Simultaneous refreshes of one
-single-use token from different processes are not coordinated.
-Challenge-provided metadata URLs and scopes drive discovery. Refreshed tokens
-are replayed even when their access-token value is unchanged. Auth-gated requests
-without credentials perform discovery and registration without opening a browser
-or exchanging a code. The HTTP adapter handles JSON, SSE, and session headers
-directly in-repo (`http.rs`, `session.rs`) over `cyper` without external MCP client dependencies.
-Refresh updates the same row, preserves an omitted refresh token, and stores a rotated one. Credential
-storage uses the existing Rust service; this module creates no separate token
-file and does not log token responses.
+Registration and browser sign-in require advertised `code` and S256 PKCE.
+A configured client ID skips dynamic registration. Registration declares
+`application_type: native` for loopback or custom schemes and `web` otherwise;
+the response must have a nonblank client ID and include the requested redirect.
+The credential service retains the validated registration, not unknown fields;
+expiry zero means unknown or non-expiring. Token authentication supports Basic,
+client-secret POST and public clients. The client does not generate client ID
+metadata documents or DPoP proofs. A mismatch with either the stored token or
+registration issuer blocks reuse. Unstamped credentials record the issuer on
+save. The integration also checks the issuer recorded for a static client
+before sign-in, including when adding a different profile.
 
-The OAuth protocol operations use `cyper`, `ring`, and `url` directly (`oauth.rs`),
-preserving the complete validated dynamic registration, including its client secret.
-Metadata accepts opaque issuer strings and validates required fields, optional
-arrays, URLs, and booleans for OAuth/OIDC and protected-resource documents.
-Registration validates the SDK client-information/metadata fields, removes empty
-optional logo/TOS URLs, and discards unknown response fields before persistence.
-Protected-resource discovery failures select the MCP server's authorization
-server fallback; authorization-server discovery failures remain errors.
-Discovery carries its OAuth/OIDC dialect independently from issuer path text.
-`Service::servers` returns `Result<Vec<ServerInfo>, Error>` and reads Integration
-connection metadata synchronously, including for disabled servers; read failures
-propagate without a cached substitute. Empty form elicitations accept an empty
-answer without invoking the host handler. URL acknowledgement returns only the
-action, never internal host content. Host Forms creation and URL completion
-notification delivery remain caller-owned.
-Remaining verification limits include full AJV output validation,
-GET/DELETE authentication edge behavior, and exhaustive
-SDK validation/error-envelope parity beyond the covered loopback cases.
-Login does not install a Session tool or background-job delivery mechanism.
+`oauth::authorize` returns a caller-owned attempt. The loopback listener uses
+`callback_port`, then the `redirect_uri` port, then an ephemeral port. A GET
+must use an origin-form target, one matching `Host` and, if present, one matching
+`Origin`. Invalid targets or headers return 400 and wrong paths return 404 without
+settling the attempt. State and the PKCE verifier use independent random values.
+The listener checks `state` before `iss`, then handles any callback error before
+accepting a code. `authorization_response_iss_parameter_supported: true` requires
+`iss`; any supplied issuer must match exactly. Duplicate `state`, `iss` or `code`
+cannot redeem a code. `finish` exchanges the code with the verifier, returns a
+credential-store `Secret` and joins cleanup. `cancel` joins without exchange.
+Dropping the attempt requests cancellation. The caller owns browser launch
+and expiry.
+
+HTTP rereads the bound account on each request, without proactive refresh. A
+401 challenge permits one authentication retry. For unknown or sufficient
+grants, 403 `insufficient_scope` recovery stops at a repeated scope set or
+after two distinct sets. A challenge beyond a known grant needs interactive
+sign-in, not a wider refresh. Discovery and registration can run before sign-in
+but do not open a browser or exchange a code.
+
+The credential service retains up to 128 one-use challenges for 10 minutes,
+keyed by integration and account when present. Sign-in rechecks the issuer and
+uses the metadata URL and union of prior requested, granted and challenged
+scopes (at most 8,192 bytes). Without a challenge, configured scope takes
+precedence over resource scopes. A request including `offline_access` sets
+`prompt=consent`.
+
+Identical concurrent refreshes share one exchange per process and account.
+Rotations preserve omitted refresh tokens and scopes. Old-token results expire
+after 60 seconds, on presentation of the rotated token or on cache eviction.
+Failed exchanges are not cached. A rejected refresh retries once with a
+concurrent replacement; only rejection of the still-current token removes its
+credential. Transport and body-read failures leave it intact. Separate processes
+do not coordinate simultaneous exchanges of single-use refresh tokens.
 
 Run OAuth loopback and credential checks with
 `cargo test --locked -p ycoding-core --test mcp_oauth --test mcp_oauth_rotation`.
 
 ## Browser and computer client domains
 
-The production UI tool is `interaction`. `platform::interaction::Authority` owns the grant, action revision and confirmation; `platform::interaction::macos` maps opaque element IDs to the signed helper's exact controls and consumes lease-scoped takeover notifications. See [Session Interaction](../../specs/interaction.md) and [native background actions](../../docs/computer-use.md#background-actions). The browser and computer services below are separate from this grant.
+The production UI tool is `interaction`. `platform::interaction::Authority` owns the grant, action revision and confirmation; `platform::interaction::macos` maps opaque element IDs to the signed helper's exact controls and consumes lease-scoped takeover notifications. If a grant pauses during `observe`, the tool boundary returns the paused status only for that generation, without another adapter call. See [Session Interaction](../../specs/interaction.md) and [native background actions](../../docs/computer-use.md#background-actions). The browser and computer services below are separate from this grant.
 
 `platform::browser::service::Service::new(credentials, admission, sessions,
 options)` constructs the backend-wide paired-extension coordinator. Supply the
@@ -3703,9 +3706,9 @@ Memory delegates Markdown validation, digest fences, trash, graph export, and
 vacuum to `resources::memory::Service`; reads and vacuum previews remain read-only,
 while mutations reserve the `file_mutation` guardrail.
 
-`builtin::skill` renders local skill instructions, samples supporting files, and
-reads a supporting resource against an explicit held activation. It does not fold
-Session history, persist activation, or implement MCP skill loading.
+`builtin::skill` loads local and [MCP skills](#mcp-skills), samples supporting
+files and reads resources against an active skill’s directory or verified
+manifest. The Session owns activation history.
 `context::consumers::{ReadInstructions,SkillHistory,SessionTools,ControlTools}`
 defines the owning consumers. Composition supplies their real implementations;
 the registry installs no default Session, control, MCP, or resource handlers.

@@ -2879,17 +2879,32 @@ fn safe_detail(text: &str) -> String {
     text.to_owned()
 }
 
-fn display_string(value: &Value) -> String {
+fn count_label(count: usize, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+}
+
+fn tool_text(text: &str) -> String {
+    if text.contains("://") && text.contains(['@', '?', '#']) {
+        return "URL omitted".into();
+    }
+    if text
+        .split(['=', ':'])
+        .next()
+        .is_some_and(|key| key.len() <= 128 && omitted(key) && key.len() < text.len())
+    {
+        return "Sensitive response detail omitted.".into();
+    }
+    safe_detail(text)
+}
+
+fn argument_value(value: &Value) -> String {
     match value {
-        Value::String(text) => text.clone(),
-        Value::Null => "null".into(),
-        Value::Array(items) => items
-            .iter()
-            .map(display_string)
-            .collect::<Vec<_>>()
-            .join(","),
-        Value::Object(_) => "[object Object]".into(),
-        other => other.to_string(),
+        Value::Object(fields) => count_label(fields.len(), "field"),
+        Value::Array(items) => count_label(items.len(), "item"),
+        Value::String(text) => {
+            terminal::trim_cells(&terminal::safe_multiline(&tool_text(text)), 256)
+        }
+        scalar => scalar.to_string(),
     }
 }
 
@@ -2898,14 +2913,253 @@ fn summary(input: &Value) -> String {
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(key, _)| !omitted(key))
-        .map(|(key, value)| format!("{key}={}", safe_detail(&display_string(value))))
+        .filter(|(key, _)| key.len() <= 128 && !omitted(key))
+        .take(12)
+        .map(|(key, value)| format!("{}={}", terminal::safe(key), argument_value(value)))
         .collect::<Vec<_>>();
     if entries.is_empty() {
         String::new()
     } else {
         format!("[{}]", entries.join(", "))
     }
+}
+
+fn interaction_target(label: &str, target: Option<&str>) -> String {
+    match target.filter(|text| !sensitive(text)) {
+        Some(text) => format!("{label} · {}", terminal::trim_cells(text, 48)),
+        None => label.into(),
+    }
+}
+
+fn interaction_host(value: &Value) -> Option<String> {
+    let raw = field(value, "url")?;
+    if raw.len() > 2048 || crate::terminal_text::needs_escape(raw) {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.host_str().map(str::to_owned)
+}
+
+fn interaction_label(input: &Value) -> String {
+    let selection = &input["selection"];
+    let action = &input["action"];
+    let operation = match field(input, "operation") {
+        Some("request") => match field(selection, "platform") {
+            Some("macos") => {
+                let label = if selection["launch"] == true {
+                    "Launch macOS"
+                } else if field(selection, "targetID").is_some() {
+                    "Request macOS window"
+                } else {
+                    "Request macOS"
+                };
+                let bundle = field(selection, "bundleID").filter(|id| {
+                    id.len() <= 256
+                        && id.contains('.')
+                        && id.split('.').all(|word| {
+                            !word.is_empty()
+                                && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        })
+                });
+                interaction_target(label, bundle)
+            }
+            Some("chrome") if selection["mode"] == "owned" => interaction_target(
+                "Request Chrome owned",
+                interaction_host(selection).as_deref(),
+            ),
+            Some("chrome") => "Request Chrome tab".into(),
+            _ => "Request".into(),
+        },
+        Some(op @ ("perform" | "confirm")) => {
+            let verb = if op == "confirm" {
+                "Confirm"
+            } else {
+                "Perform"
+            };
+            let platform = match field(action, "platform") {
+                Some("macos") => "macOS",
+                Some("chrome") => "Chrome",
+                _ => return format!("Interaction · {verb}"),
+            };
+            let kind = match field(action, "type") {
+                Some("setValue") => "set value",
+                Some(
+                    kind @ ("click" | "press" | "drag" | "key" | "fill" | "navigate" | "scroll"),
+                ) => kind,
+                _ => "action",
+            };
+            let label = format!("{verb} · {platform} {kind}");
+            if kind == "navigate" {
+                interaction_target(&label, interaction_host(action).as_deref())
+            } else {
+                label
+            }
+        }
+        Some("run") => match field(&input["script"], "mode") {
+            Some("code") => "Run code".into(),
+            Some("script") => "Run script".into(),
+            _ => "Run".into(),
+        },
+        Some("highlight") => match field(&input["overlay"], "kind") {
+            Some(
+                kind @ ("pointer" | "spotlight" | "label" | "arrow" | "rectangle" | "circle"
+                | "underline" | "freehand" | "clear"),
+            ) => format!("Highlight {kind}"),
+            _ => "Highlight".into(),
+        },
+        Some("observe") => "Observe".into(),
+        Some("status") => "Status".into(),
+        Some("stop") => "Stop".into(),
+        _ => return "Interaction".into(),
+    };
+    format!("Interaction · {operation}")
+}
+
+fn interaction_outcome(reply: &Value) -> Option<(&'static str, Color)> {
+    Some(match field(reply, "type")? {
+        "status" => {
+            let status = &reply["status"];
+            match field(status, "state")? {
+                "pending" => ("grant pending", WARNING),
+                "active" => ("active", SUCCESS),
+                "paused" => ("paused", WARNING),
+                "unavailable" => ("unavailable", WARNING),
+                "stopped" => match field(status, "cleanup") {
+                    Some("failed") => ("cleanup failed", ERROR),
+                    Some("pending") => ("cleanup pending", WARNING),
+                    Some("complete") => ("stopped", SUCCESS),
+                    _ => ("stopped", WARNING),
+                },
+                _ => return None,
+            }
+        }
+        "observation" => {
+            let observation = &reply["observation"];
+            match field(observation, "postcondition") {
+                Some("verified") => ("verified", SUCCESS),
+                Some("unverified") => ("unverified", WARNING),
+                _ if observation["elements"].as_array()?.is_empty() => ("no elements", WARNING),
+                _ => ("done", SUCCESS),
+            }
+        }
+        "windows" if reply["windows"].as_array()?.is_empty() => ("no windows", WARNING),
+        "windows" => ("done", SUCCESS),
+        "confirmed" => ("confirmed", SUCCESS),
+        kind @ ("result" | "script" | "highlight") => {
+            match (kind, field(&reply["result"], "outcome")?) {
+                ("result", "applied") => ("applied", SUCCESS),
+                ("result", "uncertain") => ("uncertain", WARNING),
+                ("script", "completed") => ("done", SUCCESS),
+                ("script", "stopped") => ("stopped", WARNING),
+                ("script", "timeout") => ("timed out", ERROR),
+                ("script", "error") => ("failed", ERROR),
+                ("highlight", "shown") => ("shown", SUCCESS),
+                (_, "paused") => ("paused", WARNING),
+                (_, "refused") => ("refused", WARNING),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn interaction_response(reply: &Value) -> Option<String> {
+    let (outcome, _) = interaction_outcome(reply)?;
+    let mut details = vec![outcome.to_owned()];
+    let result = match field(reply, "type")? {
+        "windows" => return Some(count_label(reply["windows"].as_array()?.len(), "window")),
+        "observation" => {
+            let count = count_label(
+                reply["observation"]["elements"].as_array()?.len(),
+                "element",
+            );
+            return Some(if matches!(outcome, "verified" | "unverified") {
+                format!("{count} · {outcome}")
+            } else {
+                count
+            });
+        }
+        "status" => &reply["status"],
+        _ => &reply["result"],
+    };
+    if let Some(reason) = field(result, "reason")
+        && matches!(
+            (outcome, reason),
+            (
+                "paused",
+                "foreground_required"
+                    | "file_chooser"
+                    | "dialog"
+                    | "captcha"
+                    | "sensitive"
+                    | "user_takeover"
+                    | "protected"
+                    | "planner_offline"
+            ) | (
+                "refused" | "unavailable",
+                "unsupported"
+                    | "stale"
+                    | "stale_input"
+                    | "sensitive"
+                    | "captcha"
+                    | "policy"
+                    | "permission"
+                    | "target_lost"
+                    | "confirmation_required"
+                    | "busy"
+            ) | (
+                "stopped" | "cleanup pending" | "cleanup failed",
+                "rejected"
+                    | "expired"
+                    | "disconnected"
+                    | "target_lost"
+                    | "uncertain"
+                    | "permission"
+                    | "shutdown"
+            )
+        )
+    {
+        details.push(reason.replace('_', " "));
+    }
+    if result["state"] == "stopped" && result["cleanup"] == "complete" {
+        details.push("cleanup complete".into());
+    }
+    Some(details.join(" · "))
+}
+
+pub(crate) fn protected_tool(part: &Value) -> bool {
+    match field(part, "name") {
+        Some("interaction" | "decision") => true,
+        Some("execute") => part["state"]["structured"]["toolCalls"]
+            .as_array()
+            .is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    matches!(
+                        field(call, "name").or_else(|| field(call, "tool")),
+                        Some("interaction" | "decision")
+                    )
+                })
+            }),
+        _ => false,
+    }
+}
+
+pub(crate) fn tool_status(part: &Value) -> &str {
+    let state = &part["state"];
+    let status = field(state, "status").unwrap_or("status not reported");
+    if part["name"] == "interaction" && status == "completed" {
+        return interaction_outcome(&state["structured"]).map_or(status, |(label, _)| label);
+    }
+    if part["name"] == "execute" && state["structured"]["error"] == true {
+        return "failed";
+    }
+    status
 }
 
 struct Lifecycle {
@@ -2917,14 +3171,14 @@ struct Lifecycle {
 impl Lifecycle {
     fn marker(&self) -> &'static str {
         match self.label {
-            "failed" | "cancelled" => "!!",
+            _ if self.errored() => "!!",
             "pending" | "running" => "..",
             _ => "ok",
         }
     }
 
     fn errored(&self) -> bool {
-        matches!(self.label, "failed" | "cancelled")
+        matches!(self.color, ERROR | WARNING)
     }
 
     fn status(&self) -> Vec<Glyph> {
@@ -2945,7 +3199,7 @@ fn lifecycle(
     time: (Option<u64>, Option<u64>, Option<u64>),
     error: &Value,
     summary: Option<&str>,
-    failed: bool,
+    settled: Option<(&'static str, Color)>,
     now: u64,
 ) -> Lifecycle {
     let cancelled = error["type"] == "aborted";
@@ -2953,8 +3207,8 @@ fn lifecycle(
         "streaming" => ("pending", INFO),
         "running" => ("running", INFO),
         _ if cancelled => ("cancelled", WARNING),
-        _ if failed || status == "error" => ("failed", ERROR),
-        _ => ("done", SUCCESS),
+        "error" => ("failed", ERROR),
+        _ => settled.unwrap_or(("done", SUCCESS)),
     };
     let (created, ran, completed) = time;
     let start = if status == "streaming" {
@@ -2992,6 +3246,13 @@ fn part_lifecycle(part: &Value, summary: Option<&str>, now: u64) -> Lifecycle {
 
 fn tool_lifecycle(part: &Value, summary: Option<&str>, failed: bool, now: u64) -> Lifecycle {
     let time = &part["time"];
+    let settled = if failed {
+        Some(("failed", ERROR))
+    } else if part["name"] == "interaction" && part["state"]["status"] == "completed" {
+        interaction_outcome(&part["state"]["structured"])
+    } else {
+        None
+    };
     lifecycle(
         field(&part["state"], "status").unwrap_or("completed"),
         (
@@ -3001,7 +3262,7 @@ fn tool_lifecycle(part: &Value, summary: Option<&str>, failed: bool, now: u64) -
         ),
         &part["state"]["error"],
         summary,
-        failed,
+        settled,
         now,
     )
 }
@@ -3040,7 +3301,7 @@ fn group_lifecycle(parts: &[&Value], now: u64) -> Lifecycle {
         .iter()
         .find(|part| part["state"]["status"] == "error")
         .map_or(&Value::Null, |part| &part["state"]["error"]);
-    lifecycle(state, (created, ran, completed), error, None, false, now)
+    lifecycle(state, (created, ran, completed), error, None, None, now)
 }
 
 fn lines_glyphs(text: &str, fg: Color) -> Vec<Glyph> {
@@ -3064,13 +3325,20 @@ fn input_of(part: &Value) -> Value {
 
 pub(crate) fn output_of(part: &Value) -> Option<String> {
     let state = &part["state"];
+    if part["name"] == "decision" {
+        return None;
+    }
     match field(state, "status") {
         Some("streaming") => None,
+        Some("error") if protected_tool(part) => field(&state["error"], "message")
+            .map(|text| terminal::trim_cells(&terminal::safe(&tool_text(text)), 256)),
         Some("error") => Some(
             field(&state["error"], "message")
                 .unwrap_or_default()
                 .to_owned(),
         ),
+        _ if part["name"] == "interaction" => interaction_response(&state["structured"]),
+        _ if protected_tool(part) => None,
         _ => Some(
             state["content"]
                 .as_array()
@@ -3388,6 +3656,7 @@ pub(crate) fn display(name: &str) -> &'static str {
         "write" => "write",
         "edit" => "edit",
         "execute" => "execute",
+        "interaction" => "interaction",
         "question" => "question",
         "decision" => "decision",
         "todowrite" => "todowrite",
@@ -3470,6 +3739,14 @@ fn outcome(output: &str) -> Option<Outcome> {
 fn activity_tool(frame: &mut Frame, part: &Value) {
     let name = field(part, "name").unwrap_or("tool");
     let kind = display(name);
+    if matches!(kind, "interaction" | "decision" | "generic") {
+        let lifecycle = part_lifecycle(part, None, frame.now);
+        return frame.activity(
+            (lifecycle.marker(), lifecycle.color),
+            &lines_glyphs(&tool_label(part), TEXT),
+            &lifecycle.status(),
+        );
+    }
     let input = input_of(part);
     let status = field(&part["state"], "status").unwrap_or("completed");
     let command = field(&input, "command").filter(|_| kind == "shell");
@@ -3582,36 +3859,15 @@ fn background_shell<'a>(
     shells.iter().find(|shell| shell.id == id)
 }
 
-fn decision(frame: &mut Frame, part: &Value) {
-    let state = &part["state"];
-    let input = input_of(part);
-    let provider = field(&input, "provider").unwrap_or("unknown provider");
+fn decision_label(input: &Value) -> String {
+    let provider = field(input, "provider")
+        .filter(|name| *name == "agent")
+        .unwrap_or("unknown provider");
     let questions = input["request"]["questions"].as_array().map_or(0, Vec::len);
-    let error = (state["status"] == "error").then(|| {
-        let message = safe_detail(field(&state["error"], "message").unwrap_or_default());
-        let first = message.lines().next().unwrap_or_default().to_owned();
-        if first.is_empty() {
-            "Decision failed".to_owned()
-        } else {
-            first
-        }
-    });
-    let detail = error.unwrap_or_else(|| {
-        format!(
-            "· {provider} · {questions} {}",
-            if questions == 1 {
-                "question"
-            } else {
-                "questions"
-            }
-        )
-    });
-    let lifecycle = part_lifecycle(part, None, frame.now);
-    frame.activity(
-        (lifecycle.marker(), lifecycle.color),
-        &glyphs(&format!("Decision {detail}"), TEXT, false),
-        &lifecycle.status(),
-    );
+    format!(
+        "Decision · {provider} · {}",
+        count_label(questions, "question")
+    )
 }
 
 fn inline_tool(frame: &mut Frame, part: &Value, complete: bool, pending: &str, label: &str) {
@@ -4179,6 +4435,9 @@ fn tool_output(frame: &mut Frame, output: &str, error: bool, part: &str) {
 const TOOL_IMAGES: usize = 4;
 
 fn tool_images(frame: &mut Frame, part: &Value) {
+    if protected_tool(part) {
+        return;
+    }
     let images = part["state"]["content"]
         .as_array()
         .into_iter()
@@ -4207,8 +4466,11 @@ fn tool(frame: &mut Frame, part: &Value, base: &str) {
     let kind = display(name);
     let state = &part["state"];
     let status = field(state, "status").unwrap_or("completed");
-    if kind == "decision" {
-        return decision(frame, part);
+    if matches!(kind, "interaction" | "decision") {
+        return activity_tool(frame, part);
+    }
+    if kind == "execute" && (status == "error" || protected_tool(part)) {
+        return execute(frame, part);
     }
     let output = output_of(part);
     let input = input_of(part);
@@ -4518,7 +4780,29 @@ fn tool_details(frame: &mut Frame, part: &Value, start: usize) {
     row.hit = Some(hit);
     if expanded {
         frame.blank();
-        for row in wrap_text(&output, SUBDUED, false, frame.span().saturating_sub(4)) {
+        let width = frame.span().saturating_sub(4);
+        let name = field(part, "name").unwrap_or("tool");
+        let output = if matches!(display(name), "generic" | "interaction") {
+            let request = tool_label(part);
+            let response = tool_text(&output);
+            let mut lines = response.lines();
+            let mut response = lines
+                .by_ref()
+                .take(8)
+                .map(|line| terminal::trim_cells(&terminal::safe(line), width * 2))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if lines.next().is_some() {
+                response.push('…');
+            }
+            format!(
+                "Request · {}\nResponse · {response}",
+                terminal::trim_cells(&terminal::safe(&request), width * 2)
+            )
+        } else {
+            output
+        };
+        for row in wrap_text(&output, SUBDUED, false, width) {
             frame.row(4, &row);
         }
     }
@@ -4594,11 +4878,27 @@ fn question(frame: &mut Frame, part: &Value) {
 }
 
 fn execute(frame: &mut Frame, part: &Value) {
-    let metadata = metadata(part);
+    let state = &part["state"];
+    let failed = state["status"] == "error" || state["structured"]["error"] == true;
+    let lifecycle = tool_lifecycle(part, None, failed, frame.now);
+    let label = execute_label(part, frame.span());
+    frame.activity(
+        (lifecycle.marker(), lifecycle.color),
+        &lines_glyphs(&label, if failed { ERROR } else { SUBDUED }),
+        &lifecycle.status(),
+    );
+}
+
+fn execute_label(part: &Value, width: usize) -> String {
+    let metadata = &part["state"]["structured"];
     let status = field(&part["state"], "status").unwrap_or("completed");
-    let failed = metadata["error"] == true;
     let mut lines = vec!["execute".to_owned()];
-    for call in metadata["toolCalls"].as_array().into_iter().flatten() {
+    for call in metadata["toolCalls"]
+        .as_array()
+        .filter(|_| status != "streaming")
+        .into_iter()
+        .flatten()
+    {
         let (Some(tool), Some(state)) = (field(call, "tool"), field(call, "status")) else {
             continue;
         };
@@ -4608,28 +4908,31 @@ fn execute(frame: &mut Frame, part: &Value) {
             "error" => "failed",
             _ => continue,
         };
-        let args = worktree_summary(&primitive_summary(&call["input"]));
-        let args = if args.is_empty() {
-            args
-        } else {
-            format!(" {args}")
+        let input = &call["input"];
+        let name = field(call, "name").unwrap_or(tool);
+        let label = match name {
+            "interaction" => interaction_label(input),
+            "decision" if state == "failed" => "Decision".into(),
+            "decision" => decision_label(input),
+            _ => {
+                let args = worktree_summary(&summary(input));
+                if args.is_empty() {
+                    tool.to_owned()
+                } else {
+                    format!("{tool} {args}")
+                }
+            }
         };
-        lines.push(format!("↳ {tool}{args} · {state}"));
+        let state = if name == "interaction" && state == "done" {
+            interaction_outcome(&call["structured"]).map_or(state, |(outcome, _)| outcome)
+        } else {
+            state
+        };
+        let width = width.saturating_sub(9 + state.len());
+        let label = terminal::trim_cells(&terminal::safe(&label), width);
+        lines.push(format!("↳ {label} · {state}"));
     }
-    let lifecycle = tool_lifecycle(part, None, failed, frame.now);
-    let running = matches!(status, "streaming" | "running") && !failed;
-    let (marker, color) = if failed {
-        ("!!", ERROR)
-    } else if running {
-        ("..", INFO)
-    } else {
-        ("ok", SUCCESS)
-    };
-    frame.activity(
-        (marker, color),
-        &lines_glyphs(&lines.join("\n"), if failed { ERROR } else { SUBDUED }),
-        &lifecycle.status(),
-    );
+    lines.join("\n")
 }
 
 fn metadata(part: &Value) -> Value {
@@ -4640,21 +4943,28 @@ fn metadata(part: &Value) -> Value {
     structured.clone()
 }
 
-pub(crate) fn primitive_summary(input: &Value) -> String {
-    let entries = input
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(key, value)| match value {
-            Value::String(text) => Some(format!("{key}={text}")),
-            Value::Number(_) | Value::Bool(_) => Some(format!("{key}={value}")),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if entries.is_empty() {
-        String::new()
-    } else {
-        format!("[{}]", entries.join(", "))
+pub(crate) fn tool_label(part: &Value) -> String {
+    let name = field(part, "name").unwrap_or("tool");
+    let state = &part["state"];
+    let input = &state["input"];
+    match name {
+        "interaction" => interaction_label(input),
+        "decision" if state["status"] == "error" => {
+            let message = tool_text(field(&state["error"], "message").unwrap_or_default());
+            let reason = terminal::safe(message.lines().next().unwrap_or("failed"));
+            format!("Decision {}", terminal::trim_cells(&reason, 256))
+        }
+        "decision" => decision_label(input),
+        "execute" => execute_label(part, 256),
+        _ => {
+            let args = summary(input);
+            let name = terminal::safe(name);
+            if args.is_empty() {
+                name
+            } else {
+                worktree_summary(&format!("{name} {args}"))
+            }
+        }
     }
 }
 
@@ -5703,7 +6013,7 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
                 ),
                 &error,
                 summary.as_deref(),
-                failed,
+                failed.then_some(("failed", ERROR)),
                 frame.now,
             );
             frame.activity(
@@ -8172,6 +8482,300 @@ width boundary|t14
         app.transcript.zone = Some(0);
         app.transcript.still = true;
         app
+    }
+
+    fn tool_chat(part: Value) -> App {
+        snapshot(json!([
+            {"id":"msg_ask", "type":"user", "text":"Check the window", "time":{"created":1,"consumed":2}},
+            {"id":"msg_work", "type":"assistant", "agent":"build", "model":model(),
+                "content":[part], "time":{"created":3}}
+        ]))
+    }
+
+    fn tool_screen(app: &App, size: (usize, usize)) -> String {
+        crate::testing::grid(&view::session_frame(app, size, "local", None, 0))
+            .rows()
+            .join("\n")
+    }
+
+    #[test]
+    fn tool_display_interaction_names_the_operation_and_only_the_public_target() {
+        let id = "81234567-1234-4321-8456-123456789abc";
+        for (input, expected) in [
+            (
+                json!({"operation":"request","selection":{"platform":"macos","bundleID":"org.test.Draw","launch":true}}),
+                "Launch macOS · org.test.Draw",
+            ),
+            (
+                json!({"operation":"request","selection":{"platform":"macos","bundleID":"org.test.Draw","targetID":id}}),
+                "Request macOS window · org.test.Draw",
+            ),
+            (
+                json!({"operation":"request","selection":{"platform":"macos","bundleID":"org.test.Draw"}}),
+                "Request macOS · org.test.Draw",
+            ),
+            (
+                json!({"operation":"request","selection":{"platform":"chrome"}}),
+                "Request Chrome tab",
+            ),
+            (
+                json!({"operation":"request","selection":{"platform":"chrome","mode":"owned","url":"https://example.test/hidden?code=hidden#hidden"}}),
+                "Request Chrome owned · example.test",
+            ),
+            (json!({"operation":"observe","generation":id}), "Observe"),
+            (json!({"operation":"status"}), "Status"),
+            (
+                json!({"operation":"perform","generation":id,"revision":3,"action":{"platform":"macos","type":"click","elementID":id},"intent":2,"expect":{"value":"hidden"}}),
+                "Perform · macOS click",
+            ),
+            (
+                json!({"operation":"confirm","generation":id,"revision":4,"action":{"platform":"chrome","type":"fill","elementID":id,"text":"hidden"}}),
+                "Confirm · Chrome fill",
+            ),
+            (
+                json!({"operation":"run","generation":id,"revision":5,"script":{"mode":"script","source":"return 'hidden'"}}),
+                "Run script",
+            ),
+            (
+                json!({"operation":"run","generation":id,"revision":6,"script":{"mode":"code","source":"hidden".repeat(5000)}}),
+                "Run code",
+            ),
+            (
+                json!({"operation":"highlight","generation":id,"revision":7,"overlay":{"kind":"label","label":"hidden","elementID":id}}),
+                "Highlight label",
+            ),
+            (json!({"operation":"stop","generation":id}), "Stop"),
+        ] {
+            for size in [(80, 24), (110, 50)] {
+                let mut app = tool_chat(tool("call_1", "interaction", input.clone(), json!({}), 4));
+                if size.0 == 80 {
+                    app.apply_settings(crate::settings::Settings::with(
+                        json!({"appearance":{"density":"compact"}}),
+                    ));
+                }
+                let screen = tool_screen(&app, size);
+                let label = format!("Interaction · {expected}");
+                assert!(
+                    screen
+                        .lines()
+                        .any(|line| line.contains(&label) && line.contains("done · 300ms")),
+                    "{size:?}: {label}\n{screen}"
+                );
+                assert_eq!(screen.matches("Interaction ·").count(), 1);
+                for excluded in [
+                    "[object Object]",
+                    "hidden",
+                    "81234567",
+                    "generation=",
+                    "revision=",
+                    "?code=",
+                    "{\"",
+                ] {
+                    assert!(!screen.contains(excluded), "{size:?}: {excluded}\n{screen}");
+                }
+                assert_eq!(
+                    app.transcript.find("msg_work").unwrap()["content"][0]["state"]["input"],
+                    input
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_display_live_and_reopened_pause_use_the_same_call_not_a_takeover() {
+        let id = "81234567-1234-4321-8456-123456789abc";
+        let input = json!({"operation":"perform","generation":id,"revision":8,
+            "action":{"platform":"macos","type":"setValue","elementID":id,"text":"hidden"}});
+        let result = json!({"type":"result","result":{"outcome":"paused","reason":"dialog"}});
+        let content = json!([{"type":"text","text":result.to_string()}]);
+        let mut live = tool_chat(json!({"type":"tool","id":"call_1","name":"interaction",
+            "state":{"status":"streaming","input":"{\"hidden\":"},"time":{"created":3}}));
+        let size = (80, 24);
+        let pending = tool_screen(&live, size);
+        assert!(pending.contains("pending") && !pending.contains("hidden"));
+        for (seq, kind, mut data, status) in [
+            (
+                2,
+                "session.tool.called",
+                json!({"input":input,"executed":false}),
+                "running",
+            ),
+            (
+                3,
+                "session.tool.success",
+                json!({"structured":result,"content":content,"executed":false}),
+                "paused",
+            ),
+        ] {
+            data["assistantMessageID"] = json!("msg_work");
+            data["sessionID"] = json!("ses_palette_keyboard");
+            data["callID"] = json!("call_1");
+            let event = json!({"type":kind,"sourceEpoch":"epoch","created":seq,
+                "durable":{"aggregateID":"ses_palette_keyboard","seq":seq},"data":data});
+            assert_eq!(
+                live.transcript
+                    .event("ses_palette_keyboard", "epoch", &event),
+                crate::transcript::Event::Applied
+            );
+            let screen = tool_screen(&live, size);
+            assert!(screen.lines().any(|line| line.contains("Perform · macOS set value") && line.contains(status)), "{screen}");
+            assert!(!screen.contains("hidden") && !screen.contains("81234567"));
+        }
+        let mut replay = tool_chat(tool(
+            "call_1",
+            "interaction",
+            input,
+            json!({"structured":result,"content":content}),
+            4,
+        ));
+        for app in [&mut live, &mut replay] {
+            let rows = crate::testing::grid(&view::frame(app, size)).rows();
+            let row = rows
+                .iter()
+                .position(|row| row.contains("Perform · macOS set value"))
+                .unwrap();
+            assert!(rows[row].contains("paused") && !rows[row].contains("done"));
+            app.press(Key::Click { row, col: 12 }, size);
+            let detail = tool_screen(app, size);
+            assert!(
+                detail.contains("Request")
+                    && detail.contains("Response")
+                    && detail.contains("dialog"),
+                "{detail}"
+            );
+            for excluded in ["hidden", "81234567", "You took over", "Stepped back", "{\""] {
+                assert!(!detail.contains(excluded), "{excluded}\n{detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn tool_display_nested_invocations_keep_targets_and_hide_payloads() {
+        let input = json!({"operation":"perform","generation":"81234567-1234-4321-8456-123456789abc","revision":1,
+            "action":{"platform":"chrome","type":"navigate","url":"https://example.test/hidden?q=hidden"}});
+        let calls = json!([
+            {"tool":"interaction","name":"interaction","status":"completed","input":input,
+                "structured":{"type":"result","result":{"outcome":"refused","reason":"policy"}}},
+            {"tool":"read","status":"completed","input":{"path":"src/a.rs"}}
+        ]);
+        let app = tool_chat(tool(
+            "call_exec",
+            "execute",
+            json!({"code":"hidden"}),
+            json!({"structured":{"toolCalls":calls}}),
+            4,
+        ));
+        let screen = tool_screen(&app, (110, 50));
+        assert!(
+            screen
+                .lines()
+                .any(|row| row.contains("Perform · Chrome navigate")
+                    && row.contains("refused")
+                    && !row.contains("done")),
+            "{screen}"
+        );
+        assert!(screen.contains("↳ read [path=src/a.rs] · done"));
+        assert!(!screen.contains("hidden") && !screen.contains("81234567"));
+    }
+
+    #[test]
+    fn tool_display_generic_objects_are_bounded_and_failures_still_expand() {
+        let input = json!({"items":[{"text":"hidden"},{"url":"https://user:hidden@example.test/"}],
+            "options":{"headers":{"x":"hidden"},"script":{"source":"hidden"}},"scope":"ui","token":"hidden"});
+        let mut app = tool_chat(tool(
+            "call_1",
+            "inspect",
+            input,
+            json!({"status":"error",
+            "error":{"type":"tool.failed","message":"Window no longer available"}}),
+            4,
+        ));
+        let size = (110, 50);
+        let rows = crate::testing::grid(&view::frame(&app, size)).rows();
+        let row = rows
+            .iter()
+            .position(|row| row.contains("inspect ["))
+            .unwrap();
+        for shown in [
+            "items=2 items",
+            "options=2 fields",
+            "scope=ui",
+            "failed · 300ms",
+        ] {
+            assert!(rows[row].contains(shown), "{shown}: {}", rows[row]);
+        }
+        app.press(Key::Click { row, col: 12 }, size);
+        let detail = tool_screen(&app, size);
+        for shown in [
+            "Request",
+            "scope=ui",
+            "Response",
+            "Window no longer available",
+            "failed · 300ms",
+        ] {
+            assert!(detail.contains(shown), "{shown}\n{detail}");
+        }
+        for excluded in ["[object Object]", "hidden", "https://", "token="] {
+            assert!(!detail.contains(excluded), "{excluded}\n{detail}");
+        }
+    }
+
+    #[test]
+    fn tool_display_decision_never_discloses_a_result() {
+        let mut app = tool_chat(tool(
+            "call_1",
+            "decision",
+            json!({"provider":"agent","request":{"questions":[{"name":"hidden"}]}}),
+            json!({"content":[{"type":"text","text":"hidden"}]}),
+            4,
+        ));
+        let size = (80, 24);
+        let rows = crate::testing::grid(&view::frame(&app, size)).rows();
+        let row = rows
+            .iter()
+            .position(|row| row.contains("Decision · agent · 1 question"))
+            .unwrap();
+        app.press(Key::Click { row, col: 12 }, size);
+        assert!(app.expanded_changes.is_empty());
+        assert!(!tool_screen(&app, size).contains("hidden"));
+    }
+
+    #[test]
+    fn tool_display_preserves_scalar_and_shell_rows() {
+        for (part, expected) in [
+            (
+                tool(
+                    "call_1",
+                    "project_audit",
+                    json!({"scope":"providers"}),
+                    json!({}),
+                    4,
+                ),
+                "project_audit [scope=providers]",
+            ),
+            (
+                tool(
+                    "call_1",
+                    "shell",
+                    json!({"command":"bun test"}),
+                    json!({"content":[{"type":"text","text":"12 pass 1 fail"}]}),
+                    4,
+                ),
+                "bun test",
+            ),
+        ] {
+            let app = tool_chat(part);
+            for size in [(80, 24), (110, 50)] {
+                let screen = tool_screen(&app, size);
+                let row = screen.lines().find(|line| line.contains(expected)).unwrap();
+                let status = if expected == "bun test" {
+                    "failed · 12 pass · 1 fail · 300ms"
+                } else {
+                    "done · 300ms"
+                };
+                assert!(row.contains(status), "{row}");
+            }
+        }
     }
 
     #[test]

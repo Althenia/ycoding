@@ -1406,6 +1406,8 @@ async fn responses_interaction_status_preserves_background_tool_contract() {
         "right",
         "bundleID",
         "targetID",
+        "launch",
+        "\"stop\"",
     ] {
         assert!(parameters.contains(field), "missing {field}");
     }
@@ -1414,10 +1416,230 @@ async fn responses_interaction_status_preserves_background_tool_contract() {
     assert!(description.contains("Chrome extension"));
     assert!(!description.contains("native approval"));
     assert!(description.contains("bundleID"));
+    assert!(description.contains("selection.launch"));
+    assert!(description.contains("stop"));
     assert!(!description.contains("`computer`"));
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
     fixture.cleanup();
+}
+
+#[compio::test]
+async fn responses_mcp_skill_rejection_preserves_tool_contract_and_prefix_on_retry_and_reopen() {
+    use serde_json::{Value, json};
+    use ycoding_core::{
+        resources::{config, mcp, skill},
+        session::read_instructions,
+        tools::{
+            builtin::{read::Read, skill::SkillTool},
+            registry::Options,
+        },
+    };
+
+    const CALL: &str = r#"data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_skill","call_id":"call_skill","type":"function_call","name":"skill","arguments":"{\"server\":\"offline\",\"uri\":\"skill://support/issue-triage/SKILL.md\"}","status":"completed"}}
+
+data: {"type":"response.completed","response":{"id":"resp_skill","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}
+
+"#;
+    let (endpoint, requests, server) = server_status(vec![
+        (200, CALL),
+        (429, r#"{"error":{"message":"rate limited"}}"#),
+        (200, RESPONSES_TEXT),
+        (200, RESPONSES_FINAL_ANSWER),
+    ])
+    .await;
+    let fixture = tool_fixture::ToolFixture::new();
+    let store = &fixture.authority.store;
+    initial_context_for(store, "ses_tool");
+    let sessions = Service::new(store.client());
+    let id = fixture.context().session_id;
+    let location = sessions.get_async(&id).await.unwrap().unwrap().location;
+    let config = Arc::new(
+        config::Configuration::load(config::LoadOptions {
+            roots: config::Roots::development(&fixture.root).unwrap(),
+            directory: fixture.root.clone(),
+            project: false,
+            file: None,
+            content: Some(r#"{"efficiency":{"openai_responses_state":"stateless"}}"#.into()),
+            env: Default::default(),
+        })
+        .unwrap(),
+    );
+    let mcp = Arc::new(
+        mcp::Service::new(
+            &[],
+            fixture.root.clone(),
+            "test".into(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let tools = Arc::new(fixture.registry());
+    let registration = tools
+        .register(
+            vec![(
+                "skill".into(),
+                Arc::new(SkillTool {
+                    skills: Arc::new(maitake_sync::Mutex::new(skill::Service::new(
+                        &config.roots().cache,
+                    ))),
+                    mcp: Arc::downgrade(&mcp),
+                    sessions: sessions.clone(),
+                    reader: Read {
+                        paths: fixture.paths(),
+                        policy: fixture.policy.clone(),
+                        instructions: Arc::new(read_instructions::Service::new(
+                            sessions.clone(),
+                            fixture.root.clone(),
+                            config.clone(),
+                        )),
+                        collator: Arc::new(|left, right| left.cmp(right)),
+                    },
+                    policy: fixture.policy.clone(),
+                }),
+            )],
+            Options::direct(),
+        )
+        .unwrap();
+    let (send, calls) = async_channel::unbounded();
+    let _observe = tools.hooks.before(Arc::new(move |event| {
+        send.try_send(event.context.invocation_id.clone()).unwrap();
+        Box::pin(async move { Ok(event) })
+    }));
+    let clock = Arc::new(SteadyClock::new());
+    let open = || {
+        let mut agent = agent_allowing_skills("test");
+        agent.system = Some("Use only available skills.".into());
+        let mut services = responses_services_custom(
+            store,
+            &endpoint,
+            tools.clone(),
+            vec![agent],
+            vec![],
+            clock.clone(),
+            false,
+            false,
+        );
+        services.location = location.clone();
+        services.configuration = Some(config.clone());
+        Coordinator::new(Arc::new(Local::new(services)))
+    };
+    let prompt = "Load the support skill.";
+    let followup = "Continue without that skill.";
+    let coordinator = open();
+    admit_session_input(&sessions, "ses_tool", "load", prompt, "steer").await;
+    coordinator.run(&id).await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    let first = requests.try_recv().unwrap();
+    let rejected = requests.try_recv().unwrap();
+    let retry = requests.try_recv().unwrap();
+    assert!(requests.is_empty());
+    let reopened = open();
+    admit_session_input(&sessions, "ses_tool", "next", followup, "steer").await;
+    reopened.run(&id).await.unwrap();
+    let next = requests.try_recv().unwrap();
+    assert!(requests.is_empty());
+    server.await.unwrap();
+    reopened.shutdown().await.unwrap();
+    drop(reopened);
+    assert!(sessions.skills_async(&id, &[]).await.unwrap().is_empty());
+    assert_eq!(calls.try_recv().unwrap().as_str(), Some("call_skill"));
+    assert!(calls.is_empty(), "the rejected skill call was replayed");
+    mcp.shutdown().await.unwrap();
+    drop(registration);
+    fixture.cleanup();
+
+    for (before, after, transition) in [
+        (&first, &rejected, "MCP skill rejection"),
+        (&rejected, &retry, "retry after the rejected skill result"),
+        (&retry, &next, "real prompt after reopening the Session"),
+    ] {
+        if let Err(error) = check_prefix(before, after, transition) {
+            panic!("{}", error.lines().next().unwrap());
+        }
+    }
+    let [first, rejected, retry, next] = [&first, &rejected, &retry, &next].map(to_serde);
+    for request in [&first, &rejected, &retry, &next] {
+        assert_eq!(request["_testRequestLine"], "POST /responses HTTP/1.1");
+        assert_eq!(request["model"], "gpt-5.5");
+        assert!(request.get("previous_response_id").is_none());
+    }
+    assert!(
+        first["prompt_cache_key"]
+            .as_str()
+            .is_some_and(|key| !key.is_empty())
+    );
+    let mut skills = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|tool| tool["name"] == "skill");
+    let skill = skills.next().expect("missing skill definition");
+    assert!(skills.next().is_none(), "duplicate skill definition");
+    assert_eq!(skill["type"], "function");
+    assert!(
+        skill["description"]
+            .as_str()
+            .unwrap()
+            .contains("configured server and full SKILL.md URI")
+    );
+    let parameters = &skill["parameters"];
+    assert_eq!(parameters["type"], "object");
+    assert_eq!(parameters["additionalProperties"], false);
+    assert!(parameters.get("required").is_none());
+    for name in ["id", "resource", "server", "uri"] {
+        assert_eq!(parameters["properties"][name]["type"], "string", "{name}");
+    }
+    for name in ["server", "uri"] {
+        assert_eq!(parameters["properties"][name]["minLength"], 1, "{name}");
+    }
+    assert_eq!(
+        parameters["oneOf"],
+        json!([
+            {"required":["id"],"not":{"anyOf":[{"required":["server"]},{"required":["uri"]}]}},
+            {"required":["server","uri"],"not":{"required":["id"]}}
+        ])
+    );
+
+    let original = first["input"].as_array().unwrap();
+    assert!(original.iter().all(|item| item.get("call_id").is_none()));
+    assert_eq!(original[0]["role"], "system");
+    assert!(responses_item_text(&original[0]).contains("Use only available skills."));
+    assert_eq!(original[1]["role"], "user");
+    assert_eq!(responses_item_text(&original[1]), prompt);
+    let round = rejected["input"].as_array().unwrap();
+    let [call, result] = &round[original.len()..] else {
+        panic!("expected one skill call followed immediately by its failure");
+    };
+    assert_eq!(call["type"], "function_call");
+    assert_eq!(call["name"], "skill");
+    assert_eq!(call["call_id"], "call_skill");
+    let uri = "skill://support/issue-triage/SKILL.md";
+    assert_eq!(
+        serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(),
+        json!({"server":"offline", "uri":uri})
+    );
+    assert_eq!(result["type"], "function_call_output");
+    assert_eq!(result["call_id"], call["call_id"]);
+    let output: Value = serde_json::from_str(&responses_item_text(result)).unwrap();
+    let skill_id = mcp::skills::id(&"offline".into(), &uri.into());
+    assert_eq!(output["error"]["type"], "tool.execution");
+    assert_eq!(
+        output["error"]["message"],
+        format!("Unable to load skill {skill_id}")
+    );
+    assert_eq!(output["content"], json!([]));
+    assert_eq!(output["structured"], json!({}));
+    assert_eq!(retry["input"].as_array().unwrap().len(), round.len());
+    let [answer, user] = &next["input"].as_array().unwrap()[round.len()..] else {
+        panic!("expected only the assistant answer and next real prompt");
+    };
+    assert_eq!(answer["role"], "assistant");
+    assert_eq!(responses_item_text(answer), "Answer");
+    assert_eq!(user["role"], "user");
+    assert_eq!(responses_item_text(user), followup);
 }
 
 #[compio::test]

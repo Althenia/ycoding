@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-29T14:35:11+00:00'
+  at: '2026-12-30T11:45:11+00:00'
 verified: []
 ---
 
@@ -75,7 +75,8 @@ YCoding checks each proposed final answer by rule: a request for JSON only needs
 
 ## Autonomy
 
-A YCoding request for a named Mac window can return `pending` before attachment. On `session.interaction.changed`, a client checks the requesting Session ID and grant generation and waits for `active` before observation. A one-use confirmation still binds an irreversible action to its exact revision.[^runtime-doc]
+A YCoding request for a named Mac window can return `pending` before attachment. On `session.interaction.changed`, a client checks the requesting Session ID and grant generation and waits for `active` before observation. If the same grant pauses during `observe`, the tool returns the pause reason instead of window contents. A one-use confirmation still binds an irreversible action to its exact revision.[^runtime-doc]
+`foreground_required` means the window needs attention, not that the user took over. An explicit microphone press can steer an active or paused Mac grant without resuming it. Only one local listener can own the microphone for that grant.[^runtime-doc]
 
 YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `answers`, each `manual`, `approve_for_me` or `auto`, plus root-family `execution` (`sandboxed` default or `full_access`), `defer` and an optional Goal.[^arch-doc] Permissions Auto settles every `ask` request once while preserving Project coordinator denies, configured denies, permission-ceiling denies and native spending.[^runtime-doc][^spec-v2] Guardrails Auto approves every `ask` review regardless of defer while `deny` rules block, and Answers Auto uses a hidden tool-less typed decision route for eligible ordinary questions after valid defaults and unique recommendations, using the asking Session’s model, profile and variant unless `agents.auto.model` overrides them. Unavailable or uncertain results remain unanswered, and settlement rechecks the request and authority.[^arch-doc] Forms with external acknowledgment fields require an explicit reply and are not evaluated by answer helpers.[^runtime-doc] Advisory `decision` judgments in YCoding never count as approval, a user answer or proof of completion.[^agents]
 

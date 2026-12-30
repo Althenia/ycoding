@@ -14,6 +14,8 @@ use crate::{
 use serde_json::{Value, json};
 use ycoding_client::{Client, Scope};
 
+pub(crate) mod voice;
+
 const LABEL_CHARS: usize = 256;
 const NOTICE_CHARS: usize = 160;
 const CORRECTION_CHARS: usize = 4096;
@@ -111,7 +113,8 @@ pub(crate) struct State {
     step_call: Option<Call>,
     opened: Option<String>,
     missing: Vec<&'static str>,
-    listen: bool,
+    voice: voice::State,
+    pill_events: std::collections::VecDeque<String>,
     browse: Option<&'static str>,
     claims: Option<std::path::PathBuf>,
 }
@@ -124,6 +127,7 @@ pub(crate) struct Job {
     serial: u64,
     call: Call,
     pill: bool,
+    permit: Option<voice::Permit>,
 }
 
 pub(crate) struct Outcome {
@@ -135,10 +139,25 @@ pub(crate) struct Outcome {
 
 impl Job {
     pub(crate) fn is_read(&self) -> bool {
-        self.call.operation == Op::Read.name()
+        matches!(
+            self.call.operation,
+            "session.interaction.status"
+                | "session.interaction.detail"
+                | "session.interaction.capabilities"
+        )
     }
 
     pub(crate) async fn perform(self, client: &Client) -> Outcome {
+        if let Some(permit) = self.permit
+            && !permit.current().await
+        {
+            return Outcome {
+                serial: self.serial,
+                pill: self.pill,
+                lost: false,
+                result: Err(voice::OWNER_CHANGED.into()),
+            };
+        }
         let Call {
             operation,
             scope,
@@ -248,10 +267,7 @@ fn read_status(value: &Value) -> Option<Status> {
 
 fn pause_reason(reason: &str) -> (&'static str, &'static str) {
     match reason {
-        "foreground_required" => (
-            "Waiting for window focus",
-            "Bring the target window forward, then Resume",
-        ),
+        "foreground_required" => ("Window needs attention", "Check the window, then Resume"),
         "file_chooser" => (
             "File picker needs you",
             "Finish the file chooser, then Resume",
@@ -334,6 +350,13 @@ impl Status {
 
     fn instruction(&self) -> Option<String> {
         match &self.phase {
+            Phase::Paused(reason)
+                if reason == "foreground_required"
+                    && self.platform == "macOS"
+                    && matches!(self.mode, None | Some("Work in background")) =>
+            {
+                Some("Switch away from the app, then Resume".into())
+            }
             Phase::Paused(reason) => Some(pause_reason(reason).1.into()),
             Phase::Stopped { reason, cleanup } => {
                 Some(format!("Cleanup {cleanup}{}", stop_reason(reason)))
@@ -414,27 +437,53 @@ pub(crate) fn invalidate(app: &mut App, session: Option<&str>) {
     }
 }
 
-pub(crate) fn observe(app: &mut App, event: &Value) {
-    if field(event, "type") == Some("session.interaction.changed") {
-        let session = event.get("data").and_then(|data| field(data, "sessionID"));
+pub(crate) fn observe_live(app: &mut App, event: &Value) {
+    if field(event, "type") != Some("session.interaction.changed") {
+        return;
+    }
+    let session = field(&event["data"], "sessionID");
+    if session.is_none() || session != app.id.as_deref() {
+        return;
+    }
+    if event.get("durable").is_some() || field(&event["data"], "pillAction").is_none() {
         invalidate(app, session);
-        if let Some(action) = event.get("data").and_then(|data| field(data, "pillAction"))
-            && session.is_some()
-            && session == app.id.as_deref()
-            && opened_here(app)
-        {
-            match action {
-                "listen" if !app.voice.is_active() => app.interaction.listen = toggle_voice(app),
-                "end_voice" => app.voice.stop(),
-                "settings" => {
-                    crate::controls::open_page(app, crate::pages::PageId::LiveControl);
-                }
-                _ => {}
-            }
-        }
+        return;
+    }
+    let Some(id) =
+        field(event, "id").filter(|id| id.len() <= 128 && !id.chars().any(char::is_control))
+    else {
+        return;
+    };
+    let recent = &mut app.interaction.pill_events;
+    if recent.iter().any(|seen| seen == id) {
+        invalidate(app, session);
+        return;
+    }
+    if recent.len() == 64 {
+        recent.pop_front();
+    }
+    recent.push_back(id.to_owned());
+    observe(app, event);
+}
+
+fn observe(app: &mut App, event: &Value) {
+    if field(event, "type") != Some("session.interaction.changed") {
+        return;
+    }
+    let data = &event["data"];
+    let session = field(data, "sessionID");
+    invalidate(app, session);
+    if let Some(id) = session
+        && Some(id) == app.id.as_deref()
+        && let Some(action) = field(data, "pillAction")
+        && let Some(generation) = field(data, "generation")
+    {
+        adopt(app, id);
+        voice::press(app, generation, action);
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
 fn opened_here(app: &App) -> bool {
     let state = &app.interaction;
     let (Some(id), Some(claims)) = (app.id.as_deref(), state.claims.as_deref()) else {
@@ -453,6 +502,7 @@ fn adopt(app: &mut App, id: &str) {
             stale: true,
             show_me: state.show_me,
             claims: state.claims.take(),
+            pill_events: std::mem::take(&mut state.pill_events),
             ..State::default()
         };
     }
@@ -488,7 +538,7 @@ pub(crate) fn open_pill(app: &mut App) {
         app.interaction.notice = Some("Connect to the runtime, then press f.".into());
         return;
     }
-    if app.interaction.step.is_some() {
+    if app.interaction.step.is_some() || voice::in_use(app) {
         return;
     }
     app.interaction.notice = None;
@@ -512,7 +562,7 @@ pub(crate) fn focused(app: &mut App) {
 }
 
 pub(crate) fn take_listen(app: &mut App) -> bool {
-    std::mem::take(&mut app.interaction.listen)
+    voice::start(app)
 }
 
 pub(crate) fn take_browse(app: &mut App) -> Option<&'static str> {
@@ -558,17 +608,7 @@ fn settle_step(app: &mut App, outcome: Outcome) {
             }
             step(app, &id, Step::Reveal);
         }
-        Step::Reveal => {
-            app.interaction.opened = Some(id.clone());
-            if let Some(claims) = &app.interaction.claims
-                && let Err(error) =
-                    ycoding_client::interaction::claim_pill(claims, &id, &client_name())
-            {
-                app.interaction.notice = Some(format!(
-                    "The floating control opened, but its buttons cannot reach this terminal: {error}"
-                ));
-            }
-        }
+        Step::Reveal => voice::opened(app, id),
     }
 }
 
@@ -600,6 +640,7 @@ fn mutate(app: &mut App, op: Op, extra: Value) {
 
 pub(crate) fn stop(app: &mut App) {
     if can_stop(app) {
+        voice::cancel(app);
         mutate(app, Op::Stop, Value::Null);
     }
 }
@@ -635,6 +676,7 @@ fn send_correction(app: &mut App) {
 }
 
 pub(crate) fn disconnected(app: &mut App) {
+    voice::cancel(app);
     let state = &mut app.interaction;
     if matches!(state.pending, Some(Op::Stop | Op::Resume | Op::Control(_))) {
         state.notice = Some("Outcome unknown · status will be read again, nothing resent".into());
@@ -654,6 +696,7 @@ pub(crate) fn disconnected(app: &mut App) {
 }
 
 pub(crate) fn due(app: &mut App) -> Option<Job> {
+    voice::check_owner(app);
     if !app.online {
         return None;
     }
@@ -672,21 +715,30 @@ pub(crate) fn due(app: &mut App) -> Option<Job> {
         });
     }
     let Some(call) = state.queued.take() else {
-        let (serial, _) = state.step?;
-        return Some(Job {
-            serial,
-            call: state.step_call.take()?,
-            pill: true,
-        });
+        if let Some((serial, _)) = state.step
+            && let Some(call) = state.step_call.take()
+        {
+            return Some(Job {
+                serial,
+                call,
+                pill: true,
+                permit: None,
+            });
+        }
+        return voice::due(app);
     };
     Some(Job {
         serial: state.pending_serial,
         call,
         pill: false,
+        permit: None,
     })
 }
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) {
+    if voice::owns(app, outcome.serial) {
+        return voice::settle(app, outcome);
+    }
     if outcome.pill {
         return settle_step(app, outcome);
     }
@@ -706,6 +758,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
             if op == Op::Control("steer") {
                 state.correction = None;
             }
+            voice::status(app, &value["data"]);
         }
         Err(error) => {
             state.stale = op != Op::Read;
@@ -714,6 +767,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                 op.unconfirmed(),
                 bounded(&error, NOTICE_CHARS)
             ));
+            voice::cancel(app);
         }
     }
 }
@@ -829,7 +883,7 @@ pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
                 lines.push(row(&format!("Controlling {machine}"), TEXT, false));
             }
             let paused = matches!(status.phase, Phase::Paused(_));
-            if paused {
+            if matches!(&status.phase, Phase::Paused(reason) if reason == "user_takeover") {
                 lines.push(row("You have control", TEXT, true));
             }
             if let Some(instruction) = status.instruction() {

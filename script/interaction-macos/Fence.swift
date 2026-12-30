@@ -310,7 +310,7 @@ enum WindowSafety {
     }
 
     static func requireBackground(_ target: InteractionTarget, frontPID: Int32?) throws {
-        guard let frontPID else { throw Refusal.unverified }
+        guard let frontPID, frontPID > 0 else { throw Refusal.unverified }
         guard frontPID != target.pid else { throw Refusal.userTakeover }
     }
 
@@ -328,17 +328,39 @@ enum WindowSafety {
         return !id.isEmpty && !denied.contains { id == $0 || id.hasPrefix($0 + ".") }
     }
 
+    static func label(_ text: String) -> String {
+        let clean = OverlayShape.sanitized(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+        return String(clean.unicodeScalars.prefix(256)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func compact(_ text: String) -> String {
+        text.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    static func screen(role: String, subrole: String, names: [String]) throws {
+        if [role, subrole].contains(where: { ["AXSheet", "AXDialog", "AXSystemDialog", "AXPopover"].contains($0) }) {
+            throw Refusal.dialog
+        }
+        if names.contains(where: { compact($0).contains("captcha") }) { throw Refusal.captcha }
+        guard !sensitive(role: role, description: ""), !sensitive(role: subrole, description: ""),
+              !names.contains(where: { sensitive(role: role, description: $0) }) else { throw Refusal.sensitive }
+        if role == "AXWebArea" || subrole == "AXWebArea" { throw Refusal.unsupported }
+    }
+
     static func sensitive(role: String, description: String) -> Bool {
         let role = role.lowercased()
-        let text = description.lowercased().replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
-        let compact = text.filter { !$0.isWhitespace }
+        let text = description.lowercased()
+        let compact = Self.compact(text)
         if role == "axtextfield" || role == "axtextarea" {
             if text.split(whereSeparator: { !$0.isLetter }).contains("pin") || compact.hasPrefix("pin")
                 || ["cvv", "cvc", "passphrase", "secret", "token"].contains(where: { compact.contains($0) }) { return true }
         }
+        if text.split(whereSeparator: { !$0.isLetter }).contains(where: { ["cvv", "cvc", "secret", "token"].contains($0) }) { return true }
+        if text.contains(where: \.isNumber), text.split(whereSeparator: { !$0.isLetter }).contains("pin") { return true }
         return role.contains("secure") || ["password", "passcode", "passkey", "credential", "captcha", "securitycode",
                                           "verificationcode", "onetime", "twofactor", "otp", "creditcard", "cardnumber",
-                                          "apikey", "secretkey", "recoverycode", "bankaccount", "payment"].contains { compact.contains($0) }
+                                          "apikey", "secretkey", "recoverycode", "bankaccount", "payment", "passphrase",
+                                          "accesstoken", "refreshtoken", "privatekey", "bearer"].contains { compact.contains($0) }
     }
 
     static func canReplace(role: String, subrole: String, description: String, enabled: Bool, writable: Bool) -> Bool {
@@ -360,26 +382,26 @@ enum WindowSafety {
     }
 
     static func isWindowManagementControl(role: String, subrole: String, names: [String], actions: [String]) -> Bool {
-        if actions.contains("AXRaise") { return true }
+        if actions.contains("AXRaise") || actions.contains("AXActivate") { return true }
         if ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"].contains(subrole) { return true }
         if role == "AXTextField" || role == "AXTextArea" { return false }
         let windowActions = ["bringtofront", "bringalltofront", "bringwindowtofront", "raisewindow", "activatewindow", "focuswindow",
                              "showwindow", "newwindow", "openwindow", "zoomwindow", "minimizewindow", "closewindow", "fullscreen",
-                             "showinfinder", "revealinfinder", "openin", "switchdesktop", "movetospace", "movetodesktop"]
+                             "showinfinder", "revealinfinder", "openin", "switchdesktop", "movetospace", "movetodesktop",
+                             "openbrowser", "openlink", "newtab", "opentab", "switchspace", "quitapp", "hideapp", "activateapp"]
         return names.contains { name in
-            let label = name.lowercased().filter { !$0.isWhitespace && $0 != "-" && $0 != "_" }
-            return ["activate", "raise", "focus"].contains(label) || windowActions.contains { label.contains($0) }
+            let label = compact(name)
+            return ["activate", "raise", "focus", "minimize", "quit", "unhide"].contains(label) || windowActions.contains { label.contains($0) }
         }
     }
 
+    static let pressRoles: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXDisclosureTriangle", "AXSwitch", "AXToggleButton"]
+
     static func canPress(role: String, subrole: String, names: [String], enabled: Bool, actions: [String]) -> Bool {
-        guard enabled, actions.contains("AXPress"),
-              ["AXButton", "AXCheckBox", "AXRadioButton", "AXDisclosureTriangle"].contains(role),
-              !names.isEmpty,
+        guard enabled, actions.contains("AXPress"), pressRoles.contains(role), !names.isEmpty,
+              !["AXMenu", "AXMenuButton", "AXLink", "AXWebArea"].contains(subrole),
+              (try? screen(role: role, subrole: subrole, names: names)) != nil,
               !isWindowManagementControl(role: role, subrole: subrole, names: names, actions: actions) else { return false }
-        return !names.contains { name in
-            let label = name.lowercased().filter { !$0.isWhitespace && $0 != "-" && $0 != "_" }
-            return sensitive(role: role, description: name) || label.isEmpty
-        }
+        return names.allSatisfy { !label($0).trimmingCharacters(in: CharacterSet(charactersIn: "-_ ")).isEmpty }
     }
 }

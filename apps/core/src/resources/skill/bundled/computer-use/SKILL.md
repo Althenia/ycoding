@@ -2,46 +2,33 @@
 name: computer-use
 description: "Use when a task needs the interaction tool to operate a macOS application window in the background: reading or clicking its controls on the user's Mac. Do not use for web pages in Chrome, shell work, or coding tasks."
 metadata:
+  version: "1.1"
   display-name: "Computer use"
   purpose: "Operate one macOS application window through the interaction tool."
   applicability: "Native macOS application windows; not for web pages in Chrome or shell work."
   triggers: "operate a Mac app, click a window control, read an application window"
-  capabilities: "window observation, clicking, typing"
-  prerequisites: "macOS with the computer-use helper, user approval for each action"
+  capabilities: "window discovery, nonactivating launch, observation, clicking, typing, stop control"
+  prerequisites: "macOS, the signed YCoding Interaction helper, Accessibility access and Session authority"
   related: "browser-use"
 ---
 # Computer use
 
-Operate a macOS application window through the single `interaction` tool. Every action needs the user's approval and targets one exact window.
+Use `interaction` for one exact Mac window. The Session's permissions, guardrails and macOS access checks apply. Never use a shell, global input, the clipboard or a focus workaround to operate the app.
 
-## Start
+## Select the window
 
-1. Call `interaction` with `operation: "request"` and a `selection` for macOS naming the application window. Do not guess the window; ask the user which one if unclear.
-2. Poll `operation: "status"` until the state is `active`. The user approves natively on the Mac; do not act before then. If the request is rejected or stopped, tell the user and stop.
-3. Keep the `generation` from the active status. A new request or a stop invalidates it.
+1. Use `operation: "request"`, `selection.platform: "macos"` and the app's exact `selection.bundleID`. Discovery does not launch the app. Add `selection.launch: true` only when asked to open the app, without a target ID. The helper checks for an existing window first. Do not repeat an uncertain launch.
+2. A single eligible window attaches directly. For a `windows` result, select only an exact returned `selection.targetID` for the same bundle. Never guess which window the person meant. If no match is safe, report what is missing.
+3. Check `operation: "status"`. Wait for `active` and use its `generation`. Pending is not active. A new grant or Stop invalidates the previous generation.
 
-## Background only
+## Observe and act
 
-Actions run in the background. YCoding never activates the app, raises the window, switches Spaces, or takes the keyboard or cursor from the user. If an action cannot complete without the foreground, it pauses on its first attempt with its reason and waits for the user's Resume or Stop; YCoding never retries it with focus emulation or any other focus workaround.
+- Call `observe` at the active generation. Use only current element IDs and the fresh `revision`. Rows without actions provide context, not input targets. If only a title or inspection limit appears, report what is readable; do not invent a control.
+- Call `perform` with the generation, revision and one action. For an irreversible action or `confirmation_required`, use `confirm` on that exact action and revision. Perform it once only if confirmed. Observe again after each action or `stale` result, and verify the outcome.
+- Work in the background. Do not raise a window, switch Spaces, activate an app, move the person's pointer or take keyboard focus. Stop on sensitive fields, payments and CAPTCHAs. Never enter secrets, solve challenges or ask for private values in chat.
 
-## Act
+## Pause and stop
 
-- Call `observe` with the active `generation`. Act only with element IDs and the `revision` from the latest observation.
-- Call `perform` with `generation`, `revision`, and one `action`. Observe again after every action or any `stale` result; never reuse old IDs.
-- Request exact confirmation (`operation: "confirm"` with the same action and revision) before anything irreversible: sending, purchasing, deleting, overwriting, or changing system or account settings. Perform only after the user approves.
-- Touch only the granted window. Do not act on other windows or apps.
+A `paused` result or status stops all work on the target. Do not retry, observe or work around the pause. Report the reason and end the turn. For `foreground_required`, explain that background control is blocked, not that the person took over. They can finish the step manually and switch away from the app before Resume. A dialog, file picker, CAPTCHA or sensitive field requires the person. Respect `user_takeover`. Only after status returns to `active`, observe again before acting.
 
-## Paused
-
-Status or a result of `paused` carries a `reason`: `foreground_required`, `file_chooser`, `dialog`, `captcha`, `sensitive`, or `user_takeover`. The user must act on the Mac.
-
-- Stop acting. Do not retry, observe in a loop, or work around the pause.
-- Tell the user exactly what is needed, for example "Dismiss the open dialog in the app, then resume."
-- Continue only after status returns to `active`; observe again before acting.
-
-## Stop and safety
-
-- Stop on password, one-time-code, payment, or other sensitive fields and on CAPTCHAs. Hand control to the user. Never ask the user to paste secrets into the chat.
-- Stop on uncertain results. Observe, or ask the user, before repeating an action.
-- The user can press Stop at any time. After a stop, the generation is dead: report what was done and do not request again unless asked.
-- The tool returns element data, not pixels.
+On an uncertain result, stop and report the uncertainty; never replay the action. To end this Session's own active or paused background Mac grant, use `operation: "stop"` with its exact `generation`. This does not quit the app. A stopped grant cannot be reused. Report unconfirmed cleanup separately. After a person stops control, do not request it again unless asked.

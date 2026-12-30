@@ -303,3 +303,161 @@ fn permission_identity_is_an_opaque_digest_without_server_text() {
     );
     assert!(!identity.contains("skills") && !identity.contains("skill://"));
 }
+
+#[test]
+fn mcp_wire_skills_require_a_valid_resources_declaration_not_just_the_key() {
+    for resources in ["{}", r#"{"listChanged":false,"subscribe":true}"#] {
+        let raw = parse_json(&format!(
+            r#"{{"resources":{resources},"extensions":{{"io.modelcontextprotocol/skills":{{}}}}}}"#
+        ))
+        .unwrap();
+        assert!(skills::capability(&raw).is_some(), "{resources}");
+    }
+    for resources in [
+        "null",
+        "false",
+        "true",
+        "2",
+        "[]",
+        r#""resources""#,
+        r#"{"subscribe":"true"}"#,
+        r#"{"listChanged":1}"#,
+    ] {
+        let raw = parse_json(&format!(
+            r#"{{"resources":{resources},"extensions":{{"io.modelcontextprotocol/skills":{{"directoryRead":true}}}}}}"#
+        )).unwrap();
+        assert_eq!(skills::capability(&raw), None, "{resources}");
+    }
+}
+
+#[test]
+fn mcp_wire_entry_checks_fastmcp_names_and_unicode_description_boundaries() {
+    let entry = |name: &str, description: &str| {
+        let value = serde_json::json!({
+            "uri":format!("skill://team/{name}/SKILL.md"),
+            "frontmatter":{"name":name,"description":description},
+            "resources":"dynamic"
+        });
+        skills::entry(&"team".into(), &parse_json(&value.to_string()).unwrap())
+    };
+    let description = "🌿".repeat(1024);
+    for name in ["a", "issue-triage-2", &"z".repeat(64)] {
+        let valid = entry(name, &description).unwrap();
+        assert_eq!(valid.frontmatter.name.as_str(), Some(name));
+        assert_eq!(
+            valid.frontmatter.description.as_str(),
+            Some(description.as_str())
+        );
+    }
+    for name in [
+        "",
+        " ",
+        "Upper",
+        "no_space",
+        "x.y",
+        "-first",
+        "last-",
+        "double--dash",
+        &"a".repeat(65),
+    ] {
+        assert!(entry(name, "d").is_err(), "accepted {name:?}");
+    }
+    for text in ["", " \n\t\u{2002}", &format!("{description}x")] {
+        assert!(
+            entry("triage", text).is_err(),
+            "description length {}",
+            text.chars().count()
+        );
+    }
+}
+
+#[test]
+fn mcp_wire_entry_rejects_raw_path_redirection_before_url_normalization() {
+    for prefix in [
+        "group/../team",
+        "group/%2e%2e/team",
+        "group/%2E./team",
+        "group/./team",
+        "group/%2fteam",
+        "group/a%2Fb",
+        "group/a%5Cb",
+        "group/a%00b",
+        "group/%zz",
+    ] {
+        let uri = format!("skill://org/{prefix}/triage/SKILL.md");
+        let resources = parse_json(&format!(
+            r#"[{{"uri":"{uri}","digest":"{}","size":0}}]"#,
+            skills::digest(b"")
+        ))
+        .unwrap();
+        for manifest in [resources, JsonValue::String("dynamic".into())] {
+            assert!(
+                skills::entry(&"origin".into(), &raw(&uri, "triage", manifest)).is_err(),
+                "{prefix}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mcp_wire_relative_files_cannot_backtrack_or_reenter_the_same_skill_root() {
+    let entry = skills::entry(
+        &"team".into(),
+        &raw(
+            "skill://org/support/triage/SKILL.md",
+            "triage",
+            JsonValue::String("dynamic".into()),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        skills::resolve(&entry, "references/form%20one.md").as_deref(),
+        Some("skill://org/support/triage/references/form%20one.md")
+    );
+    for reference in [
+        "references/../routing.md",
+        "references/%2e%2E/routing.md",
+        "references/.%2E/routing.md",
+        "../triage/routing.md",
+        "/support/triage/routing.md",
+        "//org/support/triage/routing.md",
+        "references/team%2Frouting.md",
+        "references/team%5crouting.md",
+        "references/%00routing.md",
+    ] {
+        assert_eq!(skills::resolve(&entry, reference), None, "{reference}");
+    }
+}
+
+#[test]
+fn mcp_wire_approval_identity_changes_for_each_manifest_revision() {
+    let entry = static_entry();
+    let identity = |entry: &Entry| skills::identity_by(entry, Ord::cmp);
+    let original = identity(&entry);
+    let ycoding_schema::mcp_skill::Resources::Entries(mut files) = entry.resources.clone() else {
+        panic!("missing static manifest")
+    };
+    let mut revised = entry.clone();
+    let mut guide = files.pop().unwrap();
+    revised.resources = ycoding_schema::mcp_skill::Resources::Entries(files.clone());
+    assert_ne!(identity(&revised), original, "supporting file removed");
+    assert_eq!(
+        skills::authorize_read(&entry.server, &revised, &guide.uri),
+        Err(Reason::UnlistedResource)
+    );
+
+    let changed = skills::entry(&entry.server, &raw("skill://a/SKILL.md", "a", parse_json(&format!(
+        r#"[{{"uri":"skill://a/SKILL.md","digest":"{}","size":8}},{{"uri":"skill://a/references/GUIDE.md","digest":"{}","size":8}}]"#,
+        skills::digest(b"# Guide\n"), skills::digest(b"# Other\n")
+    )).unwrap())).unwrap();
+    assert_ne!(identity(&changed), original, "same size, new digest");
+    files.push(guide.clone());
+    guide.uri = "skill://a/references/APPENDIX.md".into();
+    files.push(guide.clone());
+    revised.resources = ycoding_schema::mcp_skill::Resources::Entries(files);
+    assert_ne!(identity(&revised), original, "supporting file added");
+    assert_eq!(
+        skills::authorize_read(&entry.server, &entry, &guide.uri),
+        Err(Reason::UnlistedResource)
+    );
+}

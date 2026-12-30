@@ -188,6 +188,22 @@ fn screen_target_maps_all_seven_live_control_screens_and_excludes_others() {
 }
 
 #[test]
+fn background_window_pause_never_labels_the_operator_as_taking_over() {
+    let mut held = view(
+        Read::Ready(Status::Paused {
+            platform: Platform::Macos,
+            generation: generation(),
+            label: "Synthetic window".into(),
+            reason: PauseReason::ForegroundRequired,
+        }),
+        Some(pill_report(true)),
+    );
+    held.live.as_mut().unwrap().mode = Mode::Background;
+    assert_ne!(pill_visual_state(&held), PillVisual::Takeover);
+    assert_eq!(pill_status_copy(&held), "Paused · Window needs attention");
+}
+
+#[test]
 fn pill_visual_state_never_fakes_active_or_verified_for_unconfirmed_outcomes() {
     let idle = view(Read::Ready(Status::Unavailable), Some(pill_report(true)));
     assert_eq!(pill_visual_state(&idle), PillVisual::Idle);

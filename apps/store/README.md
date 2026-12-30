@@ -235,6 +235,8 @@ When no work remains open, Core moves the same book to `coordination.context.<gr
 
 A failed voice wake uses an existing `kv` row keyed by Session and admission sequence. It holds only the admitted input ID. Promotion, withdrawal or Session deletion removes it.
 
+For a completed MCP `skill` call addressed by `server` and `uri` instead of `id`, [Session diagnostics](./src/session/diagnostics.rs) use the stored receipt's `skillID` only if both fields match its `entry`. This applies to direct calls and settled children of `execute`.
+
 The unreleased version-1 `session_task` record includes nullable `owner_pid`
 (`i64`) and `owner_started` (lossless string) fields after `attempt_started`.
 Presence tags preserve each SQL NULL independently and start-time text is stored

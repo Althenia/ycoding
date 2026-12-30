@@ -302,7 +302,7 @@ Without a `prompts/<family>.md` override, the bundled template is used from the 
 
 For Git Locations, the runtime also discovers skills in `<global config>/repos/<repo_id>/skills/` and agents in the matching `agents/` directory. The repository skill directory is added after every other skill source, so it overrides a same-ID skill from any of them. The repository agent directory is applied before every other agent definition, so any other definition with the same ID updates it. The skill's location identifies its winning source, and the catalog applies configured skill capabilities.
 
-Skills are reusable instruction bundles discovered from local directories or configured HTTP(S) sources.
+Skills are reusable instruction bundles. [MCP-served skills](#loading-an-mcp-skill) have a server and entry URI, separate from the local and HTTP(S) source order below.
 
 ### Sources
 
@@ -652,13 +652,34 @@ An MCP server can contribute:
 - prompts, exposed through the command catalog;
 - instructions;
 - static resources;
-- resource templates.
+- resource templates;
+- skills.
 
-Servers declaring the Resources capability and `io.modelcontextprotocol/skills` can also contribute MCP-served skills. Discovery exposes metadata only: the host-assigned server label, a `SKILL.md` URI, frontmatter, and a declared resource manifest. Listing and selecting metadata never read skill-file bytes. The pair of server label and URI gives the model-facing skill identity; the server's self-reported name does not replace the configured label. An entry whose frontmatter `name` differs from the skill directory in its URI, or whose manifest lists a resource outside the skill, a duplicate resource, more resources or bytes than the limits, or no `SKILL.md`, is rejected.
+See [MCP configuration](./configuration.md#mcp) for local and remote servers, protocol negotiation and authentication.
 
-Loading an MCP-served skill is lazy and requires the `skill` tool permission. For a fixed manifest, YCoding first binds approval to a digest-derived identity of the server, skill URI, and complete resource manifest, then fetches `SKILL.md`. It verifies the retrieved file's manifest membership, size, digest, and parsed frontmatter before content reaches the model. Dynamic manifests are listed but cannot load. Supporting resources are read only by a later `skill` call for an already active skill, from the manifest retained by its durable activation; unlisted, changed, malformed, or escaping resource references fail without exposing bytes or downloading files to disk.
+### Loading an MCP skill
 
-See [`configuration.md`](./configuration.md#mcp) for local and remote server shapes.
+The server must declare `resources` and `extensions["io.modelcontextprotocol/skills"]` in its capabilities. `skills/list` supplies metadata only: the `SKILL.md` URI, frontmatter and file manifest. Connecting and listing never fetch file contents. The model sees the permitted skill’s catalog ID, name, description and configured server name. The ID comes from the **configured server and URI**, not the server’s self-reported name or the skill name alone.
+
+Pass the catalog `id` to the `skill` tool, or supply `server` and the full `uri` instead. Do not combine the two forms. Direct lookup uses `skills/get` and works even if `skills/list` omitted the entry. For example, with a server configured as `loopback`:
+
+```json
+{"server":"loopback","uri":"skill://support/issue-triage/SKILL.md"}
+```
+
+Both forms check the current entry and respect `capabilities.skills`. A fixed manifest must include `SKILL.md` and contain at most **512 files and 16 MiB total**, including that file. Each file needs a unique `uri` inside the skill directory, its raw byte `size` and a `digest` of `sha256:` followed by 64 lowercase hexadecimal digits. The frontmatter `name` must match the directory and the [skill name and description rules](#supported-layouts) apply. Invalid entries are omitted from listings and fail direct lookup. A `dynamic` manifest can be listed but not loaded.
+
+Before `resources/read`, YCoding checks `skill` permission against the skill ID and the complete manifest for that server and URI. The response must contain exactly one matching part: text or a canonical base64 blob. YCoding checks the original byte count and SHA-256 digest without changing line endings or Unicode. `SKILL.md` must decode as UTF-8 and every parsed frontmatter field must match the entry.
+
+The first successful load returns `skillID` and up to 10 supporting file names. The completed tool message retains the verified entry for the [active Session skill](./runtime.md#skills). To read a file, use the same address or pass the returned ID as `id` and add a relative `resource`:
+
+```json
+{"server":"loopback","uri":"skill://support/issue-triage/SKILL.md","resource":"references/routing.md"}
+```
+
+The read repeats the permission and byte checks against the **retained** manifest. Absolute paths, traversal, unlisted files and changed bytes fail. Reloading the same active manifest returns `alreadyActive`; a changed manifest requires a new permission check. Directory listing is optional (`directoryRead: true`) and never expands the manifest.
+
+Reading a nested `SKILL.md` does not activate it. The tool neither installs files locally nor executes them. Digests verify bytes, not publisher trust; instructions and `allowed-tools` grant no authority.
 
 ## Reload behavior
 

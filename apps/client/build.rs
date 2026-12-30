@@ -1,5 +1,18 @@
 use std::{env, path::PathBuf, process::Command};
 
+fn xcrun(args: &[&str]) -> String {
+    let output = Command::new("xcrun")
+        .args(["--sdk", "macosx"])
+        .args(args)
+        .output()
+        .expect("query macOS toolchain");
+    assert!(output.status.success(), "xcrun {args:?} failed");
+    String::from_utf8(output.stdout)
+        .expect("macOS toolchain metadata")
+        .trim()
+        .to_owned()
+}
+
 fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
@@ -55,6 +68,43 @@ fn main() {
             obj
         })
         .collect();
+    let sdk = xcrun(&["--show-sdk-version"]);
+    assert!(
+        sdk.split('.')
+            .next()
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 26),
+        "On-device speech requires the macOS 26 SDK or newer; found {sdk}"
+    );
+    let compiler = PathBuf::from(xcrun(&["--find", "swiftc"]));
+    let toolchain = compiler
+        .ancestors()
+        .nth(2)
+        .expect("Swift toolchain usr directory");
+    let speech_object = out.join("speech_swift.o");
+    assert!(
+        Command::new("xcrun")
+            .args([
+                "--sdk",
+                "macosx",
+                "swiftc",
+                "-emit-object",
+                "-parse-as-library",
+                "-module-name",
+                "YCodingCLISpeech",
+                "-swift-version",
+                "5",
+                "-O",
+                "-target",
+                &format!("{arch}-apple-macos{deployment}"),
+                speech,
+                "-o",
+            ])
+            .arg(&speech_object)
+            .status()
+            .expect("compile CLI on-device speech")
+            .success()
+    );
     let archive = out.join("libycoding_voice_device.a");
     let _ = std::fs::remove_file(&archive);
     assert!(
@@ -62,6 +112,7 @@ fn main() {
             .args(["--sdk", "macosx", "ar", "rcs"])
             .arg(&archive)
             .args(&objects)
+            .arg(&speech_object)
             .status()
             .expect("archive macOS voice device")
             .success()
@@ -92,7 +143,17 @@ fn main() {
             .expect("run macOS speech compiler")
             .success()
     );
-    println!("cargo:rustc-env=YCODING_SPEECH_DYLIB={}", dylib.display());
+    println!(
+        "cargo:rustc-link-search=native={}/lib/swift/macosx",
+        toolchain.display()
+    );
+    println!(
+        "cargo:rustc-link-search=native={}/usr/lib/swift",
+        xcrun(&["--show-sdk-path"])
+    );
+    println!(
+        "cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift,-weak-lswift_Concurrency,-weak_framework,Speech"
+    );
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=ycoding_voice_device");
     for framework in ["AVFoundation", "AudioToolbox", "CoreAudio", "Foundation"] {

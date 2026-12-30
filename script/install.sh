@@ -1259,7 +1259,7 @@ case "$target" in
 esac
 
 case "$version" in
-  "$mac_alpha" | 0.5.0-alpha.2 | 0.5.0-alpha.3 | 0.5.0-alpha.4)
+  "$mac_alpha" | 0.5.0-alpha.2 | 0.5.0-alpha.3 | 0.5.0-alpha.4 | 0.5.0-alpha.5)
     [ "$target" = darwin-arm64 ] || fail "YCoding $version is available only for Apple Silicon."
     ;;
 esac

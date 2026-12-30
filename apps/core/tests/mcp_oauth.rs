@@ -11,8 +11,12 @@ use std::{
 };
 use ycoding_core::exec::{JoinSet, TaskHandle};
 use ycoding_core::resources::{
+    auth::integration::Registry,
     credential,
-    mcp::client::{Connection, Hooks},
+    mcp::{
+        Service,
+        client::{Connection, Hooks},
+    },
 };
 use ycoding_schema::{DomainDecode, mcp::ServerConfig, parse_json};
 use ycoding_store::{Catalog, Metadata, Options, Store, resources};
@@ -29,6 +33,7 @@ struct State {
     rejected_refresh: bool,
     unsafe_endpoint: bool,
     registered_tools: bool,
+    live_catalog: bool,
     challenge_override: bool,
     reject_next: bool,
     always_reject: bool,
@@ -36,11 +41,70 @@ struct State {
     opaque_issuer: bool,
     malformed_metadata: bool,
     malformed_registration: bool,
+    registration_fault: Option<&'static str>,
     resource_fault: Option<&'static str>,
+    metadata_fault: Option<&'static str>,
+    oidc: bool,
     issuer_dialect_path: bool,
     scope_challenges: Vec<String>,
     response_scope: Option<String>,
     iss_supported: bool,
+}
+impl State {
+    fn authorization_metadata(&self, base: &str, path: &str) -> (u16, Value) {
+        let oidc = path == "/issuer/.well-known/openid-configuration";
+        if self.metadata_fault == Some("absent") || oidc != self.oidc {
+            return (404, json!({}));
+        }
+        let issuer = match self.metadata_fault {
+            Some("slash") => format!("{base}/issuer/"),
+            Some("scheme") => format!("{base}/issuer").replacen("http:", "HTTP:", 1),
+            Some("escaped") => format!("{base}/%69ssuer"),
+            Some("other") => format!("{base}/issuer"),
+            _ if self.opaque_issuer => "opaque-issuer".to_owned(),
+            _ if path == "/.well-known/oauth-authorization-server" => base.to_owned(),
+            _ if self.issuer_dialect_path => format!("{base}/issuer/openid-configuration"),
+            _ => format!("{base}/issuer"),
+        };
+        let mut value = json!({
+            "issuer": issuer,
+            "authorization_endpoint": if self.unsafe_endpoint { "javascript:alert(1)".to_owned() } else { format!("{base}/authorize") },
+            "token_endpoint": format!("{base}/token"),
+            "registration_endpoint": format!("{base}/register"),
+            "response_types_supported": if self.malformed_metadata { json!(["code",1]) } else { json!(["code"]) },
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none","client_secret_post","client_secret_basic"],
+            "scopes_supported": ["tools","offline_access"],
+            "authorization_response_iss_parameter_supported": self.iss_supported,
+        });
+        if oidc {
+            value["jwks_uri"] = json!(format!("{base}/jwks"));
+            value["subject_types_supported"] = json!(["public"]);
+            value["id_token_signing_alg_values_supported"] = json!(["RS256"]);
+        }
+        match self.metadata_fault {
+            Some("pkce") => {
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("code_challenge_methods_supported");
+            }
+            Some("plain") => value["code_challenge_methods_supported"] = json!(["plain"]),
+            Some("flag") => value["authorization_response_iss_parameter_supported"] = json!("true"),
+            Some("unadvertised") => {
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("authorization_response_iss_parameter_supported");
+            }
+            Some("insecure") => {
+                value["authorization_endpoint"] = json!("http://auth.example/authorize")
+            }
+            Some("fragment") => value["token_endpoint"] = json!(format!("{base}/token#frag")),
+            _ => (),
+        }
+        (200, value)
+    }
 }
 impl Server {
     async fn new() -> Self {
@@ -103,8 +167,14 @@ impl Server {
                             "/.well-known/oauth-protected-resource/mcp" | "/challenge-meta" if state.resource_fault == Some("server") => (503, json!({})),
                             "/.well-known/oauth-protected-resource/mcp" | "/challenge-meta" if state.resource_fault == Some("malformed") => (200, json!({"resource":1})),
                             "/.well-known/oauth-protected-resource/mcp" | "/challenge-meta" => (200, json!({"resource":format!("{base}/mcp"),"authorization_servers":[format!("{base}/issuer{}",if state.issuer_dialect_path {"/openid-configuration"} else {""})],"scopes_supported":["tools"]})),
-                            "/.well-known/oauth-authorization-server/issuer" | "/.well-known/oauth-authorization-server/issuer/openid-configuration" | "/.well-known/oauth-authorization-server" => (200, json!({"issuer":if state.opaque_issuer {"opaque-issuer".to_owned()} else {format!("{base}/issuer")},"authorization_endpoint":if state.unsafe_endpoint { "javascript:alert(1)".to_owned() } else { format!("{base}/authorize") },"token_endpoint":format!("{base}/token"),"registration_endpoint":format!("{base}/register"),"response_types_supported":if state.malformed_metadata {json!(["code",1])} else {json!(["code"])},"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","client_secret_post","client_secret_basic"],"scopes_supported":["tools","offline_access"],"authorization_response_iss_parameter_supported":state.iss_supported})),
-                            "/register" => (201, json!({"client_id":"fixture-client","client_secret":"fixture-client-secret","token_endpoint_auth_method":"client_secret_post","redirect_uris":if state.malformed_registration {json!("invalid")} else {body["redirect_uris"].clone()},"unknown_registration_field":"must-be-discarded"})),
+                            "/.well-known/oauth-authorization-server/issuer" | "/.well-known/oauth-authorization-server/issuer/openid-configuration" | "/.well-known/oauth-authorization-server" | "/issuer/.well-known/openid-configuration" => state.authorization_metadata(&base, path),
+                            "/register" => (201, json!({
+                                "client_id": if state.registration_fault == Some("empty") { "" } else { "fixture-client" },
+                                "client_secret":"fixture-client-secret",
+                                "token_endpoint_auth_method":"client_secret_post",
+                                "redirect_uris": if state.malformed_registration { json!("invalid") } else if state.registration_fault == Some("mismatch") { json!(["https://other.example/callback"]) } else { body["redirect_uris"].clone() },
+                                "unknown_registration_field":"must-be-discarded"
+                            })),
                             "/token" => {
                                 let form: BTreeMap<_, _> = url::form_urlencoded::parse(raw.as_bytes()).into_owned().collect();
                                 if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
@@ -116,6 +186,22 @@ impl Server {
                             "/mcp" if body["method"] == "prompts/get" && !state.scope_challenges.is_empty() => { state.response_scope = Some(state.scope_challenges.remove(0)); (403, json!({})) },
                             "/mcp" if state.always_reject || state.reject_next || !headers.lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture-fresh") || line.eq_ignore_ascii_case("authorization: Bearer fixture-access")) => { state.reject_next = false; (401, json!({})) },
                             "/mcp" if body.get("id").is_none() => (202, json!({})),
+                            "/mcp" if state.live_catalog => {
+                                assert_eq!(method, "POST");
+                                let result = match body["method"].as_str().unwrap() {
+                                    "server/discover" => json!({
+                                        "resultType":"complete", "ttlMs":0, "cacheScope":"private",
+                                        "supportedVersions":["2026-07-28"], "capabilities":{"tools":{}}
+                                    }),
+                                    "tools/list" => json!({
+                                        "resultType":"complete", "ttlMs":0, "cacheScope":"private",
+                                        "tools":[{"name":"echo","inputSchema":{"type":"object"}}]
+                                    }),
+                                    "tools/call" => json!({"resultType":"complete", "content":[{"type":"text","text":"ok"}]}),
+                                    other => panic!("unexpected live catalog method {other}"),
+                                };
+                                (200, json!({"jsonrpc":"2.0","id":body["id"],"result":result}))
+                            }
                             "/mcp" => (200, json!({"jsonrpc":"2.0","id":body["id"],"result": match body["method"].as_str().unwrap() {"initialize"=>json!({"protocolVersion":"2025-11-25","serverInfo":{"name":"auth-fixture","version":"1"},"capabilities":if state.registered_tools {json!({"tools":{},"prompts":{}})} else {json!({})}}), "tools/list"=>json!({"tools":[]}), "prompts/list"=>json!({"prompts":[]}), "prompts/get"=>json!({"messages":[{"role":"user","content":{"type":"text","text":"ok"}}]}), _=>json!({})}})),
                             _ => (404, json!({})),
                         }
@@ -726,10 +812,7 @@ async fn connect_presents_persisted_oauth_without_opening_a_browser() {
 
 #[compio::test]
 async fn integration_registration_owns_methods_and_reconnects_on_credential_changes() {
-    use ycoding_core::resources::{
-        auth::integration::Registry,
-        mcp::{Event, Service, oauth},
-    };
+    use ycoding_core::resources::mcp::{Event, oauth};
     use ycoding_schema::{DomainEncode, mcp::Status};
     let server = Server::new().await;
     server.state.lock().unwrap().registered_tools = true;
@@ -1008,11 +1091,10 @@ async fn sdk_metadata_and_registration_validation_accept_opaque_issuer_and_rejec
     let ServerConfig::Remote(config) = server.config() else {
         unreachable!()
     };
-    server.state.lock().unwrap().opaque_issuer = true;
     let attempt = oauth::authorize("oauth-server", &config).await;
     assert!(
         attempt.is_ok(),
-        "SDK issuer strings do not require URL syntax"
+        "matching authorization-server metadata must succeed"
     );
     attempt.unwrap().cancel().await.unwrap();
     server.state.lock().unwrap().malformed_metadata = true;
@@ -1363,5 +1445,848 @@ async fn callback_error_is_shown_only_after_state_and_issuer_verification() {
     assert_eq!(result.err(), Some(oauth::Error::Rejected));
     assert!(page.contains("Denied by the account owner"));
     assert_eq!(token_requests(&server), 0);
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_2026_binds_the_exact_issuer_before_using_oauth_or_oidc_metadata() {
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    let ServerConfig::Remote(config) = server.config() else {
+        unreachable!()
+    };
+    for (oidc, fault, opaque, dialect, root) in [
+        (false, Some("slash"), false, false, false),
+        (false, Some("scheme"), false, false, false),
+        (false, Some("escaped"), false, false, false),
+        (false, None, true, false, false),
+        (false, Some("other"), false, true, false),
+        (false, Some("other"), false, false, true),
+        (true, Some("slash"), false, false, false),
+    ] {
+        {
+            let mut state = server.state.lock().unwrap();
+            state.oidc = oidc;
+            state.metadata_fault = fault;
+            state.opaque_issuer = opaque;
+            state.issuer_dialect_path = dialect;
+            state.resource_fault = root.then_some("server");
+        }
+        assert_eq!(
+            oauth::authorize("oauth-server", &config).await.err(),
+            Some(oauth::Error::IssuerMismatch),
+            "oidc={oidc} {fault:?} opaque={opaque} dialect={dialect} root={root}"
+        );
+    }
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|(method, _, _, _)| method == "GET")
+    );
+    server.state.lock().unwrap().metadata_fault = None;
+    let attempt = oauth::authorize("oauth-server", &config).await.unwrap();
+    let requests = server.state.lock().unwrap().requests.clone();
+    let paths = requests
+        .iter()
+        .rev()
+        .take(4)
+        .map(|(_, path, _, _)| path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "/register",
+            "/issuer/.well-known/openid-configuration",
+            "/.well-known/openid-configuration/issuer",
+            "/.well-known/oauth-authorization-server/issuer"
+        ]
+    );
+    attempt.cancel().await.unwrap();
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_2026_missing_metadata_and_invalid_capabilities_stop_before_registration() {
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    let ServerConfig::Remote(config) = server.config() else {
+        unreachable!()
+    };
+    for (oidc, fault) in [
+        (false, "absent"),
+        (false, "pkce"),
+        (true, "pkce"),
+        (false, "plain"),
+        (false, "flag"),
+        (true, "flag"),
+        (false, "insecure"),
+        (false, "fragment"),
+    ] {
+        {
+            let mut state = server.state.lock().unwrap();
+            state.oidc = oidc;
+            state.metadata_fault = Some(fault);
+        }
+        assert_eq!(
+            oauth::authorize("oauth-server", &config).await.err(),
+            Some(oauth::Error::Discovery),
+            "oidc={oidc} {fault}"
+        );
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .all(|(method, _, _, _)| method == "GET")
+        );
+    }
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_2026_legacy_root_discovery_still_binds_the_mcp_resource() {
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    server.state.lock().unwrap().resource_fault = Some("server");
+    let (result, _) = callback(&server, |params| {
+        assert_eq!(params.get("resource"), Some(&format!("{}/mcp", server.url)));
+        vec![
+            ("state".into(), params["state"].clone()),
+            ("code".into(), "fixture-code".into()),
+        ]
+    })
+    .await;
+    let ycoding_schema::credential::Value::OAuth(value) = result.unwrap().domain().unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(
+        oauth::to_tokens(&value, oauth::now()).unwrap()["issuer"],
+        server.url
+    );
+    let requests = server.state.lock().unwrap().requests.clone();
+    let token = requests
+        .iter()
+        .find(|(_, path, _, _)| path == "/token")
+        .unwrap();
+    let form: BTreeMap<_, _> = url::form_urlencoded::parse(token.3.as_str().unwrap().as_bytes())
+        .into_owned()
+        .collect();
+    assert_eq!(form["resource"], format!("{}/mcp", server.url));
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_2026_unadvertised_issuers_must_match_and_callbacks_must_be_unambiguous() {
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    let issuer = format!("{}/issuer", server.url);
+    server.state.lock().unwrap().metadata_fault = Some("unadvertised");
+    for (field, invalid, expected) in [
+        ("iss", "https://other.example", oauth::Error::IssuerMismatch),
+        ("iss", issuer.as_str(), oauth::Error::IssuerMismatch),
+        ("state", "other", oauth::Error::StateMismatch),
+        ("code", "other", oauth::Error::CodeRequired),
+    ] {
+        let (result, _) = callback(&server, |params| {
+            vec![
+                (field.into(), invalid.into()),
+                ("state".into(), params["state"].clone()),
+                ("code".into(), "fixture-code".into()),
+                ("iss".into(), issuer.clone()),
+            ]
+        })
+        .await;
+        assert_eq!(result.err(), Some(expected), "duplicate {field}");
+    }
+    for invalid in [
+        "".to_owned(),
+        format!("{issuer}/"),
+        issuer.replacen("http:", "HTTP:", 1),
+    ] {
+        let (result, page) = callback(&server, |params| {
+            vec![
+                ("state".into(), params["state"].clone()),
+                ("error".into(), "access_denied".into()),
+                ("error_description".into(), "unverified error".into()),
+                ("iss".into(), invalid.clone()),
+            ]
+        })
+        .await;
+        assert_eq!(result.err(), Some(oauth::Error::IssuerMismatch));
+        assert!(!page.contains("unverified error"));
+    }
+    let (result, page) = callback(&server, |params| {
+        vec![
+            ("state".into(), params["state"].clone()),
+            ("iss".into(), "https://other.example".into()),
+            ("iss".into(), issuer.clone()),
+            ("error".into(), "access_denied".into()),
+            ("error_description".into(), "unverified error".into()),
+        ]
+    })
+    .await;
+    assert_eq!(result.err(), Some(oauth::Error::IssuerMismatch));
+    assert!(!page.contains("unverified error"));
+    assert_eq!(token_requests(&server), 0);
+    for iss in [Some(&issuer), None] {
+        let (result, _) = callback(&server, |params| {
+            let mut query = vec![
+                ("state".into(), params["state"].clone()),
+                ("code".into(), "fixture-code".into()),
+            ];
+            query.extend(iss.map(|iss| ("iss".into(), iss.clone())));
+            query
+        })
+        .await;
+        assert!(result.is_ok());
+    }
+    assert_eq!(token_requests(&server), 2);
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_2026_refresh_requires_consistent_exact_token_and_registration_issuers() {
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    let ServerConfig::Remote(config) = server.config() else {
+        unreachable!()
+    };
+    let store = store();
+    let credentials = credential::Service::new(store.client());
+    let id = oauth::integration_id("oauth-server", &config.url).unwrap();
+    let issuer = format!("{}/issuer", server.url);
+    let slash = format!("{issuer}/");
+    for (token_issuer, client_issuer) in [
+        (Some(&slash), &issuer),
+        (Some(&issuer), &slash),
+        (None, &slash),
+    ] {
+        let mut tokens = json!({"access_token":"fixture-expired", "refresh_token":"fixture-refresh", "token_type":"Bearer"});
+        if let Some(issuer) = token_issuer {
+            tokens["issuer"] = json!(issuer);
+        }
+        let client = json!({"client_id":"fixture-client", "issuer":client_issuer});
+        let value = oauth::to_credential(&id, &config.url, &tokens, Some(&client), 1).unwrap();
+        let info = credentials
+            .create("fixture-binding".into(), id.clone(), None, value, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            oauth::refresh(&credentials, &info, &config).await.err(),
+            Some(oauth::Error::NeedsAuth)
+        );
+        assert_eq!(token_requests(&server), 0);
+        assert_eq!(credentials.get(info.id()).unwrap().unwrap(), info);
+    }
+    credentials.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_2026_changed_issuer_prepares_new_native_registration_without_sending_old_credentials()
+ {
+    use ycoding_core::resources::mcp::{client::Error, oauth};
+    let server = Server::new().await;
+    let ServerConfig::Remote(config) = server.config() else {
+        unreachable!()
+    };
+    let store = store();
+    let credentials = credential::Service::new(store.client());
+    let id = oauth::integration_id("oauth-server", &config.url).unwrap();
+    let tokens = json!({"access_token":"fixture-expired", "refresh_token":"fixture-refresh", "token_type":"Bearer", "issuer":"https://previous.example", "scope":"other-issuer"});
+    let client = json!({"client_id":"old-id", "client_secret":"old-secret", "issuer":"https://previous.example"});
+    let value = oauth::to_credential(&id, &config.url, &tokens, Some(&client), 1).unwrap();
+    let info = credentials
+        .create("fixture-binding".into(), id, None, value, 1)
+        .await
+        .unwrap();
+    let connection = Connection::connect(
+        "oauth-server",
+        &ServerConfig::Remote(config),
+        &std::env::temp_dir(),
+        "1",
+        &BTreeMap::new(),
+        Hooks {
+            credentials: Some(credentials.clone()),
+            ..Hooks::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        connection.err(),
+        Some(Error::NeedsAuth("oauth-server".into()))
+    );
+    let requests = server.state.lock().unwrap().requests.clone();
+    let registrations = requests
+        .iter()
+        .filter(|(_, path, _, _)| path == "/register")
+        .collect::<Vec<_>>();
+    assert_eq!(registrations.len(), 1);
+    let (_, _, headers, registration) = registrations[0];
+    assert_eq!(registration["application_type"], "native");
+    assert_eq!(registration["scope"], "tools offline_access");
+    assert!(registration.get("client_id").is_none());
+    assert!(registration.get("client_secret").is_none());
+    assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+    assert_eq!(token_requests(&server), 0);
+    assert_eq!(credentials.get(info.id()).unwrap().unwrap(), info);
+    credentials.shutdown().await.unwrap();
+    server.close().await;
+}
+
+fn login_service(credentials: &credential::Service) -> (Service, Registry) {
+    let registry = Registry::new(credentials.clone(), BTreeMap::new());
+    let service = Service::new(
+        &[],
+        std::env::temp_dir(),
+        "1".into(),
+        BTreeMap::new(),
+        Hooks {
+            credentials: Some(credentials.clone()),
+            integrations: Some(registry.clone()),
+            ..Hooks::default()
+        },
+    )
+    .unwrap();
+    (service, registry)
+}
+
+fn login_scope(attempt: &ycoding_schema::integration::Attempt) -> Vec<String> {
+    let url = url::Url::parse(attempt.url.as_str().unwrap()).unwrap();
+    let values = url
+        .query_pairs()
+        .filter(|(key, _)| key == "scope")
+        .map(|(_, value)| value.into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), 1);
+    let mut scopes = values[0]
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    scopes.sort();
+    scopes
+}
+
+#[compio::test]
+async fn rejected_refresh_withdraws_only_the_affected_live_tool_catalog() {
+    use ycoding_core::resources::mcp::{
+        Event,
+        client::{Content, Error},
+        oauth,
+    };
+    use ycoding_schema::mcp::Status;
+
+    let revoked = Server::new().await;
+    let sibling = Server::new().await;
+    let store = store();
+    let credentials = credential::Service::new(store.client());
+    let (service, registry) = login_service(&credentials);
+    for (name, peer) in [("revoked", &revoked), ("sibling", &sibling)] {
+        peer.state.lock().unwrap().live_catalog = true;
+        let ServerConfig::Remote(config) = peer.config() else {
+            unreachable!()
+        };
+        let id = oauth::integration_id(name, &config.url).unwrap();
+        let profile = |access| {
+            oauth::to_credential(
+                &id,
+                &config.url,
+                &json!({"access_token":access,"refresh_token":"fixture-refresh","token_type":"Bearer"}),
+                Some(&json!({"client_id":"fixture-client"})),
+                1,
+            )
+            .unwrap()
+        };
+        if name == "revoked" {
+            credentials
+                .create(
+                    "backup".into(),
+                    id.clone(),
+                    Some("backup".into()),
+                    profile("fixture-fresh"),
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        credentials
+            .create(name.into(), id.clone(), None, profile("fixture-access"), 2)
+            .await
+            .unwrap();
+        service
+            .add(name, ServerConfig::Remote(config))
+            .await
+            .unwrap();
+    }
+    let catalog = async || {
+        service
+            .tools()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tool| {
+                assert_eq!(tool.definition["name"], "echo");
+                tool.server
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(catalog().await, ["revoked", "sibling"]);
+    let mut events = service.subscribe();
+    {
+        let mut state = revoked.state.lock().unwrap();
+        state.reject_next = true;
+        state.rejected_refresh = true;
+    }
+    let failed = service.call_tool("revoked", "echo", json!({}), None).await;
+    assert_eq!(token_requests(&revoked), 1);
+    assert!(credentials.get(&"revoked".into()).unwrap().is_none());
+    assert!(credentials.get(&"backup".into()).unwrap().is_some());
+    let invalidated = ycoding_core::exec::timeout(std::time::Duration::from_secs(2), async {
+        let (mut tools, mut status) = (false, false);
+        while !tools || !status {
+            match events.recv().await.unwrap() {
+                Event::ToolsChanged(name) => {
+                    assert_eq!(name, "revoked");
+                    tools = true;
+                }
+                Event::StatusChanged(name) => {
+                    assert_eq!(name, "revoked");
+                    status = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    let remaining = catalog().await;
+    let servers = service.servers().unwrap();
+    let requests = revoked.state.lock().unwrap().requests.len();
+    let repeated = service.call_tool("revoked", "echo", json!({}), None).await;
+    let healthy = service.call_tool("sibling", "echo", json!({}), None).await;
+    let after = revoked.state.lock().unwrap().requests.len();
+    for peer in [&revoked, &sibling] {
+        let state = peer.state.lock().unwrap();
+        let mut methods = Vec::new();
+        for (method, path, headers, body) in &state.requests {
+            if path != "/mcp" {
+                continue;
+            }
+            assert_eq!(method, "POST");
+            assert!(
+                headers.lines().any(|line| {
+                    line.eq_ignore_ascii_case("authorization: Bearer fixture-access")
+                })
+            );
+            if body["method"] == "tools/call" {
+                assert_eq!(body["params"]["name"], "echo");
+                assert_eq!(body["params"]["arguments"], json!({}));
+            }
+            methods.push(body["method"].as_str().unwrap());
+        }
+        assert_eq!(methods, ["server/discover", "tools/list", "tools/call"]);
+    }
+    assert_eq!(token_requests(&sibling), 0);
+    let mut recovery = service.subscribe();
+    registry.activate("backup".into(), 3).await.unwrap();
+    let reconnected = ycoding_core::exec::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Event::StatusChanged(name) = recovery.recv().await.unwrap() {
+                assert_eq!(name, "revoked");
+                if service.servers().unwrap()[0].status == Status::Connected {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    let restored = catalog().await;
+    let fresh = service.call_tool("revoked", "echo", json!({}), None).await;
+    {
+        let state = revoked.state.lock().unwrap();
+        let mut methods = Vec::new();
+        for (method, path, headers, body) in &state.requests[after..] {
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/mcp");
+            assert!(
+                headers.lines().any(|line| {
+                    line.eq_ignore_ascii_case("authorization: Bearer fixture-fresh")
+                })
+            );
+            methods.push(body["method"].as_str().unwrap());
+        }
+        assert_eq!(methods, ["server/discover", "tools/list", "tools/call"]);
+    }
+    service.shutdown().await.unwrap();
+    registry.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    revoked.close().await;
+    sibling.close().await;
+    assert_eq!(remaining, ["sibling"], "revoked tool still advertised");
+    invalidated.expect("catalog and status observers must both receive invalidations");
+    assert_eq!(failed.unwrap_err(), Error::NeedsAuth("revoked".into()));
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0].name, "revoked");
+    assert_eq!(servers[0].status, Status::NeedsAuth);
+    assert_eq!(servers[1].name, "sibling");
+    assert_eq!(servers[1].status, Status::Connected);
+    assert!(repeated.is_err());
+    assert_eq!(after, requests, "a stale call must not reach the server");
+    assert_eq!(healthy.unwrap().content, [Content::Text("ok".into())]);
+    reconnected.expect("explicit profile activation must reconnect the affected server");
+    assert_eq!(restored, ["revoked", "sibling"]);
+    assert_eq!(fresh.unwrap().content, [Content::Text("ok".into())]);
+}
+
+#[compio::test]
+async fn oauth_2026_initial_challenge_reaches_interactive_authorization() {
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    let ServerConfig::Remote(config) = server.config() else {
+        unreachable!()
+    };
+    let store = store();
+    let credentials = credential::Service::new(store.client());
+    let id = oauth::integration_id("oauth-server", &config.url).unwrap();
+    let (service, registry) = login_service(&credentials);
+    server.state.lock().unwrap().challenge_override = true;
+    service
+        .add("oauth-server", ServerConfig::Remote(config))
+        .await
+        .unwrap();
+    assert_eq!(
+        service.servers().unwrap()[0].status,
+        ycoding_schema::mcp::Status::NeedsAuth
+    );
+    let attempt = registry
+        .connect(
+            id.clone(),
+            id.clone(),
+            ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new()),
+            None,
+            oauth::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_scope(&attempt), ["challenge", "offline_access"]);
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(_, path, _, _)| path == "/challenge-meta")
+            .count(),
+        2
+    );
+    assert_eq!(token_requests(&server), 0);
+    registry.cancel(&id, &attempt.attempt_id).await.unwrap();
+    service.shutdown().await.unwrap();
+    registry.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_2026_scope_step_up_is_interactive_and_bound_to_one_profile() {
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    let ServerConfig::Remote(mut config) = server.config() else {
+        unreachable!()
+    };
+    let store = store();
+    let credentials = credential::Service::new(store.client());
+    let id = oauth::integration_id("oauth-server", &config.url).unwrap();
+    let (service, registry) = login_service(&credentials);
+    let tokens = json!({"access_token":"fixture-access", "refresh_token":"fixture-refresh", "token_type":"Bearer", "issuer":format!("{}/issuer", server.url), "scope":"existing tools"});
+    let client = json!({"client_id":"fixture-client", "issuer":format!("{}/issuer", server.url)});
+    let value = oauth::to_credential(&id, &config.url, &tokens, Some(&client), 1).unwrap();
+    let info = credentials
+        .create(
+            "fixture-step-up".into(),
+            id.clone(),
+            Some("named".into()),
+            value,
+            1,
+        )
+        .await
+        .unwrap();
+    config.disabled = Some(true);
+    service
+        .add("oauth-server", ServerConfig::Remote(config))
+        .await
+        .unwrap();
+    let connection = Connection::connect(
+        "oauth-server",
+        &server.config(),
+        &std::env::temp_dir(),
+        "1",
+        &BTreeMap::new(),
+        Hooks {
+            credentials: Some(credentials.clone()),
+            ..Hooks::default()
+        },
+    )
+    .await
+    .unwrap();
+    server.state.lock().unwrap().scope_challenges = vec!["tools extra extra".into()];
+    assert!(connection.prompt("hello", json!({}), None).await.is_err());
+    assert_eq!(token_requests(&server), 0);
+    assert_eq!(credentials.get(info.id()).unwrap().unwrap(), info);
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(_, path, _, body)| path == "/mcp" && body["method"] == "prompts/get")
+            .count(),
+        1
+    );
+    let inputs = ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new());
+    let other = registry
+        .connect(
+            id.clone(),
+            id.clone(),
+            inputs.clone(),
+            Some("different".into()),
+            oauth::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_scope(&other), ["offline_access", "tools"]);
+    registry.cancel(&id, &other.attempt_id).await.unwrap();
+    let attempt = registry
+        .reconnect(
+            id.clone(),
+            id.clone(),
+            inputs.clone(),
+            info.id().clone(),
+            oauth::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        login_scope(&attempt),
+        ["existing", "extra", "offline_access", "tools"]
+    );
+    registry.cancel(&id, &attempt.attempt_id).await.unwrap();
+    let replacement = credentials
+        .create(
+            info.id().clone(),
+            id.clone(),
+            Some("named".into()),
+            info.secret().clone(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_ne!(replacement.account_generation(), info.account_generation());
+    let next = registry
+        .reconnect(
+            id.clone(),
+            id.clone(),
+            inputs,
+            info.id().clone(),
+            oauth::now(),
+        )
+        .await
+        .unwrap();
+    assert!(!login_scope(&next).iter().any(|scope| scope == "extra"));
+    registry.cancel(&id, &next.attempt_id).await.unwrap();
+    assert_eq!(token_requests(&server), 0);
+    connection.close().await.unwrap();
+    service.shutdown().await.unwrap();
+    registry.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_2026_refresh_preserves_granted_scopes_if_the_server_omits_scope() {
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    let ServerConfig::Remote(config) = server.config() else {
+        unreachable!()
+    };
+    let store = store();
+    let credentials = credential::Service::new(store.client());
+    let id = oauth::integration_id("oauth-server", &config.url).unwrap();
+    let tokens = json!({"access_token":"fixture-access", "refresh_token":"fixture-refresh", "token_type":"Bearer", "scope":"files:read tools"});
+    let value = oauth::to_credential(
+        &id,
+        &config.url,
+        &tokens,
+        Some(&json!({"client_id":"fixture-client"})),
+        1,
+    )
+    .unwrap();
+    let info = credentials
+        .create("fixture-scope".into(), id, None, value, 1)
+        .await
+        .unwrap();
+    let refreshed = oauth::refresh(&credentials, &info, &config).await.unwrap();
+    let ycoding_schema::credential::Value::OAuth(value) = refreshed.secret().domain().unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        oauth::to_tokens(&value, oauth::now()).unwrap()["scope"],
+        "files:read tools"
+    );
+    assert_eq!(token_requests(&server), 1);
+    credentials.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_2026_static_client_does_not_follow_an_issuer_change() {
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    let ServerConfig::Remote(mut config) = server.config() else {
+        unreachable!()
+    };
+    let store = store();
+    let credentials = credential::Service::new(store.client());
+    let id = oauth::integration_id("oauth-server", &config.url).unwrap();
+    let (service, registry) = login_service(&credentials);
+    let tokens = json!({"access_token":"fixture-access", "refresh_token":"fixture-refresh", "token_type":"Bearer", "issuer":"https://previous.example"});
+    let value = oauth::to_credential(&id, &config.url, &tokens, None, 1).unwrap();
+    let info = credentials
+        .create("fixture-static".into(), id.clone(), None, value, 1)
+        .await
+        .unwrap();
+    config.disabled = Some(true);
+    config.oauth = Some(ycoding_schema::mcp::OAuth::Config(
+        ycoding_schema::mcp::OAuthConfig {
+            client_id: Some("fixture-static".into()),
+            client_secret: Some("fixture-static-secret".into()),
+            scope: None,
+            callback_port: None,
+            redirect_uri: None,
+        },
+    ));
+    service
+        .add("oauth-server", ServerConfig::Remote(config))
+        .await
+        .unwrap();
+    let inputs = ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new());
+    assert_eq!(
+        registry
+            .reconnect(
+                id.clone(),
+                id.clone(),
+                inputs.clone(),
+                info.id().clone(),
+                oauth::now()
+            )
+            .await
+            .err(),
+        Some(credential::Error::Rejected)
+    );
+    assert_eq!(
+        registry
+            .connect(id.clone(), id, inputs, Some("other".into()), oauth::now())
+            .await
+            .err(),
+        Some(credential::Error::Rejected)
+    );
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|(method, _, _, _)| method == "GET")
+    );
+    assert_eq!(credentials.get(info.id()).unwrap().unwrap(), info);
+    service.shutdown().await.unwrap();
+    registry.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_boundary_rejects_an_unusable_registration_before_authorization() {
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    let ServerConfig::Remote(config) = server.config() else {
+        unreachable!()
+    };
+    for fault in ["empty", "mismatch"] {
+        server.state.lock().unwrap().registration_fault = Some(fault);
+        assert_eq!(
+            oauth::authorize("oauth-server", &config).await.err(),
+            Some(oauth::Error::Registration),
+            "{fault}"
+        );
+    }
+    assert_eq!(token_requests(&server), 0);
+    server.close().await;
+}
+
+#[compio::test]
+async fn oauth_boundary_foreign_callback_host_origin_or_target_never_settle_the_attempt() {
+    use ycoding_core::exec::http_client;
+    use ycoding_core::resources::mcp::oauth;
+    let server = Server::new().await;
+    let ServerConfig::Remote(config) = server.config() else {
+        unreachable!()
+    };
+    let attempt = oauth::authorize("oauth-server", &config).await.unwrap();
+    let params = url::Url::parse(attempt.url())
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<BTreeMap<_, _>>();
+    server.state.lock().unwrap().verifier = Some(params["code_challenge"].clone());
+    let mut callback = url::Url::parse(&params["redirect_uri"]).unwrap();
+    callback
+        .query_pairs_mut()
+        .append_pair("state", &params["state"])
+        .append_pair("code", "fixture-code");
+    let authority = &callback[url::Position::BeforeHost..url::Position::AfterPort];
+    let target = &callback[url::Position::BeforePath..];
+    for (host, origin, target) in [
+        ("other.example", "", target.to_owned()),
+        (
+            authority,
+            "Origin: https://other.example\r\n",
+            target.to_owned(),
+        ),
+        (authority, "", format!("https://other.example{target}")),
+    ] {
+        let mut stream = compio::net::TcpStream::connect(authority).await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET {target} HTTP/1.1\r\nHost: {host}\r\n{origin}Connection: close\r\n\r\n"
+                )
+                .into_bytes(),
+            )
+            .await
+            .0
+            .unwrap();
+        let BufResult(res, bytes) = stream.read(Vec::with_capacity(1024)).await;
+        assert!(bytes[..res.unwrap()].starts_with(b"HTTP/1.1 400 "));
+    }
+    let response = http_client()
+        .unwrap()
+        .get(callback)
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(attempt.finish().await.is_ok());
+    assert_eq!(token_requests(&server), 1);
     server.close().await;
 }

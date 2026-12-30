@@ -1,11 +1,12 @@
-use super::skills::encode_base64;
-use crate::resources::credential::{Info, Service};
+use super::{callback::Issuer, skills::encode_base64, validation};
+use crate::resources::credential::{Info, McpChallenge, Service};
 use async_lock::OnceCell;
 use compio::net::TcpListener;
+use futures_util::StreamExt;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     future::Future,
     sync::{Arc, LazyLock, Mutex, PoisonError},
@@ -70,6 +71,17 @@ pub fn to_credential(
     client: Option<&Value>,
     now: i64,
 ) -> Result<Secret, Error> {
+    save_tokens(method_id, server_url, tokens, client, None, now)
+}
+
+fn save_tokens(
+    method_id: &LosslessString,
+    server_url: &LosslessString,
+    tokens: &Value,
+    client: Option<&Value>,
+    requested: Option<&str>,
+    now: i64,
+) -> Result<Secret, Error> {
     validate_tokens(tokens)?;
     let seconds = tokens
         .get("expires_in")
@@ -85,6 +97,9 @@ pub fn to_credential(
     if let Some(scope) = tokens["scope"].as_str().filter(|value| !value.is_empty()) {
         metadata["scope"] = json!(scope);
     }
+    if let Some(scope) = requested.filter(|scope| Some(*scope) != tokens["scope"].as_str()) {
+        metadata["requestedScope"] = json!(scope);
+    }
     if let Some(issuer) = tokens["issuer"].as_str().filter(|value| !value.is_empty()) {
         metadata["issuer"] = json!(issuer);
     }
@@ -96,14 +111,27 @@ pub fn to_credential(
         .map_err(|_| Error::InvalidTokens)
 }
 
-pub fn to_tokens(credential: &credential::OAuth, now: i64) -> Result<Value, Error> {
-    let metadata = credential
+fn token_metadata(credential: &credential::OAuth) -> Result<Value, Error> {
+    Ok(credential
         .metadata
         .as_ref()
         .map(|value| serde_json::from_str::<Value>(&stringify_json(&value.encode())))
         .transpose()
         .map_err(|_| Error::InvalidTokens)?
-        .unwrap_or_else(|| json!({}));
+        .unwrap_or_else(|| json!({})))
+}
+
+fn profile_metadata(info: &Info) -> Result<Value, Error> {
+    let credential::Value::OAuth(value) =
+        info.secret().domain().map_err(|_| Error::InvalidTokens)?
+    else {
+        return Err(Error::InvalidTokens);
+    };
+    token_metadata(&value)
+}
+
+pub fn to_tokens(credential: &credential::OAuth, now: i64) -> Result<Value, Error> {
+    let metadata = token_metadata(credential)?;
     let mut tokens = json!({"access_token":credential.access.to_utf8().map_err(|_| Error::InvalidTokens)?,"token_type":metadata["tokenType"].as_str().unwrap_or("Bearer")});
     if !credential.refresh.is_empty() {
         tokens["refresh_token"] = json!(
@@ -183,18 +211,35 @@ fn expires_in(value: &Value) -> Result<f64, Error> {
 }
 
 struct Discovery {
-    server: Url,
-    metadata: Option<Value>,
-    resource: Option<Url>,
+    issuer: Issuer,
+    metadata: Value,
+    resource: Url,
     scope: Option<String>,
 }
 
 impl Discovery {
-    fn issuer(&self) -> &str {
-        self.metadata
-            .as_ref()
-            .and_then(|metadata| metadata["issuer"].as_str())
-            .unwrap_or(self.server.as_str())
+    fn require_code_flow(&self) -> Result<(), Error> {
+        if !self.metadata["response_types_supported"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|v| v == "code"))
+            || !self.metadata["code_challenge_methods_supported"]
+                .as_array()
+                .is_some_and(|methods| methods.iter().any(|v| v == "S256"))
+        {
+            return Err(Error::Discovery);
+        }
+        Ok(())
+    }
+
+    fn endpoint(&self, field: &str) -> Result<Url, Error> {
+        validation::endpoint(self.metadata[field].as_str().ok_or(Error::Discovery)?)
+    }
+
+    fn matches(&self, metadata: &Value) -> bool {
+        [metadata.get("issuer"), metadata["client"].get("issuer")]
+            .into_iter()
+            .flatten()
+            .all(|value| value.as_str() == Some(self.issuer.value.as_str()))
     }
 }
 
@@ -222,36 +267,40 @@ fn string(value: Option<&LosslessString>) -> Result<Option<String>, Error> {
         .map_err(|_| Error::InvalidConfiguration)
 }
 
-async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Discovery, Error> {
+async fn discover(
+    config: &RemoteConfig,
+    advertised: Option<&Url>,
+    challenged_scope: Option<&str>,
+) -> Result<Discovery, Error> {
     let client = http()?;
-    let server_url = Url::parse(
+    let server_url = validation::endpoint(
         &config
             .url
             .to_utf8()
             .map_err(|_| Error::InvalidConfiguration)?,
     )
     .map_err(|_| Error::InvalidConfiguration)?;
-    if !["http", "https"].contains(&server_url.scheme()) {
-        return Err(Error::InvalidConfiguration);
-    }
-    let protected = protected_metadata(&client, &server_url, challenge)
-        .await
-        .ok();
-    let server = if let Some(issuer) = protected
+    let protected = match protected_metadata(&client, &server_url, advertised).await {
+        Ok(metadata) => Some(metadata),
+        Err(error) if advertised.is_some() => return Err(error),
+        Err(_) => None,
+    };
+    let issuer = protected
         .as_ref()
         .and_then(|metadata| metadata["authorization_servers"].as_array())
         .and_then(|servers| servers.first())
         .and_then(Value::as_str)
-    {
-        Url::parse(issuer).map_err(|_| Error::Discovery)?
-    } else {
-        server_url.join("/").map_err(|_| Error::Discovery)?
-    };
+        .map(str::to_owned)
+        .unwrap_or_else(|| server_url.origin().ascii_serialization());
+    let server = validation::endpoint(&issuer)?;
+    if server.query().is_some() {
+        return Err(Error::Discovery);
+    }
     let resource = protected
         .as_ref()
         .map(|metadata| {
-            let resource = Url::parse(metadata["resource"].as_str().ok_or(Error::Discovery)?)
-                .map_err(|_| Error::Discovery)?;
+            let resource =
+                validation::endpoint(metadata["resource"].as_str().ok_or(Error::Discovery)?)?;
             if resource.origin() != server_url.origin()
                 || !(resource.path() == "/"
                     || server_url.path() == resource.path()
@@ -263,7 +312,8 @@ async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Disc
             }
             Ok(resource)
         })
-        .transpose()?;
+        .transpose()?
+        .unwrap_or(server_url);
     let path = server.path().trim_end_matches('/');
     let paths = if path.is_empty() {
         vec![
@@ -282,10 +332,12 @@ async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Disc
     };
     let mut metadata = None;
     for (path, oidc) in paths {
+        let mut endpoint = server.clone();
+        endpoint.set_path(&path);
         let request = client
-            .get(server.join(&path).map_err(|_| Error::Discovery)?)
+            .get(endpoint)
             .map_err(|_| Error::Discovery)?
-            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("MCP-Protocol-Version", super::client::MODERN_VERSION)
             .map_err(|_| Error::Discovery)?
             .header("Accept", "application/json")
             .map_err(|_| Error::Discovery)?;
@@ -300,10 +352,14 @@ async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Disc
             return Err(Error::Discovery);
         }
         let value = response_json(response, || Error::Discovery).await?;
-        super::validation::authorization(&value, oidc)?;
+        validation::authorization(&value, oidc)?;
+        if value["issuer"].as_str() != Some(issuer.as_str()) {
+            return Err(Error::IssuerMismatch);
+        }
         metadata = Some(value);
         break;
     }
+    let metadata = metadata.ok_or(Error::Discovery)?;
     let configured = string(options(config)?.and_then(|options| options.scope.as_ref()))?
         .filter(|scope| !scope.is_empty());
     let resource_scope = protected
@@ -317,26 +373,24 @@ async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Disc
                 .join(" ")
         })
         .filter(|scope| !scope.is_empty());
-    let mut scope = if let Some(challenge) = challenge {
-        header_field(challenge, "scope")
-            .filter(|scope| !scope.is_empty())
-            .map(str::to_owned)
-            .or(resource_scope)
-            .or(configured)
-    } else {
-        configured.or(resource_scope)
-    };
+    let mut scope = challenged_scope
+        .filter(|scope| !scope.is_empty())
+        .map(str::to_owned)
+        .or(configured)
+        .or(resource_scope);
     if let Some(scope) = &mut scope
-        && metadata
-            .as_ref()
-            .and_then(|metadata| metadata["scopes_supported"].as_array())
+        && metadata["scopes_supported"]
+            .as_array()
             .is_some_and(|scopes| scopes.iter().any(|scope| scope == "offline_access"))
         && !scope.split(' ').any(|scope| scope == "offline_access")
     {
         scope.push_str(" offline_access");
     }
     Ok(Discovery {
-        server,
+        issuer: Issuer {
+            value: issuer,
+            required: metadata["authorization_response_iss_parameter_supported"] == true,
+        },
         metadata,
         resource,
         scope,
@@ -346,21 +400,18 @@ async fn discover(config: &RemoteConfig, challenge: Option<&str>) -> Result<Disc
 async fn protected_metadata(
     client: &cyper::Client,
     server_url: &Url,
-    challenge: Option<&str>,
+    advertised: Option<&Url>,
 ) -> Result<Value, Error> {
     let path = server_url.path().trim_end_matches('/');
-    let advertised = challenge
-        .and_then(|challenge| header_field(challenge, "resource_metadata"))
-        .and_then(|value| Url::parse(value).ok());
     let mut metadata_url = server_url
         .join(&format!("/.well-known/oauth-protected-resource{path}"))
         .map_err(|_| Error::Discovery)?;
     metadata_url.set_query(server_url.query());
-    let metadata_url = advertised.clone().unwrap_or(metadata_url);
+    let metadata_url = advertised.cloned().unwrap_or(metadata_url);
     let request = client
         .get(metadata_url)
         .map_err(|_| Error::Discovery)?
-        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("MCP-Protocol-Version", super::client::MODERN_VERSION)
         .map_err(|_| Error::Discovery)?;
     let mut response = crate::exec::timeout(HTTP_TIMEOUT, request.send())
         .await
@@ -374,7 +425,7 @@ async fn protected_metadata(
                     .map_err(|_| Error::Discovery)?,
             )
             .map_err(|_| Error::Discovery)?
-            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("MCP-Protocol-Version", super::client::MODERN_VERSION)
             .map_err(|_| Error::Discovery)?;
         response = crate::exec::timeout(HTTP_TIMEOUT, fallback.send())
             .await
@@ -383,7 +434,7 @@ async fn protected_metadata(
     }
     if response.status().is_success() {
         let value = response_json(response, || Error::Discovery).await?;
-        super::validation::protected(&value)?;
+        validation::protected(&value)?;
         Ok(value)
     } else {
         Err(Error::Discovery)
@@ -391,36 +442,121 @@ async fn protected_metadata(
 }
 
 pub(crate) fn header_field<'a>(header: &'a str, name: &str) -> Option<&'a str> {
-    header
-        .split_once(&format!("{name}=\""))
-        .and_then(|(_, value)| value.split_once('"').map(|(value, _)| value))
+    let (scheme, mut fields) = header.trim().split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    let mut found = None;
+    while !fields.trim().is_empty() {
+        let (key, rest) = fields.split_once('=')?;
+        let rest = rest.trim_start();
+        let (value, remaining) = match rest.strip_prefix('"') {
+            Some(quoted) => {
+                let (value, next) = quoted.split_once('"')?;
+                (value, next.trim_start())
+            }
+            None => rest.split_at(rest.find(',').unwrap_or(rest.len())),
+        };
+        if key.trim().eq_ignore_ascii_case(name) && found.replace(value.trim_end()).is_some() {
+            return None;
+        }
+        if remaining.is_empty() {
+            break;
+        }
+        fields = remaining.strip_prefix(',')?;
+    }
+    found
+}
+
+fn metadata_url(challenge: &str) -> Result<Option<Url>, Error> {
+    header_field(challenge, "resource_metadata")
+        .map(validation::endpoint)
+        .transpose()
+}
+
+fn requested_scopes(metadata: &Value) -> impl Iterator<Item = &str> {
+    ["requestedScope", "scope"]
+        .into_iter()
+        .filter_map(|field| metadata[field].as_str())
+        .flat_map(str::split_ascii_whitespace)
+}
+
+fn combined_scope<'a>(scopes: impl Iterator<Item = &'a str>) -> Result<Option<String>, Error> {
+    let mut seen = BTreeSet::new();
+    let mut combined = String::new();
+    for scope in scopes {
+        if !scope
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+        {
+            return Err(Error::Discovery);
+        }
+        if seen.insert(scope) {
+            if !combined.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str(scope);
+            if combined.len() > 8192 {
+                return Err(Error::Discovery);
+            }
+        }
+    }
+    Ok((!combined.is_empty()).then_some(combined))
 }
 
 pub(crate) async fn prepare_authorization(
+    service: &Service,
+    name: &str,
     config: &RemoteConfig,
     challenge: &str,
     current: Option<&Info>,
 ) -> Result<(), Error> {
-    let discovery = discover(config, Some(challenge)).await?;
-    let known_client=current.map(|info|info.secret().domain().map_err(|_|Error::InvalidTokens)).transpose()?.is_some_and(|value|matches!(value,credential::Value::OAuth(value) if value.metadata.as_ref().is_some_and(|metadata|metadata.get(&"client".into()).is_some())));
+    let integration = integration_id(name, &config.url)?;
+    if current.is_some_and(|info| info.integration_id() != &integration) {
+        return Err(Error::InvalidConfiguration);
+    }
+    let resource_metadata = metadata_url(challenge)?;
+    let mut discovery = discover(
+        config,
+        resource_metadata.as_ref(),
+        header_field(challenge, "scope"),
+    )
+    .await?;
+    discovery.require_code_flow()?;
+    let metadata = current
+        .map(profile_metadata)
+        .transpose()?
+        .filter(|metadata| discovery.matches(metadata));
+    let known_client = metadata.as_ref().is_some_and(|value| {
+        value["client"]["client_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    });
+    discovery.scope = combined_scope(
+        metadata.iter().flat_map(requested_scopes).chain(
+            discovery
+                .scope
+                .as_deref()
+                .into_iter()
+                .flat_map(str::split_ascii_whitespace),
+        ),
+    )?;
     if static_client(config)?.is_none() && !known_client {
         let redirect = string(options(config)?.and_then(|options| options.redirect_uri.as_ref()))?
             .unwrap_or_else(|| "http://127.0.0.1/callback".into());
         register(&discovery, &redirect).await?;
     }
-    Ok(())
-}
-
-fn endpoint(discovery: &Discovery, field: &str, fallback: &str) -> Result<Url, Error> {
-    match &discovery.metadata {
-        Some(metadata) => {
-            super::validation::safe_url(metadata[field].as_str().ok_or(Error::Discovery)?)
-        }
-        None => discovery
-            .server
-            .join(fallback)
-            .map_err(|_| Error::Discovery),
-    }
+    service
+        .remember_mcp_challenge(
+            &integration,
+            current,
+            McpChallenge {
+                issuer: discovery.issuer.value,
+                resource_metadata,
+                scope: discovery.scope,
+            },
+        )
+        .map_err(|_| Error::Storage)
 }
 
 fn static_client(config: &RemoteConfig) -> Result<Option<Value>, Error> {
@@ -438,8 +574,9 @@ fn static_client(config: &RemoteConfig) -> Result<Option<Value>, Error> {
 }
 
 async fn register(discovery: &Discovery, redirect: &str) -> Result<Value, Error> {
+    discovery.require_code_flow()?;
     let mut metadata = json!({"client_name":"ycoding","redirect_uris":[redirect],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"});
-    metadata["application_type"] = json!(if super::validation::loopback_redirect(redirect) {
+    metadata["application_type"] = json!(if validation::loopback_redirect(redirect) {
         "native"
     } else {
         "web"
@@ -448,7 +585,7 @@ async fn register(discovery: &Discovery, redirect: &str) -> Result<Value, Error>
         metadata["scope"] = json!(scope);
     }
     let request = http()?
-        .post(endpoint(discovery, "registration_endpoint", "/register")?)
+        .post(discovery.endpoint("registration_endpoint")?)
         .map_err(|_| Error::Registration)?
         .header("Content-Type", "application/json")
         .map_err(|_| Error::Registration)?
@@ -461,16 +598,13 @@ async fn register(discovery: &Discovery, redirect: &str) -> Result<Value, Error>
         return Err(Error::Registration);
     }
     let client = response_json(response, || Error::Registration).await?;
-    let mut client = super::validation::client(client)?;
-    client["issuer"] = json!(discovery.issuer());
+    let mut client = validation::client(client, redirect)?;
+    client["issuer"] = json!(discovery.issuer.value);
     Ok(client)
 }
 
 fn auth_method<'a>(client: &'a Value, discovery: &Discovery) -> &'a str {
-    let supported = discovery
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata["token_endpoint_auth_methods_supported"].as_array());
+    let supported = discovery.metadata["token_endpoint_auth_methods_supported"].as_array();
     let supports =
         |method: &str| supported.is_some_and(|methods| methods.iter().any(|value| value == method));
     let empty = supported.is_none_or(Vec::is_empty);
@@ -512,7 +646,7 @@ fn prepare_token_request(
     let id = client["client_id"]
         .as_str()
         .ok_or(Error::InvalidConfiguration)?;
-    let endpoint = endpoint(discovery, "token_endpoint", "/token")?;
+    let endpoint = discovery.endpoint("token_endpoint")?;
     let mut authorization = None;
     match auth_method(client, discovery) {
         "client_secret_basic" => {
@@ -536,9 +670,7 @@ fn prepare_token_request(
         }
         _ => fields.push(("client_id".into(), id.into())),
     }
-    if let Some(resource) = &discovery.resource {
-        fields.push(("resource".into(), resource.to_string()));
-    }
+    fields.push(("resource".into(), discovery.resource.to_string()));
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(fields)
         .finish();
@@ -546,14 +678,29 @@ fn prepare_token_request(
 }
 
 async fn response_json<F: Fn() -> Error>(
-    response: cyper::Response,
+    mut response: cyper::Response,
     error: F,
 ) -> Result<Value, Error> {
-    let body = crate::exec::timeout(HTTP_TIMEOUT, response.bytes())
-        .await
-        .map_err(|_| error())?
-        .map_err(|_| error())?;
-    serde_json::from_slice(&body).map_err(|_| error())
+    const LIMIT: usize = 1024 * 1024;
+    if response
+        .content_length()
+        .is_some_and(|size| size > LIMIT as u64)
+    {
+        return Err(error());
+    }
+    crate::exec::timeout(HTTP_TIMEOUT, async {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.next().await {
+            let chunk = chunk.map_err(|_| error())?;
+            if chunk.len() > LIMIT - body.len() {
+                return Err(error());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).map_err(|_| error())
+    })
+    .await
+    .map_err(|_| error())?
 }
 
 async fn send_token_request(
@@ -602,7 +749,14 @@ async fn token(
     fields: Vec<(String, String)>,
 ) -> Result<Value, Error> {
     let (endpoint, authorization, body) = prepare_token_request(discovery, client, fields)?;
-    send_token_request(endpoint, authorization, body, discovery.issuer()).await
+    let mut tokens =
+        send_token_request(endpoint, authorization, body, &discovery.issuer.value).await?;
+    if tokens.get("scope").is_none()
+        && let Some(scope) = &discovery.scope
+    {
+        tokens["scope"] = json!(scope);
+    }
+    Ok(tokens)
 }
 
 const ROTATION_TTL: Duration = Duration::from_secs(60);
@@ -696,11 +850,13 @@ fn exchange_hash(parts: &[&str]) -> ExchangeKey {
 
 fn account_exchange_key(
     info: &Info,
+    issuer: &str,
     endpoint: &str,
     authorization: &str,
     body: &str,
 ) -> ExchangeKey {
     exchange_hash(&[
+        issuer,
         endpoint,
         authorization,
         body,
@@ -847,11 +1003,12 @@ impl Attempt {
                 ],
             )
             .await?;
-            to_credential(
+            save_tokens(
                 &self.method,
                 &self.server_url,
                 &tokens,
                 self.registered.then_some(&self.client),
+                self.discovery.scope.as_deref(),
                 now(),
             )
         }
@@ -865,7 +1022,68 @@ impl Attempt {
 }
 
 pub async fn authorize(name: &str, config: &RemoteConfig) -> Result<Attempt, Error> {
+    authorize_profile(name, config, None, None).await
+}
+
+pub(super) async fn authorize_profile(
+    name: &str,
+    config: &RemoteConfig,
+    credentials: Option<Service>,
+    label: Option<LosslessString>,
+) -> Result<Attempt, Error> {
     let options = options(config)?;
+    let method = integration_id(name, &config.url)?;
+    let configured_client = static_client(config)?;
+    let (challenge, prior_issuers) = if let Some(service) = credentials {
+        let id = method.clone();
+        let check_static = configured_client.is_some();
+        crate::exec::spawn_read_blocking(move || {
+            let profiles = service.list(&id).map_err(|_| Error::Storage)?;
+            let label = label.unwrap_or_else(|| "default".into());
+            let mut matching = profiles.iter().filter(|info| info.label() == &label);
+            let profile = matching.next();
+            if matching.next().is_some() {
+                return Err(Error::InvalidConfiguration);
+            }
+            let mut issuers = BTreeSet::new();
+            if check_static {
+                for info in &profiles {
+                    let metadata = profile_metadata(info)?;
+                    if metadata.get("client").is_none()
+                        && let Some(issuer) = metadata.get("issuer")
+                    {
+                        issuers.insert(issuer.as_str().ok_or(Error::InvalidTokens)?.to_owned());
+                    }
+                }
+            }
+            let challenge = service
+                .take_mcp_challenge(&id, profile)
+                .map_err(|_| Error::Storage)?;
+            Ok((challenge, issuers))
+        })
+        .await
+        .map_err(|_| Error::Storage)??
+    } else {
+        (None, BTreeSet::new())
+    };
+    let discovery = discover(
+        config,
+        challenge
+            .as_ref()
+            .and_then(|challenge| challenge.resource_metadata.as_ref()),
+        challenge
+            .as_ref()
+            .and_then(|challenge| challenge.scope.as_deref()),
+    )
+    .await?;
+    if challenge.is_some_and(|challenge| challenge.issuer != discovery.issuer.value)
+        || prior_issuers
+            .iter()
+            .any(|issuer| issuer != &discovery.issuer.value)
+    {
+        return Err(Error::IssuerMismatch);
+    }
+    discovery.require_code_flow()?;
     let configured_redirect = string(options.and_then(|config| config.redirect_uri.as_ref()))?
         .map(|value| Url::parse(&value).map_err(|_| Error::InvalidConfiguration))
         .transpose()?;
@@ -888,28 +1106,12 @@ pub async fn authorize(name: &str, config: &RemoteConfig) -> Result<Attempt, Err
         ))
         .map_err(|_| Error::Callback)?,
     };
-    let discovery = discover(config, None).await?;
-    let configured_client = static_client(config)?;
     let registered = configured_client.is_none();
     let client = if let Some(client) = configured_client {
         client
     } else {
         register(&discovery, redirect.as_str()).await?
     };
-    if let Some(metadata) = &discovery.metadata
-        && (!metadata["response_types_supported"]
-            .as_array()
-            .is_some_and(|values| values.iter().any(|value| value == "code"))
-            || metadata
-                .get("code_challenge_methods_supported")
-                .is_some_and(|methods| {
-                    !methods
-                        .as_array()
-                        .is_some_and(|methods| methods.iter().any(|method| method == "S256"))
-                }))
-    {
-        return Err(Error::Discovery);
-    }
     let mut random = [0; 32];
     SystemRandom::new()
         .fill(&mut random)
@@ -923,7 +1125,7 @@ pub async fn authorize(name: &str, config: &RemoteConfig) -> Result<Attempt, Err
         ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref(),
         true,
     );
-    let mut url = endpoint(&discovery, "authorization_endpoint", "/authorize")?;
+    let mut url = discovery.endpoint("authorization_endpoint")?;
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair(
@@ -940,10 +1142,8 @@ pub async fn authorize(name: &str, config: &RemoteConfig) -> Result<Attempt, Err
             url.query_pairs_mut().append_pair("prompt", "consent");
         }
     }
-    if let Some(resource) = &discovery.resource {
-        url.query_pairs_mut()
-            .append_pair("resource", resource.as_str());
-    }
+    url.query_pairs_mut()
+        .append_pair("resource", discovery.resource.as_str());
     Ok(Attempt {
         url: url.into(),
         callback: super::callback::Callback::new(
@@ -951,14 +1151,14 @@ pub async fn authorize(name: &str, config: &RemoteConfig) -> Result<Attempt, Err
             redirect.clone(),
             state,
             name.into(),
-            discovery.metadata.clone(),
+            discovery.issuer.clone(),
         ),
         redirect,
         verifier,
         discovery,
         client,
         registered,
-        method: integration_id(name, &config.url)?,
+        method,
         server_url: config.url.clone(),
     })
 }
@@ -1016,6 +1216,21 @@ pub(crate) async fn renew(
         if refresh_token(&current)?.is_empty() {
             return Err(Error::NeedsAuth);
         }
+        if let Some(scope) = challenge.and_then(|challenge| header_field(challenge, "scope")) {
+            let metadata = profile_metadata(&current)?;
+            if let Some(granted) = metadata["scope"]
+                .as_str()
+                .or_else(|| metadata["requestedScope"].as_str())
+            {
+                let held = granted.split_ascii_whitespace().collect::<BTreeSet<_>>();
+                if scope
+                    .split_ascii_whitespace()
+                    .any(|required| !held.contains(required))
+                {
+                    return Err(Error::NeedsAuth);
+                }
+            }
+        }
         match Box::pin(exchange_refresh(service, &current, config, challenge)).await {
             Err(Error::IssuerMismatch) => return Err(Error::NeedsAuth),
             Err(Error::NeedsAuth) => {
@@ -1071,18 +1286,21 @@ async fn exchange_refresh(
     else {
         return Err(Error::InvalidTokens);
     };
-    let discovery = Box::pin(discover(config, challenge)).await?;
-    let metadata = current
-        .metadata
-        .as_ref()
-        .map(|value| serde_json::from_str::<Value>(&stringify_json(&value.encode())))
-        .transpose()
-        .map_err(|_| Error::InvalidTokens)?
-        .unwrap_or_else(|| json!({}));
-    if metadata["issuer"]
-        .as_str()
-        .is_some_and(|issuer| !issuer_matches(issuer, discovery.issuer()))
+    let metadata = token_metadata(&current)?;
+    if metadata
+        .get("serverUrl")
+        .is_some_and(|value| value.as_str() != config.url.as_str())
     {
+        return Err(Error::IssuerMismatch);
+    }
+    let advertised = challenge.map(metadata_url).transpose()?.flatten();
+    let discovery = Box::pin(discover(
+        config,
+        advertised.as_ref(),
+        challenge.and_then(|header| header_field(header, "scope")),
+    ))
+    .await?;
+    if !discovery.matches(&metadata) {
         return Err(Error::IssuerMismatch);
     }
     let configured = static_client(config)?;
@@ -1094,16 +1312,7 @@ async fn exchange_refresh(
         return Err(Error::InvalidConfiguration);
     }
     let registered = configured.is_none();
-    let mut client = match configured.or_else(|| {
-        metadata
-            .get("client")
-            .filter(|client| {
-                client["issuer"]
-                    .as_str()
-                    .is_none_or(|issuer| issuer_matches(issuer, discovery.issuer()))
-            })
-            .cloned()
-    }) {
+    let mut client = match configured.or_else(|| metadata.get("client").cloned()) {
         Some(client) => client,
         None => {
             let redirect =
@@ -1112,7 +1321,7 @@ async fn exchange_refresh(
             Box::pin(register(&discovery, &redirect)).await?
         }
     };
-    client["issuer"] = json!(discovery.issuer());
+    client["issuer"] = json!(discovery.issuer.value);
     let current_refresh = current
         .refresh
         .to_utf8()
@@ -1127,6 +1336,7 @@ async fn exchange_refresh(
     )?;
     let key = account_exchange_key(
         info,
+        &discovery.issuer.value,
         endpoint.as_str(),
         authorization.as_deref().unwrap_or(""),
         &body,
@@ -1137,17 +1347,25 @@ async fn exchange_refresh(
             endpoint.clone(),
             authorization,
             body,
-            discovery.issuer(),
+            &discovery.issuer.value,
         ))
         .await?;
         if tokens.get("refresh_token").is_none() {
             tokens["refresh_token"] = json!(current_refresh.as_str());
         }
-        let value = to_credential(
+        if tokens.get("scope").is_none()
+            && let Some(scope) = metadata["scope"].as_str()
+        {
+            tokens["scope"] = json!(scope);
+        }
+        let value = save_tokens(
             current.method_id.as_lossless(),
             &config.url,
             &tokens,
             registered.then_some(&client),
+            metadata["requestedScope"]
+                .as_str()
+                .or_else(|| metadata["scope"].as_str()),
             now(),
         )?;
         leader_info = service
@@ -1179,11 +1397,14 @@ async fn exchange_refresh(
     ) {
         return Ok(latest);
     }
-    let value = to_credential(
+    let value = save_tokens(
         current.method_id.as_lossless(),
         &config.url,
         &tokens,
         registered.then_some(&client),
+        metadata["requestedScope"]
+            .as_str()
+            .or_else(|| metadata["scope"].as_str()),
         now(),
     )?;
     match service
@@ -1196,12 +1417,6 @@ async fn exchange_refresh(
             .await?
             .ok_or(Error::NeedsAuth),
     }
-}
-
-fn issuer_matches(recorded: &str, current: &str) -> bool {
-    recorded == current
-        || recorded.strip_suffix('/') == Some(current)
-        || current.strip_suffix('/') == Some(recorded)
 }
 
 #[cfg(test)]
@@ -1407,9 +1622,11 @@ mod tests {
                 ("refresh_token", "r-nonrot"),
                 ("client_id", "cid"),
                 ("client_secret", "csec"),
+                ("resource", server.url.as_str()),
             ])
             .finish();
-        let key = account_exchange_key(&info, &token_endpoint, "", &body);
+        let issuer = server.url.strip_suffix("/mcp").unwrap();
+        let key = account_exchange_key(&info, issuer, &token_endpoint, "", &body);
 
         let release_task = spawn(async move {
             trigger_rx.await.unwrap();

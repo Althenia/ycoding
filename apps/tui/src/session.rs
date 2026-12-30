@@ -3864,6 +3864,7 @@ impl App {
         if self.location == location {
             return;
         }
+        crate::interaction::voice::cancel(self);
         self.voice.reset();
         self.scrap = None;
         self.retire_location_forms();
@@ -4160,6 +4161,7 @@ impl App {
     }
 
     fn reset(&mut self) {
+        crate::interaction::voice::cancel(self);
         self.meeting.leave_reader(self.id.as_deref());
         crate::actions::creation_failed(self);
         crate::actions::paged(self, false);
@@ -4282,7 +4284,7 @@ impl App {
             ) => self.shell_sync.mark(),
             _ => {}
         }
-        crate::interaction::observe(self, event);
+        crate::interaction::observe_live(self, event);
         crate::answer::observe(self, event);
     }
 
@@ -4369,6 +4371,7 @@ impl App {
     }
 
     fn resubscribed(&mut self) {
+        crate::interaction::voice::cancel(self);
         self.fresh = false;
         self.shell_sync.invalidate();
         self.receipt_refreshed = false;
@@ -11433,6 +11436,7 @@ impl App {
 
     pub(crate) fn bind_connection(&mut self, location: Location, epoch: &str) {
         if self.epoch != epoch {
+            crate::interaction::voice::cancel(self);
             self.switcher = crate::switcher::State::default();
             self.reset_discovery();
             crate::meeting::reset(self);
@@ -11905,6 +11909,7 @@ pub(crate) async fn run(
             app.status(refused, true);
         }
         let flow = connected(&mut terminal, &mut app, &client, feed, recovery).await;
+        crate::interaction::voice::cancel(&mut app);
         if matches!(&flow, Ok(Flow::Lost(_))) {
             app.voice.disconnect();
         } else {
@@ -15204,12 +15209,7 @@ async fn connected(
                 call,
             );
         }
-        if crate::interaction::take_listen(app)
-            && let Some(id) = &app.id
-        {
-            app.voice.sync_capabilities(&app.capabilities);
-            app.voice.start(client, id);
-        }
+        crate::interaction::take_listen(app);
         if let Some(url) = crate::interaction::take_browse(app)
             && let Err(error) = crate::services::browse(url)
         {
@@ -15387,6 +15387,10 @@ async fn connected(
         .flatten()
         .min();
         select! {
+            event = crate::interaction::voice::next(&app.interaction).fuse() => {
+                crate::interaction::voice::apply(app, event);
+                terminal.request_paint(Instant::now());
+            }
             event = app.voice.next().fuse() => {
                 app.voice.update(event);
                 terminal.request_paint(Instant::now());
@@ -15993,6 +15997,7 @@ async fn connected(
                                 jobs.spawn(async move {Reply::Skills(location_gen,crate::skills::perform(&client,op).await)});
                             }
                             Action::Suspend=>{
+                                crate::interaction::voice::cancel(app);
                                 app.voice.stop();
                                 terminal.background()?;
                             }

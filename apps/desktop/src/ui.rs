@@ -8,6 +8,12 @@ pub use crate::dot_thread::{
 
 pub(crate) const STREAM_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 
+#[cfg(target_os = "macos")]
+pub type PillVoiceStart = futures_util::future::LocalBoxFuture<
+    'static,
+    Result<Box<dyn crate::live_control::Listening>, String>,
+>;
+
 pub trait Application {
     fn meeting_window(&self) -> Option<std::rc::Rc<dyn Application>> {
         None
@@ -53,6 +59,17 @@ pub trait Application {
         _prefs: &crate::voice_audio::Prefs,
     ) -> Result<Box<dyn crate::live_control::Listening>, String> {
         Err("Live control voice needs the main Desktop window.".into())
+    }
+    #[cfg(target_os = "macos")]
+    fn start_pill_voice(
+        &self,
+        scope: &crate::voice::Scope,
+        _pressed: &crate::interaction::View,
+        prefs: &crate::voice_audio::Prefs,
+        _executor: gpui::BackgroundExecutor,
+        _claim: std::sync::Weak<ycoding_client::interaction::PillVoiceClaim>,
+    ) -> PillVoiceStart {
+        Box::pin(std::future::ready(self.start_live_voice(scope, prefs)))
     }
     #[cfg(target_os = "macos")]
     fn media_range(

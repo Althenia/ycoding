@@ -37,6 +37,28 @@ struct WindowSafetyTests {
         check(!press(["Button"], actions: ["AXPress", "AXRaise"]), "Offered raise-capable button")
         check(press(["Refresh"]), "Rejected ordinary press")
 
+        for role in ["AXButton", "AXCheckBox", "AXRadioButton", "AXDisclosureTriangle", "AXSwitch", "AXToggleButton"] {
+            func offered(_ names: [String], enabled: Bool = true, actions: [String] = ["AXPress"]) -> Bool {
+                WindowSafety.canPress(role: role, subrole: "", names: names, enabled: enabled, actions: actions)
+            }
+            check(offered(["Show details"]), "Rejected named, enabled \(role) advertising AXPress")
+            check(!offered(["Show details"], enabled: false), "Offered disabled \(role)")
+            check(!offered(["Show details"], actions: []), "Inferred a press from \(role) alone")
+            check(!offered(["Show details"], actions: ["AXShowMenu"]), "Treated a menu action as a press on \(role)")
+            check(!offered(["Show details"], actions: ["AXPress", "AXRaise"]), "Offered a raise-capable \(role)")
+            check(!offered([]) && !offered([" \t"]), "Offered an unnamed \(role)")
+            for veto in ["New Window", "Show in Finder", "Password", "CAPTCHA"] {
+                check(!offered(["Show details", veto]), "Ignored unsafe secondary label on \(role)")
+            }
+        }
+        for role in ["AXStaticText", "AXGroup", "AXWindow", "AXRow", "AXUnknown", "AXLink", "AXWebArea",
+                     "AXMenu", "AXMenuItem", "AXMenuButton", "AXMenuBarItem", "AXPopUpButton"] {
+            check(!WindowSafety.canPress(role: role, subrole: "", names: ["Options"], enabled: true, actions: ["AXPress"]),
+                  "AXPress alone authorized \(role)")
+            check(!WindowSafety.canReplace(role: role, subrole: "", description: "Options", enabled: true, writable: true),
+                  "Writable AXValue alone authorized \(role)")
+        }
+
         for (role, label) in [("AXTextField", "Subject"), ("AXTextArea", "Document"), ("AXTextField", "Search")] {
             let subrole = label == "Search" ? "AXSearchField" : ""
             check(WindowSafety.canReplace(role: role, subrole: subrole, description: label, enabled: true, writable: true), "Rejected \(label)")
@@ -111,6 +133,15 @@ struct WindowSafetyTests {
         let lease = try fence.begin(target)
         try fence.activate(lease, target: target, visible: true)
         try fence.observed(lease, target: target, revision: "first")
+        for changed in [InteractionTarget(pid: 41, started: target.started, bundleID: target.bundleID, windowID: target.windowID),
+                        InteractionTarget(pid: target.pid, started: "100:22", bundleID: target.bundleID, windowID: target.windowID),
+                        InteractionTarget(pid: target.pid, started: target.started, bundleID: "local.synthetic.Other", windowID: target.windowID)] {
+            do { try fence.observed(lease, target: changed, revision: "other"); check(false, "Accepted mismatched observation identity") }
+            catch Refusal.targetChanged {}
+            do { try fence.dispatch(lease, target: changed, revision: "first"); check(false, "Dispatched against replaced identity") }
+            catch Refusal.targetChanged {}
+            try fence.check(lease, target: target, revision: "first")
+        }
         do { try fence.dispatch(lease, target: other, revision: "first"); check(false, "Changed windows") } catch Refusal.targetChanged {}
         try fence.pause(lease, target: target, reason: .foregroundRequired)
         do { try fence.check(lease, target: target); check(false, "Allowed paused read") } catch Refusal.paused {}
@@ -118,6 +149,8 @@ struct WindowSafetyTests {
         do { try fence.dispatch(lease, target: target, revision: "first"); check(false, "Reused revision") } catch Refusal.staleRevision {}
         try fence.observed(lease, target: target, revision: "next")
         try fence.dispatch(lease, target: target, revision: "next")
+        do { try fence.dispatch(lease, target: target, revision: "next"); check(false, "Replayed consumed revision") }
+        catch Refusal.staleRevision {}
         let preview = try await fence.capture(lease, target: target) { verify in try verify() }
         let cursor = CGPoint(x: 0.4, y: 0.75)
         try fence.positionCursor(lease, target: target, at: cursor)

@@ -373,6 +373,34 @@ struct PillTests {
             pill.close()
         }
 
+        await report.run("paused background: a mic press gets feedback and never resumes input") { scenario in
+            let calls = Calls()
+            let pill = make(fresh(), reduceMotion: true, calls: calls)
+            defer { pill.close() }
+            pill.bind(.background)
+            scenario.expect(await present(pill), "covered grant has no pill")
+            pill.pause(.userTakeover)
+            let frame = pill.frame
+            button(pill, "Start voice")?.performClick(nil)
+            scenario.expect(calls.voice == [true] && !pill.model.listening, "mic did not request a local listener exactly once")
+            scenario.expect(pill.model.line.contains("Paused") && pill.model.line.contains("Starting"), "waiting feedback missing: \(pill.model.line)")
+            button(pill, "Start voice")?.performClick(nil)
+            scenario.expect(calls.voice == [true], "repeated startup requested a second listener")
+            pill.apply(PillStatus(phase: .failed, text: "Speech input is off. Check Voice & audio.", level: nil))
+            scenario.expect(pill.model.line.contains("Paused") && pill.model.line.contains("Speech input is off"), "unavailable mic swallowed by pause")
+            await render(pill, "paused-failed")
+            button(pill, "Start voice")?.performClick(nil)
+            pill.apply(PillStatus(phase: .listening, text: "Listening…", level: 0.5))
+            scenario.expect(pill.model.line.contains("Paused") && pill.model.line.contains("Listening"), "paused listening concealed")
+            scenario.expect(button(pill, "Stop listening") != nil && button(pill, "Resume") != nil && button(pill, "Stop control") != nil, "missing controls")
+            await render(pill, "paused-listening")
+            button(pill, "Stop listening")?.performClick(nil)
+            scenario.expect(calls.voice == [true, true, false] && !pill.model.listening, "ending voice failed")
+            scenario.expect(calls.resumes == 0 && calls.stops == 0 && calls.submitted.isEmpty, "voice changed the grant")
+            scenario.expect(pill.model.paused && pill.edge == .frozen && pill.frame == frame, "mic changed the paused state or frame")
+            untouchedFocus(scenario, pill)
+        }
+
         await report.run("reduced motion: geometry changes instantly and nothing loops") { scenario in
             let pill = make(fresh(), reduceMotion: true)
             _ = await present(pill)

@@ -17,7 +17,7 @@ sources:
   resource: repo:///docs/configuration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-27T16:12:35+07:00'
+  at: '2026-12-30T10:53:01+00:00'
 verified: []
 ---
 
@@ -63,6 +63,7 @@ Local `plugin.list` and remote `catalog.get` (`plugins.items`) expose read-only 
 YCoding does not auto-load `.ycoding/tool/*` or `.ycoding/tools/*`, and hooks come from a process extension rather than repository files.[^repo-resources]
 The native TUI ships built-in themes only, and neither the repository nor the global configuration directory supplies theme files.[^repo-resources]
 MCP servers are configured under `mcp.servers` rather than as `.ycoding` source files.[^repo-resources]
+A server with Resources and the Skills extension can list skills without sending their contents. The `skill` tool accepts a catalog ID or a configured server name and full `SKILL.md` URI, including an unlisted entry. Loading requires a fixed manifest, content-bound permission and verified bytes. Supporting reads use the manifest held by that Session.[^repo-resources]
 
 The `ycoding.tool.session-control` plugin supplies `session_control` in bound Sessions. Neither that tool nor `goal` is an external Session tool.[^repo-resources]
 Only the Master may use the scoped `project` tool’s `work`, `track`, `link`, `prioritize` and `resolve` actions for tracked Project outcomes.[^repo-resources]

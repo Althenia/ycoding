@@ -402,7 +402,7 @@ fn is_control_message(message: &ClientJsonRpcMessage) -> bool {
     }
 }
 
-fn cancellation_request_id(message: &ClientJsonRpcMessage) -> Option<RequestId> {
+pub(super) fn cancellation_request_id(message: &ClientJsonRpcMessage) -> Option<RequestId> {
     let JsonRpcMessage::Notification(notif) = message else {
         return None;
     };

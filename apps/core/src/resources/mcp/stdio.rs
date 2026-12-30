@@ -1,9 +1,9 @@
 use super::{
-    protocol::{ClientJsonRpcMessage, ServerJsonRpcMessage},
+    protocol::{ClientJsonRpcMessage, RequestId, ServerJsonRpcMessage},
     session::Transport,
 };
 use crate::platform::process::{self, Chunk, Process, StreamKind};
-use std::{future::Future, io, time::Duration};
+use std::{collections::HashSet, future::Future, io, time::Duration};
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -11,6 +11,7 @@ pub(crate) struct Stdio {
     process: Process,
     output: process::OutputReceiver,
     buffer: Vec<u8>,
+    reads: HashSet<RequestId>,
 }
 
 impl Stdio {
@@ -23,6 +24,7 @@ impl Stdio {
             process,
             output,
             buffer: Vec::new(),
+            reads: HashSet::new(),
         })
     }
     pub(crate) fn pid(&self) -> u32 {
@@ -108,6 +110,13 @@ impl Transport for Stdio {
         message: ClientJsonRpcMessage,
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
         let control = self.process.control();
+        if let ClientJsonRpcMessage::Request(request) = &message
+            && request.method == "resources/read"
+        {
+            self.reads.insert(request.id.clone());
+        } else if let Some(id) = super::transport::cancellation_request_id(&message) {
+            self.reads.remove(&id);
+        }
         let bytes = serde_json::to_vec(&message).map(|mut bytes| {
             bytes.push(b'\n');
             bytes
@@ -116,9 +125,32 @@ impl Transport for Stdio {
     }
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
         loop {
-            match read_line(&mut self.buffer, &self.output, MAX_LINE_BYTES).await {
+            let limit = if self.reads.is_empty() {
+                MAX_LINE_BYTES
+            } else {
+                super::skills::MAX_READ_FRAME
+            };
+            match read_line(&mut self.buffer, &self.output, limit).await {
                 Ok(Some(line)) => match super::transport::server_message(&line) {
-                    Ok(message) => return Some(message),
+                    Ok(message) => {
+                        let read = match &message {
+                            ServerJsonRpcMessage::Response(response) => {
+                                self.reads.remove(&response.id)
+                            }
+                            ServerJsonRpcMessage::Error(error) => {
+                                if let Some(id) = &error.id {
+                                    self.reads.remove(id);
+                                }
+                                false
+                            }
+                            _ => false,
+                        };
+                        if !read && line.len() > MAX_LINE_BYTES {
+                            self.output.close();
+                            return None;
+                        }
+                        return Some(message);
+                    }
                     Err(error) => {
                         tracing::debug!(
                             %error,

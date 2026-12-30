@@ -17,11 +17,30 @@ use std::{
 
 const TEXT_BYTES: usize = 2048;
 const APPLE_SPEECH_MACOS: i32 = 26;
+const RTLD_NOW: c_int = 0x2;
+const RTLD_LOCAL: c_int = 0x4;
+const RTLD_FIRST: c_int = 0x100;
 
 unsafe extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn yc_speech_os_at_least(major: i32) -> bool;
+    fn yc_apple_speech_status(
+        locale: *const c_char,
+        install: bool,
+        error: *mut c_char,
+        length: usize,
+    ) -> i32;
+    fn yc_apple_speech_open(
+        locale: *const c_char,
+        error: *mut c_char,
+        length: usize,
+    ) -> *mut c_void;
+    fn yc_apple_speech_accept(handle: *mut c_void, samples: *const i16, count: u32) -> bool;
+    fn yc_apple_speech_poll(handle: *mut c_void, text: *mut c_char, length: usize) -> i32;
+    #[cfg(test)]
+    fn yc_apple_speech_finish(handle: *mut c_void);
+    fn yc_apple_speech_close(handle: *mut c_void);
     fn yc_sherpa_open(
         library: *const c_char,
         encoder: *const c_char,
@@ -140,28 +159,38 @@ struct AppleApi {
     close: Close,
 }
 
-fn speech_library() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    [
-        Some(dir.join("../Frameworks/libycoding_speech.dylib")),
-        Some(dir.join("libycoding_speech.dylib")),
-        option_env!("YCODING_SPEECH_DYLIB").map(PathBuf::from),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|path| path.is_file())
-}
-
 fn apple() -> Result<&'static AppleApi, String> {
     static API: OnceLock<Result<AppleApi, String>> = OnceLock::new();
     API.get_or_init(|| {
         if !unsafe { yc_speech_os_at_least(APPLE_SPEECH_MACOS) } {
             return Err("On-device SpeechAnalyzer transcription requires macOS 26 or later. Choose the sherpa-onnx speech route.".into());
         }
-        let missing = || "The on-device speech component (libycoding_speech.dylib) is missing from this build. Reinstall YCoding or choose the sherpa-onnx speech route.".to_owned();
-        let path = path_string(&speech_library().ok_or_else(missing)?)?;
-        let handle = unsafe { dlopen(path.as_ptr(), 2 | 4) };
+        let exe = std::env::current_exe()
+            .and_then(|path| path.canonicalize())
+            .map_err(|_| "Could not locate the YCoding executable. Reinstall YCoding.")?;
+        let desktop = exe.ends_with("Contents/MacOS/ycoding-desktop")
+            && exe.ancestors().nth(3).and_then(Path::extension).is_some_and(|ext| ext == "app");
+        if !desktop {
+            return Ok(AppleApi {
+                status: yc_apple_speech_status,
+                open: yc_apple_speech_open,
+                accept: yc_apple_speech_accept,
+                poll: yc_apple_speech_poll,
+                #[cfg(test)]
+                finish: yc_apple_speech_finish,
+                close: yc_apple_speech_close,
+            });
+        }
+        let missing = || "The on-device speech component (libycoding_speech.dylib) is missing or invalid. Reinstall YCoding Desktop or choose the sherpa-onnx speech route.".to_owned();
+        let dir = exe.parent().ok_or_else(missing)?;
+        let library = dir.join("../Frameworks/libycoding_speech.dylib");
+        if !dir.join("../Frameworks").symlink_metadata().is_ok_and(|info| info.is_dir())
+            || !library.symlink_metadata().is_ok_and(|info| info.is_file() && info.len() > 0)
+        {
+            return Err(missing());
+        }
+        let path = path_string(&library)?;
+        let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW | RTLD_LOCAL | RTLD_FIRST) };
         if handle.is_null() {
             return Err(missing());
         }
@@ -395,13 +424,20 @@ impl Synth for Output {
 
 pub(super) async fn conversation(
     settings: LiveVoiceSettings,
-    rate: u16,
+    capture: super::LiveCapture,
     cloud: Option<super::LiveCloud>,
     control: Arc<dyn LiveControl>,
     commands: Receiver<LiveCommand>,
     ended: Receiver<()>,
     events: &async_channel::Sender<LiveVoiceEvent>,
 ) -> Result<(), String> {
+    let rate = capture.rate;
+    #[cfg(test)]
+    if let Some(mic) = &capture.synthetic {
+        assert!(cloud.is_none());
+        mic.recognize(&settings, rate);
+        return macos::Audio::open_live(&capture, &ended).await.map(drop);
+    }
     let mut recognizer = Engine::open(&settings.input, &settings.language)?;
     let mut voice = match cloud {
         Some(cloud) => Some(Output::Cloud(Box::new(super::neural::Neural::new(
@@ -423,10 +459,9 @@ pub(super) async fn conversation(
             voice.map(Output::System)
         }
     };
-    if !macos::permission(&ended).await? {
+    let Some(mut audio) = macos::Audio::open_live(&capture, &ended).await? else {
         return Ok(());
-    }
-    let mut audio = macos::Audio::open_live()?;
+    };
     live::run(
         &mut audio,
         &mut recognizer,
@@ -438,4 +473,94 @@ pub(super) async fn conversation(
         events,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voice_device::LiveVoice;
+    use std::{env, fs, mem::MaybeUninit, process::Command};
+
+    #[repr(C)]
+    struct DlInfo {
+        filename: *const c_char,
+        base: *const c_void,
+        symbol: *const c_char,
+        address: *const c_void,
+    }
+
+    fn image(address: *const c_void) -> *const c_void {
+        unsafe extern "C" {
+            fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
+        }
+        let mut info = MaybeUninit::uninit();
+        assert_ne!(unsafe { dladdr(address, info.as_mut_ptr()) }, 0);
+        unsafe { info.assume_init().base }
+    }
+
+    fn readiness_failure() -> String {
+        LiveVoice::readiness(&LiveVoiceSettings {
+            input: SpeechInput::System,
+            output: SpeechOutput::Silent,
+            language: "en-US\0".into(),
+            stop_phrases: Vec::new(),
+        })
+        .unwrap_err()
+    }
+
+    #[test]
+    fn relocated_cli_resolves_system_speech_from_its_own_image() {
+        if !unsafe { yc_speech_os_at_least(26) } {
+            assert!(readiness_failure().contains("requires macOS 26 or later"));
+            return;
+        }
+        assert_eq!(
+            readiness_failure(),
+            "A live-control speech setting contains a NUL byte."
+        );
+        let api = apple().unwrap();
+        let executable = image(LiveVoice::readiness as *const c_void);
+        for address in [
+            api.status as *const c_void,
+            api.open as *const c_void,
+            api.accept as *const c_void,
+            api.poll as *const c_void,
+            api.finish as *const c_void,
+            api.close as *const c_void,
+        ] {
+            assert_eq!(image(address), executable, "speech must ship in the CLI");
+        }
+    }
+
+    #[test]
+    fn desktop_without_framework_refuses_the_producer_library() {
+        let exe = env::current_exe().unwrap();
+        let relative = "YCoding Desktop.app/Contents/MacOS/ycoding-desktop";
+        if exe.ends_with(relative) {
+            let reason = readiness_failure();
+            if unsafe { yc_speech_os_at_least(26) } {
+                assert!(reason.contains("libycoding_speech.dylib"), "{reason}");
+            } else {
+                assert!(reason.contains("requires macOS 26 or later"), "{reason}");
+            }
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let desktop = root.path().join(relative);
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        fs::copy(exe, &desktop).unwrap();
+        let result = Command::new(desktop)
+            .args([
+                "--exact",
+                "voice_device::speech::tests::desktop_without_framework_refuses_the_producer_library",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }

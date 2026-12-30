@@ -126,6 +126,13 @@ fn durable_facts_become_one_concise_read_only_line_and_others_are_ignored() {
         ))
     );
     assert_eq!(
+        fact_of(json!({"kind":"pause","reason":"foreground_required","summary":""})),
+        Some((
+            "Live control · Paused".into(),
+            "Window needs attention".into()
+        ))
+    );
+    assert_eq!(
         fact_of(json!({"kind":"pause","reason":"user_takeover","summary":""})),
         Some(("Live control · Paused".into(), "Stepped back".into()))
     );
@@ -344,6 +351,68 @@ fn a_spoken_restriction_beyond_the_limit_is_never_trimmed_into_an_action() {
         None
     );
     assert!(transcript.stable().is_empty());
+}
+
+#[test]
+fn attached_mic_uses_resolved_local_input_even_with_a_saved_chat_route() {
+    let prefs = crate::voice_audio::Prefs::default();
+    let report = Report::parse(&json!({
+        "pill":true,
+        "speech":{"input":"local","local_model":"/synthetic/zipformer","output":"silent","language":"th-TH","stop_phrases":["หยุด"]}
+    }));
+    assert_eq!(
+        report.speech_for(&prefs).unwrap(),
+        LiveVoiceSettings {
+            input: SpeechInput::Local {
+                model: "/synthetic/zipformer".into()
+            },
+            output: SpeechOutput::Silent,
+            language: "th-TH".into(),
+            stop_phrases: vec!["หยุด".into()]
+        }
+    );
+    let off = Report::parse(&json!({"pill":true,"speech":{"input":"off","output":"system"}}));
+    assert!(
+        off.speech_for(&prefs)
+            .unwrap_err()
+            .contains("live_control.speech.input")
+    );
+}
+
+#[test]
+fn attached_mic_a_new_listener_discards_partial_and_late_speech_after_failure() {
+    let mut transcript = Transcript::default();
+    let instruction = |utterance, text: &str| LiveVoiceEvent::Instruction {
+        utterance,
+        text: text.into(),
+    };
+    assert_eq!(
+        transcript.observe(
+            4,
+            &LiveVoiceEvent::Partial {
+                utterance: 0,
+                text: "Not final".into()
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        transcript.observe(
+            4,
+            &LiveVoiceEvent::Failed("Microphone permission denied".into())
+        ),
+        None
+    );
+    assert!(transcript.partial().is_empty() && transcript.stable().is_empty());
+    assert_eq!(transcript.observe(5, &LiveVoiceEvent::Listening), None);
+    assert_eq!(transcript.observe(4, &instruction(1, "Old target")), None);
+    assert_eq!(transcript.observe(5, &instruction(0, " \t")), None);
+    assert_eq!(
+        transcript.observe(5, &instruction(1, "  Keep paused  ")),
+        Some("Keep paused".into())
+    );
+    assert_eq!(transcript.observe(5, &instruction(1, "Repeated")), None);
+    assert_eq!(transcript.stable(), "Keep paused");
 }
 
 #[test]

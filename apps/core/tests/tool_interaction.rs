@@ -61,6 +61,8 @@ fn interaction_advertises_only_background_macos_and_extension_chrome_control() {
     assert!(description.contains("Request confirmation for an exact irreversible action"));
     assert!(description.contains("bundleID"));
     assert!(description.contains("targetID"));
+    assert!(description.contains("switch away from the app"));
+    assert!(!description.contains("bringing it forward"));
     assert!(!description.contains("native approval"));
     assert!(!description.contains("the user approves"));
     let schema = stringify_json(&definition.input_schema);
@@ -636,5 +638,496 @@ async fn chrome_irreversible_actions_follow_the_session_permission_and_denies_wi
         }
         authority.shutdown().await.unwrap();
         fixture.cleanup();
+    }
+}
+
+mod mac_background {
+    use super::*;
+    use std::sync::Mutex;
+    use ycoding_core::{
+        platform::interaction::{Capabilities, Control, Fence, Native, boundary::decode_input},
+        tools::registry::Failure,
+    };
+    use ycoding_schema::guardrail::RuleDecision;
+
+    const SESSION: &str = "ses_tool";
+
+    fn request(bundle: &str) -> Value {
+        json!({"operation":"request","selection":{"platform":"macos","bundleID":bundle,"launch":true}})
+    }
+
+    fn window(id: &str) -> Value {
+        json!({"kind":"macos-window","bundleID":APP,"id":id,"label":"Example"})
+    }
+
+    fn stop(generation: &str) -> Value {
+        json!({"operation":"stop","generation":generation})
+    }
+
+    struct Helper {
+        windows: Value,
+        launched: Result<Value, Error>,
+        detached: Result<Value, Error>,
+        pause_on_observe: Mutex<Option<Native>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Helper {
+        fn new(windows: Value) -> Self {
+            Self {
+                windows,
+                launched: Ok(json!([window(TARGET)])),
+                detached: Ok(Value::Null),
+                pause_on_observe: Mutex::default(),
+                calls: Mutex::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Driver for Helper {
+        fn platform(&self) -> &'static str {
+            "macos"
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                attended: true,
+                show_me: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn fence(&self, lease: &str, fence: Fence) {
+            assert_eq!(lease, LEASE);
+            if fence == Fence::Block {
+                self.calls.lock().unwrap().push("block".into());
+            }
+        }
+
+        fn call(
+            &self,
+            op: Operation,
+            input: Value,
+            _: watch::Receiver<bool>,
+        ) -> Future<'_, Result<Value, Error>> {
+            let purpose = if op == Operation::Inventory {
+                input["purpose"].as_str().unwrap()
+            } else {
+                op.as_str()
+            };
+            self.calls.lock().unwrap().push(purpose.to_owned());
+            let result = match op {
+                Operation::Inventory => match purpose {
+                    "windows" => {
+                        assert_eq!(input["selection"]["platform"], "macos");
+                        assert!(input["selection"]["bundleID"].is_string());
+                        Ok(self.windows.clone())
+                    }
+                    "launch" => {
+                        assert_eq!(input["selection"]["bundleID"], APP);
+                        assert!(input["selection"].get("targetID").is_none());
+                        self.launched.clone()
+                    }
+                    "attach" => Ok(self.windows.clone()),
+                    _ => panic!("unexpected inventory: {input}"),
+                },
+                Operation::Attach => {
+                    assert_eq!(input["target"], window(TARGET));
+                    Ok(json!({"id":LEASE}))
+                }
+                Operation::Observe => {
+                    assert_eq!(input, json!({"id":LEASE}));
+                    let native = self
+                        .pause_on_observe
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("unexpected observe");
+                    assert!(native.pause(LEASE, "dialog"));
+                    Err(Error("paused"))
+                }
+                Operation::Detach => {
+                    assert_eq!(input["id"], LEASE);
+                    self.detached.clone()
+                }
+                _ => panic!("unexpected native effect: {op:?}"),
+            };
+            Box::pin(async move { result })
+        }
+    }
+
+    struct Case {
+        fixture: ToolFixture,
+        tool: Interaction,
+        helper: Arc<Helper>,
+        native: Native,
+    }
+
+    impl Case {
+        fn new(fixture: ToolFixture, helper: Helper) -> Self {
+            let authority = Authority::new(Options::default());
+            let helper = Arc::new(helper);
+            let native = authority.register("macos", helper.clone()).unwrap();
+            let tool = Interaction {
+                authority,
+                paths: fixture.paths(),
+                policy: fixture.policy.clone(),
+            };
+            Self {
+                fixture,
+                tool,
+                helper,
+                native,
+            }
+        }
+
+        async fn invoke(&self, input: Value) -> Result<Value, Failure> {
+            let output = self
+                .tool
+                .settle(
+                    parse_json(&input.to_string()).unwrap(),
+                    self.fixture.context(),
+                )
+                .await?;
+            Ok(serde_json::from_str(&stringify_json(&output.structured)).unwrap())
+        }
+
+        async fn attach(&self, control: Control) -> String {
+            let status = if control == Control::Background {
+                self.invoke(
+                    json!({"operation":"request","selection":{"platform":"macos","bundleID":APP}}),
+                )
+                .await
+                .unwrap()["status"]
+                    .clone()
+            } else {
+                self.tool
+                    .authority
+                    .request_control(SESSION, json!({"platform":"macos"}), control)
+                    .unwrap()
+            };
+            assert_eq!(status["state"], "pending");
+            let offer = self.native.pending().pop().unwrap();
+            let id = offer["candidateID"].as_str().unwrap();
+            assert_eq!(self.native.inventory(id).await, [window(TARGET)]);
+            assert!(self.native.approve(json!({"candidateID":id,"sessionID":SESSION,"targetID":TARGET,"authorization":"fixture"})).await);
+            assert_eq!(self.tool.authority.status(SESSION)["state"], "active");
+            self.helper.calls.lock().unwrap().clear();
+            status["generation"].as_str().unwrap().to_owned()
+        }
+
+        async fn finish(self) {
+            self.tool.authority.shutdown().await.unwrap();
+            self.fixture.cleanup();
+        }
+    }
+
+    #[test]
+    fn launch_and_stop_have_narrow_disjoint_inputs() {
+        for input in [
+            request("*"),
+            request("local..Example"),
+            json!({"operation":"request","selection":{"platform":"macos","launch":true}}),
+            json!({"operation":"request","selection":{"platform":"macos","bundleID":APP,"targetID":TARGET,"launch":true}}),
+            json!({"operation":"request","selection":{"platform":"macos","bundleID":APP,"launch":false}}),
+            json!({"operation":"request","selection":{"platform":"macos","bundleID":APP,"launch":"true"}}),
+            json!({"operation":"request","selection":{"platform":"chrome","mode":"tab","launch":true}}),
+            json!({"operation":"request","selection":{"platform":"chrome","mode":"owned","url":"https://example.test/","launch":true}}),
+            json!({"operation":"stop"}),
+            stop("invalid"),
+            json!({"operation":"stop","generation":TARGET,"revision":1}),
+            json!({"operation":"stop","generation":TARGET,"sessionID":"ses_other"}),
+        ] {
+            assert!(decode_input(&input).is_err(), "{input}");
+        }
+        assert!(decode_input(&request(APP)).is_ok());
+        assert!(decode_input(&stop(TARGET)).is_ok());
+    }
+
+    #[compio::test]
+    async fn empty_discovery_launches_only_once_on_explicit_request_and_pins_the_offer() {
+        let case = Case::new(ToolFixture::new(), Helper::new(json!([])));
+        let mut discovery = request(APP);
+        discovery["selection"]
+            .as_object_mut()
+            .unwrap()
+            .remove("launch");
+        assert_eq!(
+            case.invoke(discovery.clone()).await.unwrap(),
+            json!({"type":"windows","windows":[]})
+        );
+        discovery["selection"]["targetID"] = json!(TARGET);
+        assert!(case.invoke(discovery).await.is_err());
+        assert_eq!(case.helper.calls(), ["windows", "windows"]);
+        assert!(case.native.pending().is_empty());
+        let result = case.invoke(request(APP)).await.unwrap();
+        assert_eq!(
+            case.helper.calls(),
+            ["windows", "windows", "windows", "launch"]
+        );
+        assert_eq!(result["type"], "status");
+        assert_eq!(result["status"]["state"], "pending");
+        assert_eq!(case.tool.authority.status(SESSION), result["status"]);
+        let offers = case.native.pending();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0]["bundleID"], APP);
+        assert_eq!(offers[0]["targetID"], TARGET);
+        assert_eq!(offers[0]["routineAllowed"], true);
+        let _ = case.invoke(request(APP)).await;
+        assert_eq!(case.native.pending(), offers);
+        assert_eq!(
+            case.helper
+                .calls()
+                .iter()
+                .filter(|p| *p == "launch")
+                .count(),
+            1
+        );
+        case.finish().await;
+    }
+
+    #[compio::test]
+    async fn existing_windows_are_reused_without_launching() {
+        for many in [false, true] {
+            let mut windows = vec![window(TARGET)];
+            if many {
+                windows.push(window(SECOND));
+            }
+            let case = Case::new(ToolFixture::new(), Helper::new(json!(windows)));
+            let result = case.invoke(request(APP)).await.unwrap();
+            assert_eq!(case.helper.calls(), ["windows"]);
+            if many {
+                assert_eq!(
+                    result,
+                    json!({"type":"windows","windows":[{"targetID":TARGET,"label":"Example"},{"targetID":SECOND,"label":"Example"}]})
+                );
+                assert!(case.native.pending().is_empty());
+            } else {
+                assert_eq!(result["status"]["state"], "pending");
+                assert_eq!(case.native.pending()[0]["targetID"], TARGET);
+            }
+            case.finish().await;
+        }
+    }
+
+    #[compio::test]
+    async fn launch_returns_only_eligible_windows_and_never_replays_uncertain_dispatch() {
+        let mut unrelated = window(BUTTON);
+        unrelated["bundleID"] = json!("local.unrelated.App");
+        for (launched, expected) in [
+            (Ok(json!([])), Some(json!([]))),
+            (
+                Ok(json!([window(SECOND), unrelated, window(TARGET)])),
+                Some(
+                    json!([{"targetID":TARGET,"label":"Example"},{"targetID":SECOND,"label":"Example"}]),
+                ),
+            ),
+            (Ok(json!([window(TARGET), window(TARGET)])), None),
+            (Err(Error("uncertain")), None),
+        ] {
+            let case = Case::new(
+                ToolFixture::new(),
+                Helper {
+                    launched,
+                    ..Helper::new(json!([]))
+                },
+            );
+            let result = case.invoke(request(APP)).await;
+            assert_eq!(case.helper.calls(), ["windows", "launch"]);
+            if let Some(windows) = expected {
+                assert_eq!(result.unwrap(), json!({"type":"windows","windows":windows}));
+            } else {
+                assert!(result.is_err(), "{result:?}");
+            }
+            assert!(case.native.pending().is_empty());
+            case.finish().await;
+        }
+    }
+
+    #[compio::test]
+    async fn protected_bundles_never_launch_or_acquire_a_window() {
+        let case = Case::new(ToolFixture::new(), Helper::new(json!([])));
+        for bundle in [
+            "com.apple.SystemPreferences",
+            "COM.GOOGLE.CHROME.beta",
+            "com.apple.Terminal",
+            "app.ycoding.interaction",
+            "com.1password.1password",
+        ] {
+            let result = case.invoke(request(bundle)).await;
+            if let Ok(value) = result {
+                assert_eq!(value, json!({"type":"windows","windows":[]}), "{bundle}");
+            }
+            assert!(case.native.pending().is_empty(), "{bundle}");
+            assert!(case.helper.calls().iter().all(|p| p == "windows"));
+        }
+        case.finish().await;
+    }
+
+    #[compio::test]
+    async fn bundle_and_launch_permissions_and_computer_guardrails_precede_launch() {
+        let launch = format!("macos.bundle_id/{APP}/launch");
+        for (action, resource) in [
+            ("interaction", "macos"),
+            ("interaction", APP),
+            ("computer", APP),
+            ("computer", launch.as_str()),
+        ] {
+            let fixture = ToolFixture::new();
+            fixture.deny(action, resource);
+            let case = Case::new(fixture, Helper::new(json!([])));
+            let result = case.invoke(request(APP)).await;
+            assert_eq!(
+                result.unwrap_err(),
+                Failure::message(format!("Permission denied: {action}")),
+                "{resource}"
+            );
+            let calls = case.helper.calls();
+            assert!(
+                calls.is_empty() || (resource == launch && calls == ["windows"]),
+                "{resource}: {calls:?}"
+            );
+            assert!(case.native.pending().is_empty());
+            case.finish().await;
+        }
+        let fixture = ToolFixture::new().with_guardrail_rule(RuleDecision::Deny, "computer");
+        let case = Case::new(fixture, Helper::new(json!([])));
+        let error = case.invoke(request(APP)).await.unwrap_err();
+        assert!(
+            matches!(&error, Failure::Tool { message, .. } if message.starts_with("Session guardrail rejected: Blocked")),
+            "{error:?}"
+        );
+        assert!(case.helper.calls().iter().all(|p| p == "windows"));
+        assert!(case.native.pending().is_empty());
+        case.finish().await;
+    }
+
+    #[compio::test]
+    async fn observe_returns_the_dialog_pause_that_interrupted_it_without_redispatch() {
+        let case = Case::new(ToolFixture::new(), Helper::new(json!([window(TARGET)])));
+        let generation = case.attach(Control::Background).await;
+        let observe = json!({"operation":"observe","generation":generation});
+        let paused = json!({
+            "state":"paused", "platform":"macos", "generation":generation,
+            "label":"Selected macOS window", "reason":"dialog"
+        });
+        let expected = json!({"type":"status","status":paused});
+        *case.helper.pause_on_observe.lock().unwrap() = Some(case.native.clone());
+        let initiating = case.invoke(observe.clone()).await;
+        assert_eq!(case.helper.calls(), ["observe"]);
+        assert_eq!(case.tool.authority.status(SESSION), paused);
+        let repeated = case.invoke(observe).await;
+        let stale = case
+            .invoke(json!({"operation":"observe","generation":SECOND}))
+            .await;
+        assert_eq!(case.helper.calls(), ["observe"]);
+        assert_eq!(case.tool.authority.status(SESSION), paused);
+        assert!(case.native.pending().is_empty());
+        case.finish().await;
+        assert!(stale.is_err());
+        assert_eq!(repeated, Ok(expected.clone()));
+        assert_eq!(initiating, Ok(expected));
+    }
+
+    #[compio::test]
+    async fn stop_fences_the_exact_active_or_paused_grant_and_detaches_only_once() {
+        for paused in [false, true] {
+            let case = Case::new(ToolFixture::new(), Helper::new(json!([window(TARGET)])));
+            let generation = case.attach(Control::Background).await;
+            if paused {
+                assert!(case.native.pause(LEASE, "sensitive"));
+            }
+            let before = case.tool.authority.status(SESSION);
+            assert_eq!(before["state"], if paused { "paused" } else { "active" });
+            assert!(case.invoke(stop(SECOND)).await.is_err());
+            assert_eq!(case.tool.authority.status(SESSION), before);
+            assert!(case.helper.calls().is_empty());
+            let result = case.invoke(stop(&generation)).await.unwrap();
+            assert_eq!(result["type"], "status");
+            assert_eq!(result["status"]["state"], "stopped");
+            assert_eq!(result["status"]["generation"], generation);
+            assert_eq!(result["status"]["reason"], "stopped");
+            assert!(!case.native.resume(LEASE));
+            case.tool.authority.drain().await.unwrap();
+            let stopped = case.tool.authority.status(SESSION);
+            assert_eq!(stopped["cleanup"], "complete");
+            let _ = case.invoke(stop(&generation)).await;
+            case.tool.authority.drain().await.unwrap();
+            assert_eq!(case.helper.calls(), ["block", "detach"]);
+            assert_eq!(case.tool.authority.status(SESSION), stopped);
+            case.finish().await;
+        }
+    }
+
+    #[compio::test]
+    async fn tool_stop_cannot_revoke_chrome_or_user_control_modes() {
+        for control in [Control::Attended, Control::ShowMe] {
+            let case = Case::new(ToolFixture::new(), Helper::new(json!([window(TARGET)])));
+            let generation = case.attach(control).await;
+            let before = case.tool.authority.status(SESSION);
+            assert!(case.invoke(stop(&generation)).await.is_err());
+            assert_eq!(case.tool.authority.status(SESSION), before);
+            assert!(case.helper.calls().is_empty());
+            case.finish().await;
+        }
+        let case = Case::new(ToolFixture::new(), Helper::new(json!([])));
+        let chrome = case
+            .tool
+            .authority
+            .register("chrome", Arc::new(Chrome(AtomicU64::new(0))))
+            .unwrap();
+        let pending = case
+            .invoke(json!({"operation":"request","selection":{"platform":"chrome"}}))
+            .await
+            .unwrap();
+        let offer = chrome.pending().pop().unwrap();
+        let id = offer["candidateID"].as_str().unwrap();
+        assert_eq!(chrome.inventory(id).await.len(), 1);
+        assert!(chrome.approve(json!({"candidateID":id,"sessionID":SESSION,"targetID":TARGET,"authorization":"fixture"})).await);
+        let before = case.tool.authority.status(SESSION);
+        assert_eq!(before["state"], "active");
+        assert!(
+            case.invoke(stop(pending["status"]["generation"].as_str().unwrap()))
+                .await
+                .is_err()
+        );
+        assert_eq!(case.tool.authority.status(SESSION), before);
+        case.finish().await;
+    }
+
+    #[compio::test]
+    async fn lost_and_disconnected_grants_preserve_detach_failure_or_success() {
+        for reason in ["target_lost", "disconnected"] {
+            for (detached, cleanup) in [
+                (Ok(Value::Null), "complete"),
+                (Err(Error("cleanup")), "failed"),
+            ] {
+                let case = Case::new(
+                    ToolFixture::new(),
+                    Helper {
+                        detached,
+                        ..Helper::new(json!([window(TARGET)]))
+                    },
+                );
+                let generation = case.attach(Control::Background).await;
+                if reason == "target_lost" {
+                    assert!(case.native.stop(LEASE, "target_lost"));
+                } else {
+                    case.native.disconnect();
+                }
+                case.tool.authority.drain().await.unwrap();
+                let result = case.invoke(json!({"operation":"status"})).await.unwrap();
+                assert_eq!(result["status"]["state"], "stopped");
+                assert_eq!(result["status"]["generation"], generation);
+                assert_eq!(result["status"]["reason"], reason);
+                assert_eq!(result["status"]["cleanup"], cleanup);
+                assert_eq!(case.helper.calls(), ["detach"]);
+                case.finish().await;
+            }
+        }
     }
 }

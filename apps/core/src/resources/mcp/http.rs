@@ -7,7 +7,10 @@ use super::{
     },
     session::TransportError,
 };
-use crate::resources::credential::{Info, Service};
+use crate::{
+    exec::CancellationToken,
+    resources::credential::{Info, Service},
+};
 use futures_util::StreamExt;
 use http::{
     HeaderMap, StatusCode,
@@ -23,7 +26,7 @@ use std::{
 };
 use ycoding_schema::{credential, mcp::RemoteConfig};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub(crate) enum StreamableHttpError {
     #[error("SSE error: {0}")]
     Sse(String),
@@ -43,9 +46,9 @@ pub(crate) enum StreamableHttpError {
     TransportChannelClosed,
     #[error("Credential store error: {0}")]
     CredentialStore(String),
-    #[error("authorization required: {www_authenticate_header}")]
+    #[error("authorization required")]
     AuthRequired { www_authenticate_header: String },
-    #[error("insufficient scope: {www_authenticate_header}")]
+    #[error("insufficient scope")]
     InsufficientScope { www_authenticate_header: String },
     #[error("Header name '{0}' is reserved and conflicts with default headers")]
     ReservedHeaderConflict(String),
@@ -55,6 +58,12 @@ pub(crate) enum StreamableHttpError {
     SessionRecoveryTimeout,
     #[error("Control POST timed out")]
     ControlRequestTimeout,
+}
+
+impl fmt::Debug for StreamableHttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 impl TransportError for StreamableHttpError {
@@ -249,10 +258,9 @@ fn legacy_discover_response(
     }
     let error = match serde_json::from_str::<ServerJsonRpcMessage>(body) {
         Ok(ServerJsonRpcMessage::Error(error)) => error.error,
-        _ => ErrorData::invalid_request(
-            format!("server/discover rejected with HTTP {status}: {body}"),
-            None,
-        ),
+        _ => {
+            ErrorData::invalid_request(format!("server/discover rejected with HTTP {status}"), None)
+        }
     };
     Some(StreamableHttpPostResponse::Json(
         ServerJsonRpcMessage::error(error, Some(request.id.clone())),
@@ -260,19 +268,30 @@ fn legacy_discover_response(
     ))
 }
 
-fn body_preview(body: &[u8]) -> Cow<'static, str> {
-    if body.is_empty() {
-        return Cow::Borrowed("<empty>");
+async fn bounded_body(
+    mut response: cyper::Response,
+    limit: usize,
+) -> Result<Vec<u8>, StreamableHttpError> {
+    let oversized = || {
+        StreamableHttpError::UnexpectedServerResponse(Cow::Borrowed(
+            "MCP response exceeds the size limit",
+        ))
+    };
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(oversized());
     }
-    let lossy = String::from_utf8_lossy(body);
-    if lossy.len() <= 256 {
-        return Cow::Owned(lossy.into_owned());
+    let mut body = Vec::new();
+    while let Some(chunk) = response.next().await {
+        let chunk = chunk?;
+        if chunk.len() > limit - body.len() {
+            return Err(oversized());
+        }
+        body.extend_from_slice(&chunk);
     }
-    let mut end = 256;
-    while end > 0 && !lossy.is_char_boundary(end) {
-        end -= 1;
-    }
-    Cow::Owned(lossy[..end].to_owned())
+    Ok(body)
 }
 
 fn auth_challenge_error(
@@ -361,10 +380,8 @@ async fn raw_post_message(
         return Ok(StreamableHttpPostResponse::Accepted);
     }
     if !status.is_success() {
-        let body = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "<failed to read response body>".to_owned());
+        let body = bounded_body(response, 1024 * 1024).await?;
+        let body = String::from_utf8_lossy(&body);
         if let Some(response) =
             legacy_discover_response(message, session_was_attached, status, &body)
         {
@@ -381,30 +398,33 @@ async fn raw_post_message(
             ));
         }
         return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
-            format!("HTTP {status}: {body}"),
+            format!("HTTP {status}"),
         )));
     }
+    let limit = if matches!(message, ClientJsonRpcMessage::Request(req) if req.method == "resources/read")
+    {
+        super::skills::MAX_READ_FRAME
+    } else {
+        max_sse_event_size
+    };
     match content_type.as_deref() {
         Some(ct) if ct.as_bytes().starts_with(EVENT_STREAM_MIME_TYPE.as_bytes()) => {
             Ok(StreamableHttpPostResponse::Sse(
-                Box::new(SseStream::new(response, max_sse_event_size)),
+                Box::new(SseStream::new(response, limit)),
                 response_session_id,
             ))
         }
         Some(ct) if ct.as_bytes().starts_with(JSON_MIME_TYPE.as_bytes()) => {
-            let body = response.bytes().await?;
+            let body = bounded_body(response, limit).await?;
             match super::transport::server_message(&body) {
                 Ok(parsed) => Ok(StreamableHttpPostResponse::Json(
                     parsed,
                     response_session_id,
                 )),
                 Err(_) if is_one_way => Ok(StreamableHttpPostResponse::Accepted),
-                Err(error) => Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
-                    format!(
-                        "could not parse JSON response as ServerJsonRpcMessage: {error}: {}",
-                        body_preview(&body)
-                    ),
-                ))),
+                Err(_) => Err(StreamableHttpError::UnexpectedServerResponse(
+                    Cow::Borrowed("invalid MCP JSON response"),
+                )),
             }
         }
         _ => Err(StreamableHttpError::UnexpectedContentType(content_type)),
@@ -491,8 +511,10 @@ async fn raw_delete_session(
 
 struct Authentication {
     service: Service,
+    name: String,
     config: RemoteConfig,
     current: Option<Info>,
+    revoked: CancellationToken,
 }
 
 impl Authentication {
@@ -516,7 +538,11 @@ impl Authentication {
 
     async fn reload(&mut self) -> Result<(), StreamableHttpError> {
         if self.current.is_some() {
-            self.current = Some(self.lookup().await?.ok_or_else(Self::account_changed)?);
+            let Some(current) = self.lookup().await? else {
+                self.revoked.cancel();
+                return Err(Self::account_changed());
+            };
+            self.current = Some(current);
         }
         Ok(())
     }
@@ -615,6 +641,7 @@ impl Http {
         name: &str,
         config: &RemoteConfig,
         service: Option<&Service>,
+        revoked: CancellationToken,
     ) -> Result<Self, oauth::Error> {
         let service =
             service.filter(|_| !matches!(config.oauth, Some(ycoding_schema::mcp::OAuth::Disabled)));
@@ -627,8 +654,10 @@ impl Http {
                     let current = oauth::stored(&service, &name, &config)?;
                     Ok::<_, oauth::Error>(Arc::new(Mutex::new(Authentication {
                         service,
+                        name,
                         config,
                         current,
+                        revoked,
                     })))
                 })
                 .await
@@ -718,6 +747,8 @@ impl Http {
                 }
                 (None, _) => {
                     Box::pin(oauth::prepare_authorization(
+                        &authentication.service,
+                        &authentication.name,
                         &authentication.config,
                         &challenge,
                         None,
@@ -737,7 +768,12 @@ impl Http {
                 Err(oauth::Error::NeedsAuth) => {
                     if !prepared {
                         let current = authentication.lookup().await?;
+                        let _revoked = current
+                            .is_none()
+                            .then(|| authentication.revoked.clone().drop_guard());
                         Box::pin(oauth::prepare_authorization(
+                            &authentication.service,
+                            &authentication.name,
                             &authentication.config,
                             &challenge,
                             current.as_ref(),

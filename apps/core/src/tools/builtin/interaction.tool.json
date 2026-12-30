@@ -1,5 +1,5 @@
 {
- "description": "Use this tool for app and browser interaction, including testing running builds. Actions run in the background. Request a connected Chrome extension tab or a Mac window by selection.bundleID. One eligible window connects directly; a windows result lists only that app’s matches. For multiple matches, repeat the request with the exact returned selection.targetID. Never guess. Check status, then observe at the active generation and use only fresh element IDs and revisions. Request confirmation for an exact irreversible action or confirmation_required using confirm with the exact action and revision. Perform it once only if confirmed. Session permissions and guardrails still apply. Stop on sensitive fields, CAPTCHAs, or uncertain results. A `paused` status or result requires takeover in the target for actions such as bringing it forward, picking a file, answering a dialog, completing a CAPTCHA, filling a sensitive field, or finishing takeover. Never solve a CAPTCHA or enter sensitive values. Do not retry, observe, or work around a pause. Report what the target needs and end the turn; observe again only after status is `active`. Chrome targets also accept `run` with a fresh revision: `script` mode runs an async function body once in a fresh isolated world, and `code` mode keeps bindings between runs of the same grant until navigation or Stop. A run consumes the revision like an action and is never replayed; observe again before the next action. Sensitive inputs, cookies and web storage are hidden from scripts. Load the browser-use skill before writing scripts. This tool does not return preview pixels. Captures from the target arrive as messages. In a live-control grant (`attended` Work with me or read-only `show_me`, chosen only by the user), observations carry an `intent` revision: pass it and an `expect` postcondition with each perform; a user correction changes the intent and refuses older proposals as `stale`, so observe again. Success is reported only after the next observation confirms `expect` (`postcondition`: `verified`). `absent: true` is verified only by positive evidence that the acted element was removed; a missing ID or row is not proof. Use `highlight` with an observed element to point at a control without acting; in `show_me` it is the only action.",
+ "description": "Use this tool for app and browser interaction, including testing running builds. Actions run in the background. Request a connected Chrome extension tab or a Mac window by selection.bundleID. One eligible window connects directly; a windows result lists only that app’s matches. For multiple matches, repeat the request with the exact returned selection.targetID. Never guess. Only when asked to open a Mac app, use selection.launch: true with the exact bundleID and no targetID. It reuses existing windows or requests a nonactivating launch. Do not repeat an uncertain launch. Use stop with the exact generation to end this Session’s background Mac grant, including a paused one. Check status, then observe at the active generation and use only fresh element IDs and revisions. Request confirmation for an exact irreversible action or confirmation_required using confirm with the exact action and revision. Perform it once only if confirmed. Session permissions and guardrails still apply. Stop on sensitive fields, CAPTCHAs, or uncertain results. A `paused` status or result means the person must finish any manual step, such as picking a file or answering a dialog. For a background Mac window, `foreground_required` does not prove takeover: tell the person to switch away from the app before Resume. Never solve a CAPTCHA or enter sensitive values. Do not retry, observe, or work around a pause. Report what the target needs and end the turn; observe again only after status is `active`. Chrome targets also accept `run` with a fresh revision: `script` mode runs an async function body once in a fresh isolated world, and `code` mode keeps bindings between runs of the same grant until navigation or Stop. A run consumes the revision like an action and is never replayed; observe again before the next action. Sensitive inputs, cookies and web storage are hidden from scripts. Load the browser-use skill before writing scripts. This tool does not return preview pixels. Captures from the target arrive as messages. In a live-control grant (`attended` Work with me or read-only `show_me`, chosen only by the user), observations carry an `intent` revision: pass it and an `expect` postcondition with each perform; a user correction changes the intent and refuses older proposals as `stale`, so observe again. Success is reported only after the next observation confirms `expect` (`postcondition`: `verified`). `absent: true` is verified only by positive evidence that the acted element was removed; a missing ID or row is not proof. Use `highlight` with an observed element to point at a control without acting; in `show_me` it is the only action.",
  "inputSchema": {
   "anyOf": [
    {
@@ -42,7 +42,8 @@
      "operation": {
       "type": "string",
       "enum": [
-       "observe"
+       "observe",
+       "stop"
       ]
      },
      "generation": {
@@ -189,13 +190,25 @@
        },
        "url": {
         "not": {}
+       },
+       "launch": {
+        "type": "boolean",
+        "enum": [
+         true
+        ]
        }
       },
       "required": [
        "platform",
        "bundleID"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "not": {
+       "required": [
+        "targetID",
+        "launch"
+       ]
+      }
      },
      {
       "type": "object",

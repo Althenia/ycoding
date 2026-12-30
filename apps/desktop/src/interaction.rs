@@ -5,6 +5,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     net::{Ipv4Addr, Ipv6Addr},
     sync::Arc,
     time::Duration,
@@ -13,10 +14,15 @@ use url::{Host, Url};
 pub use ycoding_schema::interaction::{
     Cleanup, Generation, MimeType, OwnedMode, PauseReason, Platform, Request, Status, StopReason,
 };
-use ycoding_schema::interaction::{Frame, Preview};
+use ycoding_schema::interaction::{Detail, Frame, Preview};
 use ycoding_schema::{DomainDecode, parse_json};
 
 pub(crate) const STEER_UNSENT: &str = "The correction was not sent. Check the reported status.";
+pub(crate) const AUDIO_UNAVAILABLE: &str =
+    "Live control is no longer available. Reopen the control.";
+pub(crate) const AUDIO_PREPARING: &str = "Checking microphone settings…";
+const SPEECH_UNAVAILABLE: &str =
+    "Could not read the Mac speech settings. Try the microphone again.";
 const STEER_UNCONFIRMED: &str =
     "The correction was not confirmed. Sending it again reuses the same request.";
 
@@ -31,7 +37,9 @@ pub(crate) struct Correction {
 
 fn pill_claims() -> Option<std::path::PathBuf> {
     if cfg!(test) {
-        return Some(std::env::temp_dir().join(format!("ycoding-pill-{}", std::process::id())));
+        return Some(
+            std::env::temp_dir().join(format!("ycoding-pill-claims-{}", std::process::id())),
+        );
     }
     ycoding_client::interaction::pill_claims()
 }
@@ -40,16 +48,39 @@ fn pill_client() -> String {
     format!("desktop:{}", std::process::id())
 }
 
-fn claim_pill(session_id: &str) {
-    if let Some(claims) = pill_claims() {
-        let _ = ycoding_client::interaction::claim_pill(&claims, session_id, &pill_client());
-    }
+fn claim_pill(session_id: &str) -> bool {
+    pill_claims().is_some_and(|claims| {
+        ycoding_client::interaction::claim_pill(&claims, session_id, &pill_client()).is_ok()
+    })
 }
 
+async fn claim_opener(session: String) -> Result<(), &'static str> {
+    crate::runtime::spawn_blocking(move || claim_pill(&session))
+        .await
+        .unwrap_or(false)
+        .then_some(())
+        .ok_or("Could not reserve the native control. Reopen Live control on this Mac.")
+}
+
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn takes_pill_actions(session_id: &str) -> bool {
     pill_claims()
         .and_then(|claims| ycoding_client::interaction::pill_claim(&claims, session_id))
         .is_none_or(|client| client == pill_client())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn claim_microphone(
+    session: &str,
+    generation: &Generation,
+) -> Result<Option<ycoding_client::interaction::PillVoiceClaim>, &'static str> {
+    let claims = pill_claims().ok_or("Live control could not find the local voice owner.")?;
+    let generation = generation
+        .0
+        .as_str()
+        .ok_or("Reopen Live control on this Mac.")?;
+    ycoding_client::interaction::claim_pill_voice(&claims, session, generation, &pill_client())
+        .map_err(|_| "Could not reserve the microphone. Reopen Live control on this Mac.")
 }
 
 #[cfg(test)]
@@ -121,6 +152,9 @@ pub enum Command {
     Stop(Generation),
     Resume(Generation),
     OpenPill(crate::live_control::Mode),
+    Listen(Generation),
+    VoiceEnded(Generation),
+    PillSpeech(Generation, u64, String),
     FirstSpoken(String),
     ActiveAudio(Generation, String, String, Option<f64>),
     PillAudio {
@@ -161,6 +195,40 @@ pub struct View {
 }
 
 impl View {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn background_pill(&self) -> bool {
+        self.controlled().is_some()
+            && self.pill_generation().is_some()
+            && self
+                .live
+                .as_ref()
+                .is_none_or(|live| live.mode == crate::live_control::Mode::Background)
+    }
+
+    pub(crate) fn pill_generation(&self) -> Option<&Generation> {
+        if !self.local || self.busy == Some(Mutation::Stop) {
+            return None;
+        }
+        match &self.status {
+            Read::Ready(
+                Status::Active {
+                    platform: Platform::Macos,
+                    generation,
+                    ..
+                }
+                | Status::Paused {
+                    platform: Platform::Macos,
+                    generation,
+                    ..
+                },
+            ) => Some(generation),
+            Read::Ready(Status::Unavailable | Status::Stopped { .. }) if self.can_request() => {
+                self.report.as_ref()?.revealed_pill.as_ref()
+            }
+            _ => None,
+        }
+    }
+
     pub fn visible(&self) -> bool {
         self.busy.is_some()
             || self.notice.is_some()
@@ -198,6 +266,7 @@ pub enum Mutation {
 pub(crate) enum Call {
     Status,
     Capabilities,
+    PillDetail(Generation, &'static str),
     Preview(Generation),
     Mutation(Command),
     Steer(Correction),
@@ -207,6 +276,7 @@ pub(crate) enum Call {
 pub(crate) enum Output {
     Status(Result<(Status, Option<crate::live_control::Live>), WorkspaceError>),
     Capabilities(Option<crate::live_control::Report>),
+    PillDetail(Option<Detail>),
     Preview(Option<Arc<Image>>),
     Mutation(Result<(), &'static str>),
 }
@@ -214,6 +284,8 @@ pub(crate) enum Output {
 pub(crate) struct GrantMemory {
     live: Option<Generation>,
     retired: Vec<Generation>,
+    pill_ids: VecDeque<String>,
+    pill_sequence: u64,
 }
 
 pub(crate) struct Flow {
@@ -223,6 +295,9 @@ pub(crate) struct Flow {
     capabilities: bool,
     mutation: Option<Command>,
     audio: Option<Command>,
+    pending_pill: Option<(Generation, &'static str)>,
+    pill_ids: VecDeque<String>,
+    pill_sequence: u64,
     inhibit: Option<Generation>,
     retired: Vec<Generation>,
     pub steering: Option<Correction>,
@@ -249,6 +324,9 @@ impl Flow {
             capabilities: false,
             mutation: None,
             audio: None,
+            pending_pill: None,
+            pill_ids: VecDeque::new(),
+            pill_sequence: 0,
             inhibit: None,
             retired: Vec::new(),
             steering: None,
@@ -273,7 +351,11 @@ impl Flow {
         if generation.is_none() || generation != self.view.active() {
             self.view.revealed = None;
         }
-        if generation.is_none() || self.view.generation() != generation {
+        let same_refresh = matches!(self.view.status, Read::Loading)
+            && generation.is_some()
+            && self.view.stoppable() == generation;
+        if !same_refresh && (generation.is_none() || self.view.generation() != generation) {
+            self.retire_voice();
             self.view.status = Read::Loading;
         }
         if let Some(generation) = generation {
@@ -301,35 +383,168 @@ impl Flow {
         GrantMemory {
             live: self.view.stoppable().cloned(),
             retired: self.retired.clone(),
+            pill_ids: self.pill_ids.clone(),
+            pill_sequence: self.pill_sequence,
         }
     }
 
     pub(crate) fn recall(&mut self, memory: GrantMemory) {
         self.view.last_engaged = memory.live;
         self.retired = memory.retired;
+        self.pill_ids = memory.pill_ids;
+        self.pill_sequence = memory.pill_sequence;
+    }
+
+    fn cancel_listening(&mut self) {
+        self.pending_pill = None;
+        self.view.pill_action = None;
+        self.audio = None;
+        if self.view.notice == Some(AUDIO_PREPARING) {
+            self.view.notice = None;
+        }
+        if matches!(
+            self.mutation,
+            Some(Command::FirstSpoken(_) | Command::Steer { spoken: true, .. })
+        ) {
+            self.mutation = None;
+            self.view.busy = None;
+        }
+        if matches!(self.flight, Some((_, Call::PillDetail(..), _)))
+            && let Some((_, _, job)) = self.flight.take()
+        {
+            job.abort();
+        }
+    }
+
+    fn retire_voice(&mut self) {
+        self.cancel_listening();
+        self.inhibit = None;
+        if matches!(self.mutation, Some(Command::Steer { .. })) {
+            self.mutation = None;
+            self.view.busy = None;
+        }
+        if let Some(report) = &mut self.view.report {
+            report.revealed_pill = None;
+        }
+    }
+
+    pub(crate) fn pill_notice(&mut self, generation: &Generation, action: &str, id: Option<&str>) {
+        let Some(id) = id.filter(|id| !id.is_empty() && id.len() <= 128) else {
+            return;
+        };
+        if self.pill_ids.iter().any(|seen| seen == id) {
+            return;
+        }
+        if self.pill_ids.len() == 64 {
+            self.pill_ids.pop_front();
+        }
+        self.pill_ids.push_back(id.to_owned());
+        self.pill_event(generation, action);
     }
 
     pub fn pill_event(&mut self, generation: &Generation, action: &str) {
+        let action = match action {
+            "listen" => "listen",
+            "end_voice" => "end_voice",
+            "settings" => "settings",
+            _ => return,
+        };
+        let ending_during_refresh = action == "end_voice"
+            && matches!(self.view.status, Read::Loading)
+            && self.view.stoppable() == Some(generation);
         if !self.view.local
-            || !self.view.report.as_ref().is_some_and(|r| r.pill)
-            || !matches!(action, "settings" | "listen" | "end_voice")
-            || self
-                .view
-                .engaged()
-                .is_some_and(|active| active != generation)
+            || self.view.busy == Some(Mutation::Stop)
+            || self.retired.contains(generation)
+            || (!self.view.can_request()
+                && !ending_during_refresh
+                && self.view.pill_generation() != Some(generation))
         {
             return;
         }
-        let sequence = self
-            .view
-            .pill_action
-            .as_ref()
-            .map_or(1, |(seq, _)| seq.wrapping_add(1));
-        self.view.pill_action = Some((sequence, action.to_owned()));
+        if action == "listen"
+            && (self.view.pill_action.as_ref().is_some_and(|(_, name)| {
+                name == action && self.view.pill_generation() == Some(generation)
+            }) || self
+                .pending_pill
+                .as_ref()
+                .is_some_and(|(g, name)| g == generation && *name == action)
+                || matches!(&self.flight, Some((_, Call::PillDetail(g, "listen"), _)) if g == generation))
+        {
+            return;
+        }
+        if action == "end_voice" {
+            if self.view.can_request()
+                && self.view.pill_generation() != Some(generation)
+                && !self
+                    .pending_pill
+                    .as_ref()
+                    .is_some_and(|(g, _)| g == generation)
+                && !matches!(&self.flight, Some((_, Call::PillDetail(g, _), _)) if g == generation)
+            {
+                return;
+            }
+            self.cancel_listening();
+            if self.view.pill_generation() == Some(generation) {
+                self.publish_pill(action);
+            }
+            return;
+        }
+        if action == "listen"
+            && self
+                .view
+                .live
+                .as_ref()
+                .and_then(|live| live.task.as_ref())
+                .is_some_and(|task| task.decisions > 0)
+        {
+            self.view.notice = Some("Resolve the pending decision before starting the microphone.");
+            return;
+        }
+        if !self.view.report.as_ref().is_some_and(|report| report.pill) {
+            if action == "listen" && matches!(self.view.notice, None | Some(SPEECH_UNAVAILABLE)) {
+                self.view.notice = Some(AUDIO_PREPARING);
+            }
+            self.pending_pill = Some((generation.clone(), action));
+            self.capabilities = !matches!(self.flight, Some((_, Call::Capabilities, _)));
+            return;
+        }
+        if self.view.can_request() {
+            if self
+                .view
+                .pill_generation()
+                .is_some_and(|current| current != generation)
+            {
+                self.retire_voice();
+            }
+            self.pending_pill = Some((generation.clone(), action));
+        } else {
+            self.publish_pill(action);
+        }
+    }
+
+    fn publish_pill(&mut self, action: &'static str) {
+        if matches!(
+            self.view.notice,
+            Some(AUDIO_UNAVAILABLE | AUDIO_PREPARING | SPEECH_UNAVAILABLE)
+        ) {
+            self.view.notice = None;
+        }
+        self.pill_sequence = self.pill_sequence.wrapping_add(1);
+        self.view.pill_action = Some((self.pill_sequence, action.to_owned()));
     }
 
     pub fn command(&mut self, command: Command) {
         match &command {
+            Command::Listen(generation) if self.view.pill_generation() == Some(generation) => {
+                self.pill_event(generation, "listen");
+            }
+            Command::VoiceEnded(generation)
+                if self.view.pill_generation() == Some(generation)
+                    || matches!(self.view.status, Read::Loading)
+                        && self.view.stoppable() == Some(generation) =>
+            {
+                self.cancel_listening();
+            }
             Command::Refresh if self.view.busy.is_none() => {
                 self.clear_preview();
                 self.view.notice = None;
@@ -361,20 +576,50 @@ impl Flow {
             {
                 self.mutate(command, Mutation::Resume)
             }
-            Command::PillAudio { .. }
+            Command::ActiveAudio(_, phase, ..) | Command::PillAudio { phase, .. }
                 if self.view.local
                     && self.view.report.as_ref().is_some_and(|r| r.pill)
                     && self.view.busy != Some(Mutation::Stop) =>
             {
+                if let Command::ActiveAudio(generation, ..) = &command
+                    && (self.view.pill_generation() != Some(generation)
+                        || (phase != "idle"
+                            && matches!(&self.view.pill_action, Some((_, action)) if action == "end_voice")))
+                {
+                    return;
+                }
+                if matches!(phase.as_str(), "failed" | "idle") {
+                    self.cancel_listening();
+                }
                 self.audio = Some(match (self.view.controlled(), command) {
                     (Some(generation), Command::PillAudio { phase, text, level }) => {
                         Command::ActiveAudio(generation.clone(), phase, text, level)
                     }
+                    (None, Command::ActiveAudio(_, phase, text, level)) => {
+                        Command::PillAudio { phase, text, level }
+                    }
                     (_, command) => command,
                 });
             }
+            Command::PillSpeech(generation, sequence, text)
+                if self.view.pill_generation() == Some(generation)
+                    && self.view.report.as_ref().is_some_and(|report| report.pill)
+                    && matches!(&self.view.pill_action, Some((seq, action)) if seq == sequence && action == "listen") =>
+            {
+                if self.view.can_request() {
+                    self.command(Command::FirstSpoken(text.clone()));
+                } else {
+                    self.command(Command::Steer {
+                        generation: generation.clone(),
+                        text: text.clone(),
+                        spoken: true,
+                    });
+                }
+            }
             Command::FirstSpoken(text)
                 if self.view.can_request()
+                    && self.view.pill_generation().is_some()
+                    && matches!(&self.view.pill_action, Some((_, action)) if action == "listen")
                     && !text.trim().is_empty()
                     && self.view.report.as_ref().is_some_and(|r| r.pill) =>
             {
@@ -389,8 +634,12 @@ impl Flow {
                 self.mutate(command, Mutation::Request)
             }
             Command::Steer {
-                generation, text, ..
+                generation,
+                text,
+                spoken,
             } if matches!(self.view.busy, None | Some(Mutation::Steer))
+                && (!*spoken
+                    || !matches!(&self.view.pill_action, Some((_, action)) if action == "end_voice"))
                 && !text.trim().is_empty()
                 && self.view.missing_control_access().is_empty()
                 && self.view.controlled() == Some(generation) =>
@@ -420,6 +669,9 @@ impl Flow {
 
     fn mutate(&mut self, command: Command, mutation: Mutation) {
         self.clear_preview();
+        if matches!(mutation, Mutation::Stop | Mutation::Request) {
+            self.retire_voice();
+        }
         if matches!(
             mutation,
             Mutation::Stop | Mutation::Pause | Mutation::StopAction
@@ -487,6 +739,11 @@ impl Flow {
         if self.view.busy.is_none() && std::mem::take(&mut self.capabilities) {
             return Some(Call::Capabilities);
         }
+        if self.view.can_request()
+            && let Some((generation, action)) = self.pending_pill.take()
+        {
+            return Some(Call::PillDetail(generation, action));
+        }
         if let Some(audio) = self.audio.take() {
             return Some(Call::Mutation(audio));
         }
@@ -528,8 +785,14 @@ impl Flow {
                 {
                     self.capabilities = true;
                 }
+                let previous = self.view.stoppable().cloned();
                 self.view.status = status;
                 self.view.live = live;
+                if previous.as_ref() != self.view.controlled()
+                    || matches!(self.view.status, Read::Failed(_))
+                {
+                    self.retire_voice();
+                }
                 if let Read::Ready(status) = &self.view.status {
                     if let Status::Stopped { generation, .. } = status {
                         let generation = generation.clone();
@@ -551,9 +814,20 @@ impl Flow {
                 }
             }
             (
-                Call::Mutation(Command::PillAudio { .. } | Command::ActiveAudio(..)),
-                Output::Mutation(_),
-            ) => {}
+                Call::Mutation(command @ (Command::PillAudio { .. } | Command::ActiveAudio(..))),
+                Output::Mutation(result),
+            ) => {
+                let current = match command {
+                    Command::ActiveAudio(generation, ..) => {
+                        self.view.pill_generation() == Some(&generation)
+                    }
+                    _ => self.view.can_request(),
+                };
+                if current && let Err(message) = result {
+                    self.view.notice = Some(message);
+                    self.cancel_listening();
+                }
+            }
             (call @ (Call::Mutation(_) | Call::Steer(_)), Output::Mutation(result))
                 if self.mutation.is_none() =>
             {
@@ -575,6 +849,32 @@ impl Flow {
             (Call::Capabilities, Output::Capabilities(report)) => {
                 self.capabilities = false;
                 self.view.report = report;
+                if let Some((generation, action)) = self.pending_pill.take() {
+                    if self.view.report.as_ref().is_some_and(|report| report.pill) {
+                        self.pill_event(&generation, action);
+                    } else if self.view.report.is_some() {
+                        self.view.notice = Some(
+                            "Live control is unavailable. Check the Mac helper and try again.",
+                        );
+                    } else {
+                        self.view.notice = Some(SPEECH_UNAVAILABLE);
+                    }
+                }
+            }
+            (Call::PillDetail(generation, action), Output::PillDetail(detail))
+                if self.view.can_request() =>
+            {
+                if let Some(detail) = detail
+                    && detail.generation.as_ref() == self.view.generation()
+                    && detail.revealed.as_ref() == Some(&generation)
+                    && let Some(report) = self.view.report.as_mut().filter(|report| report.pill)
+                {
+                    report.revealed_pill = Some(generation);
+                    self.publish_pill(action);
+                } else {
+                    self.retire_voice();
+                    self.view.notice = Some(AUDIO_UNAVAILABLE);
+                }
             }
             (Call::Preview(generation), Output::Preview(result))
                 if self.view.revealed.as_ref() == Some(&generation)
@@ -741,6 +1041,12 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                 .ok()
                 .and_then(|value| value.get("data").map(crate::live_control::Report::parse)),
         ),
+        Call::PillDetail(..) => Output::PillDetail(
+            response("session.interaction.detail", json!({}), false)
+                .await
+                .ok()
+                .and_then(|value| decode(value.get("data")?).ok()),
+        ),
         Call::Preview(generation) => {
             let result = response(
                 "session.interaction.preview",
@@ -813,14 +1119,16 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                     response("session.interaction.request", request, true)
                         .await
                         .map(|_| ())
-                        .map_err(|_| "Live control is no longer available. Reopen the control."),
+                        .map_err(|_| AUDIO_UNAVAILABLE),
                 );
             }
             if let Command::OpenPill(mode) = &command {
                 if !owner.local(workspace) {
                     return Output::Mutation(Err("Open Live control on this Mac."));
                 }
-                claim_pill(&owner.session.id);
+                if let Err(error) = claim_opener(owner.session.id.clone()).await {
+                    return Output::Mutation(Err(error));
+                }
                 return Output::Mutation(response(
                     "session.interaction.request",
                     json!({"payload":{"platform":"macos","control":mode.control()},"revealOnly":true}),
@@ -843,7 +1151,9 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
                 Command::Live(request, mode)
                     if owner.local(workspace) && valid_request(request) =>
                 {
-                    claim_pill(&owner.session.id);
+                    if let Err(error) = claim_opener(owner.session.id.clone()).await {
+                        return Output::Mutation(Err(error));
+                    }
                     let control = mode.control();
                     (
                         "session.interaction.request",

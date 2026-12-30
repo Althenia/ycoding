@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sys
@@ -16,12 +17,41 @@ def wait_for_gate(path):
             time.sleep(0.005)
 
 
+def modern_reply(request, expected):
+    identity = request.get("id")
+    params = request.get("params", {})
+    meta = params.get("_meta", {})
+    arguments = {key: value for key, value in params.items() if key != "_meta"}
+    if (
+        not expected
+        or request.get("jsonrpc") != "2.0"
+        or type(identity) not in (int, str)
+        or request.get("method") != expected["method"]
+        or arguments != expected["params"]
+        or meta.get("io.modelcontextprotocol/protocolVersion") != "2026-07-28"
+        or not isinstance(meta.get("io.modelcontextprotocol/clientCapabilities"), dict)
+    ):
+        error = {"code": -32602, "message": "Unexpected modern MCP request"}
+        send({"jsonrpc": "2.0", "id": identity, "error": error})
+        return
+    if "error" in expected:
+        send({"jsonrpc": "2.0", "id": identity, "error": expected["error"]})
+        return
+    if "coldStart" in expected:
+        time.sleep(expected["coldStart"])
+    result = expected["result"]
+    if "blobSize" in expected:
+        blob = base64.b64encode(b"\xfa" * expected["blobSize"])
+        result["contents"][0]["blob"] = blob.decode("ascii")
+    send({"jsonrpc": "2.0", "id": identity, "result": result})
+
+
 configuration = sys.argv[1]
 if os.environ.get("MCP_TABLE_MARKER"):
     with open(os.environ["MCP_TABLE_MARKER"], "w") as marker:
         marker.write("started")
 
-for line in sys.stdin:
+for index, line in enumerate(sys.stdin):
     request = json.loads(line)
     identity = request.get("id")
     method = request.get("method")
@@ -30,6 +60,10 @@ for line in sys.stdin:
     params = request.get("params") or {}
     with open(table["log"], "a") as log:
         log.write(json.dumps({"method": method, "params": params}) + "\n")
+    if "modern" in table:
+        script = table["modern"]
+        modern_reply(request, script[index] if index < len(script) else None)
+        continue
     if identity is None:
         continue
     if method == "initialize":

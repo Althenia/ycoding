@@ -373,13 +373,26 @@ fn activation_from(input: &JsonValue, output: &JsonValue) -> Option<ToolActivati
     let path = JsonPath::default();
     let input = ObjectDecoder::new(input, &path).ok()?;
     let output = ObjectDecoder::new(output, &path).ok()?;
+    let entry: Option<mcp_skill::Entry> = output.optional("entry").ok()?;
+    let id = match input.optional("id").ok()? {
+        Some(id) => id,
+        None => {
+            let origin = entry.as_ref()?;
+            if input.field::<LosslessString>("server").ok()? != origin.server
+                || input.field::<LosslessString>("uri").ok()? != origin.uri
+            {
+                return None;
+            }
+            output.field("skillID").ok()?
+        }
+    };
     Some(ToolActivation {
-        id: input.field("id").ok()?,
+        id,
         name: output.field("name").ok()?,
         directory: output.field("directory").ok()?,
         output: output.field("output").ok()?,
         already_active: output.optional("alreadyActive").ok()?.unwrap_or(false),
         conflicts: output.optional("conflicts").ok()?,
-        entry: output.optional("entry").ok()?,
+        entry,
     })
 }

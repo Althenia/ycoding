@@ -20,7 +20,7 @@ typedef struct {
 @implementation YCVoiceCursor
 @end
 
-enum { OpenInput = 1, OpenOutput, OpenConversion, OpenTap, OpenEngine };
+enum { OpenInput = 1, OpenOutput, OpenConversion, OpenTap, OpenEngine, OpenPermission };
 
 @interface YCVoiceAudio : NSObject {
 @public
@@ -281,8 +281,19 @@ static BOOL route_output(AVAudioEngine *engine, AudioObjectID requested) {
 }
 
 typedef BOOL (^YCVoiceEngineAttempt)(YCVoiceAudio *audio, double rate, AVAudioFrameCount ioFrames, BOOL voiceProcessing);
+typedef int (^YCVoiceAccess)(void);
 
-static BOOL configure_engine(YCVoiceAudio *audio, double rate, AVAudioFrameCount ioFrames, BOOL voiceProcessing) {
+static BOOL microphone_authorized(YCVoiceAudio *audio, YCVoiceAccess access) {
+    if (!access || access() == 1) return YES;
+    audio->openIssue = OpenPermission;
+    return NO;
+}
+
+static BOOL start_engine(YCVoiceAudio *audio, YCVoiceAccess access, BOOL (^start)(void)) {
+    return microphone_authorized(audio, access) && start();
+}
+
+static BOOL configure_engine(YCVoiceAudio *audio, double rate, AVAudioFrameCount ioFrames, BOOL voiceProcessing, YCVoiceAccess access) {
     AVAudioEngine *engine = nil;
     AVAudioInputNode *input = nil;
     AVAudioPlayerNode *player = nil;
@@ -322,7 +333,7 @@ static BOOL configure_engine(YCVoiceAudio *audio, double rate, AVAudioFrameCount
         tapped = YES;
         audio->openIssue = OpenEngine;
         [engine prepare];
-        BOOL started = [engine startAndReturnError:nil];
+        BOOL started = start_engine(audio, access, ^BOOL { return [engine startAndReturnError:nil]; });
         if (started) audio->openIssue = OpenOutput;
         if (!started || !output_matches(engine, audio->requestedOutput)) {
             [input removeTapOnBus:0];
@@ -347,12 +358,16 @@ static BOOL open_engine_with_fallback(
     YCVoiceAudio *audio,
     double rate,
     AVAudioFrameCount ioFrames,
+    YCVoiceAccess access,
     YCVoiceEngineAttempt attempt
 ) {
-    return attempt(audio, rate, ioFrames, YES) || attempt(audio, rate, ioFrames, NO);
+    if (!microphone_authorized(audio, access)) return NO;
+    if (attempt(audio, rate, ioFrames, YES)) return YES;
+    if (audio->openIssue == OpenPermission || !microphone_authorized(audio, access)) return NO;
+    return attempt(audio, rate, ioFrames, NO);
 }
 
-static void *open_audio(double rate, uint32_t slots, BOOL keepOldest, AVAudioFrameCount ioFrames, int *issue) {
+static void *open_audio(double rate, uint32_t slots, BOOL keepOldest, AVAudioFrameCount ioFrames, YCVoiceAccess access, int *issue) {
     @autoreleasepool {
         YCVoiceAudio *audio = [YCVoiceAudio new];
         audio->cursor = [YCVoiceCursor new];
@@ -363,8 +378,8 @@ static void *open_audio(double rate, uint32_t slots, BOOL keepOldest, AVAudioFra
             *issue = OpenOutput;
             return NULL;
         }
-        if (!open_engine_with_fallback(audio, rate, ioFrames, ^BOOL(YCVoiceAudio *target, double targetRate, AVAudioFrameCount targetFrames, BOOL voiceProcessing) {
-            return configure_engine(target, targetRate, targetFrames, voiceProcessing);
+        if (!open_engine_with_fallback(audio, rate, ioFrames, access, ^BOOL(YCVoiceAudio *target, double targetRate, AVAudioFrameCount targetFrames, BOOL voiceProcessing) {
+            return configure_engine(target, targetRate, targetFrames, voiceProcessing, access);
         })) {
             *issue = audio->openIssue;
             [audio close];
@@ -411,11 +426,15 @@ void *yc_voice_open_output(void) {
 }
 
 void *yc_voice_open(int *issue) {
-    return open_audio(24000, CaptureSlots, NO, 512, issue);
+    return open_audio(24000, CaptureSlots, NO, 512, nil, issue);
 }
 
 void *yc_voice_open_live(int *issue) {
-    return open_audio(48000, LiveSlots, YES, 480, issue);
+    return open_audio(48000, LiveSlots, YES, 480, nil, issue);
+}
+
+void *yc_voice_open_live_granted(int *issue) {
+    return open_audio(48000, LiveSlots, YES, 480, ^int { return yc_voice_permission(); }, issue);
 }
 
 bool yc_voice_running(void *handle) {

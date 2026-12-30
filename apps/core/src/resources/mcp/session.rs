@@ -853,6 +853,11 @@ where
             Ok(raw) => {
                 let result = serde_json::from_value::<DiscoverResult>(raw.clone())
                     .map_err(|_| ClientInitializeError::ExpectedInitResult(Some(raw)))?;
+                if !result.capabilities.is_object() {
+                    return Err(ClientInitializeError::ExpectedInitResult(Some(json!({
+                        "supportedVersions": result.supported_versions
+                    }))));
+                }
                 let Some(selected) = preferred_versions
                     .iter()
                     .find(|version| result.supported_versions.contains(version))

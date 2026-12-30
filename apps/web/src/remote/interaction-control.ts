@@ -40,7 +40,7 @@ const plainText = (value: unknown, limit: number): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= limit && !/[\u0000-\u001f\u007f]/u.test(value)
 
 const pauseReasonLabels: Record<InteractionPauseReason, string> = {
-  foreground_required: "Waiting for window focus",
+  foreground_required: "Window needs attention",
   file_chooser: "File picker needs you",
   dialog: "Dialog needs you",
   captcha: "CAPTCHA needs you",

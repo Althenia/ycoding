@@ -13,7 +13,7 @@ use crate::{
     tools::context::Context,
 };
 use async_broadcast as broadcast;
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
 use maitake_sync::Semaphore;
 use see::sync as watch;
 use serde_json::Value;
@@ -518,6 +518,14 @@ impl Service {
         let mut state = slot.state.lock().await;
         if state.removed {
             return Err(Error::NotFound(name.into()));
+        }
+        if slot.view.borrow().status == Status::NeedsAuth
+            || state
+                .client
+                .as_ref()
+                .is_some_and(|client| client.credential_revoked.is_cancelled())
+        {
+            return Err(Error::NeedsAuth(name.into()));
         }
         if let Some(client) = &state.client
             && !client.is_closed()
@@ -1207,19 +1215,40 @@ fn registration(
     let id = super::oauth::integration_id(name, &config.url).map_err(|_| Error::Storage)?;
     let name = name.to_string();
     let config = config.clone();
+    let credentials = hooks.credentials.clone();
     let integration_id = id.clone();
-    let registration=registry.transform(move |draft| {
-        draft.update(integration_id.clone(),|reference| reference.name=name.clone().into());
-        let name=name.clone(); let config=config.clone();
+    let registration = registry.transform(move |draft| {
+        draft.update(integration_id.clone(), |reference| reference.name = name.clone().into());
+        let name = name.clone();
+        let config = config.clone();
+        let credentials = credentials.clone();
         draft.oauth(integration::OAuthImplementation {
-            integration:integration_id.clone(),
-            method:ycoding_schema::integration::OAuthMethod { id:ycoding_schema::integration_id::IntegrationMethodId::new(integration_id.clone()).expect("MCP integration ID"),label:name.clone().into(),prompts:None,remote:None },
-            authorize:Arc::new(move |_,_| { let name=name.clone(); let config=config.clone(); Box::pin(async move {
-                let attempt=super::oauth::authorize(&name,&config).await.map_err(|_|crate::resources::credential::Error::Rejected)?;
-                Ok(integration::Authorization::automatic(attempt.url().into(),format!("Authorize {name} in your browser. This window will close automatically."),Box::pin(async move {attempt.finish().await.map_err(|_|crate::resources::credential::Error::Rejected)}),None,None))
-            }) }), refresh:None,label:None,
+            integration: integration_id.clone(),
+            method: ycoding_schema::integration::OAuthMethod {
+                id: ycoding_schema::integration_id::IntegrationMethodId::new(integration_id.clone()).expect("MCP integration ID"),
+                label: name.clone().into(),
+                prompts: None,
+                remote: None,
+            },
+            authorize: Arc::new(move |_, profile| {
+                let name = name.clone();
+                let config = config.clone();
+                let credentials = credentials.clone();
+                Box::pin(async move {
+                    let attempt = super::oauth::authorize_profile(&name, &config, credentials, profile.label)
+                        .await.map_err(|_| crate::resources::credential::Error::Rejected)?;
+                    Ok(integration::Authorization::automatic(
+                        attempt.url().into(),
+                        format!("Authorize {name} in your browser. This window will close automatically."),
+                        Box::pin(async move { attempt.finish().await.map_err(|_| crate::resources::credential::Error::Rejected) }),
+                        None, None,
+                    ))
+                })
+            }),
+            refresh: None,
+            label: None,
         });
-    }).map_err(|_|Error::Storage)?;
+    }).map_err(|_| Error::Storage)?;
     Ok((
         Authentication {
             integration_id: Some(id),
@@ -1374,13 +1403,17 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
                     }
                 }
                 loop {
-                    let notification = match notifications.recv().await {
-                        Ok(notification) => notification,
-                        Err(broadcast::RecvError::Overflowed(_)) => Notification {
-                            method: "catalog/resync".into(),
-                            params: Value::Null,
+                    let notification = futures_util::select_biased! {
+                        () = connection.credential_revoked.cancelled().fuse() => None,
+                        result = notifications.recv().fuse() => match result {
+                            Ok(notification) if notification.method == "connection/closed" => None,
+                            Ok(notification) => Some(notification),
+                            Err(broadcast::RecvError::Overflowed(_)) => Some(Notification {
+                                method: "catalog/resync".into(),
+                                params: Value::Null,
+                            }),
+                            Err(_) => return,
                         },
-                        Err(_) => return,
                     };
                     let (Some(inner), Some(slot)) = (owner.upgrade(), target.upgrade()) else {
                         return;
@@ -1393,19 +1426,27 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
                     {
                         return;
                     }
-                    match notification.method.as_str() {
-                        "connection/closed" => {
-                            state.client = None;
-                            inner.detach_apps(&connection);
-                            let _ = slot.view.send_replace(empty_view(Status::Failed(
-                                "Connection closed".into(),
-                            )));
-                            inner.publish(Event::ToolsChanged(name.clone()));
-                            inner.publish(Event::ResourcesChanged(name.clone()));
-                            inner.publish(Event::PromptsChanged(name.clone()));
-                            inner.publish(Event::StatusChanged(name.clone()));
-                            return;
+                    let Some(notification) = notification else {
+                        let revoked = connection.credential_revoked.is_cancelled();
+                        let status = if revoked {
+                            Status::NeedsAuth
+                        } else {
+                            Status::Failed("Connection closed".into())
+                        };
+                        state.client = None;
+                        inner.detach_apps(&connection);
+                        let _ = slot.view.send_replace(empty_view(status));
+                        inner.publish(Event::ToolsChanged(name.clone()));
+                        inner.publish(Event::ResourcesChanged(name.clone()));
+                        inner.publish(Event::PromptsChanged(name.clone()));
+                        inner.publish(Event::StatusChanged(name.clone()));
+                        drop(state);
+                        if revoked && connection.close().await.is_err() {
+                            tracing::warn!(server = %name, "MCP revoked connection cleanup failed");
                         }
+                        return;
+                    };
+                    match notification.method.as_str() {
                         "notifications/tools/list_changed" | "catalog/resync"
                             if connection.list_changed("tools")
                                 || notification.method == "catalog/resync" =>

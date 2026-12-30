@@ -9,6 +9,9 @@ use ycoding_schema::{
     parse_json, stringify_json,
 };
 
+pub(super) const MAX_READ_FRAME: usize =
+    (MAX_TOTAL_BYTES_PER_SKILL as usize).div_ceil(3) * 4 + 1024 * 1024;
+
 pub fn digest(bytes: &[u8]) -> String {
     format!(
         "sha256:{}",
@@ -24,7 +27,16 @@ pub fn capability(raw: &JsonValue) -> Option<Capability> {
     let JsonValue::Object(raw) = raw else {
         return None;
     };
-    raw.get(&"resources".into())?;
+    let JsonValue::Object(resources) = raw.get(&"resources".into())? else {
+        return None;
+    };
+    if ["listChanged", "subscribe"].iter().any(|key| {
+        resources
+            .get(&(*key).into())
+            .is_some_and(|v| !matches!(v, JsonValue::Bool(_)))
+    }) {
+        return None;
+    }
     let JsonValue::Object(extensions) = raw.get(&"extensions".into())? else {
         return None;
     };
@@ -42,6 +54,17 @@ pub fn entry(server: &LosslessString, raw: &JsonValue) -> Result<Entry, Reason> 
     if entry.frontmatter.name != name.into() {
         return Err(Reason::NameMismatch);
     }
+    let name = entry.frontmatter.name.as_str().ok_or(Reason::DecodeError)?;
+    let description = entry
+        .frontmatter
+        .description
+        .as_str()
+        .ok_or(Reason::DecodeError)?;
+    if crate::resources::skill::spec::name_violation(name, name).is_some()
+        || crate::resources::skill::spec::description_violation(description).is_some()
+    {
+        return Err(Reason::DecodeError);
+    }
     let Resources::Entries(resources) = &entry.resources else {
         return Ok(entry);
     };
@@ -50,9 +73,10 @@ pub fn entry(server: &LosslessString, raw: &JsonValue) -> Result<Entry, Reason> 
     }
     if resources
         .iter()
-        .map(|resource| resource.size.get() as f64)
-        .sum::<f64>()
-        > MAX_TOTAL_BYTES_PER_SKILL as f64
+        .try_fold(MAX_TOTAL_BYTES_PER_SKILL as u64, |remaining, file| {
+            remaining.checked_sub(file.size.get() as u64)
+        })
+        .is_none()
     {
         return Err(Reason::LimitBytes);
     }
@@ -111,7 +135,7 @@ pub fn file(input: &FileInput<'_>) -> Result<File, Reason> {
         .iter()
         .find(|resource| &resource.uri == input.uri)
         .ok_or(Reason::UnlistedResource)?;
-    if input.size as f64 != listed.size.get() as f64 {
+    if input.size as u64 != listed.size.get() as u64 {
         return Err(Reason::SizeMismatch);
     }
     if listed.digest.encode() != JsonValue::String(input.digest.clone().into()) {
@@ -238,6 +262,8 @@ pub fn resolve(entry: &Entry, reference: &str) -> Option<String> {
     let (root, _) = location(&entry.uri)?;
     if reference.is_empty()
         || reference.contains(['\\', '\0', '?', '#'])
+        || reference.chars().any(char::is_control)
+        || reference.split('/').any(invalid_segment)
         || Url::parse(reference).is_ok()
     {
         return None;
@@ -250,19 +276,28 @@ pub fn resolve(entry: &Entry, reference: &str) -> Option<String> {
     contained(&root, &uri).then_some(uri)
 }
 
-fn location(uri: &LosslessString) -> Option<(String, String)> {
+pub(crate) fn location(uri: &LosslessString) -> Option<(String, String)> {
     let uri = uri.as_str()?;
     let parsed = Url::parse(uri).ok()?;
-    if parsed.query().is_some_and(|query| !query.is_empty())
-        || parsed
-            .fragment()
-            .is_some_and(|fragment| !fragment.is_empty())
-        || uri.contains(['\\', '\0'])
+    if parsed.cannot_be_a_base()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || uri.contains('\\')
+        || uri.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return None;
     }
     let root = uri.strip_suffix("/SKILL.md")?;
-    if root.is_empty() {
+    let (_, raw) = root.split_once(':')?;
+    let raw = raw.strip_prefix("//").unwrap_or(raw);
+    if raw
+        .strip_prefix('/')
+        .unwrap_or(raw)
+        .split('/')
+        .any(invalid_segment)
+    {
         return None;
     }
     let mut path = parsed
@@ -284,10 +319,9 @@ fn contained(root: &str, uri: &str) -> bool {
     let Ok(parsed) = Url::parse(uri) else {
         return false;
     };
-    if parsed.query().is_some_and(|query| !query.is_empty())
-        || parsed
-            .fragment()
-            .is_some_and(|fragment| !fragment.is_empty())
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || uri.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return false;
     }
@@ -317,7 +351,10 @@ fn invalid_segment(segment: &str) -> bool {
         bytes.push((high * 16 + low) as u8);
     }
     String::from_utf8(bytes).map_or(true, |decoded| {
-        decoded == "." || decoded == ".." || decoded.contains(['/', '\\', '\0'])
+        decoded == "."
+            || decoded == ".."
+            || decoded.contains(['/', '\\'])
+            || decoded.chars().any(char::is_control)
     })
 }
 

@@ -1,14 +1,16 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createServer, type ViteDevServer } from "vite"
-import { decodeString, launchBrowser, type Page } from "./cdp"
+import { decodeNumber, decodeRecord, decodeString, launchBrowser, type Page } from "./cdp"
 
 const chrome = process.env.YCODING_WEB_CHROME
 if (!chrome) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
 let server: ViteDevServer | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 let origin: string
+let cacheDir: string
 const first = "cf3aa01e-85ca-42fd-af3a-dd706075cb34"
 const second = "b6559809-6be6-4483-a5a1-5c6046cdfd7b"
 const pixels = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
@@ -21,7 +23,8 @@ const detach = `button[aria-label="Open picture-in-picture"]`
 const interactionCalls = `(window.requestLog ?? []).filter(call => call.operation.startsWith('session.interaction.'))`
 
 beforeAll(async () => {
-  server = await createServer({ root: new URL("..", import.meta.url).pathname, server: { host: "127.0.0.1", port: 0 } })
+  cacheDir = mkdtempSync(join(tmpdir(), "ycoding-interaction-vite-"))
+  server = await createServer({ root: new URL("..", import.meta.url).pathname, cacheDir, server: { host: "127.0.0.1", port: 0 } })
   await server.listen()
   const address = server.httpServer?.address()
   if (!address || typeof address === "string") throw new Error("The verification server did not open a port")
@@ -29,7 +32,11 @@ beforeAll(async () => {
   browser = await launchBrowser(chrome, 1440, 900)
 }, 30_000)
 
-afterAll(async () => { await browser?.close(); await server?.close() })
+afterAll(async () => {
+  await browser?.close()
+  await server?.close()
+  if (cacheDir) rmSync(cacheDir, { recursive: true, force: true })
+})
 
 async function wait(page: Page, condition: string) {
   await page.evaluate(`new Promise((resolve, reject) => { const until = performance.now() + 4000; const check = () => { if (${condition}) return resolve(true); if (performance.now() >= until) return reject(new Error(${JSON.stringify(condition)})); requestAnimationFrame(check); }; check(); })`)
@@ -56,10 +63,16 @@ async function settledTop(page: Page) {
   await page.evaluate(`new Promise((resolve, reject) => { const until = performance.now() + 4000; let last = NaN, since = performance.now(); const check = () => { const top = document.querySelector('.workspace__scroll').getBoundingClientRect().top; if (top !== last) { last = top; since = performance.now() } if (performance.now() - since >= 400) return resolve(true); if (performance.now() >= until) return reject(new Error('scroll top never settled')); requestAnimationFrame(check) }; check() })`)
 }
 
-async function open(width: number) {
+async function navigateToInteraction(page: Page, theme?: "light" | "dark") {
+  if (theme) await page.setColorScheme(theme)
+  await page.navigate(`${origin}/verify/remote.html?interaction=1${theme ? `&theme=${theme}` : ""}`)
+  await wait(page, `window.interactionFixture !== undefined && Array.isArray(window.requestLog)`)
+}
+
+async function open(width: number, theme?: "light" | "dark") {
   const page = await browser!.openPage()
   await page.setViewport(width, 900)
-  await page.navigate(`${origin}/verify/remote.html?interaction=1`)
+  await navigateToInteraction(page, theme)
   return page
 }
 
@@ -185,6 +198,72 @@ test("Interaction paused shows plain-word reason with Resume next to Stop", asyn
     await click(page, stop)
     await wait(page, text(status, "Cleanup pending"))
     expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.stop').map(call => call.input)`)).toEqual([{ generation: first }])
+  } finally { await page.close() }
+}, 30_000)
+
+async function pauseLayout(page: Page) {
+  return page.evaluate(`(async () => {
+    await document.fonts.ready
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    const row = document.querySelector(${JSON.stringify(status)})
+    const bounds = row.getBoundingClientRect()
+    const inside = (r, b) => r.left >= b.left - 0.5 && r.right <= b.right + 0.5 && r.top >= b.top - 0.5 && r.bottom <= b.bottom + 0.5
+    const visible = r => r.width > 0 && r.height > 0 && inside(r, bounds) && inside(r, { left: 0, top: 0, right: innerWidth, bottom: innerHeight })
+    const measure = selector => {
+      const element = row.querySelector('.interaction-control__label ' + selector)
+      const box = element.getBoundingClientRect()
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      const rects = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0)
+      const lines = new Set(rects.map(r => Math.round(r.top))).size
+      const fits = element.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && rects.length > 0 &&
+        rects.every(r => visible(r) && inside(r, box) && element.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)))
+      return { lines, width: Math.round(box.width), fits, size: parseFloat(getComputedStyle(element).fontSize), text: element.innerText }
+    }
+    const stop = row.querySelector(${JSON.stringify(stop)})
+    const field = row.querySelector(${JSON.stringify(correction)})
+    return { width: innerWidth, theme: document.documentElement.dataset.theme, height: Math.round(bounds.height),
+      status: measure('.interaction-control__status'), machine: measure('.interaction-control__machine'),
+      stop: visible(stop.getBoundingClientRect()) && !stop.disabled && stop.getAttribute('aria-disabled') !== 'true',
+      correction: visible(field.getBoundingClientRect()) && !field.disabled && !field.readOnly }
+  })()`, decodeRecord)
+}
+
+test.each([320, 390, 1440].flatMap((width) => (["light", "dark"] as const).map((theme) => [width, theme] as const)))("a background Mac pause at %ipx names the window without implying takeover (%s)", async (width, theme) => {
+  const page = await open(width, theme)
+  try {
+    await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status')`)
+    const composer = `document.querySelector('.composer-resident:not([inert]) .composer__input')`
+    await wait(page, `${composer} !== null`)
+    await page.evaluate(`(() => { const draft = ${composer}; draft.value = 'Keep this draft'; draft.dispatchEvent(new InputEvent('input', { bubbles: true })); draft.setSelectionRange(5, 9); window.__draft = draft })()`)
+    await page.evaluate(`interactionFixture.change({ state: 'paused', platform: 'macos', control: 'background', label: 'Build settings', reason: 'foreground_required', generation: ${JSON.stringify(first)} })`)
+    await wait(page, text(status, "macOS control paused · Build settings · Work in background · Window needs attention"))
+    const attention = await pauseLayout(page)
+    expect(await page.evaluate(labels)).toEqual(["Resume interaction", "Stop action", "Stop control", "Send correction"])
+    expect(await page.evaluate(`document.querySelector(${JSON.stringify(correction)})?.value`)).toBe("")
+    expect(await page.evaluate(stopReachable)).toBe(true)
+    expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+    await capture(page, `background-mac-${width}${theme === "dark" ? "-dark" : ""}`)
+    await page.evaluate(`(() => { const field = document.querySelector(${JSON.stringify(correction)}); field.focus(); field.value = 'Keep this correction'; field.dispatchEvent(new InputEvent('input', { bubbles: true })); field.setSelectionRange(5, 9); window.__correction = field })()`)
+    await page.evaluate(`interactionFixture.change({ state: 'paused', platform: 'macos', control: 'background', label: 'Build settings', reason: 'user_takeover', generation: ${JSON.stringify(first)} })`)
+    await wait(page, text(status, "Work in background · Stepped back"))
+    expect(await page.evaluate(text(status, "Window needs attention"))).toBe(false)
+    expect(await page.evaluate(`requestLog.filter(call => ['session.interaction.resume', 'session.interaction.stop'].includes(call.operation))`)).toEqual([])
+    const takeover = await pauseLayout(page)
+    console.info("Mac pause layout", JSON.stringify({ attention, takeover }))
+    expect(await page.evaluate(stopReachable)).toBe(true)
+    expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+    expect(await page.evaluate(`(() => { const field = document.querySelector(${JSON.stringify(correction)}); return [field === window.__correction, document.activeElement === field, field.value, field.selectionStart, field.selectionEnd] })()`)).toEqual([true, true, "Keep this correction", 5, 9])
+    expect(await page.evaluate(`(() => { const draft = ${composer}; return [draft === window.__draft, draft.value, draft.selectionStart, draft.selectionEnd] })()`)).toEqual([true, "Keep this draft", 5, 9])
+    expect(await page.evaluate(controlCalls)).toEqual([])
+    expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.prompt')`)).toEqual([])
+    for (const layout of [attention, takeover]) {
+      const label = decodeRecord(layout.status)
+      expect(decodeNumber(label.lines), JSON.stringify(layout)).toBeLessThanOrEqual(4)
+      expect(decodeNumber(label.size)).toBeGreaterThanOrEqual(13)
+      expect(decodeNumber(decodeRecord(layout.machine).size)).toBeGreaterThanOrEqual(13)
+      expect(layout).toMatchObject({ width, theme, stop: true, correction: true, status: { fits: true }, machine: { fits: true, lines: 1, text: "Controlling Studio Mac" } })
+    }
   } finally { await page.close() }
 }, 30_000)
 
@@ -315,7 +394,7 @@ test("Interaction PiP has no fallback when the browser API is unsupported", asyn
   const page = await browser!.openPage()
   try {
     await page.injectOnNewDocument(`Object.defineProperty(window, 'documentPictureInPicture', { value: undefined })`)
-    await page.navigate(`${origin}/verify/remote.html?interaction=1`)
+    await navigateToInteraction(page)
     await revealPiPFrame(page)
     expect(await page.evaluate(`document.querySelector(${JSON.stringify(detach)})`)).toBeNull()
     expect(await page.evaluate(`${interactionCalls}.map(call => call.operation).filter(operation => !['session.interaction.status', 'session.interaction.detail', 'session.interaction.capabilities'].includes(operation))`)).toEqual(["session.interaction.preview"])
@@ -353,7 +432,7 @@ test("Live control stays inside the viewport, free of animation and reachable by
     try {
       await page.setReducedMotion(true)
       await page.setViewport(width, height)
-      await page.navigate(`${origin}/verify/remote.html?interaction=1`)
+      await navigateToInteraction(page)
       await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status')`)
       await page.evaluate(`interactionFixture.change(${JSON.stringify(attended("active"))})`)
       await wait(page, text(status, "macOS control active"))

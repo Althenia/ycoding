@@ -5,9 +5,9 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use ycoding_client::voice_device::{
-    DEFAULT_STOP_PHRASES, LiveVoiceEvent, LiveVoiceSettings, SpeechInput, SpeechOutput,
-};
+#[cfg(test)]
+use ycoding_client::voice_device::{DEFAULT_STOP_PHRASES, SpeechInput};
+use ycoding_client::voice_device::{LiveVoiceEvent, LiveVoiceSettings, SpeechOutput};
 
 pub const ENTRY_LABEL: &str = "Live control";
 pub const DOUBLE_ESCAPE: Duration = Duration::from_secs(1);
@@ -403,10 +403,23 @@ impl Safety {
     }
 
     pub fn stopped(&self, generation: &Generation) -> bool {
-        self.lock()
+        self.while_running(generation, || ()).is_none()
+    }
+
+    pub(crate) fn while_running<T>(
+        &self,
+        generation: &Generation,
+        start: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let lane = self.lock();
+        if lane
             .latched
             .iter()
             .any(|entry| entry.generation == *generation)
+        {
+            return None;
+        }
+        Some(start())
     }
 
     pub fn take(&self) -> Vec<Urgent> {
@@ -607,6 +620,7 @@ pub struct Report {
     pub machine: Option<String>,
     pub speech: Option<serde_json::Map<String, Value>>,
     pub pill: bool,
+    pub(crate) revealed_pill: Option<Generation>,
 }
 
 impl Report {
@@ -622,6 +636,7 @@ impl Report {
                 .filter(|name| !name.is_empty()),
             speech: value["speech"].as_object().cloned(),
             pill: value["pill"].as_bool().unwrap_or(false),
+            revealed_pill: None,
         }
     }
 
@@ -645,61 +660,7 @@ impl Report {
     }
 
     pub fn speech(&self) -> Result<LiveVoiceSettings, String> {
-        let empty = serde_json::Map::new();
-        let speech = self.speech.as_ref().unwrap_or(&empty);
-        let text = |key: &str, limit| {
-            speech
-                .get(key)
-                .and_then(Value::as_str)
-                .map(|text| bounded(text, limit))
-                .filter(|text| !text.is_empty())
-        };
-        let choice = |key: &str| speech.get(key).and_then(Value::as_str);
-        let unsupported = |key: &str, value: &str, choices: &str| {
-            format!(
-                "live_control.speech.{key} \"{}\" is not supported by this Desktop. Choose {choices}.",
-                bounded(&crate::view::safe_text(value), 32)
-            )
-        };
-        let input = match choice("input") {
-            None | Some("system") => SpeechInput::System,
-            Some("local") => SpeechInput::Local {
-                model: text("local_model", 1024)
-                    .ok_or("Local speech input needs live_control.speech.local_model, a sherpa-onnx streaming model folder. Set it or choose system input.")?
-                    .into(),
-            },
-            Some("off") => {
-                return Err("Speech input is off (live_control.speech.input). Type corrections instead, or turn speech input on.".into());
-            }
-            Some(other) => return Err(unsupported("input", other, "system, local or off")),
-        };
-        let output = match choice("output") {
-            None | Some("system") => SpeechOutput::System {
-                voice: text("voice", 128),
-            },
-            Some("silent") => SpeechOutput::Silent,
-            Some(other) => return Err(unsupported("output", other, "system or silent")),
-        };
-        let stop_phrases = speech
-            .get("stop_phrases")
-            .and_then(Value::as_array)
-            .map(|phrases| {
-                phrases
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|phrase| bounded(phrase, 64))
-                    .filter(|phrase| !phrase.is_empty())
-                    .take(16)
-                    .collect::<Vec<_>>()
-            })
-            .filter(|phrases| !phrases.is_empty())
-            .unwrap_or_else(|| DEFAULT_STOP_PHRASES.map(String::from).to_vec());
-        Ok(LiveVoiceSettings {
-            input,
-            output,
-            language: text("language", 35).unwrap_or_default(),
-            stop_phrases,
-        })
+        ycoding_client::interaction::speech_settings(self.speech.as_ref())
     }
 
     pub fn access(&self, capability: Capability) -> Access {
@@ -1141,6 +1102,7 @@ pub fn fact(metadata: &Value) -> Option<(String, String)> {
         .map(|text| bounded(&crate::view::safe_text(text), 256))
         .unwrap_or_default();
     let reason = match fact["reason"].as_str() {
+        Some("foreground_required") => Some("Window needs attention"),
         Some("user_takeover") => Some("Stepped back"),
         Some("protected") => Some("Protected app needs you"),
         Some("planner_offline") => Some("Planner offline"),

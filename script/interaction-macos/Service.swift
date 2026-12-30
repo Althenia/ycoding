@@ -6,7 +6,7 @@ import Security
 private let frameLimit = 1_048_576
 
 enum Operation: String, Decodable, Sendable {
-    case hello, inventory, choose, attach, authorize, confirmIsolated, bindIsolated
+    case hello, inventory, launch, choose, attach, authorize, confirmIsolated, bindIsolated
     case observe, perform, preview, resume, detach
     case fence, block, inhibit, present, recognize, stream, frame, status, reveal, metrics
 
@@ -18,6 +18,7 @@ struct Command: Decodable, Sendable {
     let generation: UUID
     let operation: Operation
     let ownerPID: Int32?
+    let bundleID: String?
     let version: Int?
     let maxVersion: Int?
     let control: String?
@@ -239,7 +240,9 @@ private actor Worker {
         try fence.check(lease, target: target, revision: command.operation == .observe ? nil : command.revision)
         switch command.operation {
         case .observe:
-            let observation = try WindowHost.observe(target, mode: attended?.mode ?? .background)
+            let observation = try WindowHost.observe(target, mode: attended?.mode ?? .background) {
+                try fence.check(lease, target: target)
+            }
             try fence.observed(lease, target: target, revision: observation.revision)
             return Response(id: command.id, generation: command.generation, state: "ok", lease: lease, observation: observation)
         case .perform:
@@ -347,6 +350,7 @@ final class Service {
     private var isolated = IsolatedConsentFence()
     private var isolatedChannel = false
     private var isolatedPill = false
+    private var launchRequested = false
     private(set) var pill: LivePill?
     private let meter = VisualMeter()
     private var chooserUsed = false
@@ -381,9 +385,17 @@ final class Service {
                     sessionGrants: authentication.runtime,
                     capabilities: HelperCapabilities.negotiate(version).flatMap { version >= 4 ? $0 : nil }
                         .map { $0.reply(accessibility: AXIsProcessTrusted(), screenRecording: CGPreflightScreenCaptureAccess()) }))
-            case .inventory:
+            case .inventory, .launch:
                 guard !chooserUsed, !attached, binding == nil else { throw Refusal.invalidRequest }
-                let labels = try await Task.detached { try WindowHost.inventory() }.value
+                let labels: [TargetLabel]
+                if command.operation == .launch {
+                    guard authentication.runtime, gate.version >= 4, !launchRequested, let bundle = command.bundleID,
+                          command.target == nil, command.lease == nil else { throw Refusal.notAuthorized }
+                    launchRequested = true
+                    labels = try await launch(bundle)
+                } else {
+                    labels = try await Task.detached { try WindowHost.inventory(bundleID: command.bundleID) }.value
+                }
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", targets: labels))
             case .choose:
                 guard authentication.runtime else { throw Refusal.notAuthorized }
@@ -543,7 +555,8 @@ final class Service {
             }
         } catch {
             let code = error as? Refusal ?? .unavailable
-            if let lease = command.lease, let reason = PauseReason(code), pause(lease, reason: reason, operation: command.operation) {
+            let cause: Refusal = binding?.mode == .background && code == .userTakeover ? .foregroundRequired : code
+            if let lease = command.lease, let reason = PauseReason(cause), pause(lease, reason: reason, operation: command.operation) {
                 output.send(Response(id: command.id, generation: command.generation, state: "paused", lease: lease, reason: reason))
                 return
             }
@@ -725,6 +738,39 @@ final class Service {
         if let id { output.send(Response(generation: generation, state: "stopped", lease: id)) }
     }
 
+    private func launch(_ bundle: String) async throws -> [TargetLabel] {
+        guard bundle.utf8.count <= 256, bundle.range(of: #"^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$"#, options: .regularExpression) != nil,
+              WindowSafety.allowedApp(bundle), WindowHost.awake() else { throw Refusal.invalidRequest }
+        guard AXIsProcessTrusted() else { throw Refusal.permissionMissing }
+        if NSRunningApplication.runningApplications(withBundleIdentifier: bundle).contains(where: { !$0.isTerminated }) {
+            return try await Task.detached { try WindowHost.inventory(bundleID: bundle) }.value
+        }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle),
+              url.isFileURL, url.pathExtension == "app", Bundle(url: url)?.bundleIdentifier == bundle,
+              let focus = try? FocusBaseline(pid: nil) else { throw Refusal.unavailable }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.hides = true
+        configuration.addsToRecentItems = false
+        configuration.promptsUserIfNeeded = false
+        guard focus.intact, WindowHost.awake(), !Task.isCancelled else { throw Refusal.stopped }
+        let application: NSRunningApplication
+        do { application = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration) }
+        catch { throw Refusal.uncertain }
+        let until = ContinuousClock.now.advanced(by: .seconds(3))
+        repeat {
+            guard application.bundleIdentifier == bundle, application.bundleURL?.standardizedFileURL == url.standardizedFileURL,
+                  !application.isTerminated, !application.isActive, focus.intact, WindowHost.awake() else { throw Refusal.uncertain }
+            let labels = try await Task.detached { try WindowHost.inventory(bundleID: bundle) }.value
+                .filter { $0.target.pid == application.processIdentifier }
+            guard focus.intact, !application.isActive else { throw Refusal.uncertain }
+            if !labels.isEmpty && application.isHidden { return labels }
+            try await Task.sleep(for: .milliseconds(60))
+        } while ContinuousClock.now < until
+        guard application.isHidden else { throw Refusal.uncertain }
+        return []
+    }
+
     private func attach(_ target: InteractionTarget, command: Command, mode: ControlMode) async throws {
         try WindowHost.verifyTarget(target)
         guard AXIsProcessTrusted() else { throw Refusal.permissionMissing }
@@ -829,7 +875,9 @@ final class Service {
             || !present || !AXIsProcessTrusted() {
             stop(active.lease)
         } else if active.mode == .background, (try? fence.check(active.lease, target: active.target)) != nil,
-                  let reason = active.watch.idlePause(), pause(active.lease, reason: reason, operation: .observe) {
+                  let change = active.watch.idlePause() {
+            let reason: PauseReason = change == .userTakeover ? .foregroundRequired : change
+            guard pause(active.lease, reason: reason, operation: .observe) else { return }
             output.send(Response(generation: active.generation, state: "paused", lease: active.lease, reason: reason))
         }
     }

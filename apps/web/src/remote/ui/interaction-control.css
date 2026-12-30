@@ -1,4 +1,5 @@
 .interaction-control--docked {
+  container-type: inline-size;
   flex: none;
   min-inline-size: 0;
   padding: var(--yc-space-1) var(--yc-space-3);
@@ -77,6 +78,19 @@
 .interaction-control__notice,
 .interaction-control__task { margin: var(--yc-space-1) 0 0; overflow-wrap: anywhere; }
 .interaction-control__machine { color: var(--yc-ink-secondary); white-space: nowrap; }
+@container (max-width: 767px) {
+  .interaction-control--docked .interaction-control__label {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    flex-basis: 100%;
+    row-gap: 0;
+  }
+  .interaction-control--docked .interaction-control__machine {
+    grid-column: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
 .interaction-control__steer {
   display: flex;
   gap: var(--yc-space-2);
