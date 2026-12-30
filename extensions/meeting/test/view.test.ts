@@ -634,3 +634,10 @@ test("a replaced picker cannot confirm or stop the next sharing attempt when its
   expect(f.capture.active()).toBe(true)
   await f.capture.stop()
 })
+
+test("screen evidence and mixed sound never appear as identified remote speech", () => {
+  expect(formatSegmentSource({ source: "ocr", track: "screen" })).toBe("Screen text · OCR")
+  expect(formatSegmentSource({ source: "visual" })).toBe("Visual observation")
+  expect(formatSegmentSource({ source: "remote", track: "mixed", speakerID: "unknown" })).toBe("Mixed audio · speaker unknown")
+  expect(formatSegmentSource({ source: "remote" })).toBe("Remote / Meet tab")
+})

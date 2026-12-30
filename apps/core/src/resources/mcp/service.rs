@@ -472,6 +472,37 @@ impl Service {
             })
             .collect())
     }
+    pub(crate) async fn local_connection(
+        &self,
+        name: &str,
+        directory: &std::path::Path,
+        config: &ycoding_schema::mcp::LocalConfig,
+    ) -> Result<Arc<Connection>, Error> {
+        if self.0.directory != directory
+            || config.cwd.is_some()
+            || config.disabled == Some(true)
+            || self.0.closed.load(Ordering::Acquire)
+        {
+            return Err(Error::Closed);
+        }
+        let slot = self.require(name)?;
+        ready(&slot).await?;
+        let state = slot.state.lock().await;
+        if state.removed
+            || state.held
+            || !matches!(&state.config,ServerConfig::Local(current) if current == config)
+            || !matches!(&slot.view.borrow().status, Status::Connected)
+        {
+            return Err(Error::Closed);
+        }
+        state
+            .client
+            .as_ref()
+            .filter(|c| !c.is_closed())
+            .cloned()
+            .ok_or(Error::Closed)
+    }
+
     async fn client(&self, name: &str) -> Result<Option<Arc<Connection>>, Error> {
         let slot = self.require(name)?;
         ready(&slot).await?;
@@ -545,7 +576,7 @@ impl Service {
         definition: &Value,
         arguments: Value,
         asker: Option<ElicitationHandler>,
-        current: impl FnOnce() -> bool,
+        current: impl FnOnce(&Arc<Connection>) -> bool,
     ) -> Result<Value, Error> {
         let slot = self.require(server)?;
         let connection = {
@@ -565,7 +596,7 @@ impl Service {
             }
             state.client.clone().ok_or(Error::Closed)?
         };
-        if !current() {
+        if !current(&connection) {
             return Err(Error::Cancelled);
         }
         let result = connection
@@ -1733,6 +1764,78 @@ mod tests {
         fn drop(&mut self) {
             self.task.abort();
         }
+    }
+
+    #[compio::test]
+    async fn pinned_local_calls_never_follow_a_replacement_or_another_directory() {
+        let directory = std::env::temp_dir().join(format!("ycoding-pin-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let table = directory.join("fixture.json");
+        let log = directory.join("methods.jsonl");
+        let tool = json!({"name":"status","inputSchema":{"type":"object"}});
+        std::fs::write(&table, json!({"log":log,"capabilities":{"tools":{}},"responses":{"tools/list":{"":{"tools":[tool]}}}}).to_string()).unwrap();
+        let server = ServerConfig::decode(&parse_json(&json!({"type":"local","command":["python3",concat!(env!("CARGO_MANIFEST_DIR"),"/tests/mcp_table.py"),table]}).to_string()).unwrap()).unwrap();
+        let service = Service::new(
+            &[],
+            directory.clone(),
+            "1".into(),
+            BTreeMap::new(),
+            Hooks::default(),
+        )
+        .unwrap();
+        service.add("minutes", server.clone()).await.unwrap();
+        let ServerConfig::Local(config) = service.0.definitions.resolve(server) else {
+            unreachable!()
+        };
+        let pin = service
+            .local_connection("minutes", &directory, &config)
+            .await
+            .unwrap();
+        assert!(
+            service
+                .local_connection("minutes", &directory.join("other"), &config)
+                .await
+                .is_err()
+        );
+        let mut different = config.clone();
+        different.command.push("different".into());
+        assert!(
+            service
+                .local_connection("minutes", &directory, &different)
+                .await
+                .is_err()
+        );
+        service.connect("minutes").await.unwrap();
+        assert!(!Arc::ptr_eq(
+            &pin,
+            &service
+                .local_connection("minutes", &directory, &config)
+                .await
+                .unwrap()
+        ));
+        let next = service.tools().await.unwrap();
+        assert_eq!(next.len(), 1);
+        let result = service
+            .call_registered_tool(
+                "minutes",
+                "status",
+                &next[0].definition,
+                json!({}),
+                None,
+                |client| Arc::ptr_eq(client, &pin),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(!std::fs::read_to_string(log).unwrap().contains("tools/call"));
+        service.disconnect("minutes").await.unwrap();
+        assert!(
+            service
+                .local_connection("minutes", &directory, &config)
+                .await
+                .is_err()
+        );
+        service.shutdown().await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[compio::test]

@@ -1,3 +1,5 @@
+mod review;
+
 use crate::{
     convert::{self, text},
     dispatch::{Dispatcher, Failure, Invocation, RegistrationError},
@@ -36,7 +38,9 @@ pub fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     dispatcher.handle("meeting.leave", leave)?;
     dispatcher.handle("meeting.intelligence", intelligence)?;
     dispatcher.handle("meeting.list", list)?;
-    dispatcher.handle("meeting.rename", rename)
+    dispatcher.handle("meeting.rename", rename)?;
+    dispatcher.handle("meeting.review", review::review)?;
+    dispatcher.handle("meeting.revise", review::revise)
 }
 
 fn failed(error: Error) -> Failure {

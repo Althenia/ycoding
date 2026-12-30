@@ -219,6 +219,7 @@ struct Turn {
     input_finished: bool,
     output_finished: bool,
     finalized: bool,
+    interrupted: bool,
     started: bool,
     committed: Option<Value>,
 }
@@ -464,8 +465,15 @@ impl Session {
         }
         let content = &message["serverContent"];
         if content["interrupted"] == true {
-            self.turn = Turn::default();
+            self.turn = Turn {
+                interrupted: true,
+                generation: self.turn.generation,
+                ..Turn::default()
+            };
             self.emit(Event::Interrupted)?;
+        }
+        if self.turn.interrupted {
+            return self.protocol.receive(config, message, actions);
         }
         if let Some(input) = content.get("inputTranscription")
             && !self.turn.input_finished
@@ -505,15 +513,16 @@ impl Session {
         }
         if self.gemini_translate
             && !self.turn.finalized
-            && (content["turnComplete"] == true
-                || (self.turn.input_finished && self.turn.output_finished))
+            && content["turnComplete"] == true
+            && content["interactionStatus"] != "IN_PROGRESS"
         {
             let original = self.turn.transcript.trim();
             let translated = self.turn.translated.trim();
-            if !translated.is_empty() {
+            if self.turn.output_finished && !translated.is_empty() {
                 self.turn.finalized = true;
                 self.emit(Event::Translation {
-                    original: (!original.is_empty()).then(|| original.to_owned()),
+                    original: (self.turn.input_finished && !original.is_empty())
+                        .then(|| original.to_owned()),
                     text: translated.to_owned(),
                     target_language: config
                         .translation
@@ -521,7 +530,7 @@ impl Session {
                         .map_or("en", |c| c.target_language_code.as_str())
                         .to_owned(),
                 })?;
-            } else if !original.is_empty() {
+            } else if self.turn.input_finished && !original.is_empty() {
                 self.turn.finalized = true;
                 self.emit(Event::Transcript {
                     text: original.to_owned(),
@@ -569,6 +578,16 @@ impl Protocol for Session {
         actions: &mut Actions,
     ) -> Result<(), VoiceError> {
         if !self.ready() {
+            if self.provider == Provider::OpenAi
+                && matches!(
+                    message["type"].as_str(),
+                    Some("session.started" | "session.created" | "session.updated")
+                )
+                && (message["session"]["model"].as_str() != Some(config.model.as_str())
+                    || (self.openai_live && message["session"]["status"] != "active"))
+            {
+                return Err(VoiceError::Protocol);
+            }
             self.protocol.receive(config, message, actions)?;
             if !self.openai_live {
                 for outgoing in &mut actions.outgoing {
@@ -641,13 +660,6 @@ impl Protocol for Session {
                 Some("session.output_audio.done" | "session.output_transcript.done")
             )
         {
-            if !self.turn.finalized && !self.turn.transcript.trim().is_empty() {
-                self.turn.finalized = true;
-                self.emit(Event::Transcript {
-                    text: self.turn.transcript.clone(),
-                    finalized: true,
-                })?;
-            }
             self.end()?;
         }
         if self.provider == Provider::OpenAi
@@ -661,5 +673,187 @@ impl Protocol for Session {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meeting_openai_requires_the_selected_model_before_ready() {
+        for (model, event) in [
+            ("gpt-realtime", "session.created"),
+            ("gpt-realtime", "session.updated"),
+            ("gpt-live-1.1", "session.started"),
+        ] {
+            for echo in [None, Some("gpt-5.4"), Some(model)] {
+                let live = event == "session.started";
+                let mut session = Session {
+                    protocol: if live {
+                        Box::new(openai_live::State::new())
+                    } else {
+                        Box::new(openai::State::new())
+                    },
+                    provider: Provider::OpenAi,
+                    openai_live: live,
+                    gemini_translate: false,
+                    events: async_channel::bounded(8).0,
+                    turn: Turn::default(),
+                    input: Resampler::default(),
+                    responding: None,
+                    requested: false,
+                    played: None,
+                    received_input: false,
+                };
+                let config = if live {
+                    VoiceConfig::new(
+                        super::super::Provider::OpenAILive,
+                        OPENAI_LIVE_ENDPOINT,
+                        model,
+                    )
+                } else {
+                    VoiceConfig::new(
+                        super::super::Provider::OpenAIRealtime,
+                        OPENAI_REALTIME_ENDPOINT,
+                        model,
+                    )
+                };
+                session.begin(&config, &mut Actions::default()).unwrap();
+                let mut response = json!({"type":"session.created", "session":{"id":"session_1", "type":"realtime", "model":model, "status":"active"}});
+                if event == "session.updated" {
+                    session
+                        .receive(&config, &response, &mut Actions::default())
+                        .unwrap();
+                    assert!(!session.ready());
+                }
+                response["type"] = json!(event);
+                if let Some(echo) = echo {
+                    response["session"]["model"] = json!(echo);
+                } else {
+                    response["session"].as_object_mut().unwrap().remove("model");
+                }
+                let mut actions = Actions::default();
+                let result = session.receive(&config, &response, &mut actions);
+                if echo == Some(model) {
+                    result.unwrap();
+                    assert_eq!(session.ready(), event != "session.created");
+                } else {
+                    assert!(
+                        matches!(result, Err(VoiceError::Protocol)),
+                        "{event} accepted {echo:?}"
+                    );
+                    assert!(!session.ready());
+                    assert!(actions.outgoing.is_empty() && actions.events.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn output_completion_never_confirms_an_input_delta() {
+        for done in [
+            "session.output_audio.done",
+            "session.output_transcript.done",
+        ] {
+            let (events, recv) = async_channel::bounded(16);
+            let mut session = Session {
+                protocol: Box::new(openai_live::State::new()),
+                provider: Provider::OpenAi,
+                openai_live: true,
+                gemini_translate: false,
+                events,
+                turn: Turn::default(),
+                input: Resampler::default(),
+                responding: None,
+                requested: false,
+                played: None,
+                received_input: true,
+            };
+            let config = VoiceConfig::new(
+                super::super::Provider::OpenAILive,
+                OPENAI_LIVE_ENDPOINT,
+                "gpt-live-1.1",
+            );
+            session.begin(&config, &mut Actions::default()).unwrap();
+            for message in [
+                json!({"type":"session.started", "session":{"id":"live_test", "model":"gpt-live-1.1", "status":"active"}}),
+                json!({"type":"session.input_transcript.delta", "delta":"YCoding, do not", "start_ms":0, "end_ms":200}),
+                json!({"type":done}),
+            ] {
+                session
+                    .receive(&config, &message, &mut Actions::default())
+                    .unwrap();
+            }
+            let mut partials = 0;
+            let mut ended = false;
+            while let Ok(event) = recv.try_recv() {
+                match event {
+                    Event::Transcript { text, finalized } => {
+                        assert!(!finalized, "{done} finalized an input fragment");
+                        assert_eq!(text, "YCoding, do not");
+                        partials += 1;
+                    }
+                    Event::TurnEnd { .. } => ended = true,
+                    Event::Translation { .. } => panic!("unexpected translation"),
+                    _ => (),
+                }
+            }
+            assert_eq!(partials, 1);
+            assert!(ended);
+        }
+    }
+
+    #[test]
+    fn turn_boundary_cannot_certify_unfinished_translation_or_original() {
+        for (original, translated) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (events, recv) = async_channel::bounded(16);
+            let mut session = Session {
+                protocol: Box::new(gemini::State::new()),
+                provider: Provider::Gemini,
+                openai_live: false,
+                gemini_translate: true,
+                events,
+                turn: Turn::default(),
+                input: Resampler::default(),
+                responding: None,
+                requested: false,
+                played: None,
+                received_input: true,
+            };
+            let config = VoiceConfig::new(
+                super::super::Provider::GeminiLive,
+                GEMINI_LIVE_ENDPOINT,
+                "gemini-4-live-translate",
+            );
+            let mut actions = Actions::default();
+            session.protocol.begin(&config, &mut actions).unwrap();
+            session
+                .receive(
+                    &config,
+                    &json!({"setupComplete":{}}),
+                    &mut Actions::default(),
+                )
+                .unwrap();
+            session.receive(&config,&json!({"serverContent":{"inputTranscription":{"text":"ห้าม","finished":original},"outputTranscription":{"text":"do not","finished":translated},"turnComplete":true}}),&mut Actions::default()).unwrap();
+            let mut originals = 0;
+            let mut translations = 0;
+            while let Ok(event) = recv.try_recv() {
+                match event {
+                    Event::Translation {
+                        original: source, ..
+                    } => {
+                        translations += 1;
+                        assert_eq!(source.is_some(), original);
+                    }
+                    Event::Transcript {
+                        finalized: true, ..
+                    } => originals += 1,
+                    _ => (),
+                }
+            }
+            assert_eq!(translations, usize::from(translated));
+            assert_eq!(originals, usize::from(original && !translated));
+        }
     }
 }

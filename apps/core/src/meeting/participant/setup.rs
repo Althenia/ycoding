@@ -1,8 +1,7 @@
 use super::{Error, attendee, credential};
-use crate::resources::config::MeetingSettings;
+use crate::resources::config::{Configuration, MeetingSettings};
 use serde::Deserialize;
 use std::path::Path;
-use ycoding_schema::credential::Value;
 
 pub const MISSING: &str =
     "Set up the private Meeting participant and an API-key profile for this Location";
@@ -21,18 +20,19 @@ struct Settings {
     voice: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Setup {
     pub defaults: Selection,
     pub connector: attendee::Config,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Selection {
     pub provider: String,
     pub model: String,
     pub profile: String,
     pub voice: String,
+    profile_selected: bool,
 }
 
 #[derive(Default)]
@@ -61,8 +61,11 @@ impl Overrides {
         let voice = self
             .voice
             .unwrap_or_else(|| matching.map_or(voice, |d| d.voice.as_str()).to_owned());
+        let profile_selected =
+            self.profile.is_some() || matching.is_some_and(|d| d.profile_selected);
         let profile = self.profile.unwrap_or_else(|| {
             matching
+                .filter(|d| d.profile_selected)
                 .map_or("default", |d| d.profile.as_str())
                 .to_owned()
         });
@@ -101,11 +104,30 @@ impl Overrides {
             model,
             profile,
             voice,
+            profile_selected,
         })
     }
 }
 
 impl Selection {
+    fn check_voice(&self) -> Result<(), Error> {
+        if !self.profile_selected {
+            return Err(Error::Invalid(
+                "Choose a saved live voice profile before joining",
+            ));
+        }
+        if !super::super::transcription::supports_live_voice(
+            &self.provider,
+            &self.model,
+            &self.voice,
+        ) {
+            return Err(Error::Invalid(
+                "Select a compatible live model and voice for this provider",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn bind(&self, service: &credential::Service) -> Result<credential::Binding, Error> {
         let provider = self.provider.as_str();
         let binding = service
@@ -124,15 +146,7 @@ pub(super) fn key(
     service: &credential::Service,
     binding: &credential::Binding,
 ) -> Result<String, Error> {
-    let info = service.resolve_binding(binding).map_err(|_| PROFILE)?;
-    let Value::Key(value) = info.secret().domain().map_err(|_| PROFILE)? else {
-        return Err(PROFILE);
-    };
-    let key = value.key.to_utf8().map_err(|_| PROFILE)?;
-    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(PROFILE);
-    }
-    Ok(key)
+    super::super::transcription::live_key(service, binding).ok_or(PROFILE)
 }
 
 pub(super) fn load(directory: &Path, meeting: Option<&MeetingSettings>) -> Option<Setup> {
@@ -163,15 +177,7 @@ pub(super) fn load(directory: &Path, meeting: Option<&MeetingSettings>) -> Optio
         Some(port) => connector.with_callback_port(port).ok()?,
         None => connector,
     };
-    let meeting_defaults = meeting.map(|settings| {
-        let route = settings.selected();
-        Selection {
-            provider: settings.provider.as_str().into(),
-            model: route.model.clone(),
-            profile: route.profile.clone().unwrap_or_else(|| "default".into()),
-            voice: route.voice.clone(),
-        }
-    });
+    let meeting_defaults = load_defaults(directory, meeting);
     let defaults = Overrides {
         provider: settings.live_provider,
         model: settings.live_model,
@@ -194,7 +200,81 @@ pub fn load_defaults(_directory: &Path, meeting: Option<&MeetingSettings>) -> Op
         model: route.model.clone(),
         profile: route.profile.clone().unwrap_or_default(),
         voice: route.voice.clone(),
+        profile_selected: settings.profile().is_some(),
     })
+}
+
+pub(super) struct Prepared {
+    pub setup: Option<Setup>,
+    settings: Option<MeetingSettings>,
+    binding: Result<credential::Binding, Error>,
+}
+
+const CHANGED: Error =
+    Error::Conflict("Meeting setup changed. Prepare a new meeting before joining");
+
+fn settings(configuration: Option<&Configuration>) -> Result<Option<MeetingSettings>, Error> {
+    configuration
+        .map(|source| {
+            let snapshot = source.snapshot().map_err(|_| CHANGED)?;
+            if snapshot.left_out() {
+                return Err(CHANGED);
+            }
+            Ok(snapshot.meeting())
+        })
+        .transpose()
+}
+
+impl Prepared {
+    pub fn new(
+        directory: &Path,
+        configuration: Option<&Configuration>,
+        credentials: &credential::Service,
+        overrides: Overrides,
+    ) -> Result<(Self, Selection), Error> {
+        let settings = settings(configuration)?;
+        let setup = load(directory, settings.as_ref());
+        let configured = load_defaults(directory, settings.as_ref());
+        let selection = overrides.resolve(
+            setup
+                .as_ref()
+                .map(|setup| &setup.defaults)
+                .or(configured.as_ref()),
+        )?;
+        let binding = selection
+            .check_voice()
+            .and_then(|()| selection.bind(credentials));
+        Ok((
+            Self {
+                setup,
+                settings,
+                binding,
+            },
+            selection,
+        ))
+    }
+
+    pub fn join(
+        &self,
+        directory: &Path,
+        configuration: Option<&Configuration>,
+        credentials: &credential::Service,
+        selection: &Selection,
+    ) -> Result<(attendee::Config, credential::Binding), Error> {
+        let current = settings(configuration)?;
+        if current != self.settings || current.as_ref().is_some_and(|s| !s.enable) {
+            return Err(CHANGED);
+        }
+        let setup = load(directory, current.as_ref()).ok_or(Error::Unavailable(MISSING))?;
+        match &self.setup {
+            Some(saved) if *saved != setup => return Err(CHANGED),
+            None if setup.defaults != *selection => return Err(CHANGED),
+            _ => (),
+        }
+        let binding = self.binding.clone()?;
+        key(credentials, &binding)?;
+        Ok((setup.connector, binding))
+    }
 }
 
 #[test]

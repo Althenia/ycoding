@@ -66,7 +66,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/agents/GSD.md"),
-            "1a9c2a35c9aa185e13f088b7c5b8d7bf3caddf7cf133636b2dff97676d4483ac",
+            "d307b300b6c3d8a9779fc8d0220b7189d386c435810763a03e11a25b56a30950",
         ),
         (
             "architech",
@@ -75,7 +75,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/agents/architech.md"),
-            "868775860607612593df104cd2bfcd450c2d622708ca2c5f8f0d59b5f8bc3c10",
+            "f45dd732b2ca4ee35d3e7d7fa302a75d2195efb981b20473dc4d83d55867cdea",
         ),
         (
             "god",
@@ -84,7 +84,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/agents/god.md"),
-            "6bc77cfaf92ac6d36b5fb1db705315af9877c82ccd5369f8cd01345e20bf7fab",
+            "d9d78dce38a0a34ac021ae40cf8b562b59cb38d2cf4cadadda32e6af2dff1908",
         ),
         (
             "yangi",
@@ -93,7 +93,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/agents/yangi.md"),
-            "83ae816b21a2e8e92af0735131cb5573e58ff6277027c5fc808794fd983d61fa",
+            "026d35e252fbdb0e7c309c863c19c6b332976c66fbb375aad6b3f78a4ce616f2",
         ),
         (
             "occam",
@@ -1484,4 +1484,10 @@ fn coordinator_and_leaf_prompts_render_the_delegation_rules() {
             }
         }
     }
+}
+
+#[test]
+fn main_prompt_keeps_child_deadlines_explicit() {
+    assert!(prompts::MAIN.contains("Omit `timeout` unless the task has a hard deadline"));
+    assert!(!prompts::MAIN.contains("omit it, which allows an hour"));
 }

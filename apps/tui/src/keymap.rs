@@ -6,6 +6,30 @@ use crate::{
 use serde_json::{Map, Value};
 
 pub(crate) const DIALOG_PROMPT_SUBMIT: &str = "dialog.prompt.submit";
+pub(crate) mod meeting {
+    pub const ENGINEERING: char = 'e';
+    pub const RECAP: char = 'E';
+    pub const IMPORT: char = 'i';
+    pub const PASSIVE: char = 'p';
+    pub const STOP_PASSIVE: char = 'P';
+    pub const HELP: char = '?';
+    pub const SEARCH: char = '/';
+    pub const REFRESH: char = 'g';
+    pub const NEXT: char = 'n';
+    pub const ANALYZE: char = 'a';
+    pub const CANCEL: char = 'x';
+    pub const CORRECT: char = 'c';
+    pub const FRAME: char = 'f';
+    pub const CLIP: char = 'l';
+    pub const PLAY_CLIP: char = ' ';
+    pub const RENAME: char = 't';
+    pub const DELETE: char = 'D';
+    pub const CONFIRM: char = 'y';
+    pub const REJECT: char = 'r';
+    pub const DRAFT: char = 'd';
+    pub const IMPLEMENT: char = 'w';
+    pub const OPEN: char = 'o';
+}
 pub(crate) const VOICE_START: char = 's';
 pub(crate) const VOICE_MUTE: char = 'm';
 pub(crate) const VOICE_INTERRUPT_PLAYBACK: char = 'i';

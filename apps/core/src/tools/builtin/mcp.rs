@@ -349,6 +349,17 @@ impl Call {
         coordinator: &Coordinator,
         current: impl FnOnce() -> bool + Send,
     ) -> Result<Value, Failure> {
+        self.call_native_on(args, context, coordinator, |_| current())
+            .await
+    }
+
+    pub(crate) async fn call_native_on(
+        &self,
+        args: Value,
+        context: DirectLeaf,
+        coordinator: &Coordinator,
+        current: impl FnOnce(&Arc<mcp::client::Connection>) -> bool + Send,
+    ) -> Result<Value, Failure> {
         if !self.accepts_native(&args) {
             return Err(Failure::message(
                 "MCP arguments do not match the tool input schema",

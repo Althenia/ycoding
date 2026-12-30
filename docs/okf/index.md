@@ -34,5 +34,6 @@ description: Linked concepts that summarize the YCoding engineering documentatio
 # Workflow
 
 * [Durable Background Subagents](subagents.md) - YCoding subagents are managed child Sessions that run in the background under an inherited deny ceiling, with durable notifications and restart recovery by the managed service.
+* [Engineering Meetings](meeting-intelligence.md) - Review finalized meeting evidence against selected project revisions, correct observations and hand confirmed work to a private Session.
 * [Session Execution and Autonomy](session.md) - A YCoding Session admits prompts durably before execution, drains one at a time in the runtime process, and applies independent autonomy modes to permissions, guardrails and answers.
 * [Session Guardrails](session-guardrails.md) - YCoding Session guardrails review or deny high-impact actions for a whole root Session family, as a layer separate from agent permissions.

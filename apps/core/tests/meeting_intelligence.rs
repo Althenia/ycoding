@@ -1228,3 +1228,48 @@ async fn a_plan_needs_confirmed_evidence_and_is_discarded_when_that_evidence_cha
     })
     .await;
 }
+
+#[test]
+fn engineering_claims_must_cite_inspected_project_revisions_and_final_moments() {
+    let evidence = [
+        segment("speech", 1, "เพิ่ม data_date หรือไม่"),
+        segment("slide", 2, "data_date: optional"),
+    ];
+    let contract = json!({"id":"src-1", "server":"project", "target":"api.json#L4-L4", "revision":"r1", "content":"data_date?: string", "retrievedAt":now()});
+    let parse = |kind: &str, ids: Vec<&str>, citations: Vec<&str>, refs: &[Value]| {
+        parse_extraction(
+            &extraction(
+                "Check the contract",
+                vec![
+                    json!({"kind":kind,"sourceSegmentIds":ids,"summary":"data_date remains optional", "confidence":0.9,"sourceIds":citations,"acceptance":"Validate missing data_date"}),
+                ],
+                vec![],
+            ),
+            &evidence,
+            refs,
+            "meeting",
+        )
+    };
+    let refs = std::slice::from_ref(&contract);
+    let result = parse("impact", vec!["speech", "slide"], vec!["src-1"], refs)
+        .expect("host supplied evidence and exact project revision");
+    assert_eq!(
+        result.findings[0]["citations"][0]["target"],
+        "api.json#L4-L4"
+    );
+    assert_eq!(result.findings[0]["citations"][0]["revision"], "r1");
+    assert_eq!(result.findings[0]["status"], "unconfirmed");
+    assert!(parse("impact", vec!["speech"], vec![], refs).is_err());
+    assert!(parse("impact", vec!["speech"], vec!["src-1"], &[]).is_err());
+    assert!(parse("test", vec!["speech"], vec!["src-2"], refs).is_err());
+    assert!(parse("task", vec!["absent"], vec!["src-1"], refs).is_err());
+    assert!(
+        parse(
+            "impact",
+            vec!["speech"],
+            vec!["src-1"],
+            &[json!({"id":"src-1","server":"project","issue":"denied"})]
+        )
+        .is_err()
+    );
+}

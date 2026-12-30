@@ -224,6 +224,8 @@ const EXCLUDED: &[&str] = &[
     "meeting.intelligence",
     "meeting.list",
     "meeting.rename",
+    "meeting.review",
+    "meeting.revise",
     "session.message",
     "session.artifact.resolve",
     "session.artifact.list",
@@ -675,14 +677,14 @@ fn bound_operations_and_exclusions_partition_the_relay_allowlist() {
     assert!(bound.is_disjoint(&excluded));
     assert_eq!(bound.len(), 68);
     let partition = bound.union(&excluded).copied().collect::<BTreeSet<_>>();
-    assert_eq!(relay.len(), 164);
+    assert_eq!(relay.len(), 166);
     assert_eq!(partition, relay);
     let remote = OPERATION_IDS_BY_ROLE
         .iter()
         .find(|(role, _)| *role == v5::PeerRole::RemoteClient as i32)
         .unwrap()
         .1;
-    assert_eq!(remote.len(), 168);
+    assert_eq!(remote.len(), 170);
     for (name, id) in [
         ("remote.mcp.get", 3054),
         ("remote.mcp.set", 3055),

@@ -825,7 +825,7 @@ and native integration are separate environment-dependent suites.
 
 ## Meeting
 
-`meeting` is the native backend for local meeting capture and transcription. It
+`meeting` is the native backend for capture, transcription and [engineering review](../../docs/meeting-intelligence.md#engineering-review). It
 does not use the process-extension channel. `meeting::participant::Coordinator` owns [Google Meet participation](../../docs/meeting-intelligence.md#google-meet-participant), its private Session link, live key binding and voice controls. `meeting::attendee` owns the separate connector transport.
 
 `config::MeetingConfig::parse(&serde_json::Value)` validates the complete Meeting
@@ -837,7 +837,7 @@ The default model cache is `HF_HUB_CACHE`, then `~/.cache/huggingface/hub`; pars
 fails when neither can be resolved instead of choosing another directory.
 
 `discovery::directory(location, xdg_data_home, home)` returns
-`<data>/ycoding/meeting/<32 hexadecimal characters>` for a canonical Location.
+`$XDG_DATA_HOME/ycoding/meeting/<key>` or `~/.ycoding/data/meeting/<key>` for a canonical directory. See [runtime placement](../../docs/meeting-intelligence.md#persistence-privacy-and-recovery).
 `RuntimeLock::acquire` creates that directory with mode `0700`, replaces a lock
 whose process no longer exists, and refuses a live owner. `publish_descriptor`
 writes `bridge.json` with mode `0600`; `remove_descriptor` deletes it on unload.
@@ -879,7 +879,7 @@ delivery. A capture with no heartbeat for `capture_timeout` (default 20 seconds)
 is disconnected once, and `close` disconnects an active capture once. Callback
 failures return only a fixed error code.
 
-`transcription` runs the existing Python worker (`extensions/meeting/python/worker.py`,
+For local Hugging Face Whisper, `transcription` runs the Python worker (`extensions/meeting/python/worker.py`,
 embedded and passed as `-c`) over newline JSON on stdin/stdout through
 `platform::process`. Requests are limited to 12 MiB, responses to 2 MiB, retained
 stderr to 8192 characters and 33 lines, and each request to the configured
@@ -948,28 +948,57 @@ process. `close` joins scheduled work and in-flight controls, disposes the
 provider and closes the database; later controls other than `status` and
 `retry` are refused.
 
+`participant::Coordinator::admit_source` excludes an active participant from
+YMinutes imports and passive capture. A passive request selects one track and
+device with `record: false`. Its YMinutes capture ID is not a YCoding Session ID.
+`meeting::sources::Project` authorizes canonical project files and reads bounded
+line ranges. `Minutes` checks the [YMinutes binding](../../specs/plugin-mcp.md#meeting-consumer)
+and calls the current Session's eligible MCP tools. `runtime::review` reserves
+an import before dispatch. It saves the returned package handle before paging
+evidence, then commits the moments, coverage and `stopped` state together.
+If a page is lost, reopening the retained handle in the original Session can
+complete that same meeting without another `ingest`. If the provider outcome
+is unknown and no handle was saved, check YMinutes before doing more work.
+
+Reading saved pages does not contact the provider. `Minutes::artifact` checks
+the retained source and original observation on an explicit frame or clip
+request. A handle is metadata, not permission to read a file. Keep the same
+Session, tool and connection for [bounded media reads](../../specs/plugin-mcp.md#bounded-yminutes-media).
+Review actions compare the relevant meeting, finding or moment revision.
+A draft records the linked Session ID before Runtime creates the Session;
+a confirmation alone never submits work.
+
 `intelligence::Intelligence` analyzes finalized evidence through two seams that
 the host supplies in `RuntimeOptions` and `ServiceOptions`. `Generate` maps a
 Session id and a prompt to text; `Mcp` lists tools and calls one, and
 `ServiceMcp::new` adapts the live Core MCP `Service`. `ServiceMcp::shared`
 adapts a shared `Arc<Service>`, and `replace` points later calls at a
 replacement service while calls already started keep theirs.
-`intelligence::from_generator` builds that `Generate` from a Session-backed
-`session::analysis::Generator`; `ServiceOptions.generator` applies it when
-`ServiceOptions.generate` is absent. Summary, plan, reconciliation, incremental
-and final analysis run on registered analysis Sessions with no tools and one
-bounded user message; without a `Generator` (or `Generate`) the explicit
-unavailable error is kept. `ServiceOptions` also takes the matching `analysis`,
-and `start` registers every persisted meeting analysis Session id with
-`Analysis::register`, mirroring `listMeetings`. Analysis requests for one meeting
-coalesce into a single generation owner that re-reads evidence until no newer
+Production passes a `session::analysis::Generator` to `Generation::Session`.
+It binds inspected paths to the current input for guidance; the live page's Ask
+handler uses `intelligence::from_generator` without inspected paths. An explicit
+`ServiceOptions.generate` overrides the generator. Without either, generation
+is unavailable. On service startup, `Analysis::register` restores eligible
+analysis Session IDs from up to 10,000 meetings. The production generator
+checks that the Session is bound, not removed or archived, in its Location and
+project and still on the analysis agent. It checks again before admission.
+Analysis requests for one meeting coalesce into a single generation owner
+that re-reads evidence until no newer
 request is pending. A model reply must be one JSON object (optionally inside one
 complete `json` fence) with a summary, findings and proposals. Every finding and
 proposal cites finalized segments of that meeting; a model cannot set a status,
-and a speaker, owner or deadline needs verbatim support in the cited text.
+the speaker ID must match a cited moment, and an owner or deadline needs
+verbatim support in the cited text.
 Finding ids are digests of meeting, kind and normalized summary, so a repeated
-finding keeps its identity, and a changed owner, deadline or speaker returns it
-to `unconfirmed`. A knowledge proposal needs a canonical document read through
+finding keeps its identity. Stale evidence or a changed owner, deadline, speaker,
+acceptance text or citation set returns it to `unconfirmed`. `sourceIds` must
+resolve to supplied references. `impact` requires an inspected project revision.
+An inspection checkpoint distinguishes the question and the selected source
+revisions, not their order or retrieval time. The job records an unresolved
+batch digest before inference and settles it with the checkpoint and results.
+An unknown outcome blocks a duplicate dispatch. Rediscovering the same finding
+keeps its work Session link even when confirmation needs to be reviewed again.
+A knowledge proposal needs a canonical document read through
 the configured MCP binding and records that revision. Context is bounded by
 `analysis.maxCharacters` without cutting a segment. `approve` and `reject`
 record an immutable approval; only an approved proposal whose binding has a
@@ -978,8 +1007,9 @@ written, after re-reading the canonical document, and the write is verified by
 read-back. Any other outcome is `manual`, `stale`, `uncertain` or `failed`, and
 a write is never replayed. `plan` accepts only confirmed decisions and
 requirements and discards its result when the cited evidence changes during
-generation. `correct` marks dependent findings, proposals and plans, records an
-approval, and re-analyzes. `knowledge.mcpEnabled: false`, or a host without `Mcp`,
+generation. `correct` invalidates dependent results and records an audit entry.
+It schedules analysis for native segments; imported moments need an explicit
+analysis request. `knowledge.mcpEnabled: false`, or a host without `Mcp`,
 retrieves nothing and leaves proposals `manual`.
 
 `ask::Questions` implements the live page's Ask handler on a fresh Session per
@@ -1330,8 +1360,12 @@ in `runner::Services`, every request for a registered Session is rebuilt from th
 analysis system prompt, the single latest user message and no tools, and that
 message must be text only and no longer than the configured character limit;
 earlier messages are never sent. Continuation is disabled for these Sessions.
-`Generator::generate` takes and returns strings so that the Meeting module can
-wrap it as its `Generate` closure.
+`Generator::generate_inspected` can also associate authorized read paths with
+that input. Cue & Recall may append a bounded [Harness² lesson](../../docs/harness.md#delivery)
+after the evidence and records delivery or abstention. A transcript mention
+does not supply a path, the analysis agent has no memory tool, and no lesson
+changes the system prompt or grants authority. `tests/prompt_support/meeting.rs`
+exercises this transition in `prompt_prefix_stability`.
 
 `session::compaction_job` owns the compaction job lifecycle over the existing job
 table, one store transaction per transition. `compaction_admit` validates the
@@ -1938,8 +1972,8 @@ deny-only union of the parent's ceiling and the caller's rules, so a child
 never gains an allowance. `LaunchInput::depth_limit` bounds nesting by ancestor
 count. `LaunchInput::guardrails` supplies the parent's Location-owned guardrail
 service. Launch reserves a family-wide subagent slot after depth and retry
-validation and before creating a child. A successful start transfers the
-reservation to the orchestration service; completed, failed, lost, and cancelled
+validation and before creating a child. Only an explicit positive `timeout` sets a [child deadline](../../docs/runtime.md#subagents).
+A successful start transfers the reservation to the orchestration service; completed, failed, lost, and cancelled
 children release it. Launch errors and interrupted launch futures drop their
 reservation. A matching launch retry uses the existing child's slot, including
 at capacity; a settled retry reserves nothing. Capacity errors name the current

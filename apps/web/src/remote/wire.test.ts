@@ -29,6 +29,13 @@ test("Meeting requests use the advertised workspace only, never a caller-selecte
     ["meeting.speak", { ...identity, text: "Reviewed text", reviewed: true }],
     ["meeting.leave", identity],
     ["meeting.intelligence", { meeting_id: "meeting_a" }],
+    ["meeting.review", { meeting_id: "meeting_a", finding_id: "finding_a" }],
+    ["meeting.review", { cursor: "page_1", limit: 40, search: "API" }],
+    ["meeting.revise", { ...identity, action: "analyze", revision: "m1", session_id: "ses_project", paths: ["api.ts#L1-L2"], text: "What changed?" }],
+    ["meeting.revise", { action: "import", request_id: "request_import", session_id: "ses_project", package: "yminutes://scope/data/package", paths: [] }],
+    ["meeting.revise", { ...identity, action: "passive-stop", session_id: "ses_origin", paths: [] }],
+    ["meeting.revise", { ...identity, action: "clip", session_id: "ses_project", segment_id: "line_0", revision: "2", preview: true, paths: [] }],
+    ["meeting.revise", { ...identity, action: "frame", session_id: "ses_project", segment_id: "line_1", revision: "1", preview: true, paths: [] }],
   ] as const) {
     const request = prepareRemoteRequest(operation, { workspaceID: "wsp_browser", input })
     expect(request.scope.target).toEqual({ case: "workspace", value: "wsp_browser" })

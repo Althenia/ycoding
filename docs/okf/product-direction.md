@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-29T17:49:44+07:00'
+  at: '2026-12-30T00:17:03+00:00'
 verified: []
 ---
 
@@ -53,13 +53,13 @@ The four records are Session history, OKF memory, Recall, and Harness² guidance
 
 The macOS Desktop app is a Rust GPUI application published as an Apple silicon release asset.[^product-dir]
 
-The two Apple Silicon archives share one signed runtime. The opt-in prereleases 0.5.0-alpha.1, 0.5.0-alpha.2 and 0.5.0-alpha.3 are for Apple Silicon only. Alpha.2 includes terminal navigation and fixes for reading long replies. Alpha.3 includes voice steering and scopes repeat approvals to the selected command or window. The web client shares the version without a site deployment.[^product-dir]
+The two Apple Silicon archives share one signed runtime. The opt-in prereleases 0.5.0-alpha.1 through 0.5.0-alpha.4 are for Apple Silicon only. Alpha.2 includes terminal navigation and fixes for reading long replies. Alpha.3 includes voice steering and scopes repeat approvals to the selected command or window. Alpha.4 adds private engineering review in Meetings. Subagents have no deadline unless one is set. The web client shares the version without a site deployment.[^product-dir]
 
 A change that affects Sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.[^product-dir]
 
 `ycoding remote enroll` enrolls the machine, and `ycoding remote connect` or `disconnect`, the TUI command palette toggle, or `ycoding api remote.set` changes the remote connection.[^product-dir]
 
-Opt-in Meeting starts with `ycoding-runtime serve --meeting`. It supports tab or system audio with consent on the runtime machine, or a visible self-hosted Google Meet participant with private Session work.[^product-dir] The `ycoding` executable has no `mcp serve` command, and `ycoding mcp` bridges a stdio MCP client to the runtime's local MCP endpoint.[^product-dir]
+Meetings supports host capture, a visible Google Meet participant and imports from a local YMinutes server. [Engineering review](./meeting-intelligence.md) compares finalized observations with selected project excerpts. Confirming a finding does not start implementation.[^product-dir][^readme] The `ycoding` executable has no `mcp serve` command, and `ycoding mcp` bridges a stdio MCP client to the runtime's local MCP endpoint.[^product-dir]
 
 ## Autonomy and Orchestration
 

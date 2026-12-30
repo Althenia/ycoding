@@ -32,7 +32,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-29T17:49:45+07:00'
+  at: '2026-12-29T14:55:53+00:00'
 verified: []
 ---
 
@@ -100,16 +100,18 @@ At startup the YCoding runtime settles interrupted work as history: it records a
 
 ## Recall, Harness² and Memory
 
-YCoding's runner meets Recall, Harness² and memory at fixed points: it selects skills at input promotion, recalls repository memories while it assembles each request, and appends enabled Harness² guidance as system text.[^arch-doc]
+YCoding's runner meets Recall, Harness² and memory at fixed points: it selects skills at input promotion, recalls repository memories while it assembles each request, and can append a separate block of matching Harness² guidance without changing the system prompt.[^arch-doc]
 A Harness² lesson is text that grants no tool access and activates no script or plugin, and lessons are keyed by the Git common directory so that every worktree of a repository shares them.[^arch-doc]
 Recall injects references or abstains and records a `session.recall.recorded` receipt, and clients render the receipt and never rank.[^arch-doc]
-Only the repository memory bundle is eligible for automatic recall, and knowledge enters memory only through explicit, permission-checked writes and Harness² reflection into its own experience collection.[^arch-doc]
+Only the repository memory bundle is eligible for automatic recall, and knowledge enters memory through explicit, permission-checked writes. Harness² keeps its lessons separately.[^arch-doc]
 Compaction and the provider prompt cache are neither memory nor Recall.[^arch-doc]
 [Harness² Lessons](./harness.md), [Cue and Recall](./cue-recall.md) and [Repository Memory and OKF](./memory.md) specify each part.
 
 ## Execution Ownership and Routes
 
-The optional Meeting coordinator separates a public, tool-free voice channel, a deny-all analysis Session and the owner’s Location-bound engineering Session. The relay forwards requests for advertised workspaces, not arbitrary directories. Remote can request a capture offer for the same meeting, but consent, audio and private page credentials stay off the Meeting control connection.[^arch-doc]
+The native Meeting coordinator separates a public, tool-free voice channel, a deny-all analysis Session and the owner’s Location-bound engineering Session. The relay forwards requests for advertised workspaces, not arbitrary directories. Remote can request a capture offer for the same meeting, but consent, live capture audio and private page credentials stay off the Meeting control connection.[^arch-doc]
+
+For [engineering review](./meeting-intelligence.md), Core checks selected file reads and accesses YMinutes through the Location MCP registry. The Meeting store retains evidence and findings. An explicit workspace binding separates Meeting history even at the same real path. YMinutes scopes its own packages to the working directory and package store. The host alone can request a scoped YMinutes resource. A media handle and a binary preview are distinct. The requesting client verifies a preview against the selected moment. The analysis Session receives no preview bytes. The linked Session owns execution, permissions and verification.[^arch-doc]
 
 A YCoding Session is `bound` to a Location with its agent's full tool set, and a managed child is a bound Session with a `parentID`, or it is `standalone` on a reduced runner with only `question`, `todowrite`, `goal` and `task_complete`, which `session.create` refuses to create.[^arch-doc]
 [Provider Integration and Cache](./provider-integration.md) states which side performs inference and runs tools on each provider route, and [Durable Background Subagents](./subagents.md) states ownership of child Sessions and Projects.[^arch-doc]

@@ -27,13 +27,24 @@ use std::{sync::Arc, time::Duration};
 use ycoding_ai::llm::ToolDefinition;
 use ycoding_schema::coordination::SubagentRequestBlockedReason;
 use ycoding_schema::{
-    JsonValue, LosslessString, ObjectEncoder, model, schema::PositiveInt, session, session_message,
+    JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, Presence, model, schema::PositiveInt,
+    session, session_message,
 };
 
-pub const DEFAULT_TIMEOUT_MS: u64 = 3_600_000;
 pub const MAX_TIMEOUT_MS: u64 = 86_400_000;
 pub const PROGRESS_PROMPT: &str = "Report current status, blockers, and ETA.";
 pub const NO_TEXT: &str = "Subagent completed without a text response.";
+
+fn child_timeout(fields: &ObjectDecoder<'_>) -> Result<Option<u64>, Failure> {
+    match fields.presence::<PositiveInt>("timeout").map_err(invalid)? {
+        Presence::Absent | Presence::Null => Ok(None),
+        Presence::Value(timeout) if timeout.get() as u64 <= MAX_TIMEOUT_MS => {
+            Ok(Some(timeout.get() as u64))
+        }
+        Presence::Value(_) => Err(Failure::message("Invalid subagent launch input")),
+    }
+}
+
 pub trait Execution: Send + Sync {
     fn resume(&self, id: session::Id) -> RunFuture;
     fn interrupt(&self, id: session::Id) -> RunFuture;
@@ -237,12 +248,8 @@ impl Tool for Subagent {
             {
                 return Err(Failure::message("Invalid subagent launch input"));
             }
-            let timeout = fields
-                .optional::<PositiveInt>("timeout")
-                .map_err(invalid)?
-                .map_or(DEFAULT_TIMEOUT_MS, |timeout| timeout.get() as u64);
-            if timeout > MAX_TIMEOUT_MS
-                || description.code_units().count() > 4096
+            let timeout = child_timeout(&fields)?;
+            if description.code_units().count() > 4096
                 || prompt.code_units().count() > 65536
                 || description.to_utf8().unwrap_or_default().len() > 4096
                 || prompt.to_utf8().unwrap_or_default().len() > 65536
@@ -408,7 +415,10 @@ impl Tool for Subagent {
                         result = execution.resume(id.clone()).fuse() => result.map_err(|error| {if matches!(error, crate::session::run_coordinator::Error::Interrupted(_)) {interrupted.store(true, std::sync::atomic::Ordering::Relaxed);} error.to_string()}),
                         result = progress.fuse() => result,
                     }?;
-                    let recent = store.recent(&id, 20).map_err(|error| error.to_string())?;
+                    let completed = id.clone();
+                    let recent = crate::exec::spawn_read_blocking(move || store.recent(&completed, 20))
+                        .await.map_err(|_| "Subagent result read interrupted".to_owned())?
+                        .map_err(|error| error.to_string())?;
                     let errored = recent.iter().rev().find_map(|message| match message { session_message::Info::Assistant(assistant) => Some(assistant), _ => None }).and_then(|assistant| assistant.error.as_ref());
                     let latest = match errored {
                         Some(error) => error.message.to_utf8().unwrap_or_default(),
@@ -417,7 +427,12 @@ impl Tool for Subagent {
                     orchestration.settle(&id, orchestration::Settlement::Completed {excerpt: Some(latest.chars().take(16384).collect())}).await.map_err(|error| error.to_string())?;
                     Ok::<_, String>(latest)
                 };
-                let outcome = crate::exec::timeout(Duration::from_millis(timeout), run).await.unwrap_or_else(|_| Err(format!("Subagent timed out after {timeout} ms.")));
+                let outcome = match timeout {
+                    None => run.await,
+                    Some(ms) => crate::exec::timeout(Duration::from_millis(ms), run)
+                        .await
+                        .unwrap_or_else(|_| Err(format!("Subagent timed out after {ms} ms."))),
+                };
                 if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
                     guard.armed = false;
                     jobs.mark_cancelled(id.as_lossless().as_str().unwrap_or_default());
@@ -473,5 +488,25 @@ impl Drop for RunningChild {
             let _ = self.execution.request_interrupt(&self.id);
         }
         self.orchestration.release_reservation(&self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ycoding_schema::parse_json;
+
+    #[test]
+    fn only_an_explicit_child_timeout_arms_a_timer() {
+        for (json, expected) in [
+            ("{}", None),
+            (r#"{"timeout":null}"#, None),
+            (r#"{"timeout":1}"#, Some(1)),
+            (r#"{"timeout":3600000}"#, Some(3_600_000)),
+            (r#"{"timeout":86400000}"#, Some(86_400_000)),
+        ] {
+            let input = parse_json(json).unwrap();
+            assert_eq!(child_timeout(&decode(&input).unwrap()).unwrap(), expected);
+        }
     }
 }

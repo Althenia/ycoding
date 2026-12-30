@@ -3772,6 +3772,7 @@ impl App {
                 && projects.project_ref().is_some_and(|project| project.master.session == id));
         self.dot_thread = None;
         if self.id.as_ref() == Some(&id) {
+            self.meeting.leave_reader(Some(&id));
             self.office_selected = Some(id);
             self.modal = Modal::None;
             if conversation {
@@ -4159,6 +4160,7 @@ impl App {
     }
 
     fn reset(&mut self) {
+        self.meeting.leave_reader(self.id.as_deref());
         crate::actions::creation_failed(self);
         crate::actions::paged(self, false);
         self.services.clear_browser_start_cancel();
@@ -4841,10 +4843,12 @@ impl App {
             }
             Key::Repeat(key)
                 if matches!(self.modal, Modal::Meeting)
-                    && matches!(
-                        self.keymap.select_in_scope(false, &key),
-                        Some(crate::keymap::SelectAction::Submit)
-                    ) =>
+                    && (self.meeting.reviewing()
+                        && !self.meeting.review_repeat(&self.keymap, &key)
+                        || matches!(
+                            self.keymap.select_in_scope(false, &key),
+                            Some(crate::keymap::SelectAction::Submit)
+                        )) =>
             {
                 return Action::None;
             }
@@ -12159,6 +12163,7 @@ fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant>
     let mut next = [
         app.actions.toast.as_ref().map(|toast| toast.until),
         app.quit_confirmation,
+        app.meeting_clip_end(),
         app.leader.map(|at| at + Duration::from_secs(2)),
         app.leader.map(|at| at + app.settings.leader_timeout()),
         app.reconnect_overlay_at.filter(|_| !app.online),
@@ -13860,6 +13865,7 @@ async fn apply_transition(
             }
             if app.id.as_ref() == Some(&id) {
                 if matches!(app.modal, Modal::Meeting) {
+                    app.meeting.leave_reader(Some(&id));
                     app.switch_view(crate::sheet::View::Focus);
                 }
                 app.dot_thread = None;
@@ -18115,6 +18121,29 @@ mod tests {
         );
         app.rail.toggle_section(crate::rail::Section::Subagents);
         assert_eq!(next_visual(&app, (160, 60), now), None);
+    }
+
+    #[test]
+    fn meeting_clip_paints_once_at_playback_end_without_polling_the_room() {
+        let now = Instant::now();
+        let end = now + Duration::from_millis(500);
+        let size = (80, 24);
+        let mut app = App::meeting_clip_fixture(Some(now));
+        app.settings.update(&["animations"], json!(false)).unwrap();
+        assert_eq!(next_visual(&app, size, now), Some(end));
+        assert_eq!(next_visual(&app, size, end), None);
+        assert!(crate::meeting::refresh_at(&app).is_none());
+        assert!(crate::meeting::watch_at(&app).is_none());
+        assert!(crate::meeting::due(&mut app, end).is_none());
+        app.press(Key::Char(' '), size);
+        assert_eq!(next_visual(&app, size, now), None);
+        let text = crate::testing::grid(&view::frame(&app, size))
+            .rows()
+            .join("\n");
+        assert!(
+            text.contains("Space play") && !text.contains("Playback unavailable"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -789,6 +789,40 @@ impl Input {
         self.placeholder.borrow().clone()
     }
 
+    pub(crate) fn field_size(&self) -> f64 {
+        unsafe {
+            let font: *mut AnyObject = msg_send![&*self.editor, font];
+            msg_send![font, pointSize]
+        }
+    }
+
+    pub(crate) fn set_field_size(&mut self, size: f32, multiline: bool) -> Result<(), String> {
+        let current = self.field_size();
+        if current == f64::from(size) {
+            return Ok(());
+        }
+        let marked: Bool = unsafe { msg_send![&*self.editor, hasMarkedText] };
+        if marked.as_bool() {
+            return Ok(());
+        }
+        self.font = crate::fonts::load_appkit_font(
+            crate::fonts::appkit_interface_asset(),
+            f64::from(size),
+        )?;
+        unsafe {
+            let _: () = msg_send![&*self.editor, setFont: &*self.font];
+            if !multiline {
+                let layout: *mut AnyObject = msg_send![&*self.editor, layoutManager];
+                let line: f64 = msg_send![layout, defaultLineHeightForFont: &*self.font];
+                let inset = ((f64::from(FIELD_HEIGHT) - line) / 2.).max(0.);
+                let _: () = msg_send![&*self.editor, setTextContainerInset: NativeSize { width: 5., height: inset }];
+            }
+        }
+        self.inked.set(None);
+        self.apply_ink();
+        Ok(())
+    }
+
     fn apply_ink(&self) {
         let palette = crate::gpui_view::frame_palette();
         let ink = Ink {

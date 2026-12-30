@@ -11,7 +11,18 @@ use crate::{
 pub(super) fn items(state: &State) -> Vec<Item> {
     use Item::*;
     if state.room["meeting_id"].is_null() {
-        let mut rows = vec![Start, Source, Mic, Join, Recent, Search, Refresh];
+        let mut rows = vec![
+            Start,
+            Source,
+            Mic,
+            Join,
+            Engineering,
+            Import,
+            Passive,
+            Recent,
+            Search,
+            Refresh,
+        ];
         rows.extend((0..state.history.as_ref().map_or(0, Vec::len)).map(Past));
         return rows;
     }
@@ -42,6 +53,8 @@ pub(super) fn items(state: &State) -> Vec<Item> {
     }
     if state.phase() == "ready" {
         rows.extend([Start, Source, Mic, Leave]);
+    } else if state.active() && state.live_translate_active() {
+        rows.extend([Mute, Interrupt, Leave]);
     } else if state.active() {
         rows.extend([Mode, Enable, Mute, Pause, Interrupt, Speak, Leave]);
     } else {
@@ -246,6 +259,23 @@ fn home(app: &App, size: (usize, usize)) -> Home {
         at += 1;
     }
     at += pad * 2;
+    if at + 3 < height {
+        let reader = if width >= 38 {
+            "e Engineering"
+        } else {
+            "e Review"
+        };
+        page.actions(
+            at,
+            &[
+                (Engineering, reader),
+                (Import, "i Import"),
+                (Passive, "p Passive"),
+            ],
+            if width >= 42 { 3 } else { 1 },
+        );
+        at += 1;
+    }
     let span = width.saturating_sub(2).min(92);
     let left = (width - span) / 2;
     let gap = (span.saturating_sub(35) / 2).max(1);
@@ -527,6 +557,9 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
         ),
         Item::Pause => ("Pause", "Listening".into(), TEXT, None),
         Item::Ask => ("Ask about this meeting", "Read only".into(), INFO, None),
+        Item::Engineering => ("Engineering review", "e".into(), INFO, None),
+        Item::Import => ("Import recording", "i".into(), INFO, None),
+        Item::Passive => ("Passive recording", "p".into(), INFO, None),
         Item::Recent => ("Recent meetings", "Recaps".into(), INFO, None),
         Item::Search => ("Search", state.search.text(), INFO, None),
         Item::Past(i) => (
@@ -613,6 +646,11 @@ fn notice(app: &App, item: Item) -> String {
 }
 
 pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
+    if let Some(reader) = &app.meeting.reader
+        && usable(size)
+    {
+        return reader.panel(app, size);
+    }
     layout(app, size).panel
 }
 
@@ -1272,7 +1310,17 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
     let state = &app.meeting;
     let (_, _, width, height) = dialog::compact_geometry(size);
     let review = state.screen == Screen::Review;
-    let page = height.saturating_sub(if review { 6 } else { 4 }).max(1);
+    let linking = state.screen == Screen::Link;
+    let room = width.saturating_sub(6);
+    let split_audience = linking && room < cell_width("Private Copilot · Speech off");
+    let split_notice = linking && room < cell_width(super::PRIVATE_ONLY);
+    let header = 2 + usize::from(split_audience);
+    let footer = if review {
+        4
+    } else {
+        2 + usize::from(split_notice)
+    };
+    let page = height.saturating_sub(header + footer).max(1);
     let title = match state.screen {
         Screen::Activity => "Activity".to_owned(),
         Screen::Transcript => format!(
@@ -1288,17 +1336,14 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
         Screen::Actions => "Transcript Summary [Actions]".to_owned(),
         Screen::Ask => "Ask about this meeting".to_owned(),
         Screen::Speech => "Public speech · type a draft".to_owned(),
+        Screen::Link if width < 28 => "Meet link/code".to_owned(),
         Screen::Link => "Meet link or code".to_owned(),
         _ => "Speak to everyone?".to_owned(),
     };
     let line = |text: &str, ink, bold| {
         row(
             width,
-            vec![(
-                3,
-                trim_cells(&safe(text), width.saturating_sub(6)),
-                style(ink, PANEL, bold),
-            )],
+            vec![(3, trim_cells(&safe(text), room), style(ink, PANEL, bold))],
         )
     };
     let mut lines = vec![
@@ -1320,6 +1365,10 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
         line(
             &if state.reading() {
                 format!("{} · {}", state.title(), status(state))
+            } else if split_audience {
+                format!("Tab: {}", state.audience.label())
+            } else if linking {
+                format!("{} · Speech off", state.audience.label())
             } else {
                 String::new()
             },
@@ -1327,11 +1376,17 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
             false,
         ),
     ];
+    if split_audience {
+        lines.push(line("Speech off", SUBDUED, false));
+    }
     let mut cursor = None;
     let mut options = Vec::new();
-    let submit = hint(app, "dialog.select.submit");
+    let submit = if linking {
+        super::link_submit_hint(app).unwrap_or_default()
+    } else {
+        hint(app, "dialog.select.submit")
+    };
     let help = if matches!(state.screen, Screen::Speech | Screen::Link | Screen::Ask) {
-        let linking = state.screen == Screen::Link;
         let asking = state.screen == Screen::Ask;
         let input = if linking {
             &state.link
@@ -1340,8 +1395,8 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
         } else {
             &state.speech
         };
-        let (visible, (col, y)) = input.view(width.saturating_sub(6), page);
-        cursor = Some((3 + col, 2 + y));
+        let (visible, (col, y)) = input.view(room, page);
+        cursor = Some((3 + col, header + y));
         lines.extend(visible.iter().map(|text| line(text, TEXT, false)));
         if asking {
             if !state.question.is_empty() {
@@ -1379,8 +1434,26 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
                 }
             }
             format!("{submit} ask · click time or Enter again to open · esc back")
+        } else if linking && submit.is_empty() {
+            if split_audience {
+                "esc cancel".into()
+            } else {
+                "Tab audience · esc cancel".into()
+            }
         } else if linking {
-            format!("{submit} join · esc cancel")
+            let join = format!("{submit} join");
+            if split_audience {
+                join
+            } else {
+                let main = format!("Tab audience · {join}");
+                if cell_width(&main) + cell_width(" · esc cancel") <= room {
+                    format!("{main} · esc cancel")
+                } else if cell_width(&main) <= room {
+                    main
+                } else {
+                    format!("Tab · {join}")
+                }
+            }
         } else {
             format!("{submit} review · esc cancel")
         }
@@ -1467,7 +1540,7 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
             )
         }
     };
-    lines.resize_with(page + 2, || line("", TEXT, false));
+    lines.resize_with(page + header, || line("", TEXT, false));
     if review {
         for (index, label) in ["Cancel", "Speak"].into_iter().enumerate() {
             let selected = index == state.selected;
@@ -1512,7 +1585,31 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
         if !app.online {
             lines.push(line("Offline · last known state", WARNING, false));
         } else if let Some(error) = state.read_error.as_ref().or(state.feedback.as_ref()) {
-            lines.push(line(error, ERROR, false));
+            if split_notice && error == super::PRIVATE_ONLY {
+                let parts = if room < 32 {
+                    ["Live Translate needs", "Private Copilot."]
+                } else {
+                    [
+                        "Live Translate is private.",
+                        "Use Copilot or a speech profile.",
+                    ]
+                };
+                lines.extend(parts.map(|text| line(text, ERROR, false)));
+            } else {
+                lines.push(line(error, ERROR, false));
+            }
+        } else if state.reading() && !state.polling() {
+            lines.push(line(
+                if width < 48 {
+                    "E Engineering · e Export"
+                } else if width < 70 {
+                    "E Engineering · e Export · r Rename · ? Ask"
+                } else {
+                    "E Engineering · e Export · r Rename · y Copy summary · ? Ask"
+                },
+                INFO,
+                false,
+            ));
         } else if state.reading() {
             lines.push(line(
                 "r Rename · y Copy summary · e Export · ? Ask about this meeting",
@@ -1527,6 +1624,9 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
             ));
         } else {
             lines.push(line("", SUBDUED, false));
+        }
+        if split_notice {
+            lines.resize_with(height - 1, || line("", SUBDUED, false));
         }
         if state.reading() && !ended_without_speech(state) {
             let help = if state.screen == Screen::Transcript {

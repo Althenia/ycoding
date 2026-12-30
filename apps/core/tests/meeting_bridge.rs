@@ -1785,3 +1785,26 @@ async fn only_the_private_view_can_answer_a_capture_offer_with_the_exact_source_
         f.bridge.close().await;
     }).await;
 }
+
+#[compio::test]
+async fn live_page_exposes_citation_metadata_but_not_project_excerpts_or_private_work_ids() {
+    timed(async {
+        let mut recorder = Recorder::new();
+        let record = json!({"id":"m","title":"Contract discussion","package":"private-detail","importKey":"private-detail","engineeringSessionID":"private-detail"});
+        let finding = json!({"kind":"impact","sourceSegmentIds":["a"],"stale":true,"workSessionID":"private-detail","basis":"private-detail","citations":[{"id":"r1","server":"project","target":"api.json#L2-L2","revision":"rev-1","content":"private-detail"}]});
+        recorder.view=Some(json!({"meeting":record,"meetings":[record],"findings":[finding]}));
+        recorder.control_response=json!({"meeting":record,"findings":[finding]});
+        let f=Fixture::start(recorder).await;
+        let view=body(f.send(Method::GET,"/view/state",None,Some(&f.key),Some(f.url()),&[]).await).await;
+        assert!(!view.to_string().contains("private-detail"));
+        assert_eq!(view["meeting"]["managed"], true);
+        assert_eq!(view["findings"][0]["citations"][0]["revision"],"rev-1");
+        assert_eq!(view["findings"][0]["stale"],true);
+        assert_eq!(view["findings"][0]["sourceSegmentIds"],json!(["a"]));
+        let stopped=body(f.view_post("/view/control", &json!({"action":"stop"})).await).await;
+        assert!(!stopped.to_string().contains("private-detail"));
+        for action in ["confirm","implement","draft","import","correct","delete"] {
+            assert_eq!(f.view_post("/view/control",&json!({"action":action})).await.status(),400);
+        }
+    }).await;
+}

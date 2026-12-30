@@ -59,6 +59,8 @@ flowchart TD
 
 ## Receipts and restore
 
+An inspected [Meeting review](./meeting-intelligence.md#engineering-review) uses a `cue` receipt in the analysis Session when the Recall service is present. The runner binds the host's authorized project paths to the current input ID only. It asks for matching [Harness² lessons](./harness.md#delivery), not repository memories: the analysis request has no `memory` tool. The receipt can report an injected `harness:<id>`, `no_match` when nothing was shown, `out_of_budget` for an oversized candidate or `offline` when no lesson source is installed. A withheld-only match contributes no text or injected item. The next independent analysis input does not inherit the earlier question or lesson.
+
 The runtime stores identities and reconstructs bodies. A receipt and a selection row hold IDs, revisions (`sha256:` digests), scores, reasons and positions, never reference text. A restore reads each source again and keeps it only while the bytes still match the recorded digest. Memory has no revision history, so a concept edited after selection cannot be restored and drops out. A skill in a delegated block is re-resolved from the catalog and compared by the SHA-256 of its instructions. A skill the Session activated for itself is not reconstructed: it is a durable Skill message in history.
 
 `session.recall.recorded.1` stores these fields:
@@ -224,7 +226,7 @@ The embedding model is a local ONNX model loaded offline, and it is never the co
 
 - [Harness²](./harness.md) lessons are not searched by this engine. They are offered for a failed tool call or a file read or edit and matched exactly (`apps/core/src/resources/recall/event.rs`).
 - The `/suggest` and `/prompt` helpers send at most three bounded search snippets per selected scope to their helper request only. They never inject anything into the Session or record it (`apps/core/src/session/helper_generation.rs`, `snippets`).
-- The Meeting extension ranks knowledge with its own token-count scorer, not this engine (`extensions/meeting/src/knowledge-memory.ts`).
+- Native Meeting document retrieval uses [explicit MCP bindings](./meeting-intelligence.md#mcp-knowledge-contract), not repository memory search. The scorer in `extensions/meeting/src/knowledge-memory.ts` belongs to the separate TypeScript extension, not the Rust analysis path.
 - The web docs search scores public pages by title, section, description and body matches, not this engine (`apps/web/src/content/docs/search.ts`).
 - The repository's `docs/okf` bundle is an OKF documentation bundle in the source tree, not a runtime memory collection or index.
 

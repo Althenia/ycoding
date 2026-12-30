@@ -30,7 +30,7 @@ sources:
 - id: monitoring-spec
   resource: repo:///specs/operational-monitoring.md
 generated:
-  at: '2026-12-27T18:25:55+07:00'
+  at: '2026-12-29T14:16:52+00:00'
   by: agent:ycoding
 verified: []
 ---
@@ -49,7 +49,7 @@ The executor releases local calls only after successful provider settlement. Bad
 
 ## Inference and Tool Execution by Route
 
-Public Meeting voice uses an independent key-authenticated OpenAI Realtime or Gemini Live connection without tools. Meeting analysis is tool-free. Only the private engineering Session can act on an owner prompt under normal Session authority.[^arch-doc]
+The Meeting participant uses a separate key-authenticated OpenAI Live, OpenAI Realtime or Gemini Live connection without tools. The `gemini-4-live-translate` route cannot play translated audio to the room. Meeting analysis uses one bounded evidence input and optional guidance for inspected paths, without tools or provider continuation. Reading saved results does not trigger inference. An incomplete analysis response or ambiguous dispatch is not an invitation to replay the evidence. A pre-output refusal can still qualify for a bounded retry. Importing an existing YMinutes package does not retranscribe media. The private engineering Session uses normal authority for owner-requested work.[^arch-doc][^efficiency-doc]
 
 OpenAI API-key requests use Responses with OpenAI performing inference and YCoding running tools, except provider-executed tool parts that the provider returns.[^arch-doc]
 

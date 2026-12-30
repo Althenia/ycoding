@@ -37,6 +37,12 @@ pub fn create_meeting(
         if starting
             || text(&existing, "title")? != text(&value, "title")?
             || text(&existing, "engineeringSessionID").ok() != engineering
+            || field(&existing, "importKey").ok() != field(&value, "importKey").ok()
+            || field(&value, "package").is_ok_and(|package| {
+                field(&existing, "package")
+                    .ok()
+                    .is_some_and(|saved| saved != package)
+            })
         {
             return Err(tx.reject(Error::Rejected("changed meeting replay")));
         }
@@ -77,7 +83,12 @@ pub fn pending_participant(tx: &mut Write<'_>) -> Result<Option<(String, String)
     Ok(None)
 }
 
-fn protected(value: &JsonValue) -> bool {
+pub(super) const PROTECTED: &str = "Meeting participant still owns this record";
+
+pub(super) fn protected(value: &JsonValue) -> bool {
+    if field(value, "importKey").is_ok() && field(value, "captureID").is_ok() {
+        return true;
+    }
     field(value, "engineeringSessionID").is_ok()
         && (field(value, "participantAttempt").is_ok()
             || matches!(
@@ -136,6 +147,12 @@ pub fn update_meeting(
     let JsonValue::Object(patch) = patch else {
         return Err(tx.reject(document::invalid()));
     };
+    if let Some(package) = patch.get(&"package".into())
+        && (field(&value, "importKey").is_err()
+            || field(&value, "package").is_ok_and(|stored| stored != package))
+    {
+        return Err(tx.reject(Error::Rejected("recording source changed")));
+    }
     if let Some(JsonValue::String(attempt)) = patch.get(&"participantAttempt".into())
         && (text(&value, "status")?.as_str() != Some("ready")
             || field(&value, "engineeringSessionID").is_err()
@@ -250,7 +267,13 @@ pub fn put_segment(tx: &mut Write<'_>, input: &JsonValue) -> Result<(), Error> {
         if promoted {
             set(&mut replay, "state", JsonValue::String("final".into()))?
         }
-        if stringify_json(&replay) != stringify_json(&value) {
+        let mut expected = value.clone();
+        if let Ok(revision) = field(&replay, "revision")
+            && field(&expected, "revision").is_err()
+        {
+            set(&mut expected, "revision", revision.clone())?;
+        }
+        if stringify_json(&replay) != stringify_json(&expected) {
             return Err(tx.reject(Error::Rejected("changed segment replay or raw text")));
         }
         if !promoted {
@@ -416,6 +439,53 @@ pub fn segments(
         .collect()
 }
 
+pub fn segment(
+    snapshot: &Snapshot,
+    meeting_id: &LosslessString,
+    id: &LosslessString,
+) -> Result<Option<JsonValue>, Error> {
+    snapshot
+        .get::<SegmentTable>(&key(id))?
+        .filter(|row| row.meeting_id == *meeting_id)
+        .map(|row| parse(Kind::Segment, &row.data))
+        .transpose()
+}
+
+pub fn revise_segment(
+    tx: &mut Write<'_>,
+    meeting_id: &LosslessString,
+    id: &LosslessString,
+    revision: u64,
+    correction: &LosslessString,
+) -> Result<(), Error> {
+    let mut row = tx
+        .get::<SegmentTable>(&key(id))?
+        .filter(|row| row.meeting_id == *meeting_id && row.state.as_str() == Some("final"))
+        .ok_or_else(|| tx.reject(Error::Rejected("unknown finalized evidence")))?;
+    let mut value = parse(Kind::Segment, &row.data)?;
+    if number(&value, "revision").unwrap_or(1.0) != revision as f64
+        || correction.is_empty()
+        || revision >= 9_007_199_254_740_991
+    {
+        return Err(tx.reject(Error::Rejected("meeting evidence changed")));
+    }
+    set(&mut value, "text", JsonValue::String(correction.clone()))?;
+    set(
+        &mut value,
+        "revision",
+        JsonValue::Number((revision + 1) as f64),
+    )?;
+    row.data = stringify_json(&value).into();
+    SegmentTable::put(tx, &row)?;
+    for checkpoint in children_tx::<CheckpointTable>(tx, meeting_id)? {
+        let checkpoint = parse(Kind::Checkpoint, &checkpoint.data)?;
+        if number(&checkpoint, "throughSequence")? >= row.sequence as f64 {
+            tx.delete::<CheckpointTable>(&key(text(&checkpoint, "id")?))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn correct_segment(
     tx: &mut Write<'_>,
     id: &LosslessString,
@@ -516,9 +586,7 @@ pub fn delete_meeting(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, E
     if let Some(row) = tx.get::<MeetingTable>(&prefix)?
         && protected(&parse(Kind::Meeting, &row.data)?)
     {
-        return Err(tx.reject(Error::Rejected(
-            "Meeting participant still owns this record",
-        )));
+        return Err(tx.reject(Error::Rejected(PROTECTED)));
     }
     loop {
         let rows = tx.index_range::<SegmentTable>(

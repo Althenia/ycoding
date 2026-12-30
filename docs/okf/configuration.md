@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-29T17:49:44+07:00'
+  at: '2026-12-30T00:17:03+00:00'
 verified: []
 ---
 
@@ -46,9 +46,11 @@ Any invalid `guardrails` value becomes `{ "enabled": true }` with default limits
 
 ## Terminal Commands and Runtime Store
 
-With `ycoding-runtime serve --meeting`, each Location reads its own optional `participant.json` and private `attendee.token` beside tab-capture settings. `participant.json` live overrides inherit the selected `meeting.<provider>` block from `ycoding.json` when omitted, while Meeting live cloud transcription defaults to `google` / `gemini-4-live-translate` (seeded from `meeting.google`, also supporting `openai` / `gpt-live-1.1`) with local Hugging Face Whisper as an explicit opt-in. Live voice uses an API-key profile in the credential service. These files are outside project configuration.[^config-doc]
+Meeting initializes on demand or when each Location is composed with `ycoding-runtime serve --meeting`. Each Location reads its own optional `participant.json` and private `attendee.token` beside tab-capture settings. `participant.json` live overrides inherit the selected `meeting.<provider>` block from `ycoding.json` when omitted, while Meeting live cloud transcription defaults to `google` / `gemini-4-live-translate` (seeded from `meeting.google`, also supporting `openai` / `gpt-live-1.1`) with local Hugging Face Whisper as an explicit opt-in. Live voice uses an API-key profile in the credential service. These files are outside project configuration.[^config-doc]
 
 A blank Meet link asks for local capture with the microphone off by default. The host needs enabled Meeting, its provider profile and transcription setup, not the bot credential used for Join. For a pending remote offer, choose **Share on this computer** in the runtime machine’s `/meetings` view, then confirm locally.[^config-doc]
+
+[Recording imports](./meeting-intelligence.md) use a local `mcp.servers.yminutes` entry. The `uv run --frozen --project` command selects the absolute YMinutes checkout. Omit `cwd` so the server inherits the Location. Neither native live profiles nor document bindings configure that server. Passive capture needs an explicit device and provider on the runtime machine. A screen-only source uses Google `gemini-4-live`.[^config-doc]
 
 In the terminal, F2 or Ctrl+P opens All screens, and F3 through F6 open Chat, Board, Timeline and Meetings. Ctrl+X then `/` opens Commands. F1 opens the keyboard guide. In Chat and Timeline, `panel_sessions` (Shift+F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
 Terminal shortcuts are edited from Help or from **Keyboard shortcuts** in Settings, and changes are written to `keybinds.<command>` in `cli.json` and apply at once. A conflicting or prompt-shadowing stroke is refused with its reason, and the Stop bindings cannot be left without a working key.[^config-doc]
@@ -74,7 +76,7 @@ On Apple Silicon, the installer installs Desktop and the terminal together unles
 
 Interaction checks `interaction` and `computer` permissions before named Mac window discovery. The signed helper checks Accessibility without displaying a second approval dialog. Shell and sandbox escalation approvals cover matching literal command keys separately, with exact-line fallback.[^config-doc]
 
-The Apple Silicon prereleases 0.5.0-alpha.1, 0.5.0-alpha.2 and 0.5.0-alpha.3 require an explicit version. Use the tagged installer to replace the earlier local alpha.2 because the updater skips a matching version. Back up the closed store and previous programs together before upgrading. Repeat an interrupted installation with the same target. If the launcher is missing, use the tagged installer with the original `YCODING_DESKTOP_APP` setting for a combined Mac installation. Returning to an earlier release requires restoring its matching pre-upgrade data and programs together.[^config-doc]
+The Apple Silicon prereleases 0.5.0-alpha.1 through 0.5.0-alpha.4 require an explicit version. Use the tagged installer to replace the earlier local alpha.2 because the updater skips a matching version. Back up the closed store and previous programs together before upgrading. Repeat an interrupted installation with the same target. If the launcher is missing, use the tagged installer with the original `YCODING_DESKTOP_APP` setting for a combined Mac installation. Returning to an earlier release requires restoring its matching pre-upgrade data and programs together.[^config-doc]
 
 At launch, Desktop can fall back once to managed discovery if a saved Shared HTTP loopback endpoint is unavailable, refuses the connection or rejects authentication and no environment password is set. This does not rewrite the saved address or change how manual connections work.[^config-doc]
 
@@ -121,7 +123,7 @@ Desktop and Remote retain speaker, persona, rate and transition cues separately.
 
 The Web **Output device** choice is local to the browser. It applies to the next Web Audio call, sample or cue. A missing saved speaker blocks playback until the speaker returns or the user selects another output. Device speech follows the operating system’s route.[^config-doc]
 
-Voice and Meeting use only the API-key profile named by `voice.<provider>.profile` or `meeting.<provider>.profile`; the name is looked up exactly and never falls back to the active profile, an environment key, another provider or a coding model. OAuth does not substitute. Before the microphone opens, every start, including a fresh start after connection loss, sends a route check that resolves the profile without contacting the provider. Only Ready followed by a clean End approves it, anything else leaves the microphone closed, and a reconnect never starts capture by itself. Desktop can opt in, per selected cloud source and off by default, to speaking Live Control task summaries with that cloud voice; it is output-only, refuses `local_only` and silent output, and stops with Stop, Pause or a correction. Only a same-origin Remote document can request browser microphone access, after explicit Start and subject to browser and upstream restrictions.[^config-doc]
+Native Voice and live Meeting audio use only the API-key profile named by `voice.<provider>.profile` or `meeting.<provider>.profile`; the name is looked up exactly and never falls back to the active profile, an environment key, another provider or a coding model. OAuth does not substitute. Before the microphone opens, every start, including a fresh start after connection loss, sends a route check that resolves the profile without contacting the provider. Only Ready followed by a clean End approves it, anything else leaves the microphone closed, and a reconnect never starts capture by itself. Desktop can opt in, per selected cloud source and off by default, to speaking Live Control task summaries with that cloud voice; it is output-only, refuses `local_only` and silent output, and stops with Stop, Pause or a correction. Only a same-origin Remote document can request browser microphone access, after explicit Start and subject to browser and upstream restrictions.[^config-doc]
 
 ## Related Concepts
 

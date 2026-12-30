@@ -189,7 +189,7 @@
               ><button id="original" type="button" aria-pressed="false">Show original</button>
             </div>
           </div>
-          <p class="hint">Source is an audio channel, not speaker identification. Temporary text can change.</p>
+          <p class="hint">Sources identify channels, not speakers. Temporary text can change.</p>
           <p id="evidence-feedback" class="hint" role="status" aria-live="polite"></p>
           <p id="transcript-empty" class="empty hint">
             Audio is not being captured. Choose Start on this page; processed evidence will appear here.
@@ -250,16 +250,16 @@
             <p class="eyebrow">Continue in YCoding</p>
             <h2 id="handoff-title">Review and next steps</h2>
             <p>
-              Confirm or reject findings and review knowledge proposals in the terminal. This page cannot approve
-              changes.
+              Open Meetings in your project to compare evidence, correct the transcript and review the scope of a task.
+              This page cannot approve changes or start work.
             </p>
             <div id="proposals-list"></div>
             <details>
               <summary>Terminal handoff</summary>
               <div class="details-body">
                 <p>
-                  Use <code>/meeting transcript</code> for the full retained transcript,
-                  <code>/meeting summary</code> for analysis, and <code>/meeting knowledge-review</code> for proposals.
+                  Use <code>/meetings</code> and press <kbd>e</kbd> for Engineering review. Select a finding to see its
+                  original wording, timestamps and project sources.
                 </p>
                 <p>
                   To record again, arm a new meeting with <code>/meeting start</code> and open its link. Capture

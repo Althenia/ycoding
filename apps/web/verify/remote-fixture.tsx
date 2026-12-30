@@ -1196,6 +1196,29 @@ function createFixtureStore(): Fixture {
   let speakingEnabled = false
   let muted = false
   let meetingRevision = 0
+  const engineeringID = accountParams.has("passive") ? "meet_passive_fixture" : "meeting_fixture"
+  const privateTranslation = accountParams.has("privateTranslation")
+  let participation = "when-addressed"
+  const engineering = accountParams.has("engineering") ? {
+    status: "unconfirmed", linked: false, deleted: false, corrected: false, passive: accountParams.has("passive"),
+    title: "API · วันที่และเขตเวลา", state: "draft", read: "ready", analysis: "", unknown: "", imported: false,
+  } : undefined
+  let releaseRead = accountParams.has("holdMeetings") ? Promise.withResolvers<void>() : undefined
+  let releaseAnalysis: ReturnType<typeof Promise.withResolvers<void>> | undefined
+  let releaseMedia: ReturnType<typeof Promise.withResolvers<void>> | undefined
+  let mediaFault = ""
+  let mediaAborts = 0
+  if (engineering) Object.assign(window, { engineeringFixture: {
+    holdMedia: () => { releaseMedia = Promise.withResolvers<void>() },
+    releaseMedia: () => { releaseMedia?.resolve(); releaseMedia = undefined },
+    media: (fault: string) => { mediaFault = fault },
+    mediaAborts: () => mediaAborts,
+    read: (mode: string) => { engineering.read = mode },
+    unknown: (action: string) => { engineering.unknown = action },
+    hold: () => { releaseRead = Promise.withResolvers<void>() },
+    release: () => { releaseRead?.resolve(); releaseRead = undefined },
+    state: (value: string) => { engineering.state = value },
+  } })
   let hostOffer: { source: string; include_mic: boolean; capture_state: string } | undefined
   let heldSnapshot: ReturnType<typeof Promise.withResolvers<void>> | undefined
   Object.assign(window, {
@@ -1328,8 +1351,145 @@ function createFixtureStore(): Fixture {
         if (readiness === "hold") return new Promise<RemoteRequestOutcome>(() => undefined)
         if (readiness === "fail") return { status: "failed", error: { code: "internal_error", message: "Synthetic capabilities read failed" } }
         const voiceIssue = readiness === "off" ? "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json." : readiness === "unconfigured" ? `voice.${provider}.profile is not set. Add a ${provider === "google" ? "Google" : "OpenAI"} API-key profile in Integrations, then set voice.${provider}.profile in ycoding.json.` : undefined
-        return { status: "ok", value: { enabled: true, configured: true, providers: ["openai", "google"], default_provider: "openai", default_model: "live-example", default_voice: "example", voice_enabled: readiness !== "off", voice_configured: readiness === "ready", voice_provider: provider, ...(readiness === "ready" ? { voice_profile: provider === "openai" ? "work" : "studio" } : { voice_setup_issue: voiceIssue }) } }
+        return { status: "ok", value: { enabled: true, configured: true, providers: ["openai", "google"], default_provider: privateTranslation ? "google" : "openai", default_model: privateTranslation ? "gemini-4-live-translate" : "live-example", default_profile: "review", default_voice: "example", voice_enabled: readiness !== "off", voice_configured: readiness === "ready", voice_provider: provider, ...(readiness === "ready" ? { voice_profile: provider === "openai" ? "work" : "studio" } : { voice_setup_issue: voiceIssue }) } }
       }
+      if (operation === "meeting.review") {
+        if (!engineering || engineering.deleted) return { status: "ok", value: { cards: [], moments: [], conclusions: [] } }
+        if (releaseRead) return releaseRead.promise.then(() => outcome(operation, input, targetSessionID, targetWorkspaceID))
+        if (engineering.read === "denied") return { status: "failed", error: { code: "forbidden", message: "Meeting access revoked" } }
+        if (engineering.read === "failed") return { status: "failed", error: { code: "service_unavailable", message: "History temporarily unavailable" } }
+        const archivedImport = accountParams.has("olderImport")
+        const meeting = { meeting_id: engineeringID, session_id: accountParams.has("passive") ? "ses_original" : sessionID, title: engineering.title, status: engineering.passive ? accountParams.get("passive") || "recording" : "stopped", created_at: "2026-09-29T11:33:00Z", updated_at: "2026-09-29T12:00:00Z", elapsed_ms: 1620000 }
+        const cards = [{ meeting, source: "YMinutes", coverage: "Partial · 1 gap", revision: "rev-7", unresolved: engineering.linked ? 0 : 1 }]
+        if (!input?.meeting_id) {
+          if (archivedImport && !input?.cursor) return { status: "ok", value: { project: "YCoding", cards: [{ ...cards[0], meeting: { ...meeting, meeting_id: "other", title: "Unrelated meeting" } }], cursor: "next" } }
+          if (input?.cursor && input.cursor !== "next") throw new Error("Unexpected list cursor")
+          const search = typeof input?.search === "string" ? input.search.toLowerCase() : ""
+          return { status: "ok", value: { project: "YCoding", cards: cards.filter(card => card.meeting.title.toLowerCase().includes(search)), moments: [], conclusions: [] } }
+        }
+        if (input.meeting_id !== meeting.meeting_id) throw new Error("Wrong engineering meeting")
+        const moments = ["เสนอให้ data_date เป็น required", "data_date: optional", "ถอนข้อเสนอ ไม่บังคับ data_date", "เพิ่ม tests for invalid timezone"].map((text, index) => ({
+          segment: { id: `line-${index}`, text: index === 0 && engineering.corrected ? "ถอนข้อเสนอ" : text, start_ms: 12300 + 7200 * index, end_ms: 13000 + 7200 * index, source: index === 1 ? "ocr" : "remote" },
+          raw_text: text, sequence: index + 1, revision: engineering.corrected && index === 0 ? 2 : 1, finalised: true, track: index === 1 ? "screen" : index === 0 ? "remote" : "mixed", ...(index === 1 ? { frame_id: "slide" } : {}), evidence_id: `ev_${index}`, source_id: "source-A", evidence_revision: 4, precision: "estimated", languages: ["th", "en"],
+        }))
+        const conclusions = [{ kind: "impact", revision: "r1", finding: { id: "api", text: "The proposal conflicts with the optional field in the API contract.", status: "unconfirmed", segment_ids: ["line-0", "line-1", "line-2"] },
+          citations: [{ id: "api-file", path: "contracts/api.json", first_line: 4, last_line: 4, revision: "86b2c94", excerpt: "data_date: optional" }],
+          ...(engineering.corrected ? { stale_reason: "Corrected source · review again" } : {}),
+        }, { kind: "task", revision: engineering.status === "confirmed" ? "t2" : "t1", finding: { id: "task", text: "Validate time zones", status: engineering.status, segment_ids: ["line-3"] },
+          acceptance: "Test invalid timezone", citations: [{ id: "test-file", path: "test.py", first_line: 1, last_line: 1, revision: "86b2c94", excerpt: "def timezone_test(): pass" }],
+          ...(engineering.linked ? { work_session: "ses_linked", work_state: engineering.state, ...(engineering.state === "completed" ? {
+            verification: "Shell exit 1", diff: `src/api.ts\n@@ -4 +4 @@\n-  data_date: string\n+  data_date?: string\n+  const note = "<button>Do not run</button>"\n+  // ${"timezone_".repeat(12)}`,
+          } : {}) } : {}),
+        }]
+        const inspected = { id: "spec", path: "specs/fields.md", first_line: 12, last_line: 13, revision: "r1", excerpt: "data_date is optional.\nMissing dates use UTC." }
+        if (accountParams.has("mediaEligibility")) {
+          const moment = moments[0]!
+          const speech = (id: string, length: number) => ({ ...moment, evidence_id: `ev_${id}`, segment: { ...moment.segment, id, start_ms: 0, end_ms: length } })
+          return { status: "ok", value: { cards: [{ ...cards[0], meeting: { ...meeting, status: accountParams.get("mediaEligibility") } }], moments: [
+            speech("boundary", 300000), speech("long", 300001), speech("empty", 0), { ...speech("mixed", 1), track: "mixed" },
+            { ...speech("provisional", 1), finalised: false }, { ...speech("missing", 1), evidence_id: undefined },
+            { ...speech("no-revision", 1), evidence_revision: undefined },
+            { ...moments[1], segment: { ...moments[1]!.segment, id: "no-frame" }, frame_id: undefined },
+            { ...moments[1], segment: { ...moments[1]!.segment, id: "visual", source: "visual" } },
+          ], conclusions: [] } }
+        }
+        if (accountParams.has("inspectedOnly")) return { status: "ok", value: {
+          cards, project: "YCoding", moments: [], conclusions: [], sources: [inspected], summary: "No agreement yet", state: "done",
+        } }
+        const selected = conclusions.find(item => item.finding.id === input.finding_id)
+        if (input.finding_id && !selected) throw new Error("Unknown finding")
+        if (selected && engineering.read === "stale") selected.revision = "superseded"
+        const long = accountParams.has("longReview") && !selected
+        const cursor = input.cursor
+        if (cursor && cursor !== "more") throw new Error("Wrong evidence cursor")
+        const extra = long ? Array.from({ length: 25 }, (_, index) => {
+          const n = (cursor ? 30 : 4) + index
+          return { ...moments[0], sequence: n + 1, evidence_id: `ev_${n}`, raw_text: undefined, segment: { ...moments[0]!.segment, id: `line-${n}`, text: `Observation ${n} · ไม่บังคับ data_date · ${"identifier_".repeat(8)}` } }
+        }) : []
+        const cited = selected && moments.filter(m => selected.finding.segment_ids.includes(m.segment.id))
+        const sources = [
+          ...conclusions.flatMap(item => item.citations), inspected,
+          { id: "api-before", path: "contracts/api.json", first_line: 4, last_line: 4, revision: "12dd771", excerpt: "data_date: required" },
+          { id: "source-issue", path: "tests/calendar.py", first_line: 1, last_line: 20, revision: "fe1d820", issue: "Excerpt unavailable" },
+        ]
+        return { status: "ok", value: { cards, project: "YCoding", sources: engineering.passive ? [] : sources, moments: engineering.passive ? [] : cited ? (engineering.read === "missing" ? cited.slice(1) : cited) : cursor ? extra : [...moments, ...extra],
+          conclusions: engineering.passive ? [] : selected ? [selected] : conclusions, ...(long && !cursor ? { cursor: "more" } : {}),
+          ...(engineering.analysis ? { state: engineering.analysis } : {}), ...(engineering.passive ? {} : { summary: "Keep data_date optional. Verify time zone handling." }) } }
+      }
+      if (engineering && operation === "meeting.revise") {
+        if (!input?.request_id || !input.action) throw new Error("A revision needs an action and request ID")
+        if (input.action !== "import" && input.meeting_id !== engineeringID) throw new Error("Wrong meeting")
+        mutationRequests.push({ operation, input })
+        if (input.action === engineering.unknown) {
+          engineering.unknown = ""
+          return { status: "unknown", error: { code: "outcome_unknown", message: "Reply lost" } }
+        }
+        const changed = (state: string, fields?: Record<string, string>): RemoteRequestOutcome => ({ status: "ok", value: { state, meeting_id: engineeringID, ...fields } })
+        if (input.action === "passive-stop" && engineering.passive && input.session_id === "ses_original") {
+          engineering.passive = false
+          return changed("imported")
+        }
+        if (input.action === "analyze" && input.revision === "rev-7" && input.session_id === sessionID && input.text === "Is it required?" && JSON.stringify(input.paths) === '["src/api.ts#L1-L2"]') {
+          engineering.analysis = "running"
+          releaseAnalysis = Promise.withResolvers<void>()
+          return releaseAnalysis.promise.then(() => ({ status: "failed", error: { code: "service_unavailable", message: "Analysis interrupted" } }))
+        }
+        if (input.action === "cancel" && releaseAnalysis) {
+          engineering.analysis = "interrupted"
+          releaseAnalysis.resolve()
+          releaseAnalysis = undefined
+          return changed("interrupted")
+        }
+        if (accountParams.has("meetingMedia") && (input.action === "frame" || input.action === "clip")) {
+          const frame = input.action === "frame"
+          const revision = !frame && engineering.corrected ? 2 : 1
+          if (input.session_id !== sessionID || input.segment_id !== (frame ? "line-1" : "line-0") || input.revision !== String(revision) || input.preview !== true) throw new Error("Unexpected preview selection")
+          const fault = mediaFault
+          const read = async (): Promise<RemoteRequestOutcome> => {
+            if (releaseMedia) await releaseMedia.promise
+            if (fault === "denied") return { status: "failed", error: { code: "forbidden", message: "Meeting access revoked" } }
+            const data = frame ? (await fixtureImage("a")).subarray(0, fault === "undecodable" ? 33 : undefined) : new Uint8Array(16044).fill(128)
+            if (!frame) {
+              const view = new DataView(data.buffer)
+              data.set(new TextEncoder().encode("RIFF    WAVEfmt "))
+              data.set(new TextEncoder().encode("data"), 36)
+              for (const [at, value] of [[4, data.length - 8], [16, 16], [20, 65537], [24, 8000], [28, 8000], [32, 524289], [40, data.length - 44]] as const) view.setUint32(at, value, true)
+            }
+            const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data))
+            const sha256 = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("")
+            return { status: "ok", value: { state: "available", meeting_id: engineeringID,
+              artifact: frame ? "yminutes://fixture/meeting/package/screenshots/slide.png" : "yminutes://fixture/meeting/clips/a.wav",
+              preview: { data, size_bytes: data.length, revision: fault === "stale" ? revision + 1 : revision, segment_id: input.segment_id,
+                sha256: fault === "digest" ? "0".repeat(64) : sha256, mime: fault === "mime" ? "text/html" : frame ? "image/png" : accountParams.has("macWave") ? "audio/x-wav" : "audio/wav" },
+            } }
+          }
+          return read()
+        }
+        if (input.action === "frame" && input.segment_id === "line-1" && input.session_id === sessionID) return { status: "failed", error: { code: "service_unavailable", message: "No frame for this observation" } }
+        if (input.action === "clip" && input.segment_id === "line-0" && input.session_id === sessionID) return changed("available", { artifact: "yminutes://fixture/meeting/clip/0" })
+        if (input.action === "import" && input.session_id === sessionID && (input.package === "yminutes://fixture/meeting/package" && !input.path && !input.provider && !input.model || !input.package && input.path === "recordings/review.mp4" && input.provider === "google")) {
+          if (engineering.imported) throw new Error("Repeated recording import")
+          engineering.imported = true
+          return changed("imported")
+        }
+        if (input.action === "confirm" && input.finding_id === "task" && input.revision === "t1") engineering.status = "confirmed"
+        else if (input.action === "draft" && input.finding_id === "task" && engineering.status === "confirmed" && input.revision === "t2" && !engineering.linked) {
+          engineering.linked = true
+          createdSessions.set("ses_linked", { id: "ses_linked", title: "Meeting · Validate time zones", projectID: "prj_remote", location: { directory: "/workspace/ycoding" }, time: { created: Date.now(), updated: Date.now() } })
+          return changed("draft", { session_id: "ses_linked" })
+        }
+        else if (input.action === "implement" && input.finding_id === "task" && input.revision === "t2" && engineering.linked && engineering.state === "draft") {
+          engineering.state = "pending"
+          return changed("pending", { session_id: "ses_linked" })
+        }
+        else if (input.action === "correct" && input.segment_id === "line-0" && input.revision === "1" && input.text === "ถอนข้อเสนอ") engineering.corrected = true
+        else if (input.action === "delete" && input.revision === "rev-7" && input.confirmed) engineering.deleted = true
+        else throw new Error("Unexpected meeting mutation")
+        return changed(input.action)
+      }
+      if (engineering && operation === "meeting.intelligence" && input?.meeting_id === engineeringID) return { status: "ok", value: {
+        meeting_id: engineeringID, segments: engineering.passive ? [] : [{ id: "line-3", text: "เพิ่ม tests for invalid timezone", source: "remote", start_ms: 33900 }], findings: [], proposals: [],
+      } }
       if (operation === "meeting.intelligence") return { status: "ok", value: {
         meeting_id: "meeting_fixture", summary: "Discussed retry policy.",
         segments: Array.from({ length: 32 }, (_, index) => ({ id: `line-${index}`, source: "remote", text: `Review retry timing ${index}` })),
@@ -1356,7 +1516,12 @@ function createFixtureStore(): Fixture {
           hostOffer.capture_state = input.action === "pause" ? "paused" : "silent"
         }
         if (operation === "meeting.start") meetingPhase = "ready"
-        if (operation === "meeting.join") { meetingPhase = "waiting"; speakingEnabled = input?.speaking_enabled === true }
+        if (operation === "meeting.join") {
+          if (privateTranslation && (input?.mode !== "private" || input.speaking_enabled !== false)) throw new Error("Unexpected public admission")
+          participation = typeof input?.mode === "string" ? input.mode : "when-addressed"
+          meetingPhase = "waiting"
+          speakingEnabled = input?.speaking_enabled === true
+        }
         if (operation === "meeting.leave") meetingPhase = "left"
         if (operation === "meeting.control" && ["mute", "unmute"].includes(String(input?.action))) muted = input?.action === "mute"
         if (operation === "meeting.control" && ["enable-speaking", "disable-speaking"].includes(String(input?.action))) speakingEnabled = input?.action === "enable-speaking"
@@ -1364,7 +1529,8 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: {
         ...(meetingPhase === "idle" ? {} : { meeting_id: "meeting_fixture", session_id: sessionID }),
         ...hostOffer,
-        phase: meetingPhase, mode: "when-addressed", muted, speaking_enabled: speakingEnabled, revision: meetingRevision,
+        ...(privateTranslation ? { live_provider: "google", live_model: "gemini-4-live-translate", live_profile: "review" } : {}),
+        phase: meetingPhase, mode: participation, muted, speaking_enabled: speakingEnabled, revision: meetingRevision,
         dropped_audio_ms: 0, speaking: false,
       } }
     }
@@ -2486,6 +2652,9 @@ function createFixtureStore(): Fixture {
     hasMatchingContract: () => true,
     request: async (operation, request) => {
       if (!open) return { status: "unavailable", reason: "not-connected" }
+      if (engineering && operation === "meeting.revise" && request?.input?.preview && releaseMedia) {
+        request.signal?.addEventListener("abort", () => { mediaAborts++ }, { once: true })
+      }
       if (requestLatencyMs > 0) await new Promise((resolve) => setTimeout(resolve, requestLatencyMs))
       requestLog.push({ at: Math.round(performance.now()), operation, ...(request?.input === undefined ? {} : { input: operation.startsWith("provider.auth.") ? Object.fromEntries(Object.entries(request.input).filter(([key]) => key !== "key" && key !== "code" && key !== "inputs")) : request.input }) })
       if (operation === "session.form.list" && formListFault.remaining > 0) {

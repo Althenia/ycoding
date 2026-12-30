@@ -2677,6 +2677,9 @@ fn workspace_frame(app: &App, size: Size) -> Frame {
     let mut frame = if let Some(panel) = panel {
         let mut frame = atelier::page(app, size, "", tick);
         crate::dialog::sheet(&mut frame, panel);
+        if matches!(app.modal, Modal::Meeting) {
+            app.meeting.mount_preview(app, &mut frame, size);
+        }
         frame
     } else {
         frame_for(app, size, tick)

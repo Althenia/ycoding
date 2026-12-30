@@ -5308,7 +5308,9 @@ async fn window_loop(
                     let settled = {
                         let mut state = lock(&snapshot);
                         let meeting = &mut snapshot.edit(&mut state).meeting;
-                        attempts.finish(&reply);
+                        if meeting.epoch == reply.epoch && meeting.directory == reply.directory {
+                            attempts.finish(&reply);
+                        }
                         meeting.settle(*reply)
                     };
                     let Some(settled) = settled else {
@@ -7417,7 +7419,7 @@ fn start_meeting(
     snapshot: &Snapshot,
     jobs: &mut JoinSet<Job>,
     attempts: &mut crate::meeting::Attempts,
-    request: crate::meeting::Request,
+    mut request: crate::meeting::Request,
 ) {
     if workspace.revision() != Some(request.revision) {
         return;
@@ -7439,6 +7441,15 @@ fn start_meeting(
         if !model.begin(&request) {
             return;
         }
+        if let Some(preview) = attempts.preview.take() {
+            preview.abort();
+        }
+        if matches!(request.command, crate::meeting::Command::ClearPreview) {
+            return;
+        }
+        if !request.command.writes() {
+            request.epoch = model.epoch;
+        }
         let id = match attempts.identify(&request) {
             Ok(id) => id,
             Err(error) => {
@@ -7450,11 +7461,15 @@ fn start_meeting(
         (model.room.clone(), id)
     };
     let workspace = workspace.clone();
-    jobs.spawn(async move {
+    let preview = request.command.preview();
+    let handle = jobs.spawn(async move {
         Job::Meeting(Box::new(
             crate::meeting::execute(&workspace, request, prior, id).await,
         ))
     });
+    if preview {
+        attempts.preview = Some(handle);
+    }
 }
 
 fn start_companion(

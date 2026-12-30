@@ -11,6 +11,7 @@ pub mod interaction;
 pub mod invitation;
 pub mod lifecycle;
 pub mod live_deltas;
+pub mod meeting;
 pub mod monitoring;
 pub mod project;
 pub mod quota;

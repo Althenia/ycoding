@@ -12,7 +12,7 @@ tags:
 - worktree-sharing
 generated:
   by: agent:ycoding
-  at: '2026-12-23T09:30:00Z'
+  at: '2026-12-29T13:49:08+00:00'
 verified: []
 sources:
 - id: harness-doc
@@ -38,7 +38,9 @@ The store holds 900 lessons per repository, archives the lowest ranked before it
 
 ## Delivery and Proof
 
-Harness² offers active lessons to Cue and Recall, which matches them and adds them after tool results; Harness² never changes the system prompt.[^harness-doc][^engine]
+Harness² offers active lessons to Cue and Recall. Matching guidance is separate from the system prompt.[^harness-doc][^engine]
+
+In [Meeting review](./meeting-intelligence.md), the configured analysis model performs inference. Only host-inspected project paths can cue a lesson, not a path mentioned in the transcript. This tool-free agent neither requests helper ranking nor teaches lessons from the discussion. The analysis Session’s Recall receipts record delivery or abstention.[^harness-doc]
 One match in five is withheld and recorded, and no benefit is claimed before both groups hold 30 matches.[^ledger]
 
 ## Configuration and Authority
@@ -54,8 +56,8 @@ A lesson is text and grants no tool access, permission or configuration change; 
 - [Session Guardrails](./session-guardrails.md)
 
 [^harness-doc]: repo:///docs/harness.md
+[^engine]: repo:///apps/core/src/harness/engine.rs
 [^signal]: repo:///apps/core/src/harness/signal.rs
 [^ledger]: repo:///apps/core/src/harness/ledger.rs
-[^engine]: repo:///apps/core/src/harness/engine.rs
-[^config]: repo:///apps/core/src/session/harness_config.rs
 [^production]: repo:///apps/runtime/src/production.rs
+[^config]: repo:///apps/core/src/session/harness_config.rs

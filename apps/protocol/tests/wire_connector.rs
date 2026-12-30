@@ -314,7 +314,7 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
                 .map(|item| item.operation_id)
                 .collect::<Vec<_>>()
         );
-        for id in [4127, 4128, 4131, 4132, 4133] {
+        for id in [4127, 4128, 4131, 4132, 4133, 7011, 7012] {
             assert_eq!(
                 ids.contains(&id),
                 matches!(
@@ -324,10 +324,10 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
             );
         }
         match v5::PeerRole::try_from(*role).unwrap() {
-            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 168),
-            v5::PeerRole::Relay => assert_eq!(ids.len(), 164),
+            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 170),
+            v5::PeerRole::Relay => assert_eq!(ids.len(), 166),
             v5::PeerRole::Agent | v5::PeerRole::Server => assert!(ids.is_empty()),
-            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 289),
+            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 291),
         }
     }
     for operation in OPERATIONS

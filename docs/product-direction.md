@@ -102,7 +102,7 @@ Customization is a product capability. Supported domains include:
 - TUI slots;
 - MCP servers and tools;
 - model providers;
-- [opt-in Meeting](./meeting-intelligence.md) via `ycoding-runtime serve --meeting`, with consent on the runtime machine for tab or supported system audio, or a separate visible Google Meet participant, and a private engineering Session;
+- [Meetings](./meeting-intelligence.md): local tab or supported system audio, a separate visible Google Meet participant, or an import through the optional YMinutes MCP server. [Private review](./meeting-intelligence.md#engineering-review) connects finalized evidence with selected project revisions. The owner decides whether to start work in a linked Session;
 - Session guardrails and provider-usage sources.
 
 ### 7. Provider efficiency and correctness
@@ -115,7 +115,7 @@ The hidden decision agent serves explicit agent-invoked advisory judgments and t
 
 ### 8. Documentation and distribution
 
-The Apple Silicon CLI and Desktop archives share the same signed runtime. The Linux x64 package includes the terminal, runtime and Chrome host without Desktop. The CLI, Desktop and web client share one version and changelog. The [0.5.0-alpha.1 pre-release](./releases/v0.5.0-alpha.1.md) includes only the two Apple Silicon packages. It uses local builds and does not deploy the site. The Apple Silicon [0.5.0-alpha.2 prerelease](./releases/v0.5.0-alpha.2.md) adds terminal navigation and fixes how the Mac app reads long replies. The [0.5.0-alpha.3 prerelease](./releases/v0.5.0-alpha.3.md) adds voice steering and scopes repeat approvals to the selected command or window. Users must select Mac alphas explicitly. The [release guide](./releases/README.md) specifies the other tag triggers and the conditions for deploying a verified web build.
+The Apple Silicon CLI and Desktop archives share the same signed runtime. The Linux x64 package includes the terminal, runtime and Chrome host without Desktop. The CLI, Desktop and web client share one version and changelog. The [0.5.0-alpha.1 pre-release](./releases/v0.5.0-alpha.1.md) includes only the two Apple Silicon packages. It uses local builds and does not deploy the site. The Apple Silicon [0.5.0-alpha.2 prerelease](./releases/v0.5.0-alpha.2.md) adds terminal navigation and fixes how the Mac app reads long replies. The [0.5.0-alpha.3 prerelease](./releases/v0.5.0-alpha.3.md) adds voice steering and scopes repeat approvals to the selected command or window. The [0.5.0-alpha.4 prerelease](./releases/v0.5.0-alpha.4.md) adds private engineering review in Meetings and removes the default one-hour subagent timeout. Users must select Mac alphas explicitly. The [release guide](./releases/README.md) specifies the other tag triggers and the conditions for deploying a verified web build.
 
 The public web build publishes a landing page, curated user documentation, a changelog, the generated configuration JSON Schema, an example `ycoding.jsonc`, and the shell installer. Public content contains usage, configuration, and troubleshooting guidance, not engineering architecture, internal infrastructure, database schemas, or implementation plans.
 

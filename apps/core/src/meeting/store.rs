@@ -89,6 +89,9 @@ struct Owner {
 #[derive(Clone)]
 pub struct MeetingDatabase {
     owner: Arc<Owner>,
+    pub(super) questions: Arc<super::ask::History>,
+    generator: Arc<std::sync::OnceLock<Arc<crate::session::analysis::Generator>>>,
+    erasure: Arc<async_lock::Mutex<()>>,
 }
 
 impl MeetingDatabase {
@@ -118,6 +121,9 @@ impl MeetingDatabase {
             .recv()
             .map_err(|_| StoreError("Meeting storage thread stopped".into()))??;
         Ok(Self {
+            questions: Arc::default(),
+            generator: Arc::default(),
+            erasure: Arc::default(),
             owner: Arc::new(Owner {
                 client,
                 tasks: Mutex::new(Some(tasks)),
@@ -137,15 +143,124 @@ impl MeetingDatabase {
         self.write(move |tx| records::recover(tx, &now)).await
     }
 
+    pub(super) async fn bind_sessions(
+        &self,
+        generator: Arc<crate::session::analysis::Generator>,
+    ) -> Result<(), StoreError> {
+        self.generator
+            .set(generator)
+            .map_err(|_| StoreError("Meeting Session owner already bound".into()))?;
+        self.reconcile_erasure().await
+    }
+
+    pub(super) async fn question_parent(&self, meeting: &str) -> Result<Option<String>, String> {
+        let row = self.retained(meeting).await?;
+        let Some(owner) = self.generator.get() else {
+            return Ok(None);
+        };
+        let parent = row["sessionID"]
+            .as_str()
+            .ok_or("Missing private Meeting Session")?;
+        let id = ycoding_schema::session::Id::new(parent)
+            .map_err(|_| "Invalid private Meeting Session")?;
+        if !owner.owns(&id).await {
+            return Err("Private Meeting Session unavailable".into());
+        }
+        Ok(Some(parent.to_owned()))
+    }
+
+    async fn identities(&self) -> Result<Vec<(String, Option<String>)>, StoreError> {
+        let db = self.clone();
+        crate::exec::spawn_read_blocking(move || {
+            let rows = db.list_meetings("", 9_007_199_254_740_991)?;
+            Ok(rows
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row["id"].as_str()?.to_owned(),
+                        row["sessionID"].as_str().map(str::to_owned),
+                    ))
+                })
+                .collect())
+        })
+        .await
+        .map_err(|_| StoreError("Meeting identity lookup interrupted".into()))?
+    }
+
+    async fn reconcile_erasure(&self) -> Result<(), StoreError> {
+        let Some(generator) = self.generator.get() else {
+            return Ok(());
+        };
+        let pending = generator.staged_erasure().await?;
+        if !pending.is_empty() {
+            let retained = self
+                .identities()
+                .await?
+                .into_iter()
+                .filter_map(|(_, id)| id.map(LosslessString::from))
+                .collect();
+            generator.finish_erasure(pending, retained).await?;
+        }
+        Ok(())
+    }
+
     pub async fn retain(&self, days: f64) -> Result<(), StoreError> {
+        self.retain_meetings(days).await.map(|_| ())
+    }
+
+    pub(super) async fn retain_meetings(&self, days: f64) -> Result<Vec<String>, StoreError> {
+        let _guard = self.erasure.lock().await;
+        self.reconcile_erasure().await?;
+        let before = self.identities().await?;
+        if let Some(generator) = self.generator.get() {
+            generator
+                .stage_erasure(before.iter().filter_map(|(_, id)| id.clone()).collect())
+                .await?;
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
-        self.exclusive(move |store| store.retain(days, now_ms))
-            .await
+        let questions = self.questions.clone();
+        let removed = self
+            .exclusive(move |store| {
+                store.retain(days, now_ms)?;
+                let snapshot = store.snapshot()?;
+                let mut removed = Vec::new();
+                for (id, _) in before {
+                    if records::get_meeting(&snapshot, &id.as_str().into())?.is_none() {
+                        questions.forget(&id);
+                        removed.push(id);
+                    }
+                }
+                Ok(removed)
+            })
+            .await?;
+        self.reconcile_erasure().await?;
+        Ok(removed)
     }
 
     pub async fn delete_meeting(&self, id: &str) -> Result<bool, StoreError> {
-        let id = LosslessString::from(id);
-        self.exclusive(move |store| store.delete_meeting(id)).await
+        let _guard = self.erasure.lock().await;
+        self.reconcile_erasure().await?;
+        let id = id.to_owned();
+        if let Some(generator) = self.generator.get() {
+            let db = self.clone();
+            let key = id.clone();
+            let row = crate::exec::spawn_read_blocking(move || db.get_meeting(&key))
+                .await
+                .map_err(|_| StoreError("Meeting identity lookup interrupted".into()))??;
+            if let Some(sid) = row.as_ref().and_then(|row| row["sessionID"].as_str()) {
+                generator.stage_erasure(vec![sid.to_owned()]).await?;
+            }
+        }
+        let questions = self.questions.clone();
+        let removed = self
+            .exclusive(move |store| {
+                let removed = store.delete_meeting(id.as_str().into())?;
+                questions.forget(&id);
+                Ok(removed)
+            })
+            .await?;
+        self.reconcile_erasure().await?;
+        Ok(removed)
     }
 
     pub async fn create_meeting(
@@ -168,6 +283,27 @@ impl MeetingDatabase {
         records::get_meeting(&self.client()?.snapshot()?, &id.into())?
             .map(|meeting| from_store(&meeting))
             .transpose()
+    }
+
+    pub(super) async fn media_evidence(
+        &self,
+        id: &str,
+        segment: &str,
+    ) -> Result<(Value, Value), String> {
+        let database = self.clone();
+        let meeting = LosslessString::from(id);
+        let key = LosslessString::from(segment);
+        crate::exec::spawn_read_blocking(move || {
+            let snapshot = database.client()?.snapshot()?;
+            let record = records::get_meeting(&snapshot, &meeting)?
+                .ok_or_else(|| StoreError("Meeting no longer available".into()))?;
+            let moment = records::segment(&snapshot, &meeting, &key)?
+                .ok_or_else(|| StoreError("Evidence no longer available".into()))?;
+            Ok::<_, StoreError>((from_store(&record)?, from_store(&moment)?))
+        })
+        .await
+        .map_err(|_| "Meeting read interrupted")?
+        .map_err(|e| e.0)
     }
 
     pub fn capture_meeting(
@@ -291,6 +427,13 @@ impl MeetingDatabase {
             .iter()
             .map(from_store)
             .collect()
+    }
+
+    pub fn segment(&self, meeting: &str, id: &str) -> Result<Option<Value>, StoreError> {
+        records::segment(&self.client()?.snapshot()?, &meeting.into(), &id.into())?
+            .as_ref()
+            .map(from_store)
+            .transpose()
     }
 
     pub fn next_sequence(&self, id: &str) -> Result<i64, StoreError> {

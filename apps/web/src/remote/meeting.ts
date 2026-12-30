@@ -1,9 +1,9 @@
 import { batch, createSignal, createEffect, createMemo, on, onCleanup } from "solid-js"
-import { decodeLossless, encodeLossless, isSessionID, type LosslessString } from "@ycoding-ai/remote"
+import { decodeLossless, encodeLossless, isSessionID, validSessionRenameTitle, type LosslessString } from "@ycoding-ai/remote"
 import { browserStorage, readStored, writeStored } from "../lib/storage"
 import {
-  MeetingCapabilitiesSchema, MeetingIntelligenceSchema, MeetingSnapshotSchema,
-  type MeetingCapabilities, type MeetingIntelligence, type MeetingSnapshot,
+  MeetingCapabilitiesSchema, MeetingIntelligenceSchema, MeetingSnapshotSchema, MeetingReviewSchema, MeetingChangeSchema,
+  type MeetingCapabilities, type MeetingIntelligence, type MeetingSnapshot, type MeetingCard,
 } from "../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
 import type { ModelRefView } from "./projection"
 import { describeOutcome } from "./outcome"
@@ -82,7 +82,7 @@ export function readVoiceReadiness(capabilities: MeetingCapabilities): VoiceRead
 
 export const participation = [
   { value: "listen", label: "Listen only" },
-  { value: "private", label: "Private" },
+  { value: "private", label: "Private Copilot" },
   { value: "when-addressed", label: "When addressed" },
   { value: "active", label: "Active" },
 ] as const
@@ -111,15 +111,18 @@ export function captureNotice(state?: string) {
 }
 const activeMeeting = (snapshot: MeetingSnapshot) => inCall(phaseOf(snapshot)) || phaseOf(snapshot) === "leaving" || phaseOf(snapshot) === "ready" && isCaptureMeeting(snapshot)
 export const inCall = (phase: string) => ["joining", "waiting", "listening", "reconnecting"].includes(phase)
-export const canSpeak = (snapshot: MeetingSnapshot) => phaseOf(snapshot) === "listening" && !isCaptureMeeting(snapshot) && snapshot.speakingEnabled && !snapshot.muted && !snapshot.speaking && !isPausedSnapshot(snapshot) && !isDisconnectedSnapshot(snapshot) &&
+export const canSpeak = (snapshot: MeetingSnapshot) => phaseOf(snapshot) === "listening" && !isCaptureMeeting(snapshot) && !isLiveTranslateSnapshot(snapshot) && snapshot.speakingEnabled && !snapshot.muted && !snapshot.speaking && !isPausedSnapshot(snapshot) && !isDisconnectedSnapshot(snapshot) &&
   ["active", "when-addressed"].includes(textOf(snapshot.mode) ?? "")
 
 export type Join = { meet: string; mode: string; speaking_enabled: boolean; source?: MeetingSource; include_mic?: boolean }
+export const privateCopilot = (join: Join) => join.mode === "private" && !join.speaking_enabled
+export const translationIssue = "Live Translate works only with Private Copilot and room speech off. For other modes, choose a speech profile on the connected computer."
+export const liveTranslate = (model?: string) => model === "gemini-4-live-translate"
 export const validMeet = (value: string) => /^(?:https:\/\/meet\.google\.com\/)?[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(value)
 const validMode = (mode: string) => participation.some(entry => entry.value === mode)
 const validSource = (source?: string): source is MeetingSource => source === "meet-tab" || source === "system-audio"
 export function validJoin(join: Join) {
-  return validMeet(join.meet) && validMode(join.mode) && (join.source === undefined || validSource(join.source))
+  return validMeet(join.meet) && validMode(join.mode) && typeof join.speaking_enabled === "boolean" && (join.source === undefined || validSource(join.source))
 }
 
 function isLosslessLike(value: object): value is LosslessString {
@@ -154,7 +157,87 @@ export const DEFAULT_MEETING_PREFERENCES: MeetingPreferences = {
   language: "en",
   followLive: true,
 }
+export type ReviewQuery = { meeting_id?: string; segment_id?: string; finding_id?: string; search?: string; cursor?: string; limit?: number }
+export type ReviewEdit = {
+  action: "import" | "passive-stop" | "analyze" | "cancel" | "confirm" | "reject-finding" | "draft" | "implement" | "correct" | "frame" | "clip" | "delete"
+  meeting_id?: string
+  revision?: string
+  session_id?: string
+  finding_id?: string
+  segment_id?: string
+  confirmed?: boolean
+  paths?: readonly string[]
+  package?: string
+  path?: string
+  provider?: string
+  model?: string
+  text?: string
+}
+
+export function passiveRecording(card?: MeetingCard) {
+  const meeting = card?.meeting
+  const session = textOf(meeting?.sessionId)
+  return textOf(card?.source) === "YMinutes" && textOf(meeting?.meetingId)?.startsWith("meet_passive_") &&
+    ["recording", "stopping", "interrupted"].includes(textOf(meeting?.status) ?? "") && isSessionID(session) ? session : undefined
+}
+
+export const passiveHelp = "Start passive capture on the runtime computer in Desktop or the terminal."
+const projectFile = (path: string) => path.length <= 4096 && !/^[A-Za-z]:|[\\\r\n]/.test(path) && path.split("/").every(part => part && part !== "." && part !== "..")
+export function reviewIssue(input: ReviewEdit) {
+  const session = isSessionID(input.session_id)
+  if (input.action === "import") {
+    if (!session) return "Open a Session in this project to authorize the import."
+    if (input.package !== undefined) {
+      if (input.path !== undefined || input.provider !== undefined || input.model !== undefined || !/^yminutes:\/\/[\w-]{1,128}\/[\w-]{1,128}\/package$/.test(input.package)) return "Use a saved yminutes://project/id/package handle without a provider."
+      return undefined
+    }
+    if (!input.path || !projectFile(input.path)) return "Choose a project-relative recording on the connected computer."
+    if (input.provider !== "google" && input.provider !== "openai") return "Choose a provider for this recording."
+    return undefined
+  }
+  if (!input.meeting_id) return "Select a meeting first."
+  if (input.action === "passive-stop") return !session || !input.meeting_id.startsWith("meet_passive_") ? "Open the original passive recording first." : undefined
+  if (input.action === "cancel") return undefined
+  if (input.action === "clip" || input.action === "frame") {
+    if (!session || !input.segment_id?.trim()) return "Open a project Session and select a moment first."
+    return input.revision && /^[1-9]\d*$/.test(input.revision) && Number.isSafeInteger(Number(input.revision)) ? undefined : "Refresh the moment to verify its revision."
+  }
+  if (!input.revision) return "Refresh the evidence to check its revision."
+  if (input.action === "delete") return input.confirmed ? undefined : "Confirm permanent removal."
+  if (input.action === "correct") return input.segment_id && input.text?.trim() && input.text.length <= 4096 ? undefined : "Select a moment and enter a correction up to 4,096 characters."
+  if (["confirm", "reject-finding", "draft", "implement"].includes(input.action)) return input.finding_id ? undefined : "Select the reviewed finding."
+  if (input.action !== "analyze") return passiveHelp
+  if ((input.text?.length ?? 0) > 4096) return "Ask a question of up to 4,096 characters."
+  if (!input.paths?.length) return undefined
+  if (!session) return "Open a project Session to inspect sources."
+  if (input.paths.length > 12) return "Select up to 12 project files."
+  for (const target of input.paths) {
+    const at = target.lastIndexOf("#L")
+    if (!projectFile(at < 0 ? target : target.slice(0, at))) return "Use relative paths inside this project."
+    if (at < 0) continue
+    const range = /^#L(\d+)(?:-L(\d+))?$/.exec(target.slice(at))
+    const first = Number(range?.[1])
+    const last = Number(range?.[2] ?? first)
+    if (!range || first < 1 || last > 10_000_000 || last < first || last - first >= 200) return "Select up to 200 consecutive lines, e.g. src/api.ts#L1-L24."
+  }
+  return undefined
+}
+
+export type MeetingReader = {
+  finding?: string
+  revision?: string
+  pages: number
+  share: number
+  question: string
+  paths: string
+  correction?: { id: string; revision: string; text: string }
+  position?: { outer: number; findings: number; evidence: number; anchor?: string; offset?: number; focus?: string; start?: number; end?: number }
+}
+
 export type MeetingRecentItem = {
+  readonly source?: string
+  readonly coverage?: string
+  readonly unresolved?: number
   readonly id: string
   readonly sessionID?: string
   readonly title: string
@@ -227,7 +310,7 @@ export function isMeetingJumpScreen(detail: number): boolean {
 }
 
 export function isLiveTranslateSnapshot(snapshot: MeetingSnapshot): boolean {
-  return textOf(snapshot.liveProvider) === "google" && textOf(snapshot.liveModel) === "gemini-4-live-translate"
+  return liveTranslate(textOf(snapshot.liveModel))
 }
 
 export function readMeetingScreen(detail: number): MeetingScreen | undefined {
@@ -475,11 +558,42 @@ type Room = {
 const same = (scope: QueryScope, current?: QueryScope) => current?.deviceID === scope.deviceID && current.generation === scope.generation
 const message = (cause: unknown) => cause instanceof Error ? cause.message : "Meeting request failed."
 class RequestFailure extends Error {
-  readonly definitive: boolean
-  constructor(text: string, definitive: boolean) {
+  constructor(text: string, readonly definitive: boolean, readonly denied = false) {
     super(text)
-    this.definitive = definitive
   }
+}
+
+async function verifiedPreview(value: unknown, input: ReviewEdit) {
+  const result = writeWireMessage(MeetingChangeSchema, value)
+  const preview = result.preview
+  const invalid = "This media preview could not be verified. Refresh the meeting or try again."
+  if (textOf(result.meetingId) !== input.meeting_id || textOf(result.state) !== "available" ||
+    result.sessionId && textOf(result.sessionId) !== input.session_id) throw new Error(invalid)
+  if (!preview) {
+    const handle = textOf(result.artifact)
+    const reference = handle && handle.length <= 1024 && /^yminutes:\/\/[\w-]+\/[\w-]+\/[\w./-]+$/.test(handle) && !handle.includes("..") ? ` ${handle}` : ""
+    throw new Error(`${textOf(result.issue) || "Update YMinutes on the connected computer to preview this media. Saved text is still available."}${reference}`)
+  }
+  const digest = textOf(preview.sha256)
+  const frame = input.action === "frame"
+  const mime = textOf(preview.mime)
+  const supported = frame ? mime === "image/png" : ["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"].includes(mime ?? "")
+  if (result.issue || textOf(preview.segmentId) !== input.segment_id || String(preview.revision) !== input.revision ||
+    !supported || !digest || !/^[0-9a-f]{64}$/.test(digest) ||
+    !preview.sizeBytes || preview.sizeBytes > 16 * 1024 * 1024 || preview.sizeBytes !== preview.data.byteLength) throw new Error(invalid)
+  const data = preview.data.slice()
+  const header = String.fromCharCode(...data.subarray(0, 16))
+  if (frame) {
+    if (data.length < 33 || header !== "\x89PNG\r\n\x1a\n\0\0\0\rIHDR") throw new Error(invalid)
+    const dimensions = new DataView(data.buffer, data.byteOffset, data.byteLength)
+    const width = dimensions.getUint32(16)
+    const height = dimensions.getUint32(20)
+    if (!width || !height || width > 8192 || height > 8192 || width * height > 16_777_216) throw new Error(invalid)
+  }
+  if (!frame && (!header.startsWith("RIFF") || header.slice(8, 12) !== "WAVE")) throw new Error(invalid)
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data))
+  if (Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("") !== digest) throw new Error(invalid)
+  return { ...result, preview: { ...preview, data } }
 }
 type AgentHold = Pick<Room, "workspaceID" | "meetingID" | "sessionID"> & { deviceID: string; agent: string }
 type RoomRead = { scope: QueryScope; revision: number; notes: boolean; abort: AbortController; result: Promise<void> }
@@ -488,7 +602,7 @@ export function createMeetingScreenLoad(sources: ReadonlyArray<() => string | nu
   createEffect(on(createMemo(() => JSON.stringify(sources.map((source) => source()))), () => load()))
 }
 
-export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMatchingContract">, connection: () => QueryScope | undefined) {
+export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMatchingContract">, connection: () => QueryScope | undefined, selectedWorkspace?: () => string | undefined) {
   const [room, setRoom] = createSignal<Room>()
   const timedRoom = (owner: Room, mode: "observe" | "suspend" | "update" = "update"): Room => {
     const snap = owner.snapshot
@@ -504,6 +618,11 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
   }
   const [recent, setRecent] = createSignal<readonly MeetingRecentItem[]>([])
   const [recentError, setRecentError] = createSignal("")
+  const [recentLoading, setRecentLoading] = createSignal(false)
+  const [opening, setOpening] = createSignal(false)
+  const [recentProject, setRecentProject] = createSignal<string>()
+  const [revoked, setRevoked] = createSignal("")
+  const [recentCursor, setRecentCursor] = createSignal<string>()
   const [reopened, setReopened] = createSignal<ReopenedMeeting>()
   const [pending, setPending] = createSignal(false)
   const [pausing, setPausing] = createSignal(false)
@@ -537,7 +656,11 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     if (!same(scope, connection())) throw new Error("Reconnect to check the meeting.")
     const result = await link.request(scope, operation, { workspaceID, input, signal })
     if (!same(scope, connection())) throw new Error("Connection changed. Check meeting status before trying again.")
-    if (result.status !== "ok") throw new RequestFailure(describeOutcome(result, operation) + (result.status === "unknown" ? " Outcome unknown. Nothing was resent." : ""), result.status === "failed")
+    if (result.status !== "ok") {
+      const unsure = result.status === "unknown" || result.status === "failed" && ["timeout", "outcome_unknown"].includes(result.error.code) || result.status === "unavailable" && result.reason === "connection-changed"
+      const denied = result.status === "failed" && (["forbidden", "unauthorized", "session_not_allowed"].includes(result.error.code) || result.error.code === "not_found" && !input?.preview)
+      throw new RequestFailure(describeOutcome(result, operation) + (unsure ? " Outcome unknown. Nothing was resent." : ""), !unsure, denied)
+    }
     return result.value
   }
   const matching = (scope: QueryScope) => link.hasMatchingContract?.(scope) ?? true
@@ -646,6 +769,9 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
       if (held && (held.text !== action.input.text || held.include_transcript !== action.input.include_transcript)) throw new Error("Check the private Session and retry or discard the previous request first.")
       setHeldWork({ ...action.input })
     }
+    if (liveTranslate(textOf(owner.snapshot.liveModel) ?? meetingReadiness()?.model) &&
+      (control?.action === "enable-speaking" || control?.action === "mode" && control.mode !== "private" ||
+        action.operation === "meeting.join" && !privateCopilot(action.input) || action.operation === "meeting.speak")) throw new Error(translationIssue)
     if (action.operation === "meeting.join" && (!canJoinMeeting(owner.snapshot) || !validJoin(action.input))) throw new Error("Check the Google Meet link or code and participation mode.")
     if (action.operation === "meeting.speak" && (action.input.text.length > 2000 || !canSpeak(owner.snapshot) || !action.input.reviewed || !action.input.text.trim())) throw new Error("Review the speech and check the participant audio.")
     const input = control?.action === "capture" ? { action: "capture", ...captureChoice(control.capture_source, control.include_mic) }
@@ -691,6 +817,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     if (heldAgent(scope, workspaceID)) throw new Error("Retry the selected agent on the existing private Session.")
     if (![setup.live_provider, setup.live_model, setup.live_profile, setup.voice].every(value => value === undefined || validLabel(value))) throw new Error(labelIssue)
     if (join && !validJoin(join)) throw new Error("Check the Google Meet link or code and participation mode.")
+    if (join && liveTranslate(setup.live_model ?? meetingReadiness()?.model) && !privateCopilot(join)) throw new Error(translationIssue)
     const offer = !join && selection ? captureChoice(selection.source, selection.includeMic) : undefined
     if (offer && !matching(scope)) throw new Error(unsupportedCapture)
     const snapshot = await mutate(scope, workspaceID, "meeting.start", offer ?? setup)
@@ -754,43 +881,213 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     }).finally(() => { if (reading === read) reading = undefined })
     return read.result
   }
-  const [history, setHistory] = createSignal<{ scope: QueryScope; workspaceID: string; list: number; recap: number }>()
+  const readers = new Map<string, MeetingReader>()
+  const changes = new Map<string, { body: string; id: string; phase: "pending" | "unknown" | "checked" }>()
+  const passive = new Map<string, string>()
+  const keyOf = (scope: QueryScope, workspaceID: string, id?: string) => JSON.stringify([scope.deviceID, workspaceID, id])
+  const reader = (scope: QueryScope, workspaceID: string, id: string) => {
+    const key = keyOf(scope, workspaceID, id)
+    const saved = readers.get(key) ?? { share: 40, pages: 1, question: "", paths: "" }
+    readers.delete(key)
+    readers.set(key, saved)
+    if (readers.size > 20) readers.delete(readers.keys().next().value!)
+    return saved
+  }
+  const [history, setHistory] = createSignal<{ scope: QueryScope; workspaceID: string; list: number; recap: number; search: string }>()
+  const here = (scope: QueryScope, workspaceID: string) => same(scope, connection()) && (!selectedWorkspace || selectedWorkspace() === workspaceID)
   const selectHistory = (scope: QueryScope, workspaceID: string) => {
     const prior = history()
     if (prior && same(scope, prior.scope) && prior.workspaceID === workspaceID) return prior
-    const next = { scope, workspaceID, list: 0, recap: 0 }
+    const next = { scope, workspaceID, list: 0, recap: 0, search: "" }
+    const resume = prior && prior.scope.deviceID === scope.deviceID && prior.workspaceID === workspaceID
     setHistory(next)
+    setRecentLoading(false)
+    setOpening(false)
+    if (resume) return next
     setRecent([])
+    setRecentProject(undefined)
+    setRecentCursor(undefined)
     setReopened(undefined)
+    setRevoked("")
     setRecentError("")
     return next
   }
-  const listRecent = async (scope: QueryScope, workspaceID: string, search = "", limit = 50): Promise<MeetingRecentItem[]> => {
-    if (!same(scope, connection())) return []
+  const supportsReview = (scope: QueryScope) => link.hasMatchingContract?.(scope) === true
+  const invalidate = (scope: QueryScope, workspaceID: string, id?: string, reason?: string) => {
+    const owner = history()
+    const key = keyOf(scope, workspaceID, id)
+    if (id) {
+      readers.delete(key)
+      passive.delete(key)
+      writeStoredBookmarks(`ycoding.meeting.bookmarks.${scope.deviceID}.${workspaceID}.${id}`, new Set())
+    }
+    if (!owner || owner.workspaceID !== workspaceID || !same(scope, owner.scope)) return
+    owner.recap++
+    owner.list++
+    renameEpoch++
+    batch(() => {
+      setOpening(false)
+      setRecentLoading(false)
+      setRecentCursor(undefined)
+      setRecent(items => id && !reason ? items.filter(item => item.id !== id) : [])
+      if (reason || reopened()?.item.id === id) setReopened(undefined)
+      if (reason) {
+        readers.clear()
+        passive.clear()
+        setRevoked(reason)
+        setRecentError(reason)
+        setRecentProject(undefined)
+      }
+      const bound = room()
+      if (bound && bound.workspaceID === workspaceID && bound.scope.deviceID === scope.deviceID && (reason || bound.meetingID === id)) {
+        revision++
+        cancelRead()
+        setRoom(undefined)
+      }
+    })
+  }
+  const privateRequest = async (scope: QueryScope, workspaceID: string, operation: string, input: Record<string, unknown>, signal?: AbortSignal) => {
+    const owner = history()
+    const current = () => !signal?.aborted && here(scope, workspaceID) && owner === history() && supportsReview(scope)
+    if (!current()) throw new Error("Reconnect to this project and refresh the meeting.")
+    const result = await request(scope, workspaceID, operation, input, signal).catch(cause => {
+      if (current() && cause instanceof RequestFailure && cause.denied) invalidate(scope, workspaceID, undefined, cause.message)
+      throw cause
+    })
+    if (!current()) throw new Error("The project or connection changed. Refresh before continuing.")
+    return result
+  }
+  const cardItem = (card: MeetingCard) => {
+    const item = parseMeetingSummaryResponse(card.meeting)
+    if (!item) throw new Error("Meeting details are incomplete. Refresh the history.")
+    return { ...item, source: textOf(card.source), coverage: textOf(card.coverage), unresolved: card.unresolved }
+  }
+  const review = async (scope: QueryScope, workspaceID: string, query: ReviewQuery) => {
+    if (!supportsReview(scope)) throw new Error("Update the connected runtime to review engineering evidence.")
+    if (!here(scope, workspaceID)) throw new Error("Reconnect to this project and refresh the meeting.")
+    selectHistory(scope, workspaceID)
+    const key = keyOf(scope, workspaceID, query.meeting_id)
+    const held = changes.get(key)
+    const cancel = changes.get(`${key}:cancel`)
+    const checking = !query.cursor && !query.search && !query.finding_id && !query.segment_id
+    const page = writeWireMessage(MeetingReviewSchema, await privateRequest(scope, workspaceID, "meeting.review", query))
+    if (query.meeting_id && !page.cards.length) throw new Error("No saved evidence for this meeting. Refresh to check again.")
+    if (query.meeting_id && (page.cards.length !== 1 || textOf(page.cards[0]?.meeting?.meetingId) !== query.meeting_id)) throw new Error("The evidence belongs to another meeting.")
+    const ids = page.moments.map(moment => textOf(moment.segment?.id))
+    if (ids.some(id => !id) || new Set(ids).size !== ids.length || query.segment_id && (ids.length !== 1 || ids[0] !== query.segment_id)) throw new Error("Unexpected evidence. Refresh this review.")
+    if (query.finding_id) {
+      const row = page.conclusions[0]
+      const expected = row?.finding?.segmentIds.map(textOf) ?? []
+      if (page.conclusions.length !== 1 || textOf(row?.finding?.id) !== query.finding_id || !expected.length || expected.length !== ids.length || new Set(expected).size !== ids.length || expected.some(id => !ids.includes(id)) || page.moments.some(moment => !moment.finalised)) throw new Error("Cited evidence is missing or changed. Refresh this review.")
+    }
+    if (checking && held?.phase === "unknown" && changes.get(key) === held) held.phase = "checked"
+    if (checking && cancel?.phase === "unknown" && changes.get(`${key}:cancel`) === cancel) cancel.phase = "checked"
+    if (query.meeting_id) {
+      const sid = passiveRecording(page.cards[0])
+      if (sid) passive.set(key, sid)
+      else passive.delete(key)
+    }
+    return page
+  }
+  const revise = async (scope: QueryScope, workspaceID: string, input: ReviewEdit, signal?: AbortSignal) => {
+    if (!supportsReview(scope)) throw new Error("Update the connected runtime before changing this meeting.")
+    if (!here(scope, workspaceID) || revoked()) throw new Error("Reconnect to this project and refresh before continuing.")
+    const issue = reviewIssue(input)
+    if (issue) throw new Error(issue)
+    const target = keyOf(scope, workspaceID, input.meeting_id)
+    if (input.action === "passive-stop" && passive.get(target) !== input.session_id) throw new Error("Refresh the original passive recording first.")
+    const key = input.action === "cancel" ? `${target}:cancel` : target
+    const body = JSON.stringify(input)
+    const previous = changes.get(key)
+    if (previous?.phase === "pending") throw new Error("A change is already pending.")
+    if (previous?.phase === "unknown") throw new Error("Outcome unknown. Refresh and check the result before continuing.")
+    if (input.action === "frame" || input.action === "clip") {
+      if (!signal || signal.aborted) throw new Error("Select a current moment to preview.")
+      const owner = selectHistory(scope, workspaceID)
+      const version = owner.recap
+      const selection = { action: input.action, meeting_id: input.meeting_id, segment_id: input.segment_id, revision: input.revision, session_id: input.session_id }
+      const raw = await privateRequest(scope, workspaceID, "meeting.revise", { ...selection, preview: true, request_id: crypto.randomUUID() }, signal)
+      const result = await verifiedPreview(raw, selection)
+      if (signal.aborted || history() !== owner || version !== owner.recap || !here(scope, workspaceID) || !supportsReview(scope) || revoked()) throw new Error("This preview is no longer current.")
+      return result
+    }
+    const change = { body, id: previous?.body === body ? previous.id : crypto.randomUUID(), phase: "pending" as const }
+    changes.set(key, change)
+    return privateRequest(scope, workspaceID, "meeting.revise", { ...input, request_id: change.id }).then(value => {
+      const result = writeWireMessage(MeetingChangeSchema, value)
+      const id = textOf(result.meetingId)
+      if (!id || input.meeting_id && id !== input.meeting_id || !textOf(result.state)) throw new Error("The meeting result could not be verified.")
+      if (changes.get(key) !== change) throw new Error("The review changed. Check the result.")
+      changes.delete(key)
+      if (input.action === "delete") invalidate(scope, workspaceID, id)
+      if (input.action === "passive-stop") passive.delete(target)
+      return result
+    }).catch(cause => {
+      if (changes.get(key) !== change) throw cause
+      if (cause instanceof RequestFailure && cause.definitive) {
+        changes.delete(key)
+        throw cause
+      }
+      changes.set(key, { ...change, phase: "unknown" })
+      throw new Error(`${message(cause)} Refresh and check the outcome before continuing. Nothing was resent.`)
+    })
+  }
+  const listRecent = async (scope: QueryScope, workspaceID: string, search = "", limit = 50, cursor?: string): Promise<MeetingRecentItem[]> => {
+    if (!here(scope, workspaceID)) return []
     const owner = selectHistory(scope, workspaceID)
+    if (cursor && (owner.search !== search.trim() || cursor !== recentCursor() || recentLoading())) return []
+    if (owner.search !== search.trim()) {
+      setRecent([])
+      setRecentCursor(undefined)
+      owner.search = search.trim()
+    }
     const ticket = ++owner.list
-    const current = () => history() === owner && owner.list === ticket && same(scope, connection())
+    const current = () => history() === owner && owner.list === ticket && here(scope, workspaceID)
+    setRecentLoading(true)
+    setRecentError("")
     try {
+      if (supportsReview(scope)) {
+        const page = await review(scope, workspaceID, { ...(search.trim() ? { search: search.trim() } : {}), limit: Math.max(1, Math.min(100, Math.floor(limit))), ...(cursor ? { cursor } : {}) })
+        if (!current()) return []
+        const entries = page.cards.map(cardItem)
+        const known = new Set(entries.map(item => item.id))
+        if (known.size !== entries.length || cursor && textOf(page.cursor) === cursor) throw new Error("Meeting history changed. Refresh the list.")
+        const items = cursor ? [...recent().filter(item => !known.has(item.id)), ...entries] : entries
+        setRevoked("")
+        setRecentProject(textOf(page.project))
+        setRecent(items)
+        setRecentCursor(textOf(page.cursor))
+        setRecentError("")
+        return items
+      }
       const value = await request(scope, workspaceID, "meeting.list", {
         ...(search.trim() ? { search: search.trim() } : {}),
         limit: Math.max(1, Math.min(100, Math.floor(limit))),
       })
       if (!current()) return []
       const items = parseMeetingListResponse(value)
+      setRecentCursor(undefined)
+      setRecentProject(undefined)
       setRecent(items)
       setRecentError("")
       return items
     } catch (cause) {
       if (current()) setRecentError(message(cause))
       return []
+    } finally {
+      if (current()) setRecentLoading(false)
     }
   }
-  const openRecent = async (scope: QueryScope, workspaceID: string, item: MeetingRecentItem): Promise<boolean> => {
-    if (!same(scope, connection())) return false
+  const openRecent = async (scope: QueryScope, workspaceID: string, target: MeetingRecentItem | string): Promise<boolean> => {
+    if (!here(scope, workspaceID)) return false
     const owner = selectHistory(scope, workspaceID)
     const ticket = ++owner.recap
-    const current = () => history() === owner && owner.recap === ticket && same(scope, connection())
+    const current = () => history() === owner && owner.recap === ticket && here(scope, workspaceID)
+    setOpening(true)
+    setRecentError("")
     try {
+      const item = typeof target === "string" ? cardItem((await review(scope, workspaceID, { meeting_id: target })).cards[0]!) : target
+      if (!current()) return false
       const value = await request(scope, workspaceID, "meeting.intelligence", { meeting_id: item.id, ...(matching(scope) ? { include_transcript_channels: true } : {}) })
       const intelligence = writeWireMessage(MeetingIntelligenceSchema, value)
       if (textOf(intelligence.meetingId) !== item.id) throw new Error("The notes belong to another meeting.")
@@ -801,6 +1098,8 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     } catch (cause) {
       if (current()) setRecentError(message(cause))
       return false
+    } finally {
+      if (current()) setOpening(false)
     }
   }
   const rename = async (scope: QueryScope, workspaceID: string, meetingID: string, title: string): Promise<MeetingRecentItem | undefined> => {
@@ -809,10 +1108,14 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
       setError("Meeting title must not be empty.")
       return undefined
     }
-    if (!same(scope, connection())) return undefined
+    if (!validSessionRenameTitle(trimmed) || Array.from(trimmed).length > 120 || /[\u0080-\u009f\u202a-\u202e\u2066-\u2069]/.test(trimmed)) {
+      setError("Use a title of up to 120 characters without control characters.")
+      return undefined
+    }
+    if (!here(scope, workspaceID)) return undefined
     const owner = history()
-    const epoch = renameEpoch
-    const stillOwned = () => epoch === renameEpoch && owner === history() && same(scope, connection())
+    const epoch = ++renameEpoch
+    const stillOwned = () => epoch === renameEpoch && owner === history() && here(scope, workspaceID)
     try {
       const value = await request(scope, workspaceID, "meeting.rename", {
         meeting_id: meetingID,
@@ -823,8 +1126,8 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
       if (!summary || summary.id !== meetingID) throw new Error("Unexpected meeting rename response.")
       if (!stillOwned()) return summary
       setError("")
-      setRecent(items => items.map(item => item.id === summary.id ? summary : item))
-      setReopened(prev => prev && prev.item.id === summary.id && prev.workspaceID === workspaceID && same(scope, prev.scope) ? { ...prev, item: summary } : prev)
+      if (owner?.workspaceID === workspaceID && same(scope, owner.scope)) setRecent(items => items.map(item => item.id === summary.id ? { ...item, ...summary } : item))
+      setReopened(prev => prev && prev.item.id === summary.id && prev.workspaceID === workspaceID && prev.scope.deviceID === scope.deviceID ? { ...prev, item: { ...prev.item, ...summary } } : prev)
       setRoom(prev => prev && prev.workspaceID === workspaceID && same(scope, prev.scope) && prev.meetingID === summary.id ? { ...prev, snapshot: { ...prev.snapshot, title: encodeLossless(summary.title) } } : prev)
       return summary
     } catch (cause) {
@@ -868,7 +1171,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     await readRoom(true, latest)
   }
   return {
-    room, recent, recentError, reopened, listRecent, openRecent, rename, follow,
+    room, recent, recentError, recentLoading, recentProject, opening, revoked, reader, reopened, listRecent, openRecent, rename, follow, review, revise, supportsReview, recentCursor,
     selectAudio: (meetingID: string, selection: NonNullable<Room["selection"]>) => {
       setRoom(current => current?.meetingID === meetingID && phaseOf(current.snapshot) === "ready" && !isCaptureMeeting(current.snapshot)
         ? { ...current, selection } : current)
@@ -880,6 +1183,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     clearReopened: () => {
       const owner = history()
       if (owner) owner.recap++
+      setOpening(false)
       setReopened(undefined)
     },
     heldWork, discardWork, capabilities, inspect, start, pending, pausing, error, readError, refresh, heldAgent, retryAgent,
@@ -889,7 +1193,12 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
       const current = room()
       return !!current && same(current.scope, connection()) && !readError() && (captureStateOf(current.snapshot) !== "flowing" || current.audioUntil !== undefined && current.audioUntil > performance.now())
     },
-    clear: () => { setHistory(undefined); renameEpoch++; revision++; cancelRead(); uncertain.clear(); setHeldWork(undefined); setRoom(undefined); setRecent([]); setRecentError(""); setReopened(undefined); setHolds([]); setError(""); setReadError("") },
+    clear: () => {
+      readers.clear(); changes.clear(); passive.clear(); uncertain.clear()
+      setRecentCursor(undefined); setRecentProject(undefined); setRecentLoading(false); setOpening(false); setRevoked("")
+      setHistory(undefined); renameEpoch++; revision++; cancelRead(); setHeldWork(undefined); setRoom(undefined)
+      setRecent([]); setRecentError(""); setReopened(undefined); setHolds([]); setError(""); setReadError("")
+    },
   }
 }
 

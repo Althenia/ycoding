@@ -457,12 +457,10 @@ export class BinarySocket extends EventTarget {
                   data: piece,
                 }),
               }
-        if (
-          body.case === "bulkPiece" &&
-          this.connection.ledger(LedgerClass.BULK).handedBytes + frameReservation(body) >
-            this.connection.budgets.bulkWindowBytes
-        )
-          return
+        if (body.case === "bulkPiece") {
+          const bulk = this.connection.ledger(LedgerClass.BULK)
+          if (bulk.queuedBytes + bulk.handedBytes + frameReservation(body) > this.connection.budgets.bulkWindowBytes) return
+        }
         const decisions = this.connection.enqueue(body, frameReservation(body), this.now())
         const rejected = decisions.find((decision) => decision.type === "closed")
         if (rejected) throw new Error(`Fixture bulk producer was rejected: ${FailureCategory[rejected.category]}`)

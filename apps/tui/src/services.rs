@@ -3118,6 +3118,15 @@ fn dots_confirmation(op: &DotsOp) -> Option<crate::confirm::Confirm> {
 }
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
+    if key == Key::Char(crate::keymap::meeting::RECAP)
+        && app.online
+        && let Modal::Service(dialog) = &app.modal
+        && let Dialog::Controls(controls) = dialog.as_ref()
+        && let Some(id) = controls.reviewed_recap().map(str::to_owned)
+    {
+        crate::meeting::open_review(app, crate::meeting::Entry::Recap(id));
+        return Next::None;
+    }
     let Modal::Service(mut dialog) = std::mem::take(&mut app.modal) else {
         return Next::None;
     };

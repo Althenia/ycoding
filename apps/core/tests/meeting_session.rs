@@ -14,9 +14,9 @@ use ycoding_core::{
         ask::Questions,
         config::{AnalysisModel, MeetingConfig},
         intelligence::{self, Intelligence, Mcp, ServiceMcp, Settings},
-        runtime::{MeetingRuntime, RuntimeOptions, SessionFactory},
+        runtime::{MeetingRuntime, RuntimeOptions, SessionFactory, review},
         service::{MeetingService, ServiceOptions},
-        store::MeetingDatabase,
+        store::{MeetingDatabase, now, to_store},
     },
     resources::{
         attachment_store,
@@ -31,7 +31,8 @@ use ycoding_core::{
     },
     tools::registry::Registry,
 };
-use ycoding_schema::{DomainDecode, parse_json, project, session};
+use ycoding_schema::{DomainDecode, parse_json, project, session, session_message};
+use ycoding_store::meeting as records;
 
 #[path = "session_support/guardrails.rs"]
 mod guardrails;
@@ -186,6 +187,7 @@ fn local(
 }
 
 struct Seam {
+    analysis: Arc<Analysis>,
     generator: Arc<Generator>,
     coordinator: Coordinator,
     task: ycoding_core::exec::TaskHandle<()>,
@@ -209,13 +211,14 @@ async fn seam(
     let generator = Arc::new(Generator::new(
         SessionStore::new(store.client()),
         coordinator.clone(),
-        analysis,
+        analysis.clone(),
         location,
         project::Id::new("prj_one").unwrap(),
         None,
     ));
     (
         Seam {
+            analysis,
             generator,
             coordinator,
             task,
@@ -239,6 +242,381 @@ fn body(value: &ycoding_schema::JsonValue) -> Value {
 
 fn extraction(summary: &str) -> String {
     json!({"summary": summary, "findings": [], "proposals": []}).to_string()
+}
+
+async fn erasure_store() -> ycoding_store::Store {
+    let store = ycoding_store::Store::disposable(
+        ycoding_store::Options::core(),
+        ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core),
+        ycoding_store::Metadata::new([7; 16], 1),
+    )
+    .unwrap();
+    store.submit(support::seed).unwrap().await.unwrap();
+    store
+}
+
+impl Seam {
+    async fn start(&self, root: &std::path::Path, retention_days: Option<u32>) -> MeetingService {
+        let generator = self.generator.clone();
+        let mut config = MeetingConfig::defaults().unwrap();
+        config.storage.retention_days = retention_days;
+        let mut options = ServiceOptions::new(
+            root.to_owned(),
+            config,
+            Arc::new(move |parent, _| {
+                let generator = generator.clone();
+                Box::pin(async move { generator.create_session(parent.as_deref()).await })
+            }),
+        );
+        options.generator = Some(self.generator.clone());
+        options.analysis = Some(self.analysis.clone());
+        MeetingService::start(options).await.unwrap()
+    }
+
+    async fn finish(mut self, requests: async_channel::Receiver<ycoding_schema::JsonValue>) {
+        self.coordinator.shutdown().await.unwrap();
+        assert!(requests.is_empty(), "unexpected generation at shutdown");
+        assert!(!self.task.is_finished(), "extra loopback reply consumed");
+        self.task.abort();
+        assert!(self.task.await.unwrap_err().is_cancelled());
+    }
+}
+
+async fn seed_import(runtime: &MeetingRuntime, id: &str, text: &str) -> session::Id {
+    let private = runtime
+        .create_session(None, runtime.config().analysis.model)
+        .await
+        .unwrap();
+    let meeting = to_store(&json!({
+        "id":id, "title":"Review", "sessionID":private, "engineeringSessionID":"ses_one",
+        "importKey":format!("recording-{id}"), "package":format!("package-{id}")
+    }))
+    .unwrap();
+    let mut speech = segment(&format!("{id}-speech"), 1, text);
+    speech["meetingID"] = json!(id);
+    let speech = to_store(&speech).unwrap();
+    let stopped = to_store(&json!({"status":"stopped"})).unwrap();
+    let key = ycoding_schema::LosslessString::from(id);
+    runtime
+        .database()
+        .write(move |tx| {
+            let stamp = now();
+            records::create_meeting(tx, &meeting, &stamp)?;
+            records::update_meeting(tx, &key, &stopped, &stamp)?;
+            records::put_segment(tx, &speech)
+        })
+        .await
+        .unwrap();
+    let selected = runtime
+        .control(json!({"action":"select","meetingID":id}))
+        .await
+        .unwrap();
+    assert_eq!(selected["meeting"]["sessionID"], private);
+    assert_eq!(selected["segments"][0]["text"], text);
+    session::Id::new(private).unwrap()
+}
+
+async fn review_meeting(runtime: &MeetingRuntime) -> review::Page {
+    runtime
+        .database()
+        .review(review::Query {
+            meeting: Some("meeting".into()),
+            search: String::new(),
+            cursor: None,
+            limit: 10,
+            segment: None,
+            finding: None,
+        })
+        .await
+        .unwrap()
+}
+
+async fn ask_page(service: &MeetingService, question: &str, expected: &str) {
+    let view = service.view_url();
+    let (_, key) = view.split_once("#key=").unwrap();
+    let response = ycoding_core::exec::http_client()
+        .unwrap()
+        .post(format!("{}/view/ask", service.url()))
+        .unwrap()
+        .header("origin", service.url())
+        .unwrap()
+        .header("authorization", format!("Bearer {key}"))
+        .unwrap()
+        .header("content-type", "application/json")
+        .unwrap()
+        .body(json!({"question":question}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let entry: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert_eq!(entry["status"], "answered");
+    assert_eq!(entry["answer"], expected);
+}
+
+async fn completed_private_sessions(
+    service: &MeetingService,
+    sessions: &SessionStore,
+    requests: &async_channel::Receiver<ycoding_schema::JsonValue>,
+) -> [session::Id; 2] {
+    let runtime = service.runtime();
+    let analysis = seed_import(runtime, "meeting", "Retired evidence").await;
+    let page = review_meeting(runtime).await;
+    runtime
+        .analyze_project("meeting", &page.cards[0].revision, None, Vec::new())
+        .await
+        .unwrap();
+    let page = review_meeting(runtime).await;
+    assert_eq!(page.summary.as_deref(), Some("Retired summary"));
+    assert_eq!(page.state.as_deref(), Some("done"));
+    let before = sessions.index_snapshot().unwrap();
+    ask_page(service, "Retired question?", "Retired answer").await;
+    for marker in ["Retired evidence", "Retired question?"] {
+        let request = body(&requests.try_recv().unwrap());
+        assert!(
+            request["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains(marker)
+        );
+        assert!(request.get("tools").is_none());
+    }
+    assert!(requests.is_empty());
+    let created = sessions
+        .list(&Default::default())
+        .unwrap()
+        .into_iter()
+        .filter(|row| before.get(row.id.as_lossless()).is_none())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        created.len(),
+        1,
+        "a completed Ask has its own private Session"
+    );
+    [analysis, created[0].id.clone()]
+}
+
+async fn assert_private_history(sessions: &SessionStore, ids: &[session::Id; 2]) {
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    for (id, prompt, reply) in [
+        (&ids[0], "Retired evidence", "Retired summary"),
+        (&ids[1], "Retired question?", "Retired answer"),
+    ] {
+        let page = sessions
+            .snapshot_staged_async(id, 20, None, &activity)
+            .await
+            .unwrap();
+        assert!(page.messages.iter().any(|item| {
+            matches!(item.as_ref(), session_message::Info::User(user)
+                if user.text.as_str().unwrap().contains(prompt))
+        }));
+        assert!(page.messages.iter().any(|item| {
+            let session_message::Info::Assistant(answer) = item.as_ref() else {
+                return false;
+            };
+            answer.content.iter().any(|part| {
+                matches!(part, session_message::AssistantContent::Text(text)
+                    if text.text.as_str().unwrap().contains(reply))
+            })
+        }));
+    }
+}
+
+async fn assert_erased(sessions: &SessionStore, seam: &Seam, ids: &[session::Id; 2]) {
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    let [analysis, ask] = ids;
+    assert_eq!(
+        (
+            sessions.get_async(analysis).await.unwrap().is_some(),
+            sessions.get_async(ask).await.unwrap().is_some()
+        ),
+        (false, false),
+        "private analysis and completed Ask must both leave the Session store"
+    );
+    for id in ids {
+        assert!(
+            !seam.analysis.contains(id),
+            "erased private Session still registered"
+        );
+        assert!(!seam.coordinator.is_active(id));
+        assert!(matches!(
+            sessions
+                .snapshot_staged_async(id, 20, None, &activity)
+                .await,
+            Err(ycoding_store::Error::Domain {
+                kind: "not_found",
+                ..
+            })
+        ));
+    }
+}
+
+#[compio::test]
+async fn meeting_erasure_deletes_only_owned_sessions_and_fences_old_revisions_on_reimport() {
+    bounded(async {
+        let root = scratch("erasure");
+        let store = erasure_store().await;
+        let sessions = SessionStore::new(store.client());
+        let roots = sessions.list(&Default::default()).unwrap();
+        assert_eq!(roots.len(), 2);
+        let (seam, requests) = seam(
+            &store,
+            vec![
+                sse(&extraction("Retired summary")),
+                sse("Retired answer"),
+                sse("Fresh answer"),
+                sse("Unexpected generation"),
+            ],
+        )
+        .await;
+        let service = seam.start(&root, None).await;
+        let runtime = service.runtime();
+        let ids = completed_private_sessions(&service, &sessions, &requests).await;
+        assert!(ids.iter().all(|id| seam.analysis.contains(id)));
+        let prior = review_meeting(runtime).await;
+        runtime
+            .database()
+            .rename_meeting("meeting", "Updated title")
+            .await
+            .unwrap();
+        let current = review_meeting(runtime).await;
+        let revision = &current.cards[0].revision;
+        assert_ne!(revision, &prior.cards[0].revision);
+        let stale = runtime
+            .revise_review(
+                "meeting",
+                &prior.cards[0].revision,
+                "delete",
+                review::Revision {
+                    confirmed: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(stale.contains("Meeting changed"));
+        let unchanged = review_meeting(runtime).await;
+        assert_eq!(unchanged.cards[0].revision, *revision);
+        assert_eq!(unchanged.summary, current.summary);
+        assert_eq!(unchanged.moments, current.moments);
+        assert_private_history(&sessions, &ids).await;
+        assert!(requests.is_empty());
+        runtime
+            .revise_review(
+                "meeting",
+                revision,
+                "delete",
+                review::Revision {
+                    confirmed: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(runtime.database().get_meeting("meeting").unwrap().is_none());
+        assert!(requests.is_empty(), "delete must not generate");
+        assert_erased(&sessions, &seam, &ids).await;
+        assert_eq!(sessions.list(&Default::default()).unwrap(), roots);
+
+        let fresh = seed_import(runtime, "meeting", "Replacement evidence").await;
+        assert!(!ids.contains(&fresh));
+        let replacement = review_meeting(runtime).await;
+        assert!(replacement.summary.is_none() && replacement.state.is_none());
+        assert_eq!(replacement.moments.len(), 1);
+        assert_eq!(replacement.moments[0]["text"], "Replacement evidence");
+        let stale = runtime
+            .revise_review(
+                "meeting",
+                revision,
+                "delete",
+                review::Revision {
+                    confirmed: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(stale.contains("Meeting changed"));
+        assert!(sessions.get_async(&fresh).await.unwrap().is_some());
+        assert!(requests.is_empty());
+        ask_page(&service, "Fresh question?", "Fresh answer").await;
+        let last = body(&requests.try_recv().unwrap()).to_string();
+        assert!(last.contains("Replacement evidence") && last.contains("Fresh question?"));
+        assert!(!last.contains("Retired"));
+        assert_erased(&sessions, &seam, &ids).await;
+        service.shutdown().await.unwrap();
+        seam.finish(requests).await;
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn meeting_erasure_startup_retention_removes_private_history_but_keeps_recent_meetings() {
+    bounded(async {
+        let root = scratch("erasure-retention");
+        let store = erasure_store().await;
+        let sessions = SessionStore::new(store.client());
+        let (original, requests) = seam(
+            &store,
+            vec![
+                sse(&extraction("Retired summary")),
+                sse("Retired answer"),
+                sse("Unexpected generation"),
+            ],
+        )
+        .await;
+        let service = original.start(&root, None).await;
+        let ids = completed_private_sessions(&service, &sessions, &requests).await;
+        assert_private_history(&sessions, &ids).await;
+        let recent = seed_import(service.runtime(), "recent", "Keep this evidence").await;
+        let stopped = to_store(&json!({"status":"stopped"})).unwrap();
+        service
+            .runtime()
+            .database()
+            .write(move |tx| {
+                records::update_meeting(tx, &"meeting".into(), &stopped, "2020-01-01T00:00:00.000Z")
+            })
+            .await
+            .unwrap();
+        service.shutdown().await.unwrap();
+        original.finish(requests).await;
+        assert_private_history(&sessions, &ids).await;
+
+        let (restarted, requests) = seam(
+            &store,
+            vec![sse("Kept answer"), sse("Unexpected generation")],
+        )
+        .await;
+        let service = restarted.start(&root, Some(1)).await;
+        let db = service.runtime().database();
+        assert!(db.get_meeting("meeting").unwrap().is_none());
+        assert_eq!(
+            db.retained("recent").await.unwrap()["sessionID"],
+            recent.as_lossless().as_str().unwrap()
+        );
+        assert!(requests.is_empty(), "retention must not generate");
+        assert_erased(&sessions, &restarted, &ids).await;
+        assert!(restarted.analysis.contains(&recent));
+        for id in ["ses_one", "ses_two"] {
+            assert!(
+                sessions
+                    .get_async(&session::Id::new(id).unwrap())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        ask_page(&service, "What remains?", "Kept answer").await;
+        let kept = body(&requests.recv().await.unwrap()).to_string();
+        assert!(kept.contains("Keep this evidence") && !kept.contains("Retired"));
+        service.shutdown().await.unwrap();
+        restarted.finish(requests).await;
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    })
+    .await;
 }
 
 #[compio::test]
@@ -505,6 +883,53 @@ async fn analysis_prompts_commit_a_staged_revert_before_running() {
                 .unwrap()
                 .contains("second question")
         );
+        seam.task.await.unwrap();
+        seam.coordinator.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn a_registered_analysis_id_cannot_move_prompts_between_projects_or_workspaces() {
+    bounded(async {
+        let store = support::store();
+        let (seam, requests) = seam(&store, vec![sse("authorized answer")]).await;
+        let id = seam.generator.create_session(None).await.unwrap();
+        let analysis = Analysis::new(32_000);
+        analysis.register(session::Id::new(id.as_str()).unwrap());
+        for (location, project) in [
+            (
+                r#"{"directory":"/project","workspaceID":"wrk_other"}"#,
+                "prj_one",
+            ),
+            (r#"{"directory":"/project"}"#, "prj_other"),
+            (r#"{"directory":"/elsewhere"}"#, "prj_one"),
+        ] {
+            let generator = Generator::new(
+                SessionStore::new(store.client()),
+                seam.coordinator.clone(),
+                analysis.clone(),
+                ycoding_schema::location::Ref::decode(&parse_json(location).unwrap()).unwrap(),
+                project::Id::new(project).unwrap(),
+                None,
+            );
+            assert!(
+                generator.generate(&id, "unrelated project").await.is_err(),
+                "a stale meeting row must not authorize this generator"
+            );
+            assert!(
+                requests.is_empty(),
+                "a mismatched project must be refused before dispatch"
+            );
+        }
+        assert_eq!(
+            seam.generator
+                .generate(&id, "private question")
+                .await
+                .unwrap(),
+            "authorized answer"
+        );
+        assert_eq!(requests.len(), 1);
         seam.task.await.unwrap();
         seam.coordinator.shutdown().await.unwrap();
     })

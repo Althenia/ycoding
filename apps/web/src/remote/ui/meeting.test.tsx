@@ -25,6 +25,68 @@ const notes = {
 }
 const capabilities = { enabled: true, configured: true, providers: ["openai", "google"] }
 
+test("Live Translate is listen-only even when a stale snapshot or Join draft says speech is enabled", async () => {
+  const translation = { live_provider: "google", live_model: "gemini-4-live-translate" }
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation) => {
+    calls.push(operation)
+    return { status: "ok", value: { ...live, ...translation } }
+  } }, () => scope)
+  const ready = writeWireMessage(MeetingSnapshotSchema, { ...snapshot, ...translation })
+  const listening = writeWireMessage(MeetingSnapshotSchema, { ...live, ...translation })
+  expect(canSpeak(listening)).toBe(false)
+  await desk.resume(scope, workspaceID, ready, () => {})
+  expect(await desk.act({ operation: "meeting.join", input: { ...join, speaking_enabled: true } })).toBe(false)
+  await desk.resume(scope, workspaceID, listening, () => {})
+  expect(await desk.act({ operation: "meeting.control", input: { action: "enable-speaking" } })).toBe(false)
+  expect(await desk.act({ operation: "meeting.speak", input: { text: "Private", reviewed: true } })).toBe(false)
+  expect(calls).toEqual([])
+})
+
+test("an incompatible Live Translate route refuses public participation before admission, not private Copilot or tab capture", async () => {
+  const translation = { live_provider: "google", live_model: "gemini-4-live-translate", live_profile: "private-profile" }
+  const sent: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    sent.push(operation)
+    if (operation === "meeting.join") {
+      expect(request?.input).toMatchObject({ mode: "private", speaking_enabled: false })
+      return { status: "ok", value: { ...live, ...translation, mode: "private", speaking_enabled: false } }
+    }
+    if (operation === "meeting.start") return { status: "ok", value: { ...snapshot, ...translation } }
+    throw new Error(operation)
+  } }, () => scope)
+  for (const mode of ["when-addressed", "active"]) {
+    expect(await desk.start(scope, workspaceID, translation, "", { ...join, mode }, () => {})).toBe(false)
+    expect(desk.error()).toContain("Copilot")
+  }
+  expect(sent).toEqual([])
+  expect(await desk.start(scope, workspaceID, translation, "", { ...join, mode: "private" }, () => {})).toBe(true)
+  for (const mode of ["when-addressed", "active"]) expect(await desk.act({ operation: "meeting.control", input: { action: "mode", mode } })).toBe(false)
+  expect(sent).toEqual(["meeting.start", "meeting.join"])
+  const fields = renderToString(() => <MeetingJoinFields translate value={join} change={() => {}} />)
+  expect(fields).toContain("Copilot")
+  expect(fields).not.toContain("Enable speech")
+})
+
+test("Live Translate requires explicit private mode and speech off even on an existing ready room or a changed profile", async () => {
+  const sent: string[] = []
+  const translation = { live_provider: "google", live_model: "gemini-4-live-translate" }
+  const desk = createMeetingWorkspace({ request: async (_, operation) => {
+    sent.push(operation)
+    return { status: "ok", value: { ...snapshot, ...translation } }
+  } }, () => scope)
+  for (const input of [{ ...join, mode: "listen" }, { ...join, mode: "private", speaking_enabled: true }]) {
+    expect(await desk.start(scope, workspaceID, translation, "", input, () => {})).toBe(false)
+  }
+  expect(sent).toEqual([])
+  expect(await desk.start(scope, workspaceID, { live_model: "gemini-4-live" }, "", join, () => {})).toBe(false)
+  for (const mode of ["listen", "when-addressed", "active"]) {
+    expect(await desk.act({ operation: "meeting.join", input: { ...join, mode } })).toBe(false)
+    expect(desk.error()).toContain("Copilot")
+  }
+  expect(sent).toEqual(["meeting.start"])
+})
+
 test("New Meeting offers only optional speech and accepts a valid Meet link or code in every participation mode", () => {
   const html = renderToString(() => <MeetingJoinFields value={join} change={() => {}} />)
   expect(html.match(/role="switch"/g)).toHaveLength(1)

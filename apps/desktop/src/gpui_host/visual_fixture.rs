@@ -33,7 +33,9 @@ pub fn audition_check(output: PathBuf, audible: bool) -> Result<(), String> {
 }
 mod live_journey;
 pub use live_journey::live_journey;
+mod engineering_journey;
 mod meeting_journey;
+pub use engineering_journey::engineering_journey;
 
 mod plugins;
 pub use plugins::plugins_recovery;

@@ -900,6 +900,8 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "meeting.list",
                 "meeting.prompt",
                 "meeting.rename",
+                "meeting.review",
+                "meeting.revise",
                 "meeting.snapshot",
                 "meeting.speak",
                 "meeting.start",

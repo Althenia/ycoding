@@ -14,6 +14,8 @@ fn participant_controls_are_location_bound_locally_and_workspace_only_remotely()
         "meeting.intelligence",
         "meeting.list",
         "meeting.rename",
+        "meeting.review",
+        "meeting.revise",
     ] {
         assert!(wired.contains(&name), "{name} must reach the runtime");
         let operation = dispatcher
@@ -311,7 +313,7 @@ async fn flow(host: &production_owner::Host) {
             .unwrap()
             .port();
         let settings = format!(
-            r#"{{"attendeeUrl":"{endpoint}","callbackUrl":"wss://audio.example.test/meet","callbackPort":{port},"liveProvider":"google","liveModel":"synthetic-voice","liveProfile":"test","voice":"Kore"}}"#
+            r#"{{"attendeeUrl":"{endpoint}","callbackUrl":"wss://audio.example.test/meet","callbackPort":{port},"liveProvider":"google","liveModel":"gemini-4-live","liveProfile":"test","voice":"Kore"}}"#
         );
         for (name, data) in [
             ("participant.json", settings.as_str()),
@@ -1176,7 +1178,7 @@ async fn lazy_flow(host: &production_owner::Host) {
         .unwrap()
         .port();
     let settings = format!(
-        r#"{{"attendeeUrl":"{endpoint}","callbackUrl":"wss://audio.example.test/meet","callbackPort":{port},"liveProvider":"google","liveModel":"synthetic-voice","liveProfile":"test","voice":"Kore"}}"#
+        r#"{{"attendeeUrl":"{endpoint}","callbackUrl":"wss://audio.example.test/meet","callbackPort":{port},"liveProvider":"google","liveModel":"gemini-4-live","liveProfile":"test","voice":"Kore"}}"#
     );
     for (name, data) in [
         ("participant.json", settings.as_str()),
@@ -1378,6 +1380,22 @@ async fn lazy_flow(host: &production_owner::Host) {
     );
 
     let meeting_id = started.meeting_id.unwrap();
+    let attempt = v5::MeetingJoinRequest {
+        query: query.clone(),
+        meeting_id: meeting_id.clone(),
+        request_id: text("stale-join"),
+        meet: text("abc-defg-hij"),
+        speaking_enabled: false,
+        mode: None,
+        source: None,
+        include_mic: None,
+    };
+    let prepared = snapshot_of(Some(&units(&meeting_id))).await;
+    write_config(r#"{"enable":false,"provider":"google","google":{"profile":"test"}}"#);
+    let _: v5::ConflictError = invoke(&env, "meeting.join", scope.clone(), attempt).await;
+    assert_eq!(snapshot_of(Some(&units(&meeting_id))).await, prepared);
+    assert!(attempts.is_empty(), "stale setup reached the bot");
+    write_config(r#"{"enable":true,"provider":"google","google":{"profile":"test"}}"#);
     let joining: v5::MeetingSnapshot = invoke(
         &env,
         "meeting.join",

@@ -22,6 +22,50 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.5.0-alpha.4",
+    date: "2026-12-30",
+    title: "Pre-release: Engineering Meetings and longer subagent tasks on Apple Silicon",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Ask private questions in Meetings and compare Thai and English transcript excerpts with specific lines of code or tests.",
+      },
+      {
+        tag: "Added",
+        text: "Import recordings from a configured YMinutes server and preview frames or audio clips at the cited moments.",
+      },
+      {
+        tag: "Added",
+        text: "Review acceptance criteria and draft a linked Session before deciding whether to start implementation.",
+      },
+      {
+        tag: "Added",
+        text: "See the changes and test results from that Session alongside the finding.",
+      },
+      {
+        tag: "Changed",
+        text: "Correcting a transcript keeps the original wording and flags affected findings for review.",
+      },
+      {
+        tag: "Changed",
+        text: "Previous work stays accessible without counting as proof for a revised finding.",
+      },
+      {
+        tag: "Fixed",
+        text: "Subagents no longer stop after one hour unless you set that deadline.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop shows which voice is playing during a preview without changing your saved choice.",
+      },
+      {
+        tag: "Fixed",
+        text: "Repeated handoffs after a reconnect open the linked Session instead of starting duplicate work.",
+      },
+    ],
+  },
+  {
     version: "0.5.0-alpha.3",
     date: "2026-12-29",
     title: "Pre-release: Voice Chat and fewer repeat prompts on Apple Silicon",

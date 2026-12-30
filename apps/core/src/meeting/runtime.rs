@@ -1,4 +1,5 @@
 mod host;
+pub mod review;
 
 use super::BoxFuture;
 use super::audio::{
@@ -9,7 +10,7 @@ use super::capture::{
     NativeCapture, SystemAudioTap, TapSource, native_capture_supported, native_failure_reason,
 };
 use super::config::{AnalysisModel, ConfigError, MeetingConfig, TranscriptionConfig};
-use super::intelligence::{Generate, Intelligence, Mcp, Settings};
+use super::intelligence::{Generate, Generation, Intelligence, Mcp, Settings};
 use super::owner::Update;
 use super::participant::CaptureChoice;
 use super::pcm::{AudioChunk, AudioSource};
@@ -121,6 +122,17 @@ struct Health {
 }
 
 impl Health {
+    fn unloaded(config: &TranscriptionConfig) -> Self {
+        Self {
+            model: config.model.clone(),
+            provider: config.provider.clone(),
+            device: config.device.clone(),
+            status: "unloaded",
+            warning: None,
+            error: None,
+        }
+    }
+
     fn to_value(&self) -> Value {
         let mut value = json!({
             "model": self.model,
@@ -143,6 +155,7 @@ struct State {
     selected: Option<String>,
     active: Option<String>,
     active_capture_id: Option<String>,
+    passive: Option<review::Passive>,
     audible: Option<(Instant, u64)>,
     host: Option<host::HostCapture>,
     audio: Option<AudioProcessor>,
@@ -170,6 +183,7 @@ pub struct MeetingRuntime {
     heartbeat_timeout: Duration,
     state: Mutex<State>,
     control_turn: maitake_sync::Mutex<()>,
+    import_turn: async_lock::Mutex<()>,
     closed: maitake_sync::Mutex<Option<Result<(), RuntimeError>>>,
 }
 
@@ -191,29 +205,40 @@ struct Control {
 
 impl MeetingRuntime {
     pub async fn new(options: RuntimeOptions) -> Result<Arc<Self>, RuntimeError> {
+        Self::with_sessions(options, None).await
+    }
+
+    pub(super) async fn with_sessions(
+        options: RuntimeOptions,
+        generator: Option<Arc<crate::session::analysis::Generator>>,
+    ) -> Result<Arc<Self>, RuntimeError> {
         options.database.recover().await?;
+        if let Some(owner) = &generator {
+            options.database.bind_sessions(owner.clone()).await?;
+        }
         if let Some(days) = options.config.storage.retention_days {
             options.database.retain(f64::from(days)).await?;
         }
-        let selected = options
-            .database
-            .list_meetings("", 1)?
-            .first()
-            .and_then(|meeting| meeting["id"].as_str().map(str::to_owned));
-        let intelligence = Intelligence::new(
+        let database = options.database.clone();
+        let (selected, passive) = crate::exec::spawn_blocking(move || {
+            let rows = database.list_meetings("", 9_007_199_254_740_991)?;
+            let selected = rows
+                .first()
+                .and_then(|row| row["id"].as_str().map(str::to_owned));
+            Ok::<_, StoreError>((selected, review::Passive::recover(&rows)?))
+        })
+        .await
+        .map_err(|_| RuntimeError("Meeting recovery interrupted".into()))??;
+        let intelligence = Intelligence::with_generation(
             options.database.clone(),
-            options.generate,
+            options
+                .generate
+                .map(Generation::Provided)
+                .or_else(|| generator.map(Generation::Session)),
             options.mcp,
             intelligence_settings(&options.config),
         );
-        let health = Health {
-            model: options.config.transcription.model.clone(),
-            provider: options.config.transcription.provider.clone(),
-            device: options.config.transcription.device.clone(),
-            status: "unloaded",
-            warning: None,
-            error: None,
-        };
+        let health = Health::unloaded(&options.config.transcription);
         Ok(Arc::new(Self {
             directory: options.directory,
             database: options.database,
@@ -228,6 +253,7 @@ impl MeetingRuntime {
                 selected,
                 active: None,
                 active_capture_id: None,
+                passive,
                 audible: None,
                 host: None,
                 audio: None,
@@ -246,6 +272,7 @@ impl MeetingRuntime {
                 work: Vec::new(),
             }),
             control_turn: maitake_sync::Mutex::new(()),
+            import_turn: async_lock::Mutex::new(()),
             closed: maitake_sync::Mutex::new(None),
         }))
     }
@@ -254,8 +281,99 @@ impl MeetingRuntime {
         &self.database
     }
 
+    pub(super) async fn begin_question(
+        &self,
+        id: String,
+        entry: &Value,
+    ) -> Result<super::ask::Pending<'_>, Value> {
+        let _turn = self.control_turn.lock().await;
+        let selected = {
+            let state = self.state();
+            state.selected.clone().filter(|_| !state.shutdown)
+        };
+        let Some(meeting) = selected else {
+            return Err(json!({"status":"error","error":"select_meeting"}));
+        };
+        let db = self.database.clone();
+        let key = meeting.clone();
+        if !matches!(
+            crate::exec::spawn_blocking(move || db.get_meeting(&key)).await,
+            Ok(Ok(Some(_)))
+        ) {
+            return Err(json!({"status":"error","error":"select_meeting"}));
+        }
+        self.database.questions.begin(meeting, id, entry)
+    }
+
+    async fn forget_meeting(&self, id: &str) {
+        self.intelligence.forget(id);
+        let provider = {
+            let mut state = self.state();
+            if state.selected.as_deref() == Some(id) {
+                state.selected = None;
+            }
+            if state.host.as_ref().is_some_and(|host| host.meeting == id) {
+                state.host = None;
+            }
+            if state
+                .pause
+                .as_ref()
+                .is_some_and(|(meeting, _, _)| meeting == id)
+            {
+                state.pause = None;
+            }
+            if state
+                .failed_capture
+                .as_ref()
+                .is_some_and(|(_, meeting)| meeting == id)
+            {
+                state.failed_capture = None;
+            }
+            if state.audio_meeting_id.as_deref() != Some(id) {
+                return;
+            }
+            state.audio_meeting_id = None;
+            state.audio = None;
+            state.previous.clear();
+            state.provisional = None;
+            if state.health.status != "error" {
+                return;
+            }
+            state.health = Health::unloaded(&state.config.transcription);
+            state.provider.take()
+        };
+        if let Some(provider) = provider {
+            provider.dispose().await;
+        }
+    }
+
+    pub(super) async fn question_session(
+        &self,
+        meeting: &str,
+        question: &str,
+        model: AnalysisModel,
+    ) -> Result<String, String> {
+        let _turn = self.control_turn.lock().await;
+        if self.state().shutdown || !self.database.questions.is_pending(meeting, question) {
+            return Err("Question no longer active".into());
+        }
+        let parent = self.database.question_parent(meeting).await?;
+        self.create_session(parent, model).await.map_err(|e| e.0)
+    }
+
     pub fn config(&self) -> MeetingConfig {
         self.state().config.clone()
+    }
+
+    pub(super) fn passive_busy(&self) -> bool {
+        self.import_turn.try_lock().is_none() || self.state().passive.is_some()
+    }
+
+    fn check_capture(&self) -> Result<(), RuntimeError> {
+        if self.passive_busy() {
+            return fail("Finish or stop YMinutes before starting another capture");
+        }
+        Ok(())
     }
 
     pub fn capture_meeting(
@@ -458,6 +576,9 @@ impl MeetingRuntime {
         else {
             return Ok(ChatOutcome::Inactive);
         };
+        if meeting["importKey"].is_string() {
+            return Ok(ChatOutcome::Inactive);
+        }
         let id = meeting["id"].as_str().unwrap_or_default().to_owned();
         let start_ms = meeting["createdAt"]
             .as_str()
@@ -498,7 +619,11 @@ impl MeetingRuntime {
         let Some(id) = id else {
             return Ok(false);
         };
-        if self.database.get_meeting(&id)?.is_none() {
+        if self
+            .database
+            .get_meeting(&id)?
+            .is_none_or(|meeting| meeting["importKey"].is_string())
+        {
             return Ok(false);
         }
         self.database.set_meet(&id, code.as_deref()).await?;
@@ -563,6 +688,16 @@ impl MeetingRuntime {
         let Some(id) = id.filter(|id| self.exists(id)) else {
             return fail("Select or start a meeting first");
         };
+        if self.database.get_meeting(&id)?.is_some_and(|row| {
+            row["importKey"].is_string()
+                && (row["captureID"].is_string()
+                    || (input.action == "delete" && self.import_turn.try_lock().is_none())
+                    || (row["status"] != "stopped" && input.action != "delete"))
+        }) {
+            return fail(
+                "Stop the selected YMinutes source and finish importing its evidence first",
+            );
+        }
         if matches!(
             input.action,
             "stop" | "retry" | "delete" | "correct" | "reconcile"
@@ -627,14 +762,10 @@ impl MeetingRuntime {
                     .capture_meeting(None)?
                     .is_none_or(|meeting| meeting.meeting_id == id);
                 self.database.delete_meeting(&id).await?;
+                self.forget_meeting(&id).await;
                 if surfaces_older && let Some(older) = self.capture_meeting(None)? {
                     self.stop(&older.meeting_id).await?;
                 }
-                let mut state = self.state();
-                if state.selected.as_deref() == Some(&id) {
-                    state.selected = None;
-                }
-                drop(state);
                 return self.status(None);
             }
             _ => (),
@@ -643,6 +774,7 @@ impl MeetingRuntime {
     }
 
     async fn start(&self, input: &Control) -> Result<Value, RuntimeError> {
+        self.check_capture()?;
         let (active, backlog) = {
             let state = self.state();
             (
@@ -718,7 +850,14 @@ impl MeetingRuntime {
             return fail("Finding not found");
         };
         let confirm = input.action == "confirm";
-        finding["status"] = json!(if confirm { "confirmed" } else { "rejected" });
+        if confirm && finding["stale"] == true {
+            return fail("Supporting evidence changed; analyze the correction before confirming");
+        }
+        let status = if confirm { "confirmed" } else { "rejected" };
+        if finding["status"] == status {
+            return Ok(());
+        }
+        finding["status"] = json!(status);
         let approval = json!({
             "id": uuid()?,
             "meetingID": id,
@@ -747,16 +886,18 @@ impl MeetingRuntime {
         let _gate = self.intelligence.commit().await;
         let text = input.text.clone().unwrap_or_default();
         let segment_id = input.segment_id.clone().unwrap_or_default();
-        let segment = self
-            .database
-            .segments(id, -1, 10_000)?
-            .into_iter()
-            .find(|item| item["id"].as_str() == Some(&segment_id));
+        let (db, meeting, key) = (self.database.clone(), id.to_owned(), segment_id.clone());
+        let segment = crate::exec::spawn_blocking(move || db.segment(&meeting, &key))
+            .await
+            .map_err(|_| RuntimeError("Evidence read interrupted".into()))??;
         let Some(segment) =
             segment.filter(|item| item["state"] == "final" && !text.trim().is_empty())
         else {
             return fail("A finalized segment and nonempty correction are required");
         };
+        if segment["text"] == text {
+            return Ok(());
+        }
         let cites = |value: &Value| {
             value["sourceSegmentIds"]
                 .as_array()
@@ -766,9 +907,12 @@ impl MeetingRuntime {
             .database
             .findings(id)?
             .into_iter()
-            .filter(|finding| cites(finding) && finding["status"] == "confirmed")
+            .filter(|finding| cites(finding))
             .map(|mut finding| {
-                finding["status"] = json!("unconfirmed");
+                if finding["status"] == "confirmed" {
+                    finding["status"] = json!("unconfirmed");
+                }
+                finding["stale"] = json!(true);
                 finding
             })
             .collect::<Vec<_>>();
@@ -808,13 +952,16 @@ impl MeetingRuntime {
             .chain([&approval])
             .map(to_store)
             .collect::<Result<Vec<_>, _>>()?;
-        let (segment_key, corrected) = (segment_id.clone(), text.clone());
+        let (segment_key, corrected, meeting) = (segment_id.clone(), text.clone(), id.to_owned());
+        let revision = segment["revision"].as_u64().unwrap_or(1);
         let counts = (findings.len(), proposals.len(), plan.is_some());
         self.database
             .write(move |tx| {
-                records::correct_segment(
+                records::revise_segment(
                     tx,
+                    &meeting.as_str().into(),
                     &segment_key.as_str().into(),
+                    revision,
                     &corrected.as_str().into(),
                 )?;
                 let (findings, rest) = records_to_write.split_at(counts.0);
@@ -842,14 +989,21 @@ impl MeetingRuntime {
         hints.truncate(64);
         let mut value = self.config().to_value();
         value["vocabulary"]["hints"] = json!(hints);
-        self.state().config = MeetingConfig::parse(&value)?;
-        self.save_config()?;
-        self.analyze_later(id, true, true);
+        let next = MeetingConfig::parse(&value)?;
+        self.save_config(&next).await?;
+        self.state().config = next;
+        if segment.get("evidenceID").is_none() {
+            self.analyze_later(id, true, false);
+        }
         Ok(())
     }
 
     async fn load(&self) -> Result<(), RuntimeError> {
-        if self.state().provider.is_some() {
+        let existing = self.state().provider.clone();
+        if let Some(provider) = existing {
+            if provider.pins_profile() && !provider.health_check().await?.healthy {
+                return fail("Reselect the Meeting API-key profile before starting capture");
+            }
             return Ok(());
         }
         let config = {
@@ -858,50 +1012,53 @@ impl MeetingRuntime {
             state.health.error = None;
             state.config.transcription.clone()
         };
-        let model = config.model.clone();
-        let attempt = async {
-            let provider = (self.provider_factory)(&config)?;
-            let started = async {
-                provider.initialize(&config).await?;
-                let health = provider.health_check().await?;
-                if !health.healthy {
-                    return Err(TranscriptionError {
-                        kind: super::transcription::ErrorKind::Failure,
-                        message: "Transcription provider is unhealthy".into(),
-                    });
-                }
-                Ok(health)
-            }
-            .await;
-            match started {
-                Ok(health) => Ok((provider, health)),
-                Err(error) => {
-                    provider.dispose().await;
-                    Err(error)
-                }
-            }
-        }
-        .await;
-        match attempt {
+        match self.prepare_provider(&config, false).await {
             Ok((provider, health)) => {
-                let metrics = health.metrics.unwrap_or_default();
                 let mut state = self.state();
-                state.health = Health {
-                    model,
-                    provider: provider.id().to_owned(),
-                    device: metrics.device.unwrap_or(config.device),
-                    status: "ready",
-                    warning: metrics.warning,
-                    error: None,
-                };
+                state.health = health;
                 state.provider = Some(provider);
                 Ok(())
             }
             Err(error) => {
                 let mut state = self.state();
                 state.health.status = "error";
-                state.health.error = Some(sanitize_error(&error.message));
-                Err(error.into())
+                state.health.error = Some(sanitize_error(&error.0));
+                Err(error)
+            }
+        }
+    }
+
+    async fn prepare_provider(
+        &self,
+        config: &TranscriptionConfig,
+        recovering: bool,
+    ) -> Result<(Arc<dyn TranscriptionProvider>, Health), RuntimeError> {
+        let provider = (self.provider_factory)(config)?;
+        let started = async {
+            if recovering && provider.pins_profile() {
+                return fail("Retained audio cannot be sent to a different live profile");
+            }
+            provider.initialize(config).await?;
+            let health = provider.health_check().await?;
+            if !health.healthy {
+                return fail("Transcription provider is unhealthy");
+            }
+            let metrics = health.metrics.unwrap_or_default();
+            Ok(Health {
+                model: config.model.clone(),
+                provider: provider.id().to_owned(),
+                device: metrics.device.unwrap_or_else(|| config.device.clone()),
+                status: "ready",
+                warning: metrics.warning,
+                error: None,
+            })
+        }
+        .await;
+        match started {
+            Ok(health) => Ok((provider, health)),
+            Err(error) => {
+                provider.dispose().await;
+                Err(error)
             }
         }
     }
@@ -1029,6 +1186,7 @@ impl MeetingRuntime {
         microphone: bool,
         confirmed: bool,
     ) -> Result<Value, RuntimeError> {
+        self.check_capture()?;
         let (config, active, selected, ready) = {
             let state = self.state();
             (
@@ -1110,6 +1268,7 @@ impl MeetingRuntime {
         open: impl FnOnce() -> Result<T, String> + Send + 'static,
         microphone: Option<bool>,
     ) -> Result<Value, RuntimeError> {
+        self.check_capture()?;
         let confirmed = microphone.is_some();
         if capture_id.is_empty()
             || capture_id.len() > 128
@@ -1179,12 +1338,14 @@ impl MeetingRuntime {
         let audio = {
             let state = self.state();
             if state.shutdown
-                || state.changing
                 || state.active.as_deref() != Some(meeting_id)
                 || state.active_capture_id.as_ref() != Some(&input.capture_id)
                 || state.failed_capture.is_some()
             {
                 return Ok(NativeAudioOutcome::Stopped);
+            }
+            if state.changing {
+                return Ok(NativeAudioOutcome::Backpressure);
             }
             state.audio.clone()
         };
@@ -1476,7 +1637,7 @@ impl MeetingRuntime {
             signal: None,
         };
         let error = match &provider {
-            Some(provider) => match provider.transcribe(chunk, context()).await {
+            Some(provider) => match provider.transcribe_confirmed(chunk, context()).await {
                 Ok(results) => return Ok(results),
                 Err(error) => error,
             },
@@ -1493,25 +1654,24 @@ impl MeetingRuntime {
         ) else {
             return Err(error);
         };
-        if *fallback_model == model {
+        if *fallback_model == model || super::transcription::is_live_provider(fallback_provider) {
             return Err(error);
         }
-        if let Some(provider) = &provider {
-            provider.dispose().await;
-        }
-        self.state().provider = None;
         let mut selected = config.transcription.clone();
         selected.provider = fallback_provider.clone();
         selected.model = fallback_model.clone();
         let replacement = (self.provider_factory)(&selected)?;
         let attempt: Result<_, TranscriptionError> = async {
             replacement.initialize(&selected).await?;
-            let results = replacement.transcribe(chunk, context()).await?;
+            let results = replacement.transcribe_confirmed(chunk, context()).await?;
             Ok((results, replacement.health_check().await?))
         }
         .await;
         match attempt {
             Ok((results, health)) => {
+                if let Some(provider) = provider {
+                    provider.dispose().await;
+                }
                 let metrics = health.metrics.unwrap_or_default();
                 let mut state = self.state();
                 state.health = Health {
@@ -1556,7 +1716,7 @@ impl MeetingRuntime {
 
     async fn finalize_recovered(&self, id: &str) -> Result<(), RuntimeError> {
         for mut segment in self.database.segments(id, -1, 10_000)? {
-            if segment["state"] == "temporary" {
+            if segment["state"] == "temporary" && segment.get("evidenceID").is_none() {
                 segment["state"] = json!("final");
                 self.database.put_segment(&segment).await?;
             }
@@ -1565,6 +1725,7 @@ impl MeetingRuntime {
     }
 
     async fn resume_interrupted(&self, id: &str) -> Result<(), RuntimeError> {
+        self.check_capture()?;
         let Some(meeting) = self.capture_meeting(Some(id))? else {
             return fail("Select a capture meeting before retrying");
         };
@@ -1623,11 +1784,24 @@ impl MeetingRuntime {
                 None => false,
             };
             if !healthy {
+                if provider
+                    .as_ref()
+                    .is_some_and(|provider| provider.pins_profile())
+                {
+                    return fail(
+                        "The selected live profile is unavailable. Retained audio was not sent to another account.",
+                    );
+                }
+                let config = self.config().transcription;
+                let (replacement, health) = self.prepare_provider(&config, true).await?;
+                {
+                    let mut state = self.state();
+                    state.provider = Some(replacement);
+                    state.health = health;
+                }
                 if let Some(provider) = provider {
                     provider.dispose().await;
                 }
-                self.state().provider = None;
-                self.load().await?;
             }
         }
         audio.drain(true).await?;
@@ -1648,10 +1822,11 @@ impl MeetingRuntime {
 
     pub async fn stop(&self, id: &str) -> Result<(), RuntimeError> {
         if self.state().active.as_deref() != Some(id) {
-            let interrupted = self
-                .database
-                .get_meeting(id)?
-                .is_some_and(|row| row["status"] == "interrupted");
+            let row = self.database.get_meeting(id)?;
+            if row.as_ref().is_some_and(|row| row["importKey"].is_string()) {
+                return fail("Use the selected YMinutes meeting to stop passive capture");
+            }
+            let interrupted = row.is_some_and(|row| row["status"] == "interrupted");
             self.finalize_recovered(id).await?;
             self.database
                 .update_meeting(id, Some("stopped"), Change::Keep, Change::Keep)
@@ -1753,37 +1928,71 @@ impl MeetingRuntime {
                 return fail("Stop capture before changing streaming configuration");
             }
         }
-        self.state().changing = true;
-        let outcome = self.apply_configuration(next).await;
-        self.state().changing = false;
+        let changing_provider = self.state().config.transcription != next.transcription;
+        if changing_provider {
+            self.state().changing = true;
+        }
+        let outcome = self.apply_configuration(next, changing_provider).await;
+        if changing_provider {
+            self.state().changing = false;
+        }
         outcome
     }
 
-    async fn apply_configuration(&self, next: MeetingConfig) -> Result<(), RuntimeError> {
-        self.settled().await;
+    async fn apply_configuration(
+        &self,
+        next: MeetingConfig,
+        changing_provider: bool,
+    ) -> Result<(), RuntimeError> {
         let audio = self.state().audio.clone();
-        let recovering = audio
-            .as_ref()
-            .is_some_and(|audio| audio.stats().error.is_some());
-        if !recovering {
+        let recovering = changing_provider
+            && audio
+                .as_ref()
+                .is_some_and(|audio| audio.stats().error.is_some());
+        if recovering {
+            let state = self.state();
+            if state
+                .provider
+                .as_ref()
+                .is_none_or(|provider| provider.pins_profile())
+                || state.config.transcription.model == next.transcription.model
+            {
+                return fail(
+                    "Retry retained audio with the original profile or delete the meeting before changing transcription settings",
+                );
+            }
+        } else if changing_provider {
             if let Some(audio) = &audio {
                 audio.flush().await?;
             }
             self.finalize_provisional().await?;
-            self.settled().await;
         }
-        let provider = self.state().provider.take();
-        if let Some(provider) = provider {
-            provider.dispose().await;
-        }
-        let previous = std::mem::replace(&mut self.state().config, next.clone());
-        if let Err(error) = self.load().await {
-            self.state().config = previous;
-            self.load().await?;
+        let replacement = if changing_provider {
+            Some(
+                self.prepare_provider(&next.transcription, recovering)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        if let Err(error) = self.save_config(&next).await {
+            if let Some((provider, _)) = replacement {
+                provider.dispose().await;
+            }
             return Err(error);
         }
+        let previous = {
+            let mut state = self.state();
+            state.config = next.clone();
+            replacement.and_then(|(provider, health)| {
+                state.health = health;
+                state.provider.replace(provider)
+            })
+        };
         self.intelligence.configure(intelligence_settings(&next));
-        self.save_config()?;
+        if let Some(provider) = previous {
+            provider.dispose().await;
+        }
         if recovering && let Some(audio) = &audio {
             let (active, meeting) = {
                 let state = self.state();
@@ -1803,30 +2012,34 @@ impl MeetingRuntime {
             }
         }
         if let Some(days) = next.storage.retention_days {
-            self.database.retain(f64::from(days)).await?;
+            let removed = self.database.retain_meetings(f64::from(days)).await?;
+            for id in removed {
+                self.forget_meeting(&id).await;
+            }
         }
         Ok(())
     }
 
-    fn save_config(&self) -> Result<(), RuntimeError> {
-        use std::io::Write;
+    async fn save_config(&self, next: &MeetingConfig) -> Result<(), RuntimeError> {
         let file = self.directory.join("settings.json");
         let temporary = self.directory.join("settings.json.tmp");
-        let text = serde_json::to_string_pretty(&self.config().to_value())
+        let text = serde_json::to_string_pretty(&next.to_value())
             .map_err(|error| RuntimeError(error.to_string()))?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let io = |error: std::io::Error| RuntimeError(error.to_string());
-        options
-            .open(&temporary)
-            .and_then(|mut handle| handle.write_all(text.as_bytes()))
-            .map_err(io)?;
-        std::fs::rename(&temporary, file).map_err(io)
+        crate::exec::spawn_blocking(move || {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(&temporary)?.write_all(text.as_bytes())?;
+            std::fs::rename(&temporary, file)
+        })
+        .await
+        .map_err(|_| RuntimeError("Meeting settings write interrupted".into()))?
+        .map_err(|error| RuntimeError(error.to_string()))
     }
 
     pub async fn settled(&self) {
@@ -1854,7 +2067,7 @@ impl MeetingRuntime {
 
     async fn close_owned_work(&self) -> Result<(), RuntimeError> {
         self.state().changing = true;
-        let mut failure = None;
+        let mut failure = self.shutdown_passive().await.err().map(RuntimeError);
         let (active, audio, native) = {
             let mut state = self.state();
             (
@@ -1918,7 +2131,12 @@ impl MeetingRuntime {
     ) {
         let (intelligence, meeting) = (self.intelligence.clone(), meeting_id.to_owned());
         self.schedule(async move {
-            if work.await.is_err() {
+            if work.await.is_err()
+                && matches!(
+                    intelligence.state(&meeting)["error"].as_str(),
+                    None | Some(super::intelligence::RETRYABLE)
+                )
+            {
                 intelligence.fail(
                     &meeting,
                     "Meeting processing failed; retained evidence is available. Retry explicitly.",
@@ -1950,11 +2168,8 @@ impl MeetingRuntime {
             next.knowledge.mcp_enabled = knowledge.mcp_enabled;
             next.knowledge.bindings = knowledge.bindings.clone();
         }
-        let previous = std::mem::replace(&mut self.state().config, next.clone());
-        if let Err(error) = self.save_config() {
-            self.state().config = previous;
-            return Err(error);
-        }
+        self.save_config(&next).await?;
+        self.state().config = next.clone();
         self.intelligence.configure(intelligence_settings(&next));
         Ok(())
     }

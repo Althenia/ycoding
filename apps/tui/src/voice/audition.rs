@@ -217,6 +217,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn meeting_clip_does_not_talk_over_a_voice_audition_or_stop_it() {
+        let mut app = crate::session::App::meeting_clip_fixture(None);
+        let fake = FakeAudition::default();
+        app.voice
+            .audition
+            .start_with(Provider::GeminiLive, VoiceOptions::default(), |_, _| {
+                Ok(Handle::Fake(fake.clone()))
+            });
+        let generation = app.voice.audition.generation;
+        let size = (80, 24);
+        for event in [
+            AuditionEvent::Connecting,
+            AuditionEvent::Playing {
+                played_samples: 10,
+                received_samples: 20,
+                level: 0.5,
+            },
+        ] {
+            app.voice.audition.update(generation, Some(event));
+            app.press(terminal::Key::Char(' '), size);
+            let text = crate::testing::grid(&crate::view::frame(&app, size))
+                .rows()
+                .join("\n");
+            assert!(
+                text.contains("Stop Voice") && text.contains("Space play"),
+                "{text}"
+            );
+            assert!(!app.voice.is_active());
+            assert!(app.voice.audition.is_active());
+            assert_eq!(fake.stops(), 0);
+        }
+        app.voice
+            .audition
+            .update(generation, Some(AuditionEvent::Ended));
+        app.press(terminal::Key::Char(' '), size);
+        let text = crate::testing::grid(&crate::view::frame(&app, size))
+            .rows()
+            .join("\n");
+        assert!(
+            text.contains("Playback unavailable") && !text.contains("Stop Voice"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn audition_lifecycle_tracks_generation_progress_and_discards_stale_events() {
         let mut state = AuditionState::default();
         assert!(state.progress_line().is_none());

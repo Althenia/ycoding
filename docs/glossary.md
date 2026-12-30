@@ -92,6 +92,14 @@ One definition per term, with the page that specifies it. Source uses these word
 | Shared knowledge | The OKF bundle that spans repositories. It is never recalled automatically. | [Memory](./memory.md#automatic-recall) |
 | Embedding model | The local `BAAI/bge-small-en-v1.5` model used for semantic ranking. It is not a conversational model. | [Cue & Recall](./cue-retrieval.md#embedding-model-provisioning) |
 
+## Meetings
+
+| Term | Meaning | Specified in |
+| --- | --- | --- |
+| Moment | A timed observation in a meeting. Its local revision can change on correction; a source revision identifies the imported observation. Only finalized moments can support findings. | [Engineering review](./meeting-intelligence.md#engineering-review) |
+| Finding | A reviewable conclusion that cites moments and can include inspected sources and acceptance criteria. Confirmation alone does not start work. | [Linked work](./meeting-intelligence.md#linked-work) |
+| YMinutes | An independent local MCP server for scoped recording packages and evidence retrieval. It neither runs the engineering analysis nor speaks to the room. | [Setup](./meeting-intelligence.md#yminutes-setup) |
+
 ## Integrations
 
 | Term | Meaning | Specified in |

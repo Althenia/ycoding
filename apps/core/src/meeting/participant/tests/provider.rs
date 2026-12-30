@@ -117,7 +117,7 @@ impl Wire {
             );
             send(&mut ws, json!({"setupComplete":{}})).await;
         } else {
-            let session = json!({"type":"realtime","id":"sess_meeting"});
+            let session = json!({"type":"realtime","id":"sess_meeting","model":"gpt-realtime"});
             send(&mut ws, json!({"type":"session.created","session":session})).await;
             let format = json!({"type":"audio/pcm","rate":24000});
             assert_eq!(

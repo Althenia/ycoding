@@ -35,6 +35,9 @@ async fn one_hour_of_packets_stays_bounded_and_preserves_the_terminal_timestamp(
             on_gap: Arc::new(|_| panic!("Unexpected gap")),
         })
         .unwrap();
+        let mut peak = 0.0_f64;
+        let mut peak_backlog = 0;
+        let mut admitted = 0;
         for sequence in 0..3600 {
             audio
                 .push(packet(
@@ -45,12 +48,17 @@ async fn one_hour_of_packets_stays_bounded_and_preserves_the_terminal_timestamp(
                 ))
                 .await
                 .unwrap();
+            admitted += 1;
+            peak = peak.max(audio.stats().buffered_seconds);
+            peak_backlog = peak_backlog.max(audio.stats().backlog);
             assert!(audio.stats().buffered_seconds <= 60.0);
         }
         audio.close().await.unwrap();
         let windows = windows.lock().unwrap();
         assert_eq!(windows.first().unwrap().0, 0.0);
         assert_eq!(windows.last().unwrap().1, 3_600_000.0);
+        let gaps = windows.windows(2).filter(|pair| pair[1].0 > pair[0].1).count();
+        eprintln!("one hour: {admitted} accepted packets, {gaps} gaps, {peak} s peak buffer, {peak_backlog} chunks peak post-drain backlog, {} final", audio.stats().backlog);
         assert!(windows.windows(2).all(|pair| pair[1].0 <= pair[0].1));
         assert_eq!(audio.stats().backlog, 0);
     })

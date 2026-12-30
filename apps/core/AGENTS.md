@@ -28,6 +28,8 @@ It does not own wire shapes (`apps/schema`, `protocol/ycoding/v5`), storage engi
 | `src/dots`, `src/cca` | Native Dots host; CCA executor ([dots](./src/dots/AGENTS.md), [cca](./src/cca/AGENTS.md)). |
 | `src/resources`, `src/harness`, `src/instructions` | Configuration, catalogs, credentials, in-repo MCP client (`src/resources/mcp/{protocol.rs, session.rs, http.rs, stdio.rs, transport.rs, client.rs, oauth.rs}`), agents, skills, memory, Harness² (own guides). |
 | `src/meeting/` | Chat-started and same-room meeting capture (macOS system audio or a shared tab), host consent, analysis, per-Location participant controls, private Session binding and the isolated Attendee transport. Keep capture mutually exclusive with a live participant join. |
+| `src/meeting/sources.rs`, `src/meeting/runtime/review.rs`, `src/meeting/intelligence.rs` | Authorized file ranges, the Location's YMinutes MCP binding, [scoped media metadata and access checks](../../specs/plugin-mcp.md#bounded-yminutes-media), retained review pages, corrections, inspection checkpoints and linked work. Match [Harness² guidance](../../docs/harness.md#delivery) only on inspected paths; the analysis Session has no tools or preview bytes. |
+| `src/meeting/work.rs`, `src/session/analysis/erasure.rs` | Linked input evidence and removal of owned private analysis and Ask Sessions. Keep the original project and independent work. Check `meeting_session`, `meeting_service` and Runtime `meeting_engineering`. |
 | `src/mcp_events`, `model_incident` (including `report.rs` and `report/` for incident rankings, time counters and window admission), `observability`, `telemetry`, `regexp`, `job.rs`, `remote.rs`, `usage_dashboard.rs`, `usage_view.rs` | Supporting services and prepared CQRS read views. |
 | `tests/` | One integration target per file; `*_support/` directories hold shared helpers. |
 | `build.rs` | Compiles `protocol/ycoding/extension/v6/extension.proto` with `prost-build` (honors `PROTOC`); links the clang runtime and builds/links `src/meeting/macos_audio.m` on macOS. |
@@ -58,9 +60,13 @@ It does not own wire shapes (`apps/schema`, `protocol/ycoding/v5`), storage engi
 ```sh
 cargo test --locked -p ycoding-core --test <file> [<case> -- --exact]
 cargo test --locked -p ycoding-core --lib <module>::
+cargo test --locked -p ycoding-core --test 'meeting_*'
+cargo test --locked -p ycoding-core --test prompt_prefix_stability meeting::
 cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-core --all-targets -- -D warnings
 python3 script/rust-workspace-check.py   # dependencies or test layout changed
 ```
+
+For `meeting_passive`, use the [isolated YMinutes setup](../../docs/meeting-intelligence.md#ownership-and-checks). Keep the stdio server real and the device and provider synthetic. A metadata lookup does not verify the media transfer.
 
 Representative targets: `session_lifecycle`, `session_execution`, `session_runner_integration`, `coordination_admission`, `guardrail_decision`, `policy_permissions`, `child_permission_inheritance`, `tool_registry`, `event_feed`, `prompt_prefix_stability`. Run named files only. The `history_concurrency` and `cue_recall` benchmarks are `harness = false` and run only on request.

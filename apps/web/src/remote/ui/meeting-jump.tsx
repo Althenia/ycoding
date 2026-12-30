@@ -1,4 +1,4 @@
-import { Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js"
+import { Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
 import {
   isMeetingJumpScreen,
   meetingReadiness,
@@ -41,12 +41,16 @@ export type MeetingScreenHostProps = {
   readonly connected: boolean
   readonly generation: number
   readonly deviceID?: string
+  readonly deviceName?: string
+  readonly projectName?: string
   readonly workspaceID?: string
   readonly readiness?: MeetingReadiness
   readonly initialScreen?: MeetingScreen
   readonly openScreen?: MeetingScreen
   readonly variant?: "inline" | "standalone"
+  readonly sessionID?: string
   readonly onOpenSession?: (sessionID: string) => void
+  readonly onOpenWork?: (sessionID: string) => void
   readonly onScreenChange?: (screen: MeetingScreen | undefined) => void
   readonly onClose?: () => void
   readonly onBack?: () => void
@@ -122,7 +126,9 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
     onCleanup(() => window.removeEventListener("keydown", onKeyDown))
   })
 
-  createMeetingScreenLoad([screen, () => props.connected, () => props.generation, () => props.deviceID, () => props.workspaceID, () => !!props.meeting.pending()], () => {
+  const [recentQuery, setRecentQuery] = createSignal("")
+  createEffect(on(createMemo(() => JSON.stringify([props.deviceID, props.workspaceID])), () => setRecentQuery(""), { defer: true }))
+  createMeetingScreenLoad([screen, () => props.connected, () => props.generation, () => props.deviceID, () => props.workspaceID, props.meeting.pending], () => {
     const current = screen()
     if (!current || !props.connected || props.meeting.pending()) return
     const room = activeRoom()
@@ -138,8 +144,8 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
         setVoiceReadiness(readVoiceReadiness(result))
       }, () => undefined)
     }
-    if (current === "home" || current === "recap" || current === "sources") {
-      void props.meeting.listRecent({ deviceID: props.deviceID, generation: props.generation }, props.workspaceID)
+    if (current === "home" || current === "sources") {
+      void props.meeting.listRecent({ deviceID: props.deviceID, generation: props.generation }, props.workspaceID, recentQuery())
     }
     onCleanup(() => { cancelled = true })
   })
@@ -148,26 +154,27 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
     { deviceID: props.deviceID, generation: props.generation }, props.workspaceID,
   )
 
-  const handleOpenRecent = (id: string) => {
-    if (!props.connected || !props.deviceID || !props.workspaceID) return
-    if (!ownsHistory()) return
-    const item = props.meeting.recent().find(entry => entry.id === id)
-    if (!item) return
+  const handleOpenRecent = async (id: string, imported = false) => {
+    if (!props.connected || !props.deviceID || !props.workspaceID || !ownsHistory()) return false
+    const item = imported ? id : props.meeting.recent().find(entry => entry.id === id)
+    if (!item) return false
     const startedScreen = screen()
-    void props.meeting.openRecent({ deviceID: props.deviceID, generation: props.generation }, props.workspaceID, item).then(ok => {
-      if (ok && ownsHistory() && screen() === startedScreen && startedScreen !== undefined) updateScreen("recap")
-    })
+    const ok = await props.meeting.openRecent({ deviceID: props.deviceID, generation: props.generation }, props.workspaceID, item)
+    if (!ok || !ownsHistory() || screen() !== startedScreen || !startedScreen) return false
+    updateScreen("recap")
+    return true
   }
 
   const handleSearchRecent = (query: string) => {
     if (!props.connected || !props.deviceID || !props.workspaceID) return
+    setRecentQuery(query)
     void props.meeting.listRecent({ deviceID: props.deviceID, generation: props.generation }, props.workspaceID, query)
   }
 
   const reopened = () => {
     const entry = props.meeting.reopened()
     if (!entry) return undefined
-    if (!ownsHistory()) return undefined
+    if (entry.workspaceID !== props.workspaceID || entry.scope.deviceID !== props.deviceID) return undefined
     return entry
   }
 
@@ -191,6 +198,7 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
     id: item.id,
     title: item.title,
     when: item.updatedAt,
+    source: item.source, coverage: item.coverage, unresolved: item.unresolved,
     elapsedMs: item.elapsedMs,
   }))
 
@@ -225,6 +233,8 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
             connected={props.connected}
             generation={props.generation}
             deviceID={props.deviceID}
+            deviceName={props.deviceName}
+            projectName={props.projectName}
             workspaceID={props.workspaceID}
             readiness={props.readiness ?? meetingReadiness()}
             snapshot={historyEntry() ? undefined : activeRoom()?.snapshot}
@@ -232,12 +242,18 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
             titleOverride={historyEntry()?.item.title}
             elapsedMs={historyEntry()?.item.elapsedMs}
             historyStatus={historyEntry()?.item.status}
+            historySource={historyEntry()?.item.source}
             recent={ownsHistory() ? recentSummaries() : []}
+            recentLoading={props.connected && (!ownsHistory() || props.meeting.recentLoading())}
             recentError={ownsHistory() && props.meeting.recentError() || undefined}
             initialScreen={screen()}
             listenScreenEvents={false}
             onStart={props.connected && props.deviceID && props.workspaceID ? handleExplicitStart : undefined}
+            sessionID={props.sessionID}
+            onOpenSession={props.onOpenSession}
+            onOpenWork={props.onOpenWork}
             onOpenRecent={handleOpenRecent}
+            onOpenImport={id => handleOpenRecent(id, true)}
             onSearchRecent={handleSearchRecent}
             onRename={activeTargetID() ? handleRename : undefined}
             onScreenChange={updateScreen}

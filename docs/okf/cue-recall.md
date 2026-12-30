@@ -12,7 +12,7 @@ tags:
 - memory-recall
 generated:
   by: agent:ycoding
-  at: '2026-12-28T07:34:10+07:00'
+  at: '2026-12-29T13:49:08+00:00'
 verified: []
 sources:
 - id: cue-doc
@@ -118,7 +118,9 @@ Web reads Recall and lifecycle history on open and refresh without moving the tr
 ## Distinctions
 
 Cue and Recall is YCoding's own engine in `apps/core`, and it is unrelated to the GISX OKF engine, which no code or documentation in the YCoding repository references.[^cue-doc]
-The Meeting extension and the web documentation search score text with their own scorers and do not use this engine.[^cue-doc]
+The native Meeting analysis agent has no memory tool. Only project paths inspected for the current input can cue existing Harness² lessons. A `cue` receipt can record a `harness:` source or an abstention; a withheld match sends no lesson text. An independent analysis input does not inherit the prior lesson or question.[^cue-doc][^runner][^recall]
+
+Meeting document retrieval uses explicit MCP bindings. The separate TypeScript Meeting extension and web documentation search have their own scorers.[^cue-doc]
 
 ## Related Concepts
 

@@ -358,6 +358,10 @@ impl Voice {
         self.device.is_some()
     }
 
+    pub(crate) fn output_busy(&self) -> bool {
+        self.is_active() || self.audition.is_active()
+    }
+
     fn resolve_route(&mut self, capabilities: &Capabilities) -> bool {
         if capabilities.voice_routes.is_some() {
             let chosen = if let Some(saved) = self.preferences.route_id.as_deref() {
@@ -895,6 +899,21 @@ mod tests {
             Ok(Device::Fake(fake.clone()))
         });
         fake
+    }
+
+    #[test]
+    fn meeting_clip_never_interrupts_an_active_voice_call() {
+        let mut app = App::meeting_clip_fixture(None);
+        let fake = start(&mut app.voice, &ready_caps());
+        let size = (80, 24);
+        app.press(Key::Char(' '), size);
+        let shown = text(&app, size);
+        assert!(
+            shown.contains("Stop Voice") && shown.contains("Space play"),
+            "{shown}"
+        );
+        assert!(app.voice.is_active());
+        assert!(fake.0.borrow().is_empty());
     }
 
     #[test]

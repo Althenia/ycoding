@@ -1,5 +1,8 @@
+mod engineering;
 mod idle;
 mod visuals;
+
+pub(super) use engineering::EngineeringAction;
 
 use super::*;
 use crate::{
@@ -153,6 +156,8 @@ pub(super) enum RecapTab {
 
 #[derive(Clone)]
 pub(super) enum Action {
+    Engineering(EngineeringAction),
+    ScopedEngineering(EngineeringAction, Arc<engineering::Scope>),
     Mode(Participation),
     Speaking,
     Transcript,
@@ -212,6 +217,7 @@ impl RecordingClock {
 }
 
 pub(super) struct Panel {
+    engineering: engineering::Reader,
     clock: RecordingClock,
     before_gap: Option<String>,
     pub directory: Option<String>,
@@ -264,6 +270,7 @@ impl Panel {
 
     pub(super) fn new(directory: Option<String>) -> Self {
         Self {
+            engineering: engineering::Reader::default(),
             clock: RecordingClock::default(),
             before_gap: None,
             directory,
@@ -603,7 +610,14 @@ impl Controls<'_> {
                 mode.wire(),
                 mode.label(),
                 action,
-                enabled,
+                enabled
+                    && live.is_none_or(|state| {
+                        engineering::speech_issue(
+                            &state.meeting,
+                            &Command::Control(Control::Mode(mode)),
+                        )
+                        .is_none()
+                    }),
                 Some(current == mode.wire()),
             )
         }))
@@ -640,6 +654,7 @@ impl Controls<'_> {
             Some(setup) => Command::Start(Box::new(setup), Some(join)),
             None => Command::Join(join),
         };
+        let available = available && engineering::speech_issue(view, &command).is_none();
         self.submit(
             "join",
             "Join Google Meet",
@@ -663,11 +678,14 @@ impl Controls<'_> {
 
 impl Desktop {
     pub(super) fn sync_meeting(&mut self, next: &State, window: &mut Window, cx: &mut App) {
+        self.finish_preview_exit(next);
         let Some(panel) = &mut self.meeting else {
             return;
         };
         let previous = &self.state.meeting;
         let view = &next.meeting;
+        panel.sync_engineering(previous, view, &mut self.inputs, window, cx);
+        panel.sync_preview(next, window, cx);
         if self.state.connection.revision() != next.connection.revision()
             || view.id() != previous.id()
         {
@@ -678,7 +696,11 @@ impl Desktop {
         if previous.id() != view.id() {
             if view.room.is_none() {
                 panel.mode = Participation::default();
-                self.inputs.retain(|k, _| !k.starts_with("meeting-"));
+                self.inputs.retain(|k, _| {
+                    !k.starts_with("meeting-")
+                        || k.starts_with("meeting-engineering-")
+                        || k == "meeting-recent-search"
+                });
             } else {
                 panel.follow_meeting(Screen::Live);
             }
@@ -722,7 +744,7 @@ impl Desktop {
             panel.follow_meeting(Screen::Recap);
             panel.refresh_recap = true;
         }
-        if previous.room.is_some() && view.room.is_none() {
+        if previous.room.is_some() && view.room.is_none() && !panel.engineering_open() {
             self.focus_field("meeting-url", window, cx);
             return;
         }
@@ -755,6 +777,14 @@ impl Desktop {
                 || view.room.as_ref().is_some_and(Room::active))
         {
             return None;
+        }
+        if (view.engineering.reload.is_some() || panel.pending_recent.is_some())
+            && panel.engineering.queued.is_none()
+            && !panel.engineering.read_failed
+            && view.current(self.state.connection.revision())
+            && panel.directory.as_ref() == Some(&view.directory)
+        {
+            return Some(Duration::ZERO);
         }
         Some(panel.poll.saturating_duration_since(Instant::now()))
     }
@@ -789,6 +819,14 @@ impl Desktop {
             && let Some(item) = panel.pending_recent.take()
         {
             Command::OpenRecent(item)
+        } else if view.directory == directory
+            && view.current(Some(revision))
+            && let Some(command) = panel.engineering.load(
+                &view.engineering,
+                matches!(panel.screen, Screen::Home | Screen::Sources),
+            )
+        {
+            command
         } else if panel.refresh_recap && view.room.as_ref().is_some_and(Room::terminal) {
             panel.refresh_recap = false;
             next_read(view.room.as_ref())
@@ -798,11 +836,18 @@ impl Desktop {
             return;
         };
         panel.poll = Instant::now() + read_interval(view.room.as_ref());
-        self.write(Intent::Meeting(Box::new(request(
+        let page = matches!(command, Command::Page(_));
+        if !self.write(Intent::Meeting(Box::new(request(
             &self.state,
             &directory,
             command,
-        ))));
+        )))) && page
+            && let Some(panel) = self.meeting.as_mut()
+        {
+            panel
+                .engineering
+                .read_refused(self.state.meeting.engineering.reload.is_some());
+        }
     }
 
     pub(super) fn poll_quick_recents(&mut self) {
@@ -847,7 +892,14 @@ impl Desktop {
             && handle
                 .update(cx, |root, window, cx| {
                     if let Some(desktop) = &mut root.0 {
-                        desktop.show_meeting(id, directory.as_deref(), recent.clone(), review);
+                        desktop.show_meeting(
+                            id,
+                            directory.as_deref(),
+                            recent.clone(),
+                            review,
+                            window,
+                            cx,
+                        );
                         if !offscreen_fixture(cx) {
                             activate_interactive_window(window, cx);
                         }
@@ -900,7 +952,14 @@ impl Desktop {
                     ) {
                         Ok(mut desktop) => {
                             desktop.main_window = parent;
-                            desktop.show_meeting(id, directory.as_deref(), recent, review);
+                            desktop.show_meeting(
+                                id,
+                                directory.as_deref(),
+                                recent,
+                                review,
+                                window,
+                                cx,
+                            );
                             Root(Some(desktop))
                         }
                         Err(error) => {
@@ -930,6 +989,8 @@ impl Desktop {
         directory: Option<&str>,
         recent: Option<crate::meeting::Recent>,
         review: bool,
+        window: &mut Window,
+        cx: &mut App,
     ) {
         let Some(screen) = Screen::from_id(id) else {
             return;
@@ -948,6 +1009,25 @@ impl Desktop {
             self.notice = Some("Finish reviewing speech before changing the meeting view.".into());
             return;
         }
+        if panel.engineering_open() && recent.is_none() && screen == Screen::Home && !review {
+            return;
+        }
+        if panel.engineering_open() {
+            self.dismiss_meeting_preview(window, cx);
+        }
+        let Some(panel) = self.meeting.as_mut() else {
+            return;
+        };
+        if panel.engineering_open() {
+            self.inputs
+                .retain(|key, _| !key.starts_with("meeting-engineering-"));
+            panel.engineering.reset();
+        }
+        if matches!(screen, Screen::Home | Screen::Sources)
+            && self.state.meeting.engineering.history.is_none()
+        {
+            panel.engineering.recheck = true;
+        }
         panel.screen = screen;
         panel.source_picker_open = screen == Screen::Sources;
         panel.tab = screen.tab();
@@ -964,6 +1044,8 @@ impl Desktop {
                 directory.as_deref(),
                 None,
                 self.screen_index.review_at.is_some(),
+                window,
+                cx,
             );
             return;
         }
@@ -972,11 +1054,24 @@ impl Desktop {
 
     pub(super) fn meeting_action(&mut self, action: Action, window: &mut Window, cx: &mut App) {
         match action {
+            Action::ListRecent if self.state.meeting.engineering.enabled => {
+                self.engineering_action(EngineeringAction::Search, None, window, cx);
+                return;
+            }
+            Action::Engineering(event) => {
+                self.engineering_action(event, None, window, cx);
+                return;
+            }
+            Action::ScopedEngineering(event, scope) => {
+                self.engineering_action(event, Some(&scope), window, cx);
+                return;
+            }
             Action::OpenScreen(id) => {
                 self.open_meeting_screen(id, window, cx);
                 return;
             }
             Action::Close => {
+                self.dismiss_meeting_preview(window, cx);
                 if let Some(main) = self.main_window
                     && main
                         .update(cx, |_, window, cx| {
@@ -1039,8 +1134,14 @@ impl Desktop {
         let state = self.state.clone();
         let view = &state.meeting;
         match action {
-            Action::Speaking => panel.speaking = !panel.speaking,
-            Action::Mode(mode) => panel.mode = mode,
+            Action::Speaking => {
+                panel.start_notice = None;
+                panel.speaking = !panel.speaking;
+            }
+            Action::Mode(mode) => {
+                panel.start_notice = None;
+                panel.mode = mode;
+            }
             Action::Transcript => {
                 panel.tab = Tab::Transcript;
                 if view.room.as_ref().is_none_or(Room::terminal) && view.selected_recent.is_some() {
@@ -1171,6 +1272,11 @@ impl Desktop {
                         return;
                     }
                 };
+                if let Some(reason) = engineering::speech_issue(view, &command) {
+                    panel.start_notice = Some(reason.into());
+                    self.meeting = Some(panel);
+                    return;
+                }
                 panel.start_notice = None;
                 panel.link_editor_open = false;
                 if !self.write(Intent::Meeting(Box::new(request(
@@ -1270,20 +1376,21 @@ impl Desktop {
             Action::RenameRecent(id) => {
                 if let Some(directory) = panel.directory.clone() {
                     let title = self.field_text("meeting-rename-title");
-                    let trimmed = title.trim();
-                    if !trimmed.is_empty()
-                        && trimmed.encode_utf16().count() <= 256
+                    if let Ok(command) = engineering::renamed(&id, &title)
+                        && view
+                            .selected_recent
+                            .as_ref()
+                            .is_some_and(|item| item.meeting_id == id)
+                        && view.current(state.connection.revision())
+                        && !view.reading
                         && self.write(Intent::Meeting(Box::new(request(
-                            &state,
-                            &directory,
-                            Command::Rename {
-                                id,
-                                title: trimmed.to_owned(),
-                            },
+                            &state, &directory, command,
                         ))))
                     {
                         self.inputs.remove("meeting-rename-title");
                         panel.rename_open = false;
+                    } else {
+                        panel.copy_notice = Some("Check the selected meeting and enter a title of 1–120 characters on one line.".into());
                     }
                 }
             }
@@ -1294,6 +1401,8 @@ impl Desktop {
                 }
             }
             Action::OpenScreen(_)
+            | Action::Engineering(_)
+            | Action::ScopedEngineering(..)
             | Action::Close
             | Action::Source(_)
             | Action::ToggleMic
@@ -1304,6 +1413,7 @@ impl Desktop {
                 let text = self.field_text("meeting-speech");
                 if panel.tab == Tab::Voice
                     && reviewable(&text)
+                    && engineering::speech_issue(view, &Command::Speak(text.clone())).is_none()
                     && view.speech_ready(
                         state.connection.revision(),
                         state.chat.selected_session.as_deref(),
@@ -1325,6 +1435,12 @@ impl Desktop {
                 self.focus_field("meeting-speech", window, cx);
             }
             Action::Submit(req) => {
+                if let Some(reason) = engineering::speech_issue(view, &req.command) {
+                    self.notice = Some(reason.into());
+                    panel.review = None;
+                    self.meeting = Some(panel);
+                    return;
+                }
                 let speech = matches!(req.command, Command::Speak(_));
                 if speech
                     && (panel.review.as_ref() != Some(&req)
@@ -1367,6 +1483,9 @@ impl Desktop {
     }
 
     pub(super) fn meeting_shows_room(&self) -> bool {
+        if self.meeting.as_ref().is_some_and(Panel::engineering_open) {
+            return false;
+        }
         let Some(room) = self.state.meeting.room.as_ref() else {
             return false;
         };
@@ -1393,7 +1512,9 @@ impl Desktop {
             .and_then(|p| p.directory.as_deref())
             .unwrap_or_default();
         let req = |cmd| request(state, dir, cmd);
-        let header_title = if showing_room {
+        let header_title = if self.meeting.as_ref().is_some_and(Panel::engineering_open) {
+            "Engineering review"
+        } else if showing_room {
             "Meeting"
         } else {
             self.meeting
@@ -1526,9 +1647,13 @@ impl Desktop {
             header = header.children(controls.primary(state, room, ""));
             let mute_label = if room.muted { "Unmute" } else { "Mute" };
             let mute = Command::Control(Control::Mute(!room.muted));
-            let can_mute = current && !room.paused() && room.phase != "leaving";
+            let can_mute = (current
+                || !room.muted && engineering::can_interrupt(view, state.connection.revision()))
+                && !room.paused()
+                && room.phase != "leaving";
             let interrupt = Command::Control(Control::Interrupt);
-            let can_interrupt = current && room.phase == "listening";
+            let can_interrupt = engineering::can_interrupt(view, state.connection.revision())
+                && room.phase == "listening";
             header = if room.capture() {
                 header
             } else if tight {
@@ -1572,7 +1697,8 @@ impl Desktop {
                             "Leave"
                         },
                         req(Command::Leave),
-                        current && !room.is_some_and(|r| r.phase == "leaving"),
+                        engineering::can_interrupt(view, state.connection.revision())
+                            && !room.is_some_and(|r| r.phase == "leaving"),
                     )
                     .text_color(rgb(p.danger_ink)),
             );
@@ -1640,6 +1766,9 @@ impl Desktop {
     ) -> AnyElement {
         let state = self.state.clone();
         let view = &state.meeting;
+        if self.meeting.as_ref().is_some_and(Panel::engineering_open) {
+            return self.engineering_surface(window, cx, p);
+        }
         if !self.meeting_shows_room() {
             return self.meeting_idle_screen(window, cx, p);
         }
@@ -1656,6 +1785,12 @@ impl Desktop {
                 row()
                     .px_4()
                     .child(caption("PRIVATE SESSION", p))
+                    .when(
+                        view.engineering.enabled
+                            && view.id().is_some()
+                            && !view.room.as_ref().is_some_and(Room::offered),
+                        |bar| bar.child(self.engineering_entry(view.id().unwrap_or_default(), p)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1916,7 +2051,10 @@ impl Desktop {
                                             "bar-stop",
                                             "Stop",
                                             req(Command::Leave),
-                                            current && room.phase != "leaving",
+                                            engineering::can_interrupt(
+                                                view,
+                                                state.connection.revision(),
+                                            ) && room.phase != "leaving",
                                         )
                                         .text_color(rgb(p.danger_ink)),
                                 ),
@@ -2243,6 +2381,15 @@ impl Desktop {
             None
         };
 
+        let engineering = home && self.state.meeting.engineering.enabled;
+        let extra = engineering.then(|| self.engineering_home(&prefs, window, cx, p));
+        let review = (screen == Screen::Recap && self.state.meeting.engineering.enabled)
+            .then(|| {
+                selected_recent
+                    .as_ref()
+                    .map(|item| self.engineering_entry(&item.meeting_id, p))
+            })
+            .flatten();
         let data = idle::IdleData {
             screen,
             prefs: &prefs,
@@ -2280,7 +2427,7 @@ impl Desktop {
 
         let content: Div = match screen {
             Screen::Home | Screen::Sources => {
-                idle::render_home(&data, search_field.unwrap(), link_field, &controls)
+                idle::render_home(&data, search_field.unwrap(), link_field, &controls, extra)
             }
             Screen::Live => idle::render_live_idle(&data, &controls),
             Screen::Paused => idle::render_paused_idle(&data, &controls),
@@ -2293,6 +2440,7 @@ impl Desktop {
                     recap_search_field,
                     &notes_scroll,
                     &controls,
+                    review,
                 )
             }
             Screen::Translation => {
@@ -2321,6 +2469,12 @@ impl Desktop {
 
         let page = scroll_panel("meeting-empty", content)
             .role(Role::Group)
+            .when(home, |page| {
+                page.track_scroll(self.meeting.as_ref().unwrap().history_scroll())
+            })
+            .when(screen == Screen::Recap, |page| {
+                page.track_scroll(&self.meeting.as_ref().unwrap().engineering.recap)
+            })
             .aria_label(screen.label());
         let listed = match screen {
             Screen::Translation => Some(113),
@@ -2399,6 +2553,9 @@ impl Desktop {
             })
             .when_some(pref_notice, |b, notice| b.child(caption(notice, p)))
             .child("YCoding AI joins as a visible participant.")
+            .when_some(engineering::join_issue(view, panel), |body, reason| {
+                body.child(idle::meeting_words(reason.into()).text_color(rgb(p.warning_ink)))
+            })
             .child(controls.join(&self.state, panel, url, None, current, Some(&prefs)));
         scroll_panel("meeting-join-panel", body)
     }
@@ -2419,6 +2576,7 @@ impl Desktop {
         let view = &state.meeting;
         let current =
             view.current(state.connection.revision()) && room.active() && room.phase != "leaving";
+        let issue = engineering::speech_issue(view, &Command::Control(Control::Speaking(true)));
         let mut body = column()
             .gap(px(if window.viewport_size().height <= px(725.) {
                 4.
@@ -2426,6 +2584,9 @@ impl Desktop {
                 12.
             }))
             .child(caption("PARTICIPATION", p))
+            .when_some(issue, |body, reason| {
+                body.child(idle::meeting_words(reason.into()).text_color(rgb(p.warning_ink)))
+            })
             .child(controls.modes(&room.mode, current, Some(&state)))
             .child(controls.submit(
                 "toggle-speaking",
@@ -2439,7 +2600,7 @@ impl Desktop {
                     &view.directory,
                     Command::Control(Control::Speaking(!room.speaking_enabled)),
                 ),
-                current,
+                current && (issue.is_none() || room.speaking_enabled),
             ));
         if let Some(review) = self
             .meeting
@@ -2478,7 +2639,8 @@ impl Desktop {
                             view.speech_ready(
                                 state.connection.revision(),
                                 state.chat.selected_session.as_deref(),
-                            ) && review.epoch == view.epoch,
+                            ) && review.epoch == view.epoch
+                                && issue.is_none(),
                             None,
                         )),
                 );
@@ -2507,7 +2669,8 @@ impl Desktop {
                 view.speech_ready(
                     state.connection.revision(),
                     state.chat.selected_session.as_deref(),
-                ) && reviewable(&text),
+                ) && reviewable(&text)
+                    && issue.is_none(),
                 None,
             ));
         }
@@ -4887,7 +5050,7 @@ mod tests {
                     animate: false,
                 };
                 let content = match self.screen {
-                    Screen::Home => idle::render_home(&data, div(), None, &controls),
+                    Screen::Home => idle::render_home(&data, div(), None, &controls, None),
                     Screen::Live => idle::render_live_idle(&data, &controls),
                     Screen::Paused => idle::render_paused_idle(&data, &controls),
                     Screen::Ask => idle::render_ask_idle(&data, div(), &controls),
@@ -4897,6 +5060,7 @@ mod tests {
                         None,
                         &self.notes_scroll,
                         &controls,
+                        None,
                     ),
                     _ => unreachable!(),
                 };
@@ -5166,12 +5330,17 @@ mod tests {
                 };
                 match self.screen {
                     Screen::Home => {
-                        idle::render_home(&data, div(), None, &controls).into_any_element()
+                        idle::render_home(&data, div(), None, &controls, None).into_any_element()
                     }
-                    Screen::Recap => {
-                        idle::render_recap_idle(&data, None, None, &self.notes_scroll, &controls)
-                            .into_any_element()
-                    }
+                    Screen::Recap => idle::render_recap_idle(
+                        &data,
+                        None,
+                        None,
+                        &self.notes_scroll,
+                        &controls,
+                        None,
+                    )
+                    .into_any_element(),
                     Screen::Empty => idle::render_empty_idle(&data, &controls).into_any_element(),
                     Screen::Translation => translation_panel(
                         &reopened_view,
@@ -5380,17 +5549,22 @@ mod tests {
                 };
                 let body: AnyElement = match self.screen {
                     Screen::Home => {
-                        idle::render_home(&data, div(), None, &controls).into_any_element()
+                        idle::render_home(&data, div(), None, &controls, None).into_any_element()
                     }
                     Screen::Live => idle::render_live_idle(&data, &controls).into_any_element(),
                     Screen::Paused => idle::render_paused_idle(&data, &controls).into_any_element(),
                     Screen::Ask => {
                         idle::render_ask_idle(&data, div(), &controls).into_any_element()
                     }
-                    Screen::Recap => {
-                        idle::render_recap_idle(&data, None, None, &self.notes_scroll, &controls)
-                            .into_any_element()
-                    }
+                    Screen::Recap => idle::render_recap_idle(
+                        &data,
+                        None,
+                        None,
+                        &self.notes_scroll,
+                        &controls,
+                        None,
+                    )
+                    .into_any_element(),
                     Screen::Translation => translation_panel(
                         &tr_view,
                         TranslationMode::Both,

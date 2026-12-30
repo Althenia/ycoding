@@ -400,3 +400,68 @@ async fn the_database_is_private_single_owner_and_closed_stores_reject_operation
     assert!(database.create_meeting("n", "N", "s").await.is_err());
     assert!(MeetingDatabase::open(&fixture.file()).is_ok());
 }
+
+#[compio::test]
+async fn project_impacts_reopen_with_only_verified_sources_and_bounded_acceptance() {
+    use ycoding_core::meeting::intelligence::parse_extraction;
+    let fixture = Fixture::new();
+    let db = database(&fixture).await;
+    let moment = segment("s1", 1, "final");
+    db.put_segment(&moment).await.unwrap();
+    let source = json!({"id":"contract", "server":"project", "target":"api.json#L4-L4", "revision":"r1", "content":"data_date?: string", "retrievedAt":now()});
+    let sources = std::slice::from_ref(&source);
+    let parse = |ids: Value, acceptance: Value, references: &[Value]| {
+        let response = json!({"summary":"Review the change", "findings":[{
+            "kind":"impact", "summary":"Contract allows omission", "sourceSegmentIds":["s1"],
+            "sourceIds":ids, "confidence":0.9, "acceptance":acceptance
+        }], "proposals":[]});
+        parse_extraction(
+            &response.to_string(),
+            std::slice::from_ref(&moment),
+            references,
+            "m",
+        )
+    };
+    let acceptance = json!("🧪".repeat(1024));
+    let result = parse(json!(["contract"]), acceptance.clone(), sources).unwrap();
+    db.put_finding(&result.findings[0]).await.unwrap();
+    for bad in [
+        json!(null),
+        json!("contract"),
+        json!([42]),
+        json!([""]),
+        json!(["contract", "missing"]),
+    ] {
+        assert!(parse(bad, json!("check"), sources).is_err());
+    }
+    for bad in [json!(false), json!("  "), json!("a".repeat(2049))] {
+        assert!(parse(json!(["contract"]), bad, sources).is_err());
+    }
+    for (key, value) in [
+        ("server", json!("wiki")),
+        ("revision", json!("")),
+        ("issue", json!("denied")),
+        ("content", Value::Null),
+    ] {
+        let mut invalid = source.clone();
+        invalid[key] = value;
+        assert!(parse(json!(["contract"]), json!("check"), &[invalid]).is_err());
+    }
+    assert!(
+        parse(
+            json!(["contract"]),
+            json!("check"),
+            &[source.clone(), source.clone()]
+        )
+        .is_err()
+    );
+    db.close().await.unwrap();
+    let reopened = MeetingDatabase::open(&fixture.file()).unwrap();
+    let saved = reopened.findings("m").unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["status"], "unconfirmed");
+    assert_eq!(saved[0]["citations"], json!([source]));
+    assert_eq!(saved[0]["acceptance"], acceptance);
+    assert!(reopened.approvals("m").unwrap().is_empty());
+    reopened.close().await.unwrap();
+}

@@ -1282,6 +1282,86 @@ fn final_segment(meeting: &str, id: &str, sequence: u64, text: &str, state: &str
 }
 
 #[compio::test]
+async fn engineering_correction_preserves_the_quote_and_retires_only_dependent_conclusions() {
+    let fixture = fixture(silent()).await;
+    let db = &fixture.database;
+    db.create_meeting("contract", "Contract", "analysis")
+        .await
+        .unwrap();
+    for (sequence, id, quote) in [
+        (1, "speech", "เสนอให้ data_date เป็น required"),
+        (2, "tests", "เพิ่ม timezone tests"),
+    ] {
+        db.put_segment(&final_segment("contract", id, sequence, quote, "final"))
+            .await
+            .unwrap();
+        db.put_finding(&json!({"meetingID":"contract", "id":format!("item-{id}"), "kind":"requirement", "status":"confirmed", "summary":quote, "confidence":1, "sourceSegmentIds":[id], "createdAt":now()})).await.unwrap();
+    }
+    db.put_checkpoint(&json!({"id":"summary", "meetingID":"contract", "throughSequence":2, "summary":"Require data_date", "final":true, "createdAt":now(), "latencyMs":5})).await.unwrap();
+    let change = json!({"action":"correct", "meetingID":"contract", "segmentID":"speech", "text":"ถอนข้อเสนอ ไม่บังคับ data_date"});
+    let view = fixture.runtime.control(change.clone()).await.unwrap();
+    assert!(
+        view.get("summary").is_none(),
+        "a corrected summary cannot remain current"
+    );
+    assert_eq!(
+        view["segments"][0]["rawText"],
+        "เสนอให้ data_date เป็น required"
+    );
+    assert_eq!(view["segments"][0]["text"], "ถอนข้อเสนอ ไม่บังคับ data_date");
+    assert_eq!(view["segments"][0]["revision"], 2);
+    assert_eq!(view["findings"][0]["status"], "unconfirmed");
+    assert_eq!(view["findings"][0]["stale"], true);
+    assert_eq!(view["findings"][1]["status"], "confirmed");
+    assert!(
+        fixture
+            .runtime
+            .control(json!({"action":"confirm", "meetingID":"contract", "findingID":"item-speech"}))
+            .await
+            .is_err()
+    );
+    fixture.runtime.control(change).await.unwrap();
+    assert_eq!(db.approvals("contract").unwrap().len(), 1);
+    fixture.runtime.close().await.unwrap();
+}
+
+#[compio::test]
+async fn engineering_reopen_and_summary_retry_cannot_bill_for_a_completed_revision() {
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let fixture = open_with(
+        directory(),
+        silent(),
+        base(),
+        Some(summarizing(&prompts, "Advice")),
+    )
+    .await;
+    let db = &fixture.database;
+    db.create_meeting("contract", "Contract", "analysis")
+        .await
+        .unwrap();
+    db.put_segment(&final_segment(
+        "contract",
+        "a",
+        1,
+        "data_date optional",
+        "final",
+    ))
+    .await
+    .unwrap();
+    for action in ["summary", "summary", "reconcile", "status"] {
+        fixture
+            .runtime
+            .control(json!({"action":action, "meetingID":"contract"}))
+            .await
+            .unwrap();
+        fixture.runtime.settled().await;
+    }
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+    assert_eq!(db.checkpoints("contract").unwrap().len(), 1);
+    fixture.runtime.close().await.unwrap();
+}
+
+#[compio::test]
 async fn stopping_a_capture_runs_incremental_then_final_analysis_into_durable_checkpoints() {
     bounded(async {
         let prompts = Arc::new(Mutex::new(Vec::new()));
@@ -2560,4 +2640,40 @@ async fn linkless_capture_binds_host_consent_and_live_evidence_to_one_room_and_s
         keys.shutdown().unwrap();
     })
     .await;
+}
+
+#[compio::test]
+async fn imported_provisionals_cannot_be_promoted_on_recovery_or_change_another_meeting() {
+    let fixture = fixture(silent()).await;
+    let db = &fixture.database;
+    for id in ["left", "right"] {
+        db.create_meeting(id, "Demo", "session").await.unwrap();
+    }
+    let mut slide = final_segment("left", "slide", 1, "data_date: optional", "final");
+    slide["source"] = json!("ocr");
+    slide["track"] = json!("screen");
+    slide["evidenceID"] = json!("ev_slide");
+    slide["evidenceRevision"] = json!(3);
+    db.put_segment(&slide)
+        .await
+        .expect("timestamped screen observation");
+    let mut partial = final_segment("left", "partial", 2, "maybe", "temporary");
+    partial["evidenceID"] = json!("ev_partial");
+    partial["evidenceRevision"] = json!(2);
+    db.put_segment(&partial).await.unwrap();
+    assert!(fixture.runtime.control(json!({"action":"correct","meetingID":"right","segmentID":"slide","text":"required"})).await.is_err());
+    fixture
+        .runtime
+        .control(json!({"action":"stop","meetingID":"left"}))
+        .await
+        .unwrap();
+    assert_eq!(db.segments("left", -1, 10).unwrap(), vec![slide, partial]);
+    fixture
+        .runtime
+        .control(json!({"action":"delete","meetingID":"left","confirmed":true}))
+        .await
+        .unwrap();
+    assert!(db.segments("left", -1, 10).unwrap().is_empty());
+    assert!(db.get_meeting("right").unwrap().is_some());
+    fixture.runtime.close().await.unwrap();
 }

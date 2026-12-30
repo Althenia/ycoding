@@ -801,14 +801,14 @@ test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.4", "0.4.3-alpha.30", "0.4.3-a
   expect(result.stderr.toString()).toContain(`YCoding ${release} has no Linux build. Linux x64 releases start at 0.4.3-alpha.2`)
 })
 
-test.each(["0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3"])("%s selects only Apple Silicon without changing adjacent releases", (version) => {
+test.each(["0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4"])("%s selects only Apple Silicon without changing adjacent releases", (version) => {
   expect(releaseArchives(version)).toEqual([`ycoding-${version}-darwin-arm64.tar.gz`, `YCoding-Desktop-v${version}-darwin-arm64.zip`])
   for (const target of ["darwin-x64", "linux-x64", "windows-x64"]) {
     const result = execute(import.meta.dir, ["executable", target, version])
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr.toString()).toContain("Apple Silicon only")
   }
-  for (const release of ["0.5.0-alpha.10", "0.5.0-alpha.20", "0.5.0-alpha.30", "0.5.0-rc.1", "0.5.0"]) {
+  for (const release of ["0.5.0-alpha.10", "0.5.0-alpha.20", "0.5.0-alpha.30", "0.5.0-alpha.40", "0.5.0-rc.1", "0.5.0"]) {
     expect(execute(import.meta.dir, ["executable", "linux-x64", release]).stdout.toString()).toBe("ycoding-native\n")
   }
 })
@@ -1029,7 +1029,7 @@ test("finalize-joint refuses a Desktop runtime that differs from the Mac CLI run
   }
 })
 
-test.each(["0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3"])("the Mac-only %s refuses joint publication and finalizes exactly four ordered checksums", async (release) => {
+test.each(["0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4"])("the Mac-only %s refuses joint publication and finalizes exactly four ordered checksums", async (release) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-mac-only-"))
   try {
     const prepared = await jointSet(root, release)

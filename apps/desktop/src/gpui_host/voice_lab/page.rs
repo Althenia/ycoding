@@ -711,11 +711,12 @@ impl Desktop {
                     .child(
                         div()
                             .scene_probe("voice-lab-now")
+                            .scene_probe(&format!("voice-lab-now={name}"))
                             .min_w_0()
                             .truncate()
                             .text_size(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(chosen.clone()),
+                            .child(name),
                     )
                     .child(
                         primary

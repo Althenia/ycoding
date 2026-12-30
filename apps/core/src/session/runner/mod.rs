@@ -1207,6 +1207,13 @@ impl Local {
         trace: &mut super::activation::Trace,
     ) -> Result<Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)>, Error> {
         let services = &self.0.services;
+        if services
+            .analysis
+            .as_ref()
+            .is_some_and(|analysis| analysis.contains(&session.id))
+        {
+            return Ok(Vec::new());
+        }
         let mut requested = Vec::new();
         for input in inputs
             .iter()
@@ -1625,7 +1632,9 @@ impl Local {
                     .and_then(|agent| agent.as_str())
                     .unwrap_or_default()
                     .to_owned();
-                harness_hooks::learn(&hooks, id, agent, messages);
+                if agent != super::analysis::AGENT {
+                    harness_hooks::learn(&hooks, id, agent, messages);
+                }
             }
         }
         recorded.and(outcome)
@@ -2057,12 +2066,20 @@ impl Local {
                             == Some(crate::resources::auth::claude::sdk::PACKAGE)
                     })
             });
-            let next =
-                if recovery || model_override.is_some() || is_claude_cli || uses_antigravity_cli {
-                    None
-                } else {
-                    local.next_fallback(&primary, &selection, &route.tried, &saved)
-                };
+            let analysis = services
+                .analysis
+                .as_ref()
+                .is_some_and(|analysis| analysis.contains(&session.id));
+            let next = if analysis
+                || recovery
+                || model_override.is_some()
+                || is_claude_cli
+                || uses_antigravity_cli
+            {
+                None
+            } else {
+                local.next_fallback(&primary, &selection, &route.tried, &saved)
+            };
             let provider_context = if uses_antigravity_cli || is_claude_cli {
                 let message_id = match &restart {
                     Some(restart) => restart.assistant.clone(),
@@ -3402,10 +3419,6 @@ impl Local {
                 notes.instructions.insert(after, instruction);
                 notes.changed = true;
             }
-            let analysis = services
-                .analysis
-                .as_ref()
-                .is_some_and(|analysis| analysis.contains(&session.id));
             let correction = recovery.then(|| match &answer_correction {
                 Some(correction) => correction.text.as_ref(),
                 None => {
@@ -3581,6 +3594,23 @@ impl Local {
                 let ids = replayed_memories.iter().map(|(id, _)| id.clone()).collect();
                 recall.note_use(ids, text).await;
             }
+            if analysis {
+                notice = None;
+                unprocessed = new_recall.take().and_then(|input| {
+                    let paths = services.analysis.as_ref()?.inspected(&input)?;
+                    let event = crate::resources::recall::event::Event {
+                        session: session.id.clone(),
+                        agent: super::analysis::AGENT.into(),
+                        call: input.as_lossless().as_str()?.to_owned(),
+                        tool: "read".into(),
+                        kind: crate::resources::recall::event::Kind::FileRead,
+                        paths,
+                        failure: None,
+                    };
+                    Some((input, vec![event]))
+                });
+                shown_lessons.clear();
+            }
             let mut event_record = None;
             let mut recalled_events = false;
             if let (Some(recall), Some((assistant, events)), Some(after)) =
@@ -3624,7 +3654,7 @@ impl Local {
                 );
                 let now = services.clock.now();
                 let mut recordings = Vec::new();
-                if !items.is_empty() {
+                if !items.is_empty() || analysis {
                     let (kind, subject) = match events.iter().find(|event| event.failure.is_some())
                     {
                         Some(event) => (recall_schema::CueKind::ToolError, event.tool.clone()),
@@ -3669,7 +3699,8 @@ impl Local {
                             items,
                             elapsed_ms: started.elapsed().as_millis() as i64,
                             budget: Some(event_budget),
-                            abstention: None,
+                            abstention: (analysis && lessons.is_none())
+                                .then_some(recall_schema::Abstention::Offline),
                         },
                         now,
                     )?);
@@ -4513,6 +4544,25 @@ impl Local {
             let flushed = publisher.flush(services.clock.now()).await;
             let settled = publisher.settle().await;
             let result = result.and_then(|end| flushed.and(settled).map(|()| end));
+            let result = match result {
+                Ok(AttemptEnd::Unfinished(failure)) if analysis => Err(failure),
+                Ok(AttemptEnd::Finished)
+                    if analysis
+                        && (!publisher.assistant_text
+                            || publisher.continuation
+                            || publisher.rejected_local_tool
+                            || !publisher.settlement.as_ref().is_some_and(|finish| {
+                                finish.reason == llm::FinishReason::Stop
+                                    && !turn_open(finish, &metadata_key)
+                            })) =>
+                {
+                    Err(error(
+                        "provider.invalid-output",
+                        "Meeting analysis ended without a complete answer. Check the private Session.",
+                    ))
+                }
+                outcome => outcome,
+            };
             let result = match (&work.async_shells, result) {
                 (Some(shells), Ok(AttemptEnd::Finished)) if !publisher.waits.is_empty() => {
                     publisher
@@ -4876,7 +4926,8 @@ impl Local {
                             .map(|message| error("provider.invalid-output", message))
                         })
                     };
-                    if failure.is_none()
+                    if !analysis
+                        && failure.is_none()
                         && observed_finish == Some(llm::FinishReason::Stop)
                         && publisher.assistant_text
                         && !publisher.continuation
@@ -4994,7 +5045,7 @@ impl Local {
                                 }),
                             )
                             .await;
-                        if recovery && publisher.continuation {
+                        if analysis || (recovery && publisher.continuation) {
                             self.remove(&session.id);
                             return Err(failure);
                         }
@@ -5251,6 +5302,12 @@ impl Local {
         let mut current = std::borrow::Cow::Borrowed(request);
         let mut attempt = work.attempts.load(std::sync::atomic::Ordering::Relaxed);
         let mut observed_output = false;
+        let analysis = self
+            .0
+            .services
+            .analysis
+            .as_ref()
+            .is_some_and(|analysis| analysis.contains(&publisher.session));
         loop {
             attempt += 1;
             match Box::pin(self.physical(
@@ -5282,6 +5339,24 @@ impl Local {
                     return Err(error);
                 }
                 Err(AttemptError::Provider { failure, stream }) => {
+                    if analysis
+                        && (stream
+                            || !matches!(
+                                (failure.status, failure.transport_kind),
+                                (Some(400 | 401 | 413 | 429), None)
+                                    | (
+                                        None,
+                                        Some(
+                                            "open"
+                                                | "ECONNREFUSED"
+                                                | "ENETUNREACH"
+                                                | "EHOSTUNREACH"
+                                        )
+                                    )
+                            ))
+                    {
+                        return Err(ai_error(failure));
+                    }
                     if stream && failure.is_missing_terminal() {
                         if publisher.settlement.is_none()
                             && unfinished_ending::can_retry_stream(&current, publisher)

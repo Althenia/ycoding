@@ -30,7 +30,8 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | `src/monitoring.rs`, `src/monitoring_provider.rs` | Machine-scoped read of live health and prepared operational, provider and consented client diagnostics |
 | `src/*_convert.rs`, `src/convert.rs`, `src/log.rs` | Domain to wire conversion and the `session.log` item mapping |
 | `src/coordination.rs` | Project operations, including the local user-only member execution control, member event delivery and periodic checks for due Master reviews. Core owns work state and wake eligibility. |
-| `src/meeting.rs`, `src/production/meeting.rs` | Owner-only Meeting handlers, host-local capture consent requests, Location composition and participant shutdown. Never send bridge URLs, keys or audio over the participant API. |
+| `src/meeting.rs`, `src/production/meeting.rs` | Owner-only Meeting handlers, host-local capture consent requests, Location composition and participant shutdown. Never send bridge URLs, keys or live capture audio over the participant API. |
+| `src/meeting/review.rs` | [Engineering review](../../specs/wire-operation-inventory.md#engineering-review) reads, evidence actions and Session handoff. Check Session placement and current authority before project reads or YMinutes dispatch. Start passive capture only locally. Stop against its original Session. History reads cannot fetch [preview bytes](../../specs/wire-operation-inventory.md#meeting-media-previews), start analysis or submit work. |
 | `src/locations.rs` | Per-Location service sets and generation lifecycle |
 | `src/connector/` | Outbound relay connection ([guide](./src/connector/AGENTS.md)) |
 | `src/remote_derived/` | Operations derived from a Session or the workspace inventory (`workspace.list`, `catalog.get`, `session.status`, family and team reads) and `target::verify`, the placement check for remote callers |
@@ -78,10 +79,14 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 
 ```sh
 cargo test --locked -p ycoding-runtime --test combined_pressure -- --nocapture
+cargo test --locked -p ycoding-runtime --test meeting_clients --test meeting_import --test meeting_participant
+cargo test --locked -p ycoding-runtime --test meeting_engineering
 cargo test --locked -p ycoding-runtime --test coverage_manifest --test wire_groups --test events --test session_log_events --test moq_tracks --test track_churn
 cargo test --locked -p ycoding-runtime --test launcher --test connector --test remote_placement --test session_read_latency --test remote_session_list --test usage_dashboard_staged
 cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-runtime --all-targets -- -D warnings
 ```
+
+For `meeting_engineering`, use the [isolated YMinutes test setup](../../docs/meeting-intelligence.md#ownership-and-checks). This test starts the real local stdio server with synthetic media and a loopback model boundary. It does not establish live provider or device behavior.
 
 Add the named test file for the group you changed (for example `session_ingress`, `config_ops`, `catalog_ops` or `session_review_wire`). Run `python3 script/rust-workspace-check.py` when dependencies or the test layout change. `connector_relay` and tests that use `events_ts_client` need Bun and, for the relay, a local Worker runtime.

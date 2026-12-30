@@ -1,3 +1,5 @@
+mod erasure;
+
 use super::{
     pending, projector,
     run_coordinator::{Coordinator, Error},
@@ -5,7 +7,11 @@ use super::{
     store::Service,
 };
 use crate::resources::agent;
-use std::{collections::BTreeSet, sync::Arc, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    sync::Mutex,
+};
 use ycoding_ai::llm;
 use ycoding_schema::{
     DomainDecode, ObjectEncoder, location, model, parse_json, project, session, session_message,
@@ -31,7 +37,21 @@ pub fn analysis_agent() -> ycoding_schema::agent::Info {
     info
 }
 
+type Inspected = Mutex<BTreeMap<session_message::Id, Vec<String>>>;
+
+struct ScopedRead<'a>(&'a Inspected, session_message::Id);
+
+impl Drop for ScopedRead<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+
 pub struct Analysis {
+    inspections: Inspected,
     sessions: Mutex<BTreeSet<session::Id>>,
     max_characters: usize,
 }
@@ -40,6 +60,7 @@ impl Analysis {
     pub fn new(max_characters: usize) -> Arc<Self> {
         Arc::new(Self {
             sessions: Mutex::new(BTreeSet::new()),
+            inspections: Mutex::default(),
             max_characters,
         })
     }
@@ -56,6 +77,14 @@ impl Analysis {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .contains(id)
+    }
+
+    pub(super) fn inspected(&self, input: &session_message::Id) -> Option<Vec<String>> {
+        self.inspections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(input)
+            .cloned()
     }
 
     pub(crate) fn restrict(
@@ -127,21 +156,22 @@ impl Generator {
 
     pub async fn create_session(&self, parent: Option<&str>) -> Result<String, String> {
         let parent = parent
-            .map(|id| {
-                let id = session::Id::new(id).map_err(|_| "Invalid parent Session".to_string())?;
-                let info = self
-                    .store
-                    .get(&id)
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| "Session not found".to_string())?;
-                if info.location != self.location {
-                    return Err::<session::Id, String>(
-                        "Open the source Session's Location before starting its meeting".into(),
-                    );
-                }
-                Ok(id)
-            })
-            .transpose()?;
+            .map(session::Id::new)
+            .transpose()
+            .map_err(|_| "Invalid parent Session".to_string())?;
+        if let Some(id) = &parent {
+            let info = self
+                .store
+                .get_async(id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Session not found".to_string())?;
+            if info.location != self.location || info.project_id != self.project {
+                return Err(
+                    "Open the source Session's Location before starting its meeting".into(),
+                );
+            }
+        }
         let entropy = projector::random_event_id().map_err(|error| error.to_string())?;
         let suffix = entropy
             .as_lossless()
@@ -176,9 +206,34 @@ impl Generator {
         Ok(id.as_lossless().to_utf8().unwrap_or_default())
     }
 
+    pub(crate) async fn owns(&self, id: &session::Id) -> bool {
+        self.store
+            .get_cached_async(id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|entry| {
+                entry.removed.is_none()
+                    && !entry.archived
+                    && entry.info.location == self.location
+                    && entry.info.project_id == self.project
+                    && entry.info.scope == session::Scope::Bound
+                    && entry.info.agent.as_ref().and_then(|name| name.as_str()) == Some(AGENT)
+            })
+    }
+
     pub async fn generate(&self, session: &str, prompt: &str) -> Result<String, String> {
+        self.generate_inspected(session, prompt, Vec::new()).await
+    }
+
+    pub(crate) async fn generate_inspected(
+        &self,
+        session: &str,
+        prompt: &str,
+        paths: Vec<String>,
+    ) -> Result<String, String> {
         let id = session::Id::new(session).map_err(|_| "Unknown analysis Session".to_string())?;
-        if !self.analysis.contains(&id) {
+        if !self.analysis.contains(&id) || !self.owns(&id).await {
             return Err("Unknown analysis Session".into());
         }
         let entropy = projector::random_event_id().map_err(|error| error.to_string())?;
@@ -196,10 +251,19 @@ impl Generator {
                 .finish(),
         )
         .map_err(|error| error.to_string())?;
+        let message =
+            session_message::Id::new(format!("msg_{suffix}")).map_err(|error| error.to_string())?;
+        let _read = (!paths.is_empty()).then(|| {
+            let inspections = &self.analysis.inspections;
+            inspections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(message.clone(), paths);
+            ScopedRead(inspections, message.clone())
+        });
         self.store
             .admit_input(pending::Request {
-                id: session_message::Id::new(format!("msg_{suffix}"))
-                    .map_err(|error| error.to_string())?,
+                id: message,
                 session_id: id.clone(),
                 input,
                 event_id: entropy,
@@ -211,9 +275,10 @@ impl Generator {
             .run(&id)
             .await
             .map_err(|error| error.to_string())?;
-        let assistant = self
-            .store
-            .latest(&id, "assistant")
+        let store = self.store.clone();
+        let assistant = crate::exec::spawn_read_blocking(move || store.latest(&id, "assistant"))
+            .await
+            .map_err(|_| "Analysis result unavailable")?
             .map_err(|error| error.to_string())?
             .and_then(|message| match message {
                 session_message::Info::Assistant(assistant) => Some(assistant),

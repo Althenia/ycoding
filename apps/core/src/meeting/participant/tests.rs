@@ -202,14 +202,24 @@ async fn create_session(
         .id
 }
 
-async fn duplex(provider: &'static str) {
+struct Duplex {
+    directory: PathBuf,
+    db: Store,
+    store: crate::session::store::Service,
+    analysis: Arc<crate::session::analysis::Analysis>,
+    runtime: Arc<MeetingRuntime>,
+    credentials: credential::Service,
+    peer: attendee::tests::Peer,
+    owner: Arc<Coordinator>,
+    config: serde_json::Value,
+}
+
+async fn prepare_duplex(provider: &str, profile: Option<&str>) -> Duplex {
     use crate::meeting::{
         config::MeetingConfig,
         runtime::RuntimeOptions,
         store::{MeetingDatabase, uuid},
     };
-    use provider::{Wire, receive, send};
-    use ycoding_ai::live;
     let directory = std::env::temp_dir().join(format!("meeting-duplex-{}", uuid().unwrap()));
     std::fs::create_dir(&directory).unwrap();
     let db = Store::disposable(
@@ -279,7 +289,7 @@ async fn duplex(provider: &'static str) {
         .create(
             "cred_voice".into(),
             provider.into(),
-            Some("live".into()),
+            profile.map(Into::into),
             key,
             1,
         )
@@ -295,13 +305,15 @@ async fn duplex(provider: &'static str) {
         provider: Some(provider.into()),
         model: Some(legacy_model.into()),
         voice: Some(legacy_voice.into()),
-        profile: Some("live".into()),
+        profile: profile.map(Into::into),
     }
     .resolve(None)
     .unwrap();
     let mut config = peer.settings();
     config["liveProvider"] = json!(provider);
-    config["liveProfile"] = json!("live");
+    if let Some(profile) = profile {
+        config["liveProfile"] = json!(profile);
+    }
     config["liveModel"] = json!(defaults.model);
     config["voice"] = json!(defaults.voice);
     for (name, data) in [
@@ -318,14 +330,421 @@ async fn duplex(provider: &'static str) {
     }
     let owner = Coordinator::new(runtime.clone(), directory.clone(), credentials.clone()).await;
     assert_eq!(owner.defaults().unwrap().provider, provider);
-    let request_start = |request: &str, session: &str| Start {
+    Duplex {
+        directory,
+        db,
+        store,
+        analysis,
+        runtime,
+        credentials,
+        peer,
+        owner,
+        config,
+    }
+}
+
+fn request_start(request: &str, session: &str) -> Start {
+    Start {
         request_id: request.into(),
         session_id: session::Id::new(session).unwrap(),
         title: "Private project name".into(),
         engineering_model: None,
         live: Overrides::default(),
         capture: None,
-    };
+    }
+}
+
+enum RejectedRoute {
+    ReplacedCredential,
+    ChangedVoice(&'static str),
+    ChangedConnector,
+    ReplacedToken,
+    WrongVoice(&'static str),
+    WrongModel(&'static str),
+    ImplicitProfile { speaking_enabled: bool },
+}
+
+async fn reject_before_admission(provider: &str, case: RejectedRoute) {
+    exec::timeout(Duration::from_secs(15), async {
+        let profile = (!matches!(case, RejectedRoute::ImplicitProfile { .. })).then_some("live");
+        let Duplex {
+            directory,
+            db,
+            store,
+            runtime,
+            credentials,
+            peer,
+            owner,
+            mut config,
+            ..
+        } = prepare_duplex(provider, profile).await;
+        let bind = || {
+            credentials
+                .bind(
+                    provider.into(),
+                    provider.into(),
+                    profile.unwrap_or("default").into(),
+                )
+                .unwrap()
+        };
+        let original = bind();
+        assert!(setup::key(&credentials, &original).is_ok());
+        let wire = provider::Wire::new(provider).await;
+        let port = wire.port();
+        let mut start = request_start("prepare", "ses_prepared");
+        if let RejectedRoute::WrongModel(model) = case {
+            start.live.model = Some(model.into());
+        }
+        if let RejectedRoute::WrongVoice(voice) = case {
+            start.live.voice = Some(voice.into());
+        }
+        let ready = owner
+            .start(start, async {
+                Ok(create_session(&store, "ses_prepared", "god").await)
+            })
+            .await
+            .unwrap();
+        assert_eq!(ready.phase, Phase::Ready);
+        assert_eq!(ready.live.provider, provider);
+        if let Some(profile) = profile {
+            assert!(ready.live.profile == profile);
+        }
+        let id = &ready.meeting_id;
+        let row = runtime.database().retained(id).await.unwrap();
+        assert_eq!(row["status"], "ready");
+        assert!(row.get("participantAttempt").is_none());
+        let mut replacement = None;
+        match case {
+            RejectedRoute::ReplacedCredential => {
+                let key = resources::Secret::new(
+                    Value::Key(Key {
+                        key: "synthetic-replacement".into(),
+                        metadata: None,
+                    })
+                    .encode(),
+                )
+                .unwrap();
+                credentials
+                    .update("cred_voice".into(), None, Some(key), 2)
+                    .await
+                    .unwrap();
+                assert!(setup::key(&credentials, &original).is_err());
+                assert!(setup::key(&credentials, &bind()).is_ok());
+            }
+            RejectedRoute::ChangedVoice(voice) => {
+                assert_ne!(ready.live.voice, voice);
+                config["voice"] = json!(voice);
+                std::fs::write(directory.join("participant.json"), config.to_string()).unwrap();
+                assert_eq!(setup::load(&directory, None).unwrap().defaults.voice, voice);
+            }
+            RejectedRoute::ChangedConnector => {
+                let (other, _) = attendee::tests::peer().await;
+                let next = other.settings();
+                assert!(config["attendeeUrl"] != next["attendeeUrl"]);
+                config["attendeeUrl"] = next["attendeeUrl"].clone();
+                std::fs::write(directory.join("participant.json"), config.to_string()).unwrap();
+                assert!(setup::load(&directory, None).is_some());
+                replacement = Some(other);
+            }
+            RejectedRoute::ReplacedToken => {
+                std::fs::write(directory.join("attendee.token"), "synthetic-replacement\n")
+                    .unwrap();
+                assert!(setup::load(&directory, None).is_some());
+            }
+            RejectedRoute::WrongVoice(voice) => assert_eq!(ready.live.voice, voice),
+            RejectedRoute::WrongModel(model) => assert_eq!(ready.live.model, model),
+            RejectedRoute::ImplicitProfile { .. } => assert!(config.get("liveProfile").is_none()),
+        }
+        let (called, calls) = async_channel::bounded(1);
+        let result = owner
+            .join_with(
+                id,
+                "join",
+                Join {
+                    meet: "abc-defg-hij".into(),
+                    mode: Mode::WhenAddressed,
+                    speaking_enabled: match case {
+                        RejectedRoute::ImplicitProfile { speaking_enabled } => speaking_enabled,
+                        _ => true,
+                    },
+                    source: None,
+                    include_mic: None,
+                },
+                async move |config, commands, events| {
+                    called.try_send(()).unwrap();
+                    ycoding_ai::live::run_loopback(config, commands, events, port).await
+                },
+            )
+            .await;
+        let after = owner.snapshot(Some(id)).unwrap().unwrap();
+        let saved = runtime.database().retained(id).await.unwrap();
+        owner.shutdown().await.unwrap();
+        runtime.close().await.unwrap();
+        credentials.shutdown().await.unwrap();
+        db.shutdown().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert_eq!(
+            (result.is_err(), after.phase),
+            (true, Phase::Ready),
+            "an unreviewed speech route reached admission"
+        );
+        assert_eq!(after.revision, ready.revision);
+        assert!(!after.speaking_enabled && !after.speaking);
+        assert!(saved == row, "a rejected join changed the saved meeting");
+        assert!(calls.is_empty(), "the voice provider was invoked");
+        futures_util::future::join(peer.no_request(), wire.no_connection()).await;
+        if let Some(other) = replacement {
+            other.no_request().await;
+        }
+    })
+    .await
+    .expect("participant admission did not settle");
+}
+
+#[compio::test]
+async fn participant_route_rejects_a_replaced_key_under_the_same_profile() {
+    reject_before_admission("openai", RejectedRoute::ReplacedCredential).await;
+}
+
+#[compio::test]
+async fn participant_route_rejects_a_changed_saved_voice() {
+    reject_before_admission("google", RejectedRoute::ChangedVoice("Charon")).await;
+}
+
+#[compio::test]
+async fn participant_route_rejects_a_changed_bot_connector() {
+    reject_before_admission("openai", RejectedRoute::ChangedConnector).await;
+}
+
+#[compio::test]
+async fn participant_route_rejects_openai_speech_on_google() {
+    reject_before_admission("google", RejectedRoute::WrongModel("gpt-live-1.1")).await;
+}
+
+#[compio::test]
+async fn participant_route_rejects_google_speech_on_openai() {
+    reject_before_admission("openai", RejectedRoute::WrongModel("gemini-4-live")).await;
+}
+
+#[compio::test]
+async fn participant_route_requires_an_explicit_profile_even_with_a_default_key() {
+    reject_before_admission(
+        "google",
+        RejectedRoute::ImplicitProfile {
+            speaking_enabled: true,
+        },
+    )
+    .await;
+}
+
+#[compio::test]
+async fn participant_route_when_addressed_requires_a_profile_even_with_speaking_off() {
+    reject_before_admission(
+        "openai",
+        RejectedRoute::ImplicitProfile {
+            speaking_enabled: false,
+        },
+    )
+    .await;
+}
+
+#[compio::test]
+async fn participant_admission_rejects_changed_attendee_token() {
+    reject_before_admission("google", RejectedRoute::ReplacedToken).await;
+}
+
+#[compio::test]
+async fn participant_admission_rejects_openai_voice_on_google() {
+    reject_before_admission("google", RejectedRoute::WrongVoice("vesper")).await;
+}
+
+#[compio::test]
+async fn participant_admission_rejects_non_speech_model_on_openai() {
+    reject_before_admission("openai", RejectedRoute::WrongModel("gpt-5.4")).await;
+}
+
+enum Admission {
+    Mute,
+    Pause,
+    SelectedDefault,
+    SavedDefault,
+}
+
+async fn exercise_admission(provider: &str, case: Admission) {
+    use compio_ws::tungstenite::Message;
+    use futures_util::future::join;
+
+    exec::timeout(Duration::from_secs(15), async {
+        let profile = match case {
+            Admission::SelectedDefault => None,
+            Admission::SavedDefault => Some("default"),
+            Admission::Mute | Admission::Pause => Some("live"),
+        };
+        let Duplex {
+            directory,
+            db,
+            store,
+            runtime,
+            credentials,
+            peer,
+            owner,
+            config,
+            ..
+        } = prepare_duplex(provider, profile).await;
+        let mut start = request_start("prepare", "ses_admission");
+        if matches!(case, Admission::SelectedDefault) {
+            assert!(config.get("liveProfile").is_none());
+            start.live.profile = Some("default".into());
+        }
+        if matches!(case, Admission::SavedDefault) {
+            assert!(config["liveProfile"] == "default" && start.live.profile.is_none());
+        }
+        let ready = owner
+            .start(start, async {
+                Ok(create_session(&store, "ses_admission", "god").await)
+            })
+            .await
+            .unwrap();
+        assert_eq!(ready.phase, Phase::Ready);
+        assert!(ready.live.profile == profile.unwrap_or("default"));
+        let id = &ready.meeting_id;
+        let snapshot = || owner.snapshot(Some(id)).unwrap().unwrap();
+        let wire = provider::Wire::new(provider).await;
+        let port = wire.port();
+        let (called, calls) = async_channel::bounded(2);
+        let joining = owner
+            .join_with(
+                id,
+                "join",
+                Join {
+                    meet: "abc-defg-hij".into(),
+                    mode: Mode::WhenAddressed,
+                    speaking_enabled: true,
+                    source: None,
+                    include_mic: None,
+                },
+                async move |config, commands, events| {
+                    called.try_send(()).unwrap();
+                    ycoding_ai::live::run_loopback(config, commands, events, port).await
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(joining.phase, Phase::Joining);
+        let action = match case {
+            Admission::Mute => Some(Control::Mute(true)),
+            Admission::Pause => Some(Control::Pause),
+            Admission::SelectedDefault | Admission::SavedDefault => None,
+        };
+        if let Some(action) = action {
+            let blocked = owner.control(id, "before-admission", action).await.unwrap();
+            assert_eq!(blocked.phase, Phase::Joining);
+            assert!(blocked.muted && !blocked.can_speak());
+        }
+        wire.no_connection().await;
+        assert_eq!(calls.len(), 0, "voice started before admission");
+        let mut callback = if matches!(case, Admission::Mute) {
+            let callback = peer.admit(id, "waiting_room").await;
+            while snapshot().phase == Phase::Joining {
+                exec::yield_now().await;
+            }
+            assert_eq!(snapshot().phase, Phase::Waiting);
+            wire.no_connection().await;
+            assert_eq!(calls.len(), 0, "the callback alone did not admit the bot");
+            callback
+        } else {
+            peer.admit(id, "joined_not_recording").await
+        };
+        let exercise = async {
+            if matches!(case, Admission::Pause) {
+                provider::send(&mut callback, attendee::tests::mixed()).await;
+                callback.send(Message::Ping(vec![37].into())).await.unwrap();
+                let pong = callback.read().await.unwrap();
+                assert!(matches!(pong, Message::Pong(data) if data.as_ref() == [37]));
+                wire.no_connection().await;
+                assert_eq!(
+                    calls.len(),
+                    0,
+                    "admission must not resume a paused participant"
+                );
+                let paused = snapshot();
+                assert!(paused.muted && !paused.speaking);
+                assert_eq!(paused.reason, Some("Paused"));
+                let resumed = owner.control(id, "resume", Control::Resume).await.unwrap();
+                assert!(!resumed.muted && resumed.reason.is_none());
+                owner.control(id, "resume", Control::Resume).await.unwrap();
+            }
+            let mut ws = wire.connect().await;
+            while snapshot().phase != Phase::Listening {
+                exec::yield_now().await;
+            }
+            let listening = snapshot();
+            assert_eq!(listening.muted, matches!(case, Admission::Mute));
+            assert_eq!(listening.can_speak(), !matches!(case, Admission::Mute));
+            join(wire.no_connection(), provider::silent(&mut ws)).await;
+            assert_eq!(calls.len(), 1, "exactly one voice session must start");
+            provider::send(&mut callback, attendee::tests::mixed()).await;
+            wire.expect_input(&mut ws, true).await;
+            provider::silent(&mut callback).await;
+            let leaving = owner.control(id, "leave", Control::Leave).await.unwrap();
+            assert!(!leaving.speaking_enabled && !leaving.speaking);
+            provider::closed(&mut ws).await;
+        };
+        join(exercise, peer.depart(id)).await;
+        while !snapshot().terminal() {
+            exec::yield_now().await;
+        }
+        assert_eq!(snapshot().phase, Phase::Left);
+        let saved = runtime.database().retained(id).await.unwrap();
+        assert_eq!(saved["status"], "stopped");
+        assert!(saved.get("participantAttempt").is_none());
+        owner.shutdown().await.unwrap();
+        runtime.close().await.unwrap();
+        credentials.shutdown().await.unwrap();
+        db.shutdown().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(calls.len(), 1);
+        join(peer.no_request(), wire.no_connection()).await;
+    })
+    .await
+    .expect("participant admission and leave did not settle");
+}
+
+#[compio::test]
+async fn participant_admission_mute_during_joining_waits_for_admission_before_voice() {
+    exercise_admission("google", Admission::Mute).await;
+}
+
+#[compio::test]
+async fn participant_admission_pause_during_joining_waits_for_resume_after_admission() {
+    exercise_admission("openai", Admission::Pause).await;
+}
+
+#[compio::test]
+async fn participant_admission_accepts_explicit_start_profile_named_default() {
+    exercise_admission("google", Admission::SelectedDefault).await;
+}
+
+#[compio::test]
+async fn participant_admission_accepts_explicit_saved_profile_named_default() {
+    exercise_admission("openai", Admission::SavedDefault).await;
+}
+
+async fn duplex(provider: &'static str) {
+    use provider::{Wire, receive, send};
+    use ycoding_ai::live;
+    let Duplex {
+        directory,
+        db,
+        store,
+        analysis,
+        runtime,
+        credentials,
+        peer,
+        owner,
+        ..
+    } = prepare_duplex(provider, Some("live")).await;
     let (sent, started) = async_channel::bounded(1);
     let interrupted = owner.start(request_start("interrupt", "ses_first"), async {
         create_session(&store, "ses_first", "god").await;
@@ -478,6 +897,10 @@ async fn duplex(provider: &'static str) {
             .await;
         assert_eq!(receive(&mut socket).await, output);
         assert!(snapshot().latency_ms.is_some());
+        eprintln!(
+            "loopback {provider}: first authorized audio enqueued after {} ms",
+            snapshot().latency_ms.unwrap()
+        );
         while owner.evidence(id).await.unwrap().segments.len() < 2 {
             exec::yield_now().await;
         }
@@ -608,10 +1031,54 @@ async fn duplex(provider: &'static str) {
             .await
             .unwrap();
         let id = &translating.meeting_id;
+        for (mode, speaking_enabled) in [
+            (Mode::WhenAddressed, true),
+            (Mode::WhenAddressed, false),
+            (Mode::Active, false),
+            (Mode::Private, true),
+        ] {
+            assert!(
+                matches!(
+                    owner
+                        .join_with(
+                            id,
+                            "translate-incompatible",
+                            Join {
+                                mode,
+                                speaking_enabled,
+                                ..join()
+                            },
+                            open
+                        )
+                        .await,
+                    Err(Error::Invalid(_))
+                ),
+                "private translation must reject an incompatible audience before any room request"
+            );
+            assert_eq!(
+                owner.snapshot(Some(id)).unwrap().unwrap().phase,
+                Phase::Ready
+            );
+        }
         owner
-            .join_with(id, "translate", join(), open)
+            .join_with(
+                id,
+                "translate",
+                Join {
+                    mode: Mode::Private,
+                    speaking_enabled: false,
+                    ..join()
+                },
+                open,
+            )
             .await
             .unwrap();
+        assert!(matches!(
+            owner
+                .control(id, "incompatible-mode", Control::Mode(Mode::Active))
+                .await,
+            Err(Error::Invalid(_))
+        ));
         let mut socket = peer.admit(id, "joined_not_recording").await;
         let snapshot = || owner.snapshot(Some(id)).unwrap().unwrap();
         let exercise =

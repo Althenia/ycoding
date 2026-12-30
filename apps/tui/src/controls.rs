@@ -118,6 +118,7 @@ pub(crate) struct Controls {
     scroll: usize,
     recaps: Read,
     recap: Read,
+    recap_id: Option<String>,
     recap_title: String,
     grants: Read,
     saved: Read,
@@ -132,6 +133,13 @@ pub(crate) struct Controls {
 }
 
 impl Controls {
+    pub(crate) fn reviewed_recap(&self) -> Option<&str> {
+        if self.view != View::Recap || self.frame.on_list || !matches!(self.recap, Read::Ready(_)) {
+            return None;
+        }
+        self.recap_id.as_deref()
+    }
+
     pub(crate) fn destination(&self) -> &'static str {
         match self.view {
             View::Recaps => "recaps",
@@ -256,6 +264,7 @@ fn show(app: &mut App, view: View, frame: pages::Frame) -> Next {
         scroll: 0,
         recaps: Read::Idle,
         recap: Read::Idle,
+        recap_id: None,
         recap_title: String::new(),
         grants: Read::Idle,
         saved: Read::Idle,
@@ -440,6 +449,12 @@ pub(crate) fn settle(
                 Ok(_) if topic == Topic::SwitchesSaved => {
                     follow = Some(settings_pages::read_switches(controls));
                 }
+                Ok(value)
+                    if topic == Topic::Recap
+                        && field(data(&value), "meeting_id") != controls.recap_id.as_deref() =>
+                {
+                    *slot = Read::Failed("The recap belongs to another meeting.".into());
+                }
                 Ok(value) => *slot = Read::Ready(value),
                 Err(message) => *slot = Read::Failed(message),
             }
@@ -597,6 +612,9 @@ fn recap_page(app: &App, controls: &Controls, page: &mut Page<'_>) {
     if !app.online {
         page.body.push(note(DISCONNECTED));
         return;
+    }
+    if controls.reviewed_recap().is_some() {
+        page.hint = "E Engineering · ↑↓ scroll · esc back".into();
     }
     page.body
         .push(say(controls.recap_title.clone(), style(TEXT, PANEL, true)));
@@ -1243,6 +1261,7 @@ fn activate(app: &mut App, controls: &mut Controls, row: Row) -> (bool, Next) {
                 json!({"query":{},"meeting_id":id}),
             );
             controls.view = View::Recap;
+            controls.recap_id = Some(id);
             controls.scroll = 0;
             controls.recap = Read::Loading(serial);
             return (true, Next::Requests(vec![request]));

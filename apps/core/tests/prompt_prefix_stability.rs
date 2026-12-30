@@ -1129,6 +1129,224 @@ data: {"type":"response.completed","response":{"id":"resp_work","status":"comple
 }
 
 #[compio::test]
+async fn responses_subagent_timeout_preserves_prefix() {
+    use ycoding_core::{
+        job,
+        session::{
+            orchestration,
+            run_coordinator::{InterruptReason, Outcome, RunFuture},
+        },
+        tools::{builtin::subagent, registry::Options},
+    };
+
+    struct ChildRunner(Coordinator);
+    impl orchestration::Execution for ChildRunner {
+        fn wake(&self, id: &session::Id) -> Outcome {
+            self.0.wake(id)
+        }
+        fn resume(&self, id: &session::Id) -> RunFuture {
+            let coordinator = self.0.clone();
+            let id = id.clone();
+            Box::pin(async move { coordinator.request_resume(&id).await })
+        }
+        fn interrupt(&self, id: &session::Id) -> RunFuture {
+            subagent::Execution::interrupt(self, id.clone())
+        }
+    }
+    impl subagent::Execution for ChildRunner {
+        fn resume(&self, id: session::Id) -> RunFuture {
+            let coordinator = self.0.clone();
+            Box::pin(async move { coordinator.run(&id).await })
+        }
+        fn interrupt(&self, id: session::Id) -> RunFuture {
+            let coordinator = self.0.clone();
+            Box::pin(async move { coordinator.interrupt(&id, InterruptReason::User).await })
+        }
+        fn request_interrupt(&self, id: &session::Id) -> Outcome {
+            self.0.request_interrupt(id, InterruptReason::User)
+        }
+        fn active(&self) -> Vec<session::Id> {
+            self.0.active()
+        }
+    }
+
+    const LAUNCH: &str = r#"data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_launch","call_id":"call_launch","type":"function_call","name":"subagent","arguments":"{\"agent\":\"explore\",\"description\":\"Review\",\"prompt\":\"Inspect the parser\"}","status":"completed"}}
+
+data: {"type":"response.completed","response":{"id":"resp_launch","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}
+
+"#;
+    let fixture = tool_fixture::ToolFixture::new();
+    let store = &fixture.authority.store;
+    initial_context_for(store, "ses_tool");
+    let sessions = Service::new(store.client());
+    let parent = fixture.context().session_id;
+    let services = |endpoint: &str, tools| {
+        let mut root = agent::empty("test".into());
+        root.system = Some("Review guidance".into());
+        let mut child = agent::empty("explore".into());
+        child.mode = "subagent".into();
+        let mut services = responses_services_custom(
+            store,
+            endpoint,
+            tools,
+            vec![root, child],
+            vec![],
+            Arc::new(WallClock),
+            false,
+            true,
+        );
+        services.location = sessions.get(&parent).unwrap().unwrap().location;
+        services
+    };
+    let (release, gate) = futures_channel::oneshot::channel();
+    let (child_endpoint, child_requests, child_server) =
+        server_headers_gated(vec![(200, "", RESPONSES_TEXT)], Some(gate)).await;
+    let execution = Arc::new(ChildRunner(Coordinator::new(Arc::new(Local::new(
+        services(&child_endpoint, registry()),
+    )))));
+    let orchestration = Arc::new(orchestration::Service::new(
+        sessions.clone(),
+        execution.clone(),
+    ));
+    let jobs = job::Jobs::new();
+    let (endpoint, requests, server) = server(vec![
+        LAUNCH,
+        RESPONSES_EMPTY,
+        RESPONSES_TEXT,
+        RESPONSES_TEXT,
+    ])
+    .await;
+    let tools = registry();
+    let initial = services(&endpoint, tools.clone());
+    let registration = tools
+        .register(
+            vec![(
+                "subagent".into(),
+                Arc::new(subagent::Subagent {
+                    store: sessions.clone(),
+                    orchestration: orchestration.clone(),
+                    preflight: orchestration::Preflight::new(
+                        sessions.clone(),
+                        initial.agents.clone(),
+                        initial.models.clone(),
+                        initial.credentials.clone(),
+                    ),
+                    execution: execution.clone(),
+                    policy: fixture.policy.clone(),
+                    jobs: jobs.clone(),
+                    agents: initial.agents.clone(),
+                    config: initial.configuration.clone().unwrap(),
+                    collator: Arc::new(|left, right| left.cmp(right)),
+                    decisions: None,
+                }),
+            )],
+            Options::direct(),
+        )
+        .unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(initial)));
+    admit_session_input(
+        &sessions,
+        "ses_tool",
+        "delegate",
+        "Delegate the review",
+        "steer",
+    )
+    .await;
+    let bound = std::time::Duration::from_secs(30);
+    ycoding_core::exec::timeout(bound, coordinator.run(&parent))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 3);
+    let first = requests.try_recv().unwrap();
+    let result = requests.try_recv().unwrap();
+    let recovery = requests.try_recv().unwrap();
+    let tasks = orchestration.list(&parent).unwrap();
+    assert_eq!(tasks.len(), 1);
+    let id = tasks[0].session_id.as_lossless().as_str().unwrap();
+    assert_eq!(jobs.get(id).unwrap().status, job::Status::Running);
+    release.send(()).unwrap();
+    let finished = ycoding_core::exec::timeout(bound, jobs.wait(id, None))
+        .await
+        .unwrap();
+    assert_eq!(finished.info.unwrap().status, job::Status::Completed);
+    assert_eq!(child_requests.len(), 1);
+    child_server.await.unwrap();
+    execution.0.shutdown().await.unwrap();
+    coordinator.shutdown().await.unwrap();
+
+    let reopened = Coordinator::new(Arc::new(Local::new(services(&endpoint, tools))));
+    admit_session_input(
+        &sessions,
+        "ses_tool",
+        "followup",
+        "Summarize the review",
+        "steer",
+    )
+    .await;
+    ycoding_core::exec::timeout(bound, reopened.run(&parent))
+        .await
+        .unwrap()
+        .unwrap();
+    let next = requests.try_recv().unwrap();
+    assert!(requests.is_empty());
+    assert_eq!(jobs.list().len(), 1);
+    server.await.unwrap();
+    reopened.shutdown().await.unwrap();
+    drop(registration);
+    fixture.cleanup();
+
+    assert_prefix(&first, &result, "background subagent launch");
+    assert_prefix(&result, &recovery, "recovery while the child runs");
+    assert_prefix(&recovery, &next, "next prompt after completion and reopen");
+    let first = to_serde(&first);
+    assert!(first["prompt_cache_key"].is_string());
+    assert!(first["input"].to_string().contains("Review guidance"));
+    let subagent = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "subagent")
+        .unwrap();
+    let parameters = &subagent["parameters"];
+    let timeout = &parameters["properties"]["timeout"];
+    let guidance = timeout["description"].as_str().unwrap();
+    assert!(
+        guidance.contains("No deadline when omitted or null."),
+        "{guidance}"
+    );
+    assert!(!guidance.contains("3600000"));
+    assert!(
+        !parameters["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "timeout")
+    );
+    let next = to_serde(&next);
+    let input = next["input"].as_array().unwrap();
+    let pair: Vec<_> = input
+        .iter()
+        .filter(|item| item["call_id"] == "call_launch")
+        .collect();
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0]["type"], "function_call");
+    assert_eq!(pair[0]["name"], "subagent");
+    assert_eq!(pair[1]["type"], "function_call_output");
+    assert!(pair[1]["output"].as_str().unwrap().contains(id));
+    assert_order(
+        input,
+        &[
+            "Delegate the review",
+            "call_launch",
+            "previous response was empty",
+            "Summarize the review",
+        ],
+        "subagent tool round",
+    );
+}
+
+#[compio::test]
 async fn responses_interaction_status_preserves_background_tool_contract() {
     use ycoding_core::{
         platform::interaction::Authority,
@@ -6587,3 +6805,6 @@ async fn responses_connector_section_names_connectors_and_extends_the_prefix() {
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
+
+#[path = "prompt_support/meeting.rs"]
+mod meeting;

@@ -1231,6 +1231,10 @@ async fn defaults_at(client: &Client, (directory, workspace_id): Place) -> Resul
     })
 }
 
+pub(crate) fn live_running(app: &App, session: &str) -> bool {
+    app.switcher.live_running.contains(session)
+}
+
 pub(crate) fn moving(app: &App) -> bool {
     !app.switcher.running.is_empty()
 }

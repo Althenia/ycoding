@@ -5,6 +5,7 @@ use crate::exec::TaskHandle;
 use crate::platform::process::{
     self, Control, KillOptions, KillSignal, OutputReceiver, StreamKind,
 };
+use crate::resources::credential;
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 use see::sync as watch;
@@ -12,7 +13,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const WORKER_SOURCE: &str = include_str!("../../../../extensions/meeting/python/worker.py");
@@ -199,6 +200,9 @@ pub struct TranscribeContext {
 
 pub trait TranscriptionProvider: Send + Sync {
     fn id(&self) -> &str;
+    fn pins_profile(&self) -> bool {
+        false
+    }
     fn initialize<'a>(
         &'a self,
         config: &'a TranscriptionConfig,
@@ -208,6 +212,13 @@ pub trait TranscriptionProvider: Send + Sync {
         chunk: &'a AudioChunk,
         context: TranscribeContext,
     ) -> BoxFuture<'a, Result<Vec<Transcript>, TranscriptionError>>;
+    fn transcribe_confirmed<'a>(
+        &'a self,
+        chunk: &'a AudioChunk,
+        context: TranscribeContext,
+    ) -> BoxFuture<'a, Result<Vec<Transcript>, TranscriptionError>> {
+        self.transcribe(chunk, context)
+    }
     fn health_check(&self) -> BoxFuture<'_, Result<Health, TranscriptionError>>;
     fn dispose(&self) -> BoxFuture<'_, ()>;
 }
@@ -223,19 +234,59 @@ pub fn is_live_provider(provider: &str) -> bool {
     matches!(provider, GOOGLE_LIVE | OPENAI_LIVE)
 }
 
+pub(super) fn supports_live_voice(provider: &str, model: &str, voice: &str) -> bool {
+    use ycoding_schema::voice::{VoiceProvider, route};
+    let route = match provider {
+        GOOGLE_LIVE => route(VoiceProvider::GeminiLive),
+        OPENAI_LIVE => route(VoiceProvider::OpenAIRealtime),
+        _ => return false,
+    };
+    let supported = LIVE_MODELS
+        .iter()
+        .any(|m| m.provider == provider && m.id == model)
+        || matches!(
+            (provider, model),
+            (
+                GOOGLE_LIVE,
+                "gemini-2.5-flash-native-audio-preview-12-2025" | "gemini-live-1"
+            ) | (
+                OPENAI_LIVE,
+                "gpt-realtime" | "gpt-realtime-2.1-mini" | "gpt-live-1.2"
+            )
+        );
+    supported
+        && route.voices.iter().any(|choice| choice.id == voice)
+        && (!model.starts_with("gpt-realtime")
+            || matches!(
+                voice,
+                "marin"
+                    | "cedar"
+                    | "alloy"
+                    | "ash"
+                    | "ballad"
+                    | "coral"
+                    | "echo"
+                    | "sage"
+                    | "shimmer"
+                    | "verse"
+            ))
+}
+
+fn live_voice(config: &TranscriptionConfig) -> &str {
+    config
+        .voice
+        .as_deref()
+        .unwrap_or(match config.provider.as_str() {
+            OPENAI_LIVE if config.model.starts_with("gpt-realtime") => "marin",
+            OPENAI_LIVE => "vesper",
+            _ => "Charon",
+        })
+}
+
 pub fn model_compatibility(config: &TranscriptionConfig) -> Compatibility {
     let reason = if is_live_provider(&config.provider) {
-        let valid_model = !config.model.is_empty()
-            && config.model.len() <= 128
-            && config
-                .model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'));
-        if valid_model {
-            None
-        } else {
-            Some("Unsupported model")
-        }
+        (!supports_live_voice(&config.provider, &config.model, live_voice(config)))
+            .then_some("Select a compatible live model and voice for this provider")
     } else if config.provider == HUGGING_FACE {
         if MODELS.iter().any(|model| model.id == config.model) {
             None
@@ -277,61 +328,75 @@ pub fn create_provider(
 
 type KeyResolver = Arc<dyn Fn() -> Result<String, TranscriptionError> + Send + Sync>;
 
+pub(super) fn live_key(
+    service: &credential::Service,
+    binding: &credential::Binding,
+) -> Option<String> {
+    let info = service.resolve_binding(binding).ok()?;
+    let ycoding_schema::credential::Value::Key(value) = info.secret().domain().ok()? else {
+        return None;
+    };
+    let key = value.key.to_utf8().ok()?;
+    ((1..=4096).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())).then_some(key)
+}
+
 pub fn create_live_provider(
     config: &TranscriptionConfig,
-    credentials: crate::resources::credential::Service,
+    credentials: credential::Service,
 ) -> Result<Arc<dyn TranscriptionProvider>, TranscriptionError> {
     if !is_live_provider(&config.provider) {
         return create_provider(config);
     }
-    let compatibility = model_compatibility(config);
-    if let Some(reason) = compatibility.reason {
-        return Err(TranscriptionError::failure(reason));
-    }
-    let vendor = config.provider.clone();
-    let profile = config.profile.clone();
-    let resolve_key: KeyResolver = Arc::new(move || {
-        let Some(name) = &profile else {
-            return Err(TranscriptionError::failure(format!(
-                "Meeting live transcription requires an API key profile. Set meeting.{vendor}.profile in ycoding.json."
-            )));
-        };
-        let mut matching = credentials
-            .list(&vendor.as_str().into())
-            .map_err(|_| TranscriptionError::failure("Unable to read saved API key"))?
-            .into_iter()
-            .filter(|row| row.label().as_str() == Some(name.as_str()));
-        let info = match (matching.next(), matching.next()) {
-            (Some(info), None) => info,
-            _ => {
-                return Err(TranscriptionError::failure(format!(
-                    "Meeting API key profile not found. Check meeting.{vendor}.profile in ycoding.json."
-                )));
-            }
-        };
-        let secret = info
-            .secret()
-            .domain()
-            .map_err(|_| TranscriptionError::failure("Invalid saved API key"))?;
-        if let ycoding_schema::credential::Value::Key(value) = secret
-            && let Some(key) = value.key.as_str().filter(|s| !s.trim().is_empty())
-        {
-            return Ok(key.to_owned());
+    Ok(Arc::new(LiveTranscriptionProvider::from_profile(
+        config,
+        credentials,
+    )?))
+}
+
+impl LiveTranscriptionProvider {
+    fn from_profile(
+        config: &TranscriptionConfig,
+        credentials: credential::Service,
+    ) -> Result<Self, TranscriptionError> {
+        let compatibility = model_compatibility(config);
+        if let Some(reason) = compatibility.reason {
+            return Err(TranscriptionError::failure(reason));
         }
-        Err(TranscriptionError::failure(
-            "Meeting live transcription requires an API-key credential",
-        ))
-    });
-    Ok(Arc::new(LiveTranscriptionProvider {
-        config: config.clone(),
-        resolve_key,
-        loopback_port: None,
-        state: Mutex::new(ProviderState {
-            initialized: false,
-            disposed: false,
-            metrics: None,
-        }),
-    }))
+        let vendor = config.provider.clone();
+        let profile = config.profile.clone();
+        let binding = OnceLock::new();
+        let resolve_key: KeyResolver = Arc::new(move || {
+            let Some(name) = &profile else {
+                return Err(TranscriptionError::failure(format!(
+                    "Meeting live transcription requires an API key profile. Set meeting.{vendor}.profile in ycoding.json."
+                )));
+            };
+            let pinned = binding.get_or_init(|| {
+                credentials
+                    .bind(
+                        vendor.as_str().into(),
+                        vendor.as_str().into(),
+                        name.as_str().into(),
+                    )
+                    .ok()
+            });
+            pinned.as_ref().and_then(|saved| live_key(&credentials, saved)).ok_or_else(|| {
+                TranscriptionError::failure(format!(
+                    "Meeting API-key profile changed or unavailable. Reselect meeting.{vendor}.profile before sending audio."
+                ))
+            })
+        });
+        Ok(Self {
+            config: config.clone(),
+            resolve_key,
+            loopback_port: None,
+            state: Mutex::new(ProviderState {
+                initialized: false,
+                disposed: false,
+                metrics: None,
+            }),
+        })
+    }
 }
 
 pub fn create_live_provider_loopback(
@@ -693,6 +758,25 @@ impl LiveTranscriptionProvider {
     fn state(&self) -> std::sync::MutexGuard<'_, ProviderState> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
+
+    async fn api_key(&self) -> Result<String, TranscriptionError> {
+        let resolver = self.resolve_key.clone();
+        let result = crate::exec::spawn_blocking(move || resolver())
+            .await
+            .map_err(|_| TranscriptionError::failure("Failed to resolve API key profile"))
+            .and_then(|value| value);
+        let mut state = self.state();
+        if state.disposed {
+            return Err(TranscriptionError::failure(
+                "Transcription provider is disposed",
+            ));
+        }
+        if result.is_err() {
+            state.initialized = false;
+            state.metrics = None;
+        }
+        result
+    }
 }
 
 fn resample_16k_i16(samples: &[f32], sample_rate: u32) -> Vec<i16> {
@@ -737,6 +821,10 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
         &self.config.provider
     }
 
+    fn pins_profile(&self) -> bool {
+        true
+    }
+
     fn initialize<'a>(
         &'a self,
         selected: &'a TranscriptionConfig,
@@ -752,14 +840,13 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
                     "Provider configuration changes require creating a provider",
                 ));
             }
-            if self.state().initialized {
-                return Ok(());
-            }
-            let resolver = self.resolve_key.clone();
-            crate::exec::spawn_blocking(move || resolver())
-                .await
-                .map_err(|_| TranscriptionError::failure("Failed to resolve API key"))??;
+            self.api_key().await?;
             let mut state = self.state();
+            if state.disposed {
+                return Err(TranscriptionError::failure(
+                    "Transcription provider is disposed",
+                ));
+            }
             state.initialized = true;
             state.metrics = Some(Metrics {
                 device: Some("cloud-live".into()),
@@ -773,6 +860,52 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
         &'a self,
         chunk: &'a AudioChunk,
         context: TranscribeContext,
+    ) -> BoxFuture<'a, Result<Vec<Transcript>, TranscriptionError>> {
+        self.live_chunk(chunk, context, TranscriptUse::Preview)
+    }
+
+    fn transcribe_confirmed<'a>(
+        &'a self,
+        chunk: &'a AudioChunk,
+        context: TranscribeContext,
+    ) -> BoxFuture<'a, Result<Vec<Transcript>, TranscriptionError>> {
+        self.live_chunk(chunk, context, TranscriptUse::Evidence)
+    }
+
+    fn health_check(&self) -> BoxFuture<'_, Result<Health, TranscriptionError>> {
+        Box::pin(async move {
+            let initialized = self.state().initialized;
+            let valid = initialized && self.api_key().await.is_ok();
+            let state = self.state();
+            Ok(Health {
+                healthy: valid && state.initialized && !state.disposed,
+                initialized: state.initialized,
+                metrics: state.metrics.clone(),
+            })
+        })
+    }
+
+    fn dispose(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut state = self.state();
+            state.disposed = true;
+            state.initialized = false;
+            state.metrics = None;
+        })
+    }
+}
+
+enum TranscriptUse {
+    Preview,
+    Evidence,
+}
+
+impl LiveTranscriptionProvider {
+    fn live_chunk<'a>(
+        &'a self,
+        chunk: &'a AudioChunk,
+        context: TranscribeContext,
+        purpose: TranscriptUse,
     ) -> BoxFuture<'a, Result<Vec<Transcript>, TranscriptionError>> {
         Box::pin(async move {
             let (initialized, disposed) = {
@@ -827,10 +960,14 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
                     "Transcription hints exceed the count or size limit",
                 ));
             }
-            let resolver = self.resolve_key.clone();
-            let api_key = crate::exec::spawn_blocking(move || resolver())
-                .await
-                .map_err(|_| TranscriptionError::failure("Failed to resolve API key"))??;
+            let api_key = self.api_key().await?;
+            if context
+                .signal
+                .as_ref()
+                .is_some_and(|signal| *signal.borrow())
+            {
+                return Err(TranscriptionError::cancelled());
+            }
             let pcm = resample_16k_i16(&chunk.samples, chunk.sample_rate);
             let duration_ms = (chunk.samples.len() as f64 / f64::from(chunk.sample_rate)) * 1000.0;
             let provider = if self.config.provider == OPENAI_LIVE {
@@ -838,13 +975,7 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
             } else {
                 ycoding_ai::live::Provider::Gemini
             };
-            let voice = self.config.voice.clone().unwrap_or_else(|| {
-                if self.config.provider == OPENAI_LIVE {
-                    "vesper".into()
-                } else {
-                    "Charon".into()
-                }
-            });
+            let voice = live_voice(&self.config).to_owned();
             let translation = (self.config.provider == GOOGLE_LIVE
                 && self.config.model == "gemini-4-live-translate")
                 .then(|| ycoding_ai::voice::TranslationConfig {
@@ -899,7 +1030,7 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
                             TranscriptionError::failure("Live transcription audio stream closed")
                         })?;
                 }
-                let mut latest = String::new();
+                let mut partial = None;
                 let mut segments = Vec::new();
                 let mut translation = None;
                 loop {
@@ -917,9 +1048,9 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
                             if !trimmed.is_empty() {
                                 if finalized {
                                     segments.push(trimmed.to_owned());
-                                    latest.clear();
+                                    partial = None;
                                 } else {
-                                    latest = trimmed.to_owned();
+                                    partial = Some(text);
                                 }
                             }
                         }
@@ -929,7 +1060,7 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
                             target_language,
                         }) => {
                             if !text.trim().is_empty() {
-                                latest.clear();
+                                partial = None;
                                 segments.push(text.trim().to_owned());
                                 translation = Some(Translation {
                                     original,
@@ -941,17 +1072,29 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
                             ycoding_ai::live::Event::Interrupted
                             | ycoding_ai::live::Event::SpeechStarted,
                         ) => {
-                            latest.clear();
+                            partial = None;
                         }
-                        Ok(ycoding_ai::live::Event::TurnEnd { .. }) => break,
+                        Ok(ycoding_ai::live::Event::TurnEnd { .. }) => {
+                            if matches!(purpose, TranscriptUse::Preview)
+                                && self.config.provider == OPENAI_LIVE
+                                && self.config.model.starts_with("gpt-live")
+                                && segments.is_empty()
+                                && let Some(text) = partial.take()
+                            {
+                                segments.push(text.trim().to_owned());
+                            }
+                            break;
+                        }
                         Ok(_) => {}
                         Err(_) => break,
                     }
                 }
-                if !latest.is_empty() {
-                    segments.push(latest);
-                }
                 let _ = cmd_tx.try_send(ycoding_ai::live::Command::Cancel);
+                if partial.is_some() && segments.is_empty() {
+                    return Err(TranscriptionError::failure(
+                        "Live transcription ended before the transcript was confirmed",
+                    ));
+                }
                 let text = segments.join(" ");
                 if text.trim().is_empty() {
                     Ok(Vec::new())
@@ -973,27 +1116,309 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
             }
         })
     }
+}
 
-    fn health_check(&self) -> BoxFuture<'_, Result<Health, TranscriptionError>> {
-        Box::pin(async move {
-            let state = self.state();
-            let healthy = state.initialized && !state.disposed;
-            Ok(Health {
-                healthy,
-                initialized: state.initialized,
-                metrics: state.metrics.clone(),
+#[cfg(test)]
+#[compio::test]
+async fn stale_live_profile_rejects_a_nonempty_chunk_before_opening_transport() {
+    use crate::resources::credential::Service;
+    use ycoding_schema::{DomainEncode, credential};
+    use ycoding_store::{Catalog, Metadata, Options, Store, resources};
+    let store = Store::disposable(
+        Options::core(),
+        Catalog::new(1, resources::TABLES),
+        Metadata::new([7; 16], 1),
+    )
+    .unwrap();
+    let service = Service::new(store.client());
+    let config = TranscriptionConfig::parse(&json!({"provider":"openai", "model":"gpt-live-1.1", "profile":"meeting", "voice":"vesper", "requestTimeoutMs":500})).unwrap();
+    let save = async |now| {
+        let value = credential::Value::Key(credential::Key {
+            key: "synthetic-live".into(),
+            metadata: None,
+        });
+        service
+            .create(
+                format!("fixture-{now}").into(),
+                "openai".into(),
+                Some("meeting".into()),
+                resources::Secret::new(value.encode()).unwrap(),
+                now,
+            )
+            .await
+            .unwrap();
+    };
+    save(1).await;
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut provider = LiveTranscriptionProvider::from_profile(&config, service.clone()).unwrap();
+    provider.loopback_port = Some(listener.local_addr().unwrap().port());
+    provider.initialize(&config).await.unwrap();
+    save(2).await;
+    let chunk = AudioChunk {
+        id: "chunk".into(),
+        source: super::pcm::AudioSource::Remote,
+        start_ms: 0.0,
+        sample_rate: 16_000,
+        samples: vec![0.1; 160],
+    };
+    let result = provider
+        .transcribe_confirmed(&chunk, TranscribeContext::default())
+        .await
+        .unwrap_err();
+    assert!(
+        compio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "a stale profile opened the loopback transport"
+    );
+    assert_eq!(result.kind, ErrorKind::Failure);
+    assert!(result.message.contains("profile"));
+    assert!(!provider.health_check().await.unwrap().healthy);
+    provider.dispose().await;
+    service.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[cfg(test)]
+#[compio::test]
+async fn stale_live_profile_survives_retries_and_analysis_only_configure_without_rebinding() {
+    use super::{
+        bridge::CaptureMessage,
+        config::MeetingConfig,
+        pcm::AudioSource,
+        runtime::{HEARTBEAT_TIMEOUT, MeetingRuntime, ProviderFactory, RuntimeOptions},
+        store::{MeetingDatabase, uuid},
+    };
+    use ycoding_schema::{DomainEncode, credential::Key};
+    use ycoding_store::resources::Secret;
+
+    let directory = std::env::temp_dir().join(format!("meeting-retry-{}", uuid().unwrap()));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("meetings.redb");
+    let store = crate::test_support::store();
+    let service = credential::Service::new(store.client());
+    let save = async |key: &str, now| {
+        let value = ycoding_schema::credential::Value::Key(Key {
+            key: key.into(),
+            metadata: None,
+        });
+        service
+            .create(
+                "fixture".into(),
+                "openai".into(),
+                Some("meeting".into()),
+                Secret::new(value.encode()).unwrap(),
+                now,
+            )
+            .await
+            .unwrap()
+    };
+    let initial = save("synthetic-live", 1).await;
+    let bind = || {
+        service
+            .bind("openai".into(), "openai".into(), "meeting".into())
+            .unwrap()
+    };
+    let original = bind();
+    assert!(live_key(&service, &original).is_some());
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let loads = Arc::new(AtomicU64::new(0));
+    let count = loads.clone();
+    let credentials = service.clone();
+    let factory: ProviderFactory = Arc::new(move |config| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let mut provider = LiveTranscriptionProvider::from_profile(config, credentials.clone())?;
+        provider.loopback_port = Some(port);
+        Ok(Arc::new(provider))
+    });
+    let config = MeetingConfig::parse(&json!({
+        "transcription": {
+            "provider":"openai", "model":"gpt-live-1.1", "voice":"vesper", "profile":"meeting",
+            "chunkSeconds":1, "overlapSeconds":0, "requestTimeoutMs":500
+        },
+        "analysis": {"incremental":true}
+    }))
+    .unwrap();
+    let runtime = MeetingRuntime::new(RuntimeOptions {
+        directory: directory.clone(),
+        database: MeetingDatabase::open(&path).unwrap(),
+        config: config.clone(),
+        create_session: Arc::new(|_, _| Box::pin(async { Ok("ses_one".into()) })),
+        provider_factory: Some(factory),
+        heartbeat_timeout: HEARTBEAT_TIMEOUT,
+        generate: None,
+        mcp: None,
+    })
+    .await
+    .unwrap();
+    let armed = runtime.control(json!({"action":"start"})).await.unwrap();
+    let id = armed["meeting"]["id"].as_str().unwrap();
+    assert_eq!(armed["health"]["status"], "ready");
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    let started = runtime
+        .capture(CaptureMessage::Start {
+            capture_id: "capture".into(),
+            microphone: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started, json!({"accepted":true}));
+    save("synthetic-rotated", 2).await;
+    let rotated = save("synthetic-live", 3).await;
+    assert!(rotated.id() == initial.id() && rotated.label() == initial.label());
+    assert!(rotated.account_generation() > initial.account_generation());
+    assert!(live_key(&service, &original).is_none());
+    assert!(live_key(&service, &bind()).is_some());
+    let accepted = runtime
+        .capture(CaptureMessage::Audio {
+            capture_id: "capture".into(),
+            source: AudioSource::Remote,
+            sequence: 0,
+            start_ms: 0.0,
+            sample_rate: 16_000,
+            samples: vec![0.2; 16_000],
+        })
+        .await
+        .unwrap();
+    assert_eq!(accepted, json!({"accepted":true, "duplicate":false}));
+    runtime.settled().await;
+    let failed = runtime.database().jobs(id).unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["status"], "failed");
+    assert_eq!(failed[0]["attempts"], 1);
+    assert!(failed[0]["error"].as_str().unwrap().contains("profile"));
+    assert_eq!(
+        runtime
+            .capture(CaptureMessage::Heartbeat {
+                capture_id: "capture".into()
             })
-        })
-    }
+            .await
+            .unwrap(),
+        json!({"stop":true, "reason":"inference_failed"})
+    );
+    assert!(runtime.database().segments(id, -1, 1).unwrap().is_empty());
+    assert!(
+        compio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
 
-    fn dispose(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let mut state = self.state();
-            state.disposed = true;
-            state.initialized = false;
-            state.metrics = None;
-        })
+    let mut analysis_only = config;
+    analysis_only.analysis.incremental = false;
+    let retry = json!({"action":"retry", "meetingID":id});
+    let configure = json!({"action":"configure", "config":analysis_only.to_value()});
+    let mut outcomes = Vec::new();
+    for action in [&retry, &retry, &configure, &retry] {
+        let result = runtime.control(action.clone()).await;
+        runtime.settled().await;
+        let connected = compio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_ok();
+        outcomes.push((
+            action["action"].as_str().unwrap(),
+            result,
+            connected,
+            runtime.database().jobs(id).unwrap(),
+            runtime.status(Some(id)).unwrap(),
+        ));
     }
+    let retained = runtime.status(Some(id)).unwrap();
+    assert_eq!(retained["audio"]["error"], failed[0]["error"]);
+    let detail = retained["meeting"]["error"].as_str().unwrap();
+    assert!(detail.contains("profile"));
+    let settings = directory.join("settings.json");
+    let saved = async || match crate::exec::fs::read(&settings).await {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("cannot read meeting settings: {error}"),
+    };
+    let before = saved().await;
+    let mut timeout_only = retained["config"].clone();
+    assert_eq!(timeout_only["transcription"]["requestTimeoutMs"], 500);
+    timeout_only["transcription"]["requestTimeoutMs"] = json!(750);
+    let timeout = json!({"action":"configure", "config":timeout_only});
+    let alternate = analysis_only.transcription.with_model("gpt-live-1");
+    assert!(model_compatibility(&alternate).supported);
+    let select = json!({"action":"model-select", "model":alternate.model});
+    let mut guarded = Vec::new();
+    for (step, action) in [
+        ("requestTimeoutMs", &timeout),
+        ("retry after timeout edit", &retry),
+        ("live model selection", &select),
+        ("retry after model edit", &retry),
+    ] {
+        let result = runtime.control(action.clone()).await;
+        runtime.settled().await;
+        let connected = compio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_ok();
+        guarded.push((
+            step,
+            result,
+            connected,
+            saved().await == before,
+            runtime.database().jobs(id).unwrap(),
+            runtime.status(Some(id)).unwrap(),
+        ));
+    }
+    runtime.close().await.unwrap();
+    let reopened = MeetingDatabase::open(&path).unwrap();
+    let jobs = reopened.jobs(id).unwrap();
+    let segments = reopened.segments(id, -1, 1).unwrap();
+    reopened.close().await.unwrap();
+    service.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+
+    for (action, result, connected, current, state) in outcomes {
+        assert!(!connected, "{action} opened transport for retained audio");
+        assert_eq!(current, failed, "{action} changed the failed job");
+        assert_eq!(state["health"]["status"], "error");
+        assert_eq!(state["health"]["error"], failed[0]["error"]);
+        assert_eq!(state["audio"]["backlog"], 1);
+        assert_eq!(state["segments"], json!([]));
+        assert!(state["config"]["transcription"] == analysis_only.transcription.to_value());
+        match result {
+            Ok(_) => {
+                assert_eq!(action, "configure", "a stale retry reported success");
+                assert_eq!(state["config"]["analysis"]["incremental"], false);
+            }
+            Err(error) => assert!(
+                error.0.contains("profile"),
+                "{action} lost the profile error"
+            ),
+        }
+    }
+    for (step, result, connected, unchanged, current, state) in guarded {
+        assert!(!connected, "{step} opened transport for retained audio");
+        let Err(error) = result else {
+            panic!("{step} was accepted with a stale live profile");
+        };
+        let reason = error.0.to_ascii_lowercase();
+        assert!(
+            reason.contains("profile") || reason.contains("retained") && reason.contains("audio"),
+            "{step} did not explain why retained audio was refused"
+        );
+        assert!(unchanged, "{step} changed saved settings");
+        assert!(
+            state["config"] == retained["config"],
+            "{step} changed the configuration"
+        );
+        assert_eq!(current, failed, "{step} changed the failed job");
+        assert_eq!(state["audio"]["backlog"], 1);
+        assert_eq!(state["audio"]["error"], retained["audio"]["error"]);
+        assert_eq!(state["meeting"]["error"], retained["meeting"]["error"]);
+        assert_eq!(state["health"], retained["health"]);
+        assert_eq!(state["segments"], json!([]));
+    }
+    assert_eq!(
+        loads.load(Ordering::SeqCst),
+        1,
+        "the live provider was rebound"
+    );
+    assert_eq!(jobs, failed);
+    assert!(segments.is_empty());
 }
 
 fn metrics(response: &Value) -> Metrics {

@@ -1,3 +1,4 @@
+use super::operations::{PROTECTED, protected};
 use super::{
     ApprovalTable, CATALOG, CheckpointTable, FindingTable, JobTable, MeetingTable, PlanTable,
     ProposalTable, ReferenceTable, SegmentTable,
@@ -80,7 +81,7 @@ impl MeetingStore {
         id: LosslessString,
         progress: impl FnMut(ErasurePhase) -> Result<(), Error>,
     ) -> Result<bool, Error> {
-        self.prepare()?;
+        self.prepare(Some(&id))?;
         self.finish(move |tx| super::delete_meeting(tx, &id), progress)
     }
 
@@ -88,7 +89,7 @@ impl MeetingStore {
         if !days.is_finite() || days < 0.0 {
             return Err(Error::Rejected("invalid retention days"));
         }
-        self.prepare()?;
+        self.prepare(None)?;
         self.finish(move |tx| super::retain(tx, days, now_ms), |_| Ok(()))
     }
 
@@ -117,10 +118,17 @@ impl MeetingStore {
         Ok(())
     }
 
-    fn prepare(&mut self) -> Result<(), Error> {
+    fn prepare(&mut self, target: Option<&LosslessString>) -> Result<(), Error> {
         self.ensure_open()?;
         if self.stage.try_exists()? {
             self.erase()?;
+        }
+        if let Some(id) = target
+            && super::get_meeting(&self.snapshot()?, id)?
+                .as_ref()
+                .is_some_and(protected)
+        {
+            return Err(Error::Rejected(PROTECTED));
         }
         self.create_stage()
     }
@@ -147,7 +155,15 @@ impl MeetingStore {
         validate_links(&owned_files(&self.stage)?, Some(&self.file))?;
         progress(ErasurePhase::Prepared)?;
         let store = self.store.take().ok_or(Error::Closed)?;
-        let (source, result) = store.close_with(operation)?;
+        let (source, result) = match store.close_with(operation) {
+            Err(error @ Error::Rejected(PROTECTED)) => {
+                std::fs::remove_dir(&self.stage)?;
+                sync_parent(&self.stage)?;
+                self.ensure_open()?;
+                return Err(error);
+            }
+            result => result?,
+        };
         progress(ErasurePhase::Committed)?;
         let metadata = crate::metadata::bootstrap(&source, CATALOG, None)?;
         let candidate = candidate(&self.stage)?;

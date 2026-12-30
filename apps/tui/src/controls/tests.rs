@@ -161,6 +161,43 @@ fn meeting_recaps_cover_empty_failed_retried_and_opened() {
 }
 
 #[test]
+fn meeting_recaps_open_engineering_only_for_the_requested_meeting_and_keep_the_page() {
+    for received in ["mtg_1", "wrong"] {
+        let mut app = app();
+        let listed = jobs(open(&mut app, Start::Recaps));
+        answer(
+            &mut app,
+            &listed[0],
+            Ok(json!([{"meeting_id":"mtg_1","title":"Review","status":"ended"}])),
+        );
+        let opened = jobs(press(&mut app, Key::Enter));
+        answer(
+            &mut app,
+            &opened[0],
+            Ok(json!({"meeting_id":received,"summary":"Retained result"})),
+        );
+        let before = screen(&app, SIZES[0]);
+        assert_eq!(
+            before.contains("E Engineering"),
+            received == "mtg_1",
+            "{before}"
+        );
+        assert_eq!(
+            before.contains("Retained result"),
+            received == "mtg_1",
+            "{before}"
+        );
+        app.press(Key::Char('E'), SIZES[0]);
+        assert_eq!(matches!(app.modal, Modal::Meeting), received == "mtg_1");
+        if received == "mtg_1" {
+            app.press(Key::Escape, SIZES[0]);
+        }
+        assert_eq!(screen(&app, SIZES[0]), before);
+        assert_eq!(app.draft.text(), "half-written prompt");
+    }
+}
+
+#[test]
 fn machine_page_reports_real_status_loss_and_sends_revoke_to_the_browser() {
     for size in SIZES {
         let mut app = app();

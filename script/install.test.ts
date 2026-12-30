@@ -21,7 +21,7 @@ afterEach(async () => {
 })
 
 describe("combined installer", () => {
-  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.4.3-alpha.4", "0.5.0-alpha.1", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
+  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.4", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
     const f = await desktopFixture(version)
     const base = `https://github.com/Althenia/ycoding/releases/download/v${version}`
     const result = await f.run()
@@ -680,7 +680,7 @@ exit 0
     }
   })
 
-  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3"]
+  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4"]
   const previewPairs = previousBuilds.slice(1).flatMap((preview, index) =>
     previousBuilds.slice(0, index + 2).map((previous) => ({ previous, preview })),
   )
@@ -691,9 +691,11 @@ exit 0
     await installedAs(install, item.previous)
     const kept = await protectedFiles(f.home)
     const result = await runInstaller(f)
+    expect(await releaseRequests(f)).toEqual([])
     expect(result.exitCode).toBe(1)
     expect(result.stderr).toContain(`YCoding ${item.preview} is available only for Apple Silicon`)
-    expect(await releaseRequests(f)).toEqual([])
+    expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toBe(`${item.previous} ${digest(prior)} ${digest(prior)}\n`)
+    expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(prior)
     expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(prior)
     await kept()
   })
@@ -2851,7 +2853,7 @@ describe("Linux x64 releases", () => {
     expect(await releaseRequests(fixture)).toEqual([])
   })
 
-  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.4.10", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
+  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.4.10", "0.5.0-alpha.40", "0.5.0-rc.1", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version })
     const files = { "ycoding-native": nativeExecutable, "ycoding-runtime": "#!/bin/sh\nexit 0\n", "ycoding-chrome-host": "#!/bin/sh\nexit 1\n" }
     for (const [name, content] of Object.entries(files)) await writeExecutable(path.join(fixture.fixture, name), content)

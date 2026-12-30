@@ -5442,7 +5442,7 @@ fn image_receipt_matches(
         })
 }
 
-fn to_domain(value: Value) -> Domain {
+pub(crate) fn to_domain(value: Value) -> Domain {
     match value {
         Value::Null => Domain::Null,
         Value::Bool(value) => Domain::Bool(value),

@@ -1097,7 +1097,10 @@ impl Context {
             add_lessons(
                 LessonSource {
                     lessons,
-                    ranking: self.ranking.as_ref(),
+                    ranking: self
+                        .ranking
+                        .as_ref()
+                        .filter(|_| agent.as_str() != Some(super::analysis::AGENT)),
                     session,
                 },
                 events,

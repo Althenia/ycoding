@@ -213,8 +213,17 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     use std::collections::BTreeMap;
     use ycoding_protocol::v5::{PeerRole, ScopeKind};
     let operations = &*ycoding_protocol::OPERATIONS;
-    assert_eq!(operations.len(), 307);
+    assert_eq!(
+        operations
+            .iter()
+            .filter(|op| !matches!(op.operation_id, 7011 | 7012))
+            .count(),
+        307
+    );
+    assert_eq!(operations.len(), 309);
     for (name, id, roles) in [
+        ("meeting.review", 7011, &[1, 2, 3][..]),
+        ("meeting.revise", 7012, &[1, 2, 3][..]),
         ("providerUsage.refreshInterval.get", 2089, &[1][..]),
         ("providerUsage.refreshInterval.set", 2090, &[1][..]),
         ("session.skills", 4062, &[1, 2, 3][..]),
@@ -386,7 +395,7 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
         patterns,
         BTreeMap::from([
             (vec![1], 139),
-            (vec![1, 2, 3], 150),
+            (vec![1, 2, 3], 152),
             (vec![2, 3], 14),
             (vec![2], 4),
         ]),
@@ -545,6 +554,8 @@ fn meeting_descriptors_are_location_scoped_locally_and_workspace_only_remotely()
         (7008, "Intelligence", MutationClass::Read, "Intelligence"),
         (7009, "List", MutationClass::Read, "List"),
         (7010, "Rename", MutationClass::Mutation, "Summary"),
+        (7011, "Review", MutationClass::Read, "Review"),
+        (7012, "Revise", MutationClass::Mutation, "Change"),
     ] {
         let name = format!("meeting.{}", action.to_ascii_lowercase());
         let operation = ycoding_protocol::OPERATIONS
@@ -652,4 +663,41 @@ fn coordination_operations_have_ids_in_declared_range_and_machine_scope() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn meeting_previews_are_transient_binary_with_an_explicit_request_and_a_bounded_result() {
+    use ycoding_protocol::domain_json::{Domain, decode, encode};
+    let message = "ycoding.v5.MeetingPreview";
+    let body = |len: usize| {
+        Domain::Object(vec![
+            (
+                "segment_id".encode_utf16().collect(),
+                Domain::Text("moment".encode_utf16().collect()),
+            ),
+            ("revision".encode_utf16().collect(), Domain::Number(2.0)),
+            (
+                "mime".encode_utf16().collect(),
+                Domain::Text("image/png".encode_utf16().collect()),
+            ),
+            (
+                "sha256".encode_utf16().collect(),
+                Domain::Text("d".repeat(64).encode_utf16().collect()),
+            ),
+            (
+                "size_bytes".encode_utf16().collect(),
+                Domain::Number(len as f64),
+            ),
+            (
+                "data".encode_utf16().collect(),
+                Domain::Bytes(vec![0xa5; len]),
+            ),
+        ])
+    };
+    let limit = 16 * 1024 * 1024;
+    let bytes = encode(message, &body(limit), limit + 4096).expect("16 MiB preview");
+    assert!(decode(message, &bytes).unwrap() == body(limit));
+    assert!(encode(message, &body(0), limit + 4096).is_err());
+    assert!(encode(message, &body(limit + 1), limit + 4096).is_err());
+    assert_eq!(ycoding_protocol::limits::BULK_MESSAGE_BYTES, 67_108_864);
 }

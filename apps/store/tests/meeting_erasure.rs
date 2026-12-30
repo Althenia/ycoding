@@ -198,6 +198,79 @@ fn retention_erases_expired_payloads_but_keeps_recording_and_recent_payloads() {
 }
 
 #[test]
+fn protected_capture_rejects_erasure_without_losing_the_serving_store() {
+    for claim_during_prepare in [false, true] {
+        let fixture = Fixture::new();
+        let mut store =
+            meeting::MeetingStore::initialize(fixture.file(), Metadata::new([8; 16], 3)).unwrap();
+        let claim = |tx: &mut ycoding_store::Write<'_>| {
+            let capture = parse_json(r#"{"status":"interrupted","captureID":"s_source"}"#).unwrap();
+            meeting::update_meeting(tx, &"passive".into(), &capture, NOW)
+        };
+        store
+            .submit(move |tx| {
+                let row = parse_json(r#"{"id":"passive","title":"Review","engineeringSessionID":"ses_project","sessionID":"ses_analysis","importKey":"passive:source"}"#).unwrap();
+                meeting::create_meeting(tx, &row, NOW)?;
+                if claim_during_prepare {
+                    let idle = parse_json(r#"{"status":"interrupted"}"#).unwrap();
+                    meeting::update_meeting(tx, &"passive".into(), &idle, NOW)?;
+                } else {
+                    claim(tx)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let client = store.client();
+        let mut prepared = false;
+        let result = store.delete_meeting_with_progress("passive".into(), |phase| {
+            assert_eq!(phase, meeting::ErasurePhase::Prepared);
+            prepared = true;
+            if claim_during_prepare {
+                client.submit(claim)?.wait()?;
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(ycoding_store::Error::Rejected(_))));
+        let saved = meeting::get_meeting(&store.snapshot().unwrap(), &"passive".into())
+            .unwrap()
+            .unwrap();
+        let JsonValue::Object(fields) = saved else {
+            panic!("missing capture")
+        };
+        assert_eq!(
+            fields.get(&"captureID".into()),
+            Some(&JsonValue::String("s_source".into()))
+        );
+        assert_eq!(prepared, claim_during_prepare);
+        assert!(!fixture.0.join("meetings.redb.erasure").exists());
+        if !claim_during_prepare {
+            assert!(client.snapshot().is_ok());
+        }
+        store
+            .submit(|tx| {
+                let package = parse_json(
+                    r#"{"status":"stopped","package":"yminutes://project/m_source/package"}"#,
+                )
+                .unwrap();
+                meeting::update_meeting(tx, &"passive".into(), &package, NOW)?;
+                meeting::clear_optional_fields(tx, &"passive".into(), &["captureID"], NOW)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(store.delete_meeting("passive".into()).unwrap());
+        assert!(
+            meeting::get_meeting(&store.snapshot().unwrap(), &"passive".into())
+                .unwrap()
+                .is_none()
+        );
+        store.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn erasure_requires_exclusive_snapshots_and_closes_old_client_admission() {
     let fixture = Fixture::new();
     let mut store =

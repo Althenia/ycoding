@@ -165,7 +165,13 @@ impl Meetings {
             }
             Some(Entry::Pending(_)) | None => {}
         }
-        let meeting_dir = match meeting_directory(target.directory, roots, data_home, beta) {
+        let meeting_dir = match meeting_directory(
+            target.directory,
+            key.1.as_ref(),
+            roots,
+            data_home,
+            beta,
+        ) {
             Ok(dir) => dir,
             Err(error) => {
                 tracing::error!(%error, "Meeting directory resolution failed for this Location");
@@ -491,21 +497,32 @@ impl LocationMeeting {
 
 fn meeting_directory(
     directory: &Path,
+    workspace: Option<&LosslessString>,
     roots: &Roots,
     data_home: Option<&Path>,
     beta: bool,
 ) -> Result<PathBuf, String> {
     let stable: PathBuf = discovery::directory(directory, data_home, &roots.os_home)
         .map_err(|error| error.to_string())?;
-    if beta {
-        Ok(roots.data.join("meeting").join(
-            stable
-                .file_name()
-                .ok_or("Meeting Location key is missing")?,
-        ))
+    let name = stable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Meeting Location key is missing")?;
+    let base = if beta {
+        roots.data.join("meeting").join(name)
     } else {
-        Ok(stable)
-    }
+        stable.clone()
+    };
+    let Some(workspace) = workspace else {
+        return Ok(base);
+    };
+    let workspace = ycoding_core::ycoding_schema::stringify_json(
+        &ycoding_core::ycoding_schema::JsonValue::String(workspace.clone()),
+    );
+    let digest = ycoding_core::session::prompt_cache::sha256(&format!(
+        "meeting-workspace:{name}:{workspace}"
+    ));
+    Ok(base.with_file_name(&digest[..32]))
 }
 
 fn resolve_vcs(
@@ -627,7 +644,7 @@ async fn start_with_analysis(
         service.runtime().clone(),
         directory,
         credential::Service::new(client.clone()),
-        Some(target.meeting),
+        Some(handle.configuration.clone()),
     )
     .await;
     *handle
@@ -677,4 +694,66 @@ fn catalog_models(models: &[ycoding_core::ycoding_schema::model::Info]) -> Vec<C
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn meeting_history_is_not_shared_by_workspaces_at_the_same_real_directory() {
+        let fixture = super::super::tests::fixture("{}", "{}");
+        let locations = fixture.locations();
+        let first = fixture.services(&locations);
+        let directory = first.info.directory.as_lossless();
+        let history = |services: &crate::LocationServices| {
+            services
+                .production
+                .as_ref()
+                .unwrap()
+                .meeting
+                .as_ref()
+                .unwrap()
+                .meeting_dir
+                .clone()
+        };
+        let legacy = history(&first);
+        assert_eq!(legacy.file_name().unwrap().len(), 32);
+        let alternate = locations
+            .location(directory, Some(&"wrk_other".into()))
+            .unwrap();
+        let another = locations
+            .location(directory, Some(&"wrk_second".into()))
+            .unwrap();
+        let other = history(&alternate);
+        assert_ne!(
+            legacy, other,
+            "a workspace must not open the unscoped history"
+        );
+        assert_ne!(other, history(&another));
+        assert_eq!(
+            other,
+            history(
+                &locations
+                    .location(directory, Some(&"wrk_other".into()))
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            legacy,
+            history(&locations.location(directory, None).unwrap())
+        );
+        assert!(!other.join("meetings.redb").exists());
+        assert!(
+            alternate
+                .production
+                .as_ref()
+                .unwrap()
+                .meeting
+                .as_ref()
+                .unwrap()
+                .history_database()
+                .unwrap()
+                .is_none()
+        );
+        locations.close().unwrap();
+    }
 }

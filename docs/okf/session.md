@@ -23,13 +23,15 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-29T17:50:01+07:00'
+  at: '2026-12-29T14:35:11+00:00'
 verified: []
 ---
 
 ## Durable Admission
 
 Starting without a Meet link requests local consent for the selected source. Remote can only leave an offer pending. Retry and source changes require new consent and keep the same meeting and private Session. Only a fresh `flowing` report while listening confirms host audio.[^runtime-doc] An explicit Meeting owner prompt uses ordinary Session admission, a stable input ID and a Location check. Mixed meeting speech does not authorize work. Leaving does not interrupt the private engineering Session.[^runtime-doc]
+
+[Engineering review](./meeting-intelligence.md) checks the project Session before inspecting files or requesting YMinutes evidence. A passive capture request selects a device on the runtime machine. Stop targets the originating project Session. A recorded media preview belongs to the user’s current selection, not to Session history. Discard partial media after cancellation or disconnect. A confirmed finding can reserve a work Session link before Session creation. Implementation uses a stable input ID. If a reply is lost, inspect the current finding and linked Session before retrying: the two stores do not share a transaction.[^runtime-doc]
 
 A pending selection or submission is not an acknowledgment. Dependent sends wait for the model choice, and a lost reply calls for reconciliation against the originating Session rather than a new input. On Desktop, a queued draft whose referenced answer becomes stale before admission is held unsent in `stale_sends`, restored with its attachments and answer bindings when the composer is empty (or deferred behind a newer draft), and requires an explicit retarget before resending.[^runtime-doc]
 

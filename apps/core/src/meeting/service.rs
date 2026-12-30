@@ -165,11 +165,15 @@ impl Handlers for RuntimeHandlers {
 
     fn view(&self) -> Option<BoxFuture<'_, Result<Value, CallbackFailed>>> {
         Some(Box::pin(async move {
-            let view = match &self.questions {
+            let runtime = self.runtime.clone();
+            let questions = self.questions.clone();
+            let mut view = crate::exec::spawn_blocking(move || match questions {
                 Some(questions) => questions.state(),
-                None => self.runtime.status(None).map_err(|error| error.0),
-            };
-            let mut view = view.map_err(|_| CallbackFailed)?;
+                None => runtime.status(None).map_err(|error| error.0),
+            })
+            .await
+            .map_err(|_| CallbackFailed)?
+            .map_err(|_| CallbackFailed)?;
             if let Some(offer) = self.runtime.host_offer()
                 && offer["meetingID"] == view["meeting"]["id"]
             {
@@ -279,6 +283,11 @@ impl MeetingService {
                 let Ok(id) = ycoding_schema::session::Id::new(session) else {
                     continue;
                 };
+                if let Some(generator) = options.generator.as_ref()
+                    && !generator.owns(&id).await
+                {
+                    continue;
+                }
                 analysis.register(id);
             }
         }
@@ -288,16 +297,19 @@ impl MeetingService {
                 .as_ref()
                 .map(|generator| from_generator(generator.clone()))
         });
-        let runtime = match MeetingRuntime::new(RuntimeOptions {
-            directory: options.directory.clone(),
-            database: database.clone(),
-            config,
-            create_session: options.create_session,
-            provider_factory: options.provider_factory,
-            heartbeat_timeout: options.heartbeat_timeout,
-            generate: generate.clone(),
-            mcp: options.mcp.clone(),
-        })
+        let runtime = match MeetingRuntime::with_sessions(
+            RuntimeOptions {
+                directory: options.directory.clone(),
+                database: database.clone(),
+                config,
+                create_session: options.create_session,
+                provider_factory: options.provider_factory,
+                heartbeat_timeout: options.heartbeat_timeout,
+                generate: options.generate,
+                mcp: options.mcp.clone(),
+            },
+            options.generator,
+        )
         .await
         {
             Ok(runtime) => runtime,

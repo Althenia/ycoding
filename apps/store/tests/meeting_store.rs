@@ -995,3 +995,65 @@ fn schema_time_number_whitespace_and_strict_field_boundaries_match_ts() {
         assert!(meeting::SegmentTable::encode(&row).is_err());
     }
 }
+
+#[test]
+fn passive_reservation_keeps_its_stop_identity_until_the_package_is_saved() {
+    let fixture = Fixture::new();
+    let store = meeting::initialize(fixture.file(), Metadata::new([9; 16], 1)).unwrap();
+    store.submit(|tx| {
+        meeting::create_meeting(tx,&json(r#"{"id":"passive","title":"Design","importKey":"source-id","engineeringSessionID":"ses_a","sessionID":"ses_analysis"}"#), fixture::NOW)?;
+        meeting::update_meeting(tx,&"passive".into(),&json(r#"{"status":"recording","captureID":"s_source"}"#),fixture::NOW)
+    }).unwrap().wait().unwrap();
+    store.shutdown().unwrap();
+    let store = meeting::open(fixture.file()).unwrap();
+    store
+        .submit(|tx| {
+            meeting::recover(tx, fixture::NOW)?;
+            meeting::retain(tx, 0., 1_900_000_000_000)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let saved = meeting::get_meeting(&store.snapshot().unwrap(), &"passive".into())
+        .unwrap()
+        .expect("keep the handle until Stop has settled");
+    assert_eq!(field(&saved, "captureID"), &json(r#""s_source""#));
+    let delete = |tx: &mut ycoding_store::Write<'_>| meeting::delete_meeting(tx, &"passive".into());
+    assert!(store.submit(delete).unwrap().wait().is_err());
+    store.submit(|tx| {
+        meeting::clear_optional_fields(tx,&"passive".into(), &["captureID"],fixture::NOW)?;
+        meeting::update_meeting(tx,&"passive".into(),&json(r#"{"status":"stopped","package":"yminutes://project/demo","coverage":"Partial"}"#),fixture::NOW)
+    }).unwrap().wait().expect("complete in place");
+    let saved = meeting::get_meeting(&store.snapshot().unwrap(), &"passive".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        field(&saved, "package"),
+        &json(r#""yminutes://project/demo""#)
+    );
+    assert_eq!(field(&saved, "engineeringSessionID"), &json(r#""ses_a""#));
+    assert_eq!(field(&saved, "coverage"), &json(r#""Partial""#));
+    assert!(store.submit(delete).unwrap().wait().unwrap());
+}
+
+#[test]
+fn recording_can_finish_on_the_same_row_but_cannot_replace_another_package() {
+    let fixture = Fixture::new();
+    let store = meeting::initialize(fixture.file(), Metadata::new([9; 16], 1)).unwrap();
+    store.submit(|tx| {
+        meeting::create_meeting(tx,&json(r#"{"id":"m","title":"Review","sessionID":"ses_analysis","engineeringSessionID":"ses_a","importKey":"recording-file"}"#),fixture::NOW)?;
+        meeting::update_meeting(tx,&"m".into(),&json(r#"{"status":"stopped","package":"yminutes://project/demo","coverage":"Complete"}"#),fixture::NOW)
+    }).unwrap().wait().expect("attach the resolved package without replacing history");
+    assert!(
+        store
+            .submit(|tx| meeting::update_meeting(
+                tx,
+                &"m".into(),
+                &json(r#"{"package":"yminutes://project/other"}"#),
+                fixture::NOW
+            ))
+            .unwrap()
+            .wait()
+            .is_err()
+    );
+}

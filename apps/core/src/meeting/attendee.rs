@@ -12,7 +12,7 @@ mod audio;
 #[cfg(test)]
 pub(super) mod tests;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     base_url: String,
     authorization: http::HeaderValue,

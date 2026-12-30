@@ -23,7 +23,7 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 | `src/upgrade.rs`, `src/upgrade/` | Pinned predecessor manifests, backed-up catalog upgrades, row conversion, usage coverage checks and resumable sealing |
 | `src/session/` | Event, Session, message, pending, task, context and instruction tables ([guide](./src/session/AGENTS.md)) |
 | `src/project/`, `src/coordination/`, `src/resources/`, `src/model_incident/`, `src/mcp_events.rs`, `src/usage_cells.rs`, `src/workspace_view/` | Other domain tables and their operations |
-| `src/meeting/` | The separate `meetings.redb` catalog |
+| `src/meeting/` | The separate [`meetings.redb` catalog](./README.md#meeting-store), scoped evidence revisions, findings, checkpoints and erasure. Keep originals and external packages outside the delete cascade. |
 | `src/analytics/` | Intent and delivery tables, monotonic `usage_fact` journal, `usage_fact_backfill`, `consumer_cursor`, DuckDB facts and reports, rebuild worker, bounded operational history |
 | `src/backup.rs`, `src/budget.rs` | Pre-prune backup with its sidecar, storage budget admission |
 | `src/bun_import.rs`, `src/bun_import/` | Copy of a Bun-edition SQLite database into an empty native store; the runtime launch path does not call it |
@@ -61,6 +61,7 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 
 ```sh
 cargo test --locked -p ycoding-store --test durable_store --test engine_indexes --test session_tables --test resource_tables --test core_upgrade
+cargo test --locked -p ycoding-store --test meeting_store --test meeting_erasure
 cargo test --locked -p ycoding-store --test analytics --test event_observers --test history_backup --test storage_budget_recovery --test hardening
 cargo test --locked -p ycoding-runtime --test launcher
 cargo fmt --all -- --check

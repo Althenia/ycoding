@@ -278,6 +278,15 @@ impl Room {
         if self.phase == "leaving" || !(self.active() || self.capture() && self.phase == "ready") {
             return false;
         }
+        if self.live_translate_active()
+            && matches!(
+                action,
+                Control::Mode(Mode::WhenAddressed | Mode::Active | Mode::Listen)
+                    | Control::Speaking(true)
+            )
+        {
+            return false;
+        }
         if let Control::Capture(choice) = action {
             return self.offered()
                 || self.capture()
@@ -400,6 +409,7 @@ impl Room {
 
     pub fn can_speak(&self) -> bool {
         !self.capture()
+            && !self.live_translate_active()
             && self.phase == "listening"
             && self.speaking_enabled
             && !self.muted
@@ -789,32 +799,9 @@ pub struct Join {
     pub include_mic: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-pub struct Recent {
-    pub meeting_id: String,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    pub title: String,
-    pub status: String,
-    pub created_at: String,
-    pub updated_at: String,
-    #[serde(default)]
-    pub elapsed_ms: Option<u64>,
-}
-
-impl Recent {
-    pub fn stamp(&self) -> String {
-        self.elapsed_ms.map_or_else(
-            || "--:--".to_owned(),
-            |time| format!("{:02}:{:02}", time / 60_000, (time / 1_000) % 60),
-        )
-    }
-
-    pub fn matches(&self, query: &str) -> bool {
-        let needle = query.trim().to_ascii_lowercase();
-        needle.is_empty() || self.title.to_ascii_lowercase().contains(&needle)
-    }
-}
+pub use ycoding_client::meeting::Recent;
+mod engineering;
+pub use engineering::{Engineering, Page as ReviewPage};
 
 #[derive(Clone, PartialEq)]
 pub enum Command {
@@ -822,6 +809,9 @@ pub enum Command {
     Reload,
     Refresh,
     ListRecent(String),
+    Page(ReviewPage),
+    Revise(Value),
+    ClearPreview,
     OpenRecent(Recent),
     Rename {
         id: String,
@@ -868,17 +858,32 @@ impl Command {
         ))
     }
 
+    pub(crate) fn preview(&self) -> bool {
+        matches!(self, Self::Revise(input) if input["preview"] == true && matches!(input["action"].as_str(),Some("frame"|"clip")))
+    }
+
     pub fn history(&self) -> bool {
         matches!(
             self,
-            Self::ListRecent(_) | Self::OpenRecent(_) | Self::Rename { .. }
+            Self::ListRecent(_)
+                | Self::OpenRecent(_)
+                | Self::Page(_)
+                | Self::Revise(_)
+                | Self::ClearPreview
+                | Self::Rename { .. }
         )
     }
 
     pub fn writes(&self) -> bool {
         !matches!(
             self,
-            Self::Load | Self::Reload | Self::Refresh | Self::ListRecent(_) | Self::OpenRecent(_)
+            Self::Load
+                | Self::Reload
+                | Self::Refresh
+                | Self::ListRecent(_)
+                | Self::OpenRecent(_)
+                | Self::Page(_)
+                | Self::ClearPreview
         )
     }
 }
@@ -910,6 +915,7 @@ pub struct View {
     pub room: Option<Room>,
     pub notes: Option<Arc<Notes>>,
     pub recents: Vec<Recent>,
+    pub engineering: Engineering,
     pub selected_recent: Option<Recent>,
     pub recent_notes: Option<Arc<Notes>>,
     pub read_issue: Option<String>,
@@ -964,6 +970,13 @@ impl View {
 
     pub(crate) fn disconnected(&mut self) {
         self.connection = None;
+        self.engineering.revision = None;
+        self.engineering.preview = None;
+        self.engineering.reload = None;
+        if self.engineering.pending.take().is_some() {
+            self.engineering.issue =
+                Some("Action not confirmed. Refresh before deciding what to do next.".into());
+        }
         self.reading = false;
         if self.busy {
             self.notice = Some(
@@ -976,7 +989,45 @@ impl View {
 
     pub(crate) fn begin(&mut self, r: &Request) -> bool {
         let history_op = r.command.history();
-        if self.busy
+        let preview = matches!(self.engineering.pending.as_deref(), Some("frame" | "clip"));
+        if matches!(r.command, Command::ClearPreview) {
+            if self.epoch != r.epoch
+                || self.directory != r.directory
+                || self.connection != Some(r.revision)
+                || (!preview && self.engineering.preview.is_none())
+            {
+                return false;
+            }
+            self.engineering.preview = None;
+            if preview {
+                self.epoch = self.epoch.wrapping_add(1);
+                self.engineering.pending = None;
+                self.busy = false;
+                self.reading = false;
+            }
+            return true;
+        }
+        let safety = matches!(
+            r.command,
+            Command::Leave
+                | Command::Control(
+                    Control::Interrupt
+                        | Control::Pause
+                        | Control::Mute(true)
+                        | Control::Speaking(false)
+                )
+        );
+        let preempt = self.engineering.pending.is_some() && safety;
+        let navigate = preview
+            && matches!(
+                r.command,
+                Command::Page(_) | Command::ListRecent(_) | Command::OpenRecent(_)
+            );
+        let cancelling = preempt
+            || navigate
+            || (self.engineering.pending.as_deref() == Some("analyze")
+                && matches!(&r.command,Command::Revise(body) if body["action"]=="cancel"));
+        if self.busy && !cancelling
             || r.epoch != self.epoch
             || (!history_op
                 && r.directory == self.directory
@@ -1008,12 +1059,24 @@ impl View {
                 ..Default::default()
             };
         }
-        if r.command.writes() && !self.current(Some(r.revision)) {
+        if r.command.writes() && (self.connection != Some(r.revision) || self.busy && !cancelling) {
             return false;
         }
         let valid = match &r.command {
             Command::Load | Command::Reload | Command::Refresh | Command::ListRecent(_) => {
                 !self.reading
+            }
+            Command::ClearPreview => false,
+            Command::Page(page) => {
+                !self.reading
+                    && self.engineering.enabled
+                    && page.search.encode_utf16().count() <= 256
+            }
+            Command::Revise(body) => {
+                !self.reading
+                    && self
+                        .engineering
+                        .allows(body, r.revision, self.room.as_ref())
             }
             Command::OpenRecent(item) => !self.reading && !item.meeting_id.trim().is_empty(),
             Command::Rename { id, title } => {
@@ -1032,9 +1095,17 @@ impl View {
                 self.room.as_ref().is_none_or(Room::terminal)
                     && self.capabilities.as_ref().is_some_and(|caps| {
                         caps.enabled
-                            && join
-                                .as_ref()
-                                .is_none_or(|join| caps.configured && meet_url(&join.url).is_some())
+                            && join.as_ref().is_none_or(|join| {
+                                let model = if s.live_model.is_empty() {
+                                    caps.default_model.as_deref()
+                                } else {
+                                    Some(s.live_model.as_str())
+                                };
+                                caps.configured
+                                    && meet_url(&join.url).is_some()
+                                    && (model != Some("gemini-4-live-translate")
+                                        || (join.mode == Mode::Private && !join.speaking))
+                            })
                             && s.provider.as_ref().is_none_or(|p| {
                                 matches!(p.as_str(), "openai" | "google")
                                     && caps.providers.contains(p)
@@ -1045,7 +1116,15 @@ impl View {
                         .all(|value| label(value))
             }
             Command::SwitchAgent(agent) => self.pending_agent.as_ref() == Some(agent),
-            Command::Join(join) => meet_url(&join.url).is_some() && self.can_join(),
+            Command::Join(join) => {
+                meet_url(&join.url).is_some()
+                    && self.can_join()
+                    && (self
+                        .room
+                        .as_ref()
+                        .is_none_or(|room| !room.live_translate_active())
+                        || (join.mode == Mode::Private && !join.speaking))
+            }
             Command::Control(action) => {
                 self.room.as_ref().is_some_and(|room| room.permits(*action))
             }
@@ -1068,6 +1147,20 @@ impl View {
         };
         if !valid {
             return false;
+        }
+        if navigate {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        if preempt {
+            self.engineering.pending = None;
+            self.engineering.revision = None;
+            self.engineering.reload = Some(self.engineering.page.clone());
+        }
+        if safety || r.command.writes() {
+            self.engineering.preview = None;
+        }
+        if history_op {
+            self.engineering.began(&r.command);
         }
         self.busy = r.command.writes();
         if self.busy {
@@ -1092,10 +1185,19 @@ impl View {
         if let Some(caps) = reply.capabilities {
             self.capabilities = Some(caps);
         }
+        if !reply.matching {
+            self.engineering = Engineering::default();
+        } else {
+            self.engineering.enabled = true;
+        }
         if reply.history_only {
+            self.engineering.pending = None;
             match reply.result {
                 Ok(_) => {
                     self.connection = Some(reply.revision);
+                    if let Some(update) = reply.engineering {
+                        self.engineering_update(update, reply.revision);
+                    }
                     if let Some(recents) = reply.recents {
                         self.recents = recents;
                         self.read_issue = None;
@@ -1107,6 +1209,9 @@ impl View {
                         self.read_issue = None;
                     }
                     if let Some(renamed) = reply.renamed {
+                        if reply.matching {
+                            self.engineering.renamed(&renamed);
+                        }
                         if let Some(entry) = self
                             .recents
                             .iter_mut()
@@ -1130,6 +1235,10 @@ impl View {
                     }
                 }
                 Err(error) => {
+                    if reply.matching {
+                        self.engineering.issue = Some(safe_text(&error.to_string()));
+                        self.engineering.revision = None;
+                    }
                     if reply.write {
                         self.notice = Some(error.to_string());
                     } else {
@@ -1377,14 +1486,17 @@ pub(crate) fn safe_status(text: &str) -> String {
 }
 
 #[derive(Default)]
-pub(crate) struct Attempts(Option<(Request, String)>);
+pub(crate) struct Attempts {
+    last: Option<(Request, String)>,
+    pub(crate) preview: Option<crate::runtime::AbortHandle>,
+}
 
 impl Attempts {
     pub(crate) fn identify(&mut self, request: &Request) -> Result<Option<String>, WorkspaceError> {
         if !request.command.writes() || matches!(request.command, Command::SwitchAgent(_)) {
             return Ok(None);
         }
-        if let Some((prev, id)) = &self.0
+        if let Some((prev, id)) = &self.last
             && prev.directory == request.directory
             && prev.id == request.id
             && prev.command == request.command
@@ -1392,7 +1504,7 @@ impl Attempts {
             return Ok(Some(id.clone()));
         }
         let id = new_id("meeting-")?;
-        self.0 = Some((request.clone(), id.clone()));
+        self.last = Some((request.clone(), id.clone()));
         Ok(Some(id))
     }
     pub(crate) fn finish(&mut self, reply: &Reply) {
@@ -1402,7 +1514,7 @@ impl Attempts {
                 Err(WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_))
             )
         {
-            self.0 = None;
+            self.last = None;
         }
     }
 }
@@ -1414,12 +1526,14 @@ pub(crate) struct Settled {
 
 pub(crate) struct Reply {
     pub revision: u64,
-    directory: String,
-    epoch: u64,
+    pub(crate) directory: String,
+    pub(crate) epoch: u64,
     write: bool,
     started: bool,
     reloaded: bool,
     history_only: bool,
+    matching: bool,
+    engineering: Option<engineering::Update>,
     join: Option<Join>,
     switched: bool,
     agent_error: Option<String>,
@@ -1455,6 +1569,8 @@ pub(crate) async fn execute(
         ),
         reloaded: matches!(request.command, Command::Reload),
         history_only: request.command.history(),
+        matching: false,
+        engineering: None,
         join: None,
         switched: false,
         agent_error: None,
@@ -1546,7 +1662,63 @@ async fn perform(
     let lease = workspace.lease(Some(request.revision), reply.write)?;
     let (scope, query) = location_request(&request.directory, None);
     let mut body = json!({"query":query});
+    reply.matching = lease.client.has_matching_contract();
     if reply.history_only {
+        let page = match &request.command {
+            Command::ListRecent(search) if reply.matching => Some(ReviewPage {
+                search: search.clone(),
+                ..Default::default()
+            }),
+            Command::OpenRecent(item) if reply.matching => {
+                Some(ReviewPage::meeting(&item.meeting_id))
+            }
+            Command::Page(page) if reply.matching => Some(page.clone()),
+            Command::Revise(input) if reply.matching => {
+                let mut change = input.clone();
+                if !change.is_object() {
+                    return Err(WorkspaceError::NotSent("Select a Meeting action."));
+                }
+                change["query"] = query;
+                change["request_id"] =
+                    json!(id.ok_or(WorkspaceError::NotSent("Missing Meeting request ID."))?);
+                if request.command.preview() {
+                    let raw = workspace
+                        .call_domain(
+                            &lease,
+                            "meeting.revise",
+                            scope,
+                            crate::workspace::to_domain(change),
+                            true,
+                        )
+                        .await?;
+                    let preview = ycoding_client::meeting::Preview::from_domain(raw, input)
+                        .map_err(WorkspaceError::Read)?;
+                    reply.engineering = Some(engineering::Update::Preview(preview));
+                    return Ok(prior.unwrap_or_default());
+                }
+                let value = workspace
+                    .mutate(&lease, "meeting.revise", scope, change)
+                    .await?;
+                reply.engineering = Some(engineering::Update::changed(input, value)?);
+                return Ok(prior.unwrap_or_default());
+            }
+            Command::Page(_) | Command::Revise(_) => {
+                return Err(WorkspaceError::NotSent(
+                    "Update the runtime to review engineering evidence.",
+                ));
+            }
+            _ => None,
+        };
+        if let Some(page) = page {
+            let data = workspace
+                .read(&lease, "meeting.review", scope.clone(), page.body(query))
+                .await?;
+            let result = page.decode(data)?;
+            reply.engineering = Some(engineering::Update::Page(page, Arc::new(result)));
+            if !matches!(request.command, Command::OpenRecent(_)) {
+                return Ok(prior.unwrap_or_default());
+            }
+        }
         match request.command {
             Command::ListRecent(search) => {
                 if !search.trim().is_empty() {
@@ -1714,7 +1886,12 @@ async fn perform(
             switch = Some(agent);
             "session.switchAgent"
         }
-        Command::ListRecent(_) | Command::OpenRecent(_) | Command::Rename { .. } => {
+        Command::ListRecent(_)
+        | Command::OpenRecent(_)
+        | Command::Page(_)
+        | Command::Revise(_)
+        | Command::ClearPreview
+        | Command::Rename { .. } => {
             unreachable!("history-only commands return before room dispatch")
         }
     };
@@ -2006,6 +2183,108 @@ mod tests {
         ] {
             assert!(meet_url(invalid).is_none());
         }
+    }
+
+    #[test]
+    fn preview_navigation_discards_a_stale_result_and_does_not_clear_an_analysis() {
+        let mut view = state();
+        view.engineering.enabled = true;
+        view.engineering.revision = Some(5);
+        let page = ReviewPage::meeting("m1");
+        let data=page.decode(json!({"cards":[{"meeting":{"meeting_id":"m1","title":"Review","status":"stopped","created_at":"Today","updated_at":"Today"},"source":"YMinutes","revision":"r1","coverage":"Finalized","unresolved":0}],"conclusions":[],"moments":[{"segment":{"id":"s2","text":"ไทย","source":"ocr","start_ms":20,"end_ms":41},"revision":3,"finalised":true,"evidence_id":"obs1","frame_id":"frame_20","track":"screen"}]})).unwrap();
+        let frame = data.moments[0]
+            .artifact("m1", Some(SESSION), "frame")
+            .unwrap();
+        view.engineering_update(engineering::Update::Page(page, Arc::new(data)), 5);
+        let mut stale = frame.clone();
+        stale["revision"] = json!("2");
+        assert!(!view.begin(&req(&view, Command::Revise(stale))));
+        assert!(view.begin(&req(&view, Command::Revise(frame))));
+        let epoch = view.epoch;
+        assert!(view.begin(&req(&view, Command::ClearPreview)));
+        assert_ne!(epoch, view.epoch);
+        assert!(!view.busy && !view.reading && view.engineering.pending.is_none());
+        assert!(view.engineering.writable(Some(5)));
+        view.engineering.pending = Some("analyze".into());
+        view.busy = true;
+        assert!(!view.begin(&req(&view, Command::ClearPreview)));
+        assert_eq!(view.engineering.pending.as_deref(), Some("analyze"));
+    }
+
+    #[test]
+    fn leave_and_interrupt_preempt_private_review_without_replaying_it() {
+        for action in [Command::Leave, Command::Control(Control::Interrupt)] {
+            let mut view = state();
+            view.room = Some(decode(response("listening", 3)).unwrap());
+            view.engineering.enabled = true;
+            view.engineering.pending = Some("analyze".into());
+            view.engineering.page = ReviewPage::meeting("m1");
+            view.busy = true;
+            let stale = view.epoch;
+            assert!(view.begin(&req(&view, action)));
+            assert_ne!(view.epoch, stale);
+            assert!(view.engineering.pending.is_none());
+            assert_eq!(view.engineering.reload, Some(ReviewPage::meeting("m1")));
+        }
+    }
+
+    #[test]
+    fn a_private_translation_profile_never_joins_as_a_public_participant() {
+        let mut view = state();
+        let caps = view.capabilities.as_mut().unwrap();
+        caps.configured = true;
+        caps.default_provider = Some("google".into());
+        caps.default_model = Some("gemini-4-live-translate".into());
+        assert!(!view.begin(&req(&view, Command::Start(Box::default(), Some(join())))));
+        assert!(view.begin(&req(
+            &view,
+            Command::Start(
+                Box::default(),
+                Some(Join {
+                    mode: Mode::Private,
+                    ..join()
+                })
+            )
+        )));
+    }
+
+    #[compio::test]
+    async fn matching_open_loads_both_the_review_and_the_original_recap() {
+        let mut client = Script::new(|request| {
+            Box::pin(async move {
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "meeting.review" => {
+                        json!({"cards":[{"meeting":{"meeting_id":"m1","title":"Review","status":"stopped","created_at":"Today","updated_at":"Today"},"source":"YMinutes","revision":"r1","coverage":"Finalized","unresolved":0}],"conclusions":[],"moments":[]})
+                    }
+                    "meeting.intelligence" => {
+                        json!({"meeting_id":"m1","summary":"Original recap","segments":[],"findings":[],"proposals":[]})
+                    }
+                    name => panic!("unexpected request {name}"),
+                };
+                Ok(success(request, data))
+            })
+        });
+        Arc::get_mut(&mut client).unwrap().matching_contract = true;
+        let workspace = Workspace::default();
+        workspace.connect(5, client).unwrap();
+        let mut view = state();
+        let open = req(
+            &view,
+            Command::OpenRecent(Recent {
+                meeting_id: "m1".into(),
+                ..Default::default()
+            }),
+        );
+        assert!(view.begin(&open));
+        let reply = execute(&workspace, open, None, None).await;
+        view.settle(reply);
+        assert_eq!(view.engineering.page.meeting.as_deref(), Some("m1"));
+        assert_eq!(
+            view.recent_notes
+                .as_ref()
+                .and_then(|notes| notes.summary.as_deref()),
+            Some("Original recap")
+        );
     }
 
     #[test]
@@ -3233,6 +3512,35 @@ mod tests {
     }
 
     #[compio::test]
+    async fn a_matching_runtime_lists_engineering_cards_for_this_directory_only() {
+        let mut client = Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(request.scope.target, Some(location_scope(DIR)));
+                assert_eq!(operation(&request).diagnostic_name, "meeting.review");
+                assert_request_data(
+                    &request,
+                    json!({"query":{"location":{"directory":DIR}},"search":"API","limit":50}),
+                );
+                Ok(success(
+                    request,
+                    json!({"project":"Example project","cards":[{"meeting":{"meeting_id":"m1","title":"API discussion","status":"stopped","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:01:00Z"},"source":"YMinutes","coverage":"Partial","unresolved":1,"revision":"rev-2"}],"moments":[],"conclusions":[]}),
+                ))
+            })
+        });
+        Arc::get_mut(&mut client).unwrap().matching_contract = true;
+        let workspace = Workspace::default();
+        workspace.connect(5, client).unwrap();
+        let mut view = state();
+        let list = req(&view, Command::ListRecent("API".into()));
+        assert!(view.begin(&list));
+        let reply = execute(&workspace, list, view.room.clone(), None).await;
+        assert!(view.settle(reply).is_none());
+        assert_eq!(view.recents.len(), 1);
+        assert_eq!(view.recents[0].title, "API discussion");
+        assert!(view.room.is_none());
+    }
+
+    #[compio::test]
     async fn recents_open_and_rename_preserve_title_on_failure() {
         let client = Script::new(|request| {
             Box::pin(async move {
@@ -3479,6 +3787,8 @@ mod tests {
             started: false,
             reloaded: false,
             history_only: false,
+            matching: false,
+            engineering: None,
             join: None,
             switched: false,
             agent_error: None,

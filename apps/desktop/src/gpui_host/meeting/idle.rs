@@ -566,6 +566,7 @@ pub(super) fn render_home(
     search_field: Div,
     link_field: Option<Div>,
     controls: &Controls<'_>,
+    engineering: Option<super::engineering::Home>,
 ) -> Div {
     let p = controls.palette;
     let visible: Vec<_> = data
@@ -608,7 +609,11 @@ pub(super) fn render_home(
     let link_btn = controls
         .button(
             "home-link",
-            "Add Meet link",
+            if engineering.is_some() {
+                "Join Google Meet"
+            } else {
+                "Add Meet link"
+            },
             Action::ToggleLinkEditor,
             true,
             Some(data.link_editor_open),
@@ -616,22 +621,52 @@ pub(super) fn render_home(
         .px(px(12.))
         .min_h(px(38.))
         .rounded(px(10.));
-    let start_btn = controls
-        .button(
-            "home-start",
-            "Start recording",
-            Action::StartRecording,
-            data.connected && data.has_directory && data.ready && !data.busy,
-            Some(true),
-        )
-        .h(px(54.))
-        .min_w(px(226.))
-        .px(px(24.))
-        .rounded(px(17.))
+    let can_start = data.connected
+        && data.has_directory
+        && data.ready
+        && !data.busy
+        && engineering.as_ref().is_none_or(|extra| extra.compatible);
+    let start_ink = if can_start && engineering.is_some() {
+        p.on_accent
+    } else {
+        p.accent_graphic
+    };
+    let start_btn = if let Some(extra) = &engineering {
+        controls
+            .accent_button(
+                "home-start",
+                if extra.joining {
+                    "Join Google Meet"
+                } else {
+                    "Start recording"
+                },
+                Action::StartRecording,
+                can_start,
+            )
+            .h(px(44.))
+            .min_w(px(154.))
+            .rounded(px(7.))
+            .px(px(14.))
+            .text_size(px(14.))
+    } else {
+        controls
+            .button(
+                "home-start",
+                "Start recording",
+                Action::StartRecording,
+                can_start,
+                Some(true),
+            )
+            .h(px(54.))
+            .min_w(px(226.))
+            .px(px(24.))
+            .rounded(px(17.))
+            .text_size(px(17.))
+            .bg(super::super::shell::alpha(p.accent_graphic, 0.18))
+    };
+    let start_btn = start_btn
         .gap(px(12.))
-        .text_size(px(17.))
         .font_weight(FontWeight::MEDIUM)
-        .bg(super::super::shell::alpha(p.accent_graphic, 0.18))
         .border_1()
         .border_color(super::super::shell::alpha(p.accent_graphic, 0.48))
         .child(
@@ -639,11 +674,11 @@ pub(super) fn render_home(
                 .size(px(18.))
                 .rounded_full()
                 .border_2()
-                .border_color(rgb(p.accent_graphic))
+                .border_color(rgb(start_ink))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().size(px(8.)).rounded_full().bg(rgb(p.accent_graphic))),
+                .child(div().size(px(8.)).rounded_full().bg(rgb(start_ink))),
         );
 
     let mut hero = div()
@@ -695,8 +730,7 @@ pub(super) fn render_home(
                 .child(mic_btn)
                 .child(visuals::divider_v(20., p))
                 .child(link_btn),
-        )
-        .child(div().pt(px(2.)).child(start_btn));
+        );
 
     if let Some(link_input) = link_field {
         hero = hero.child(
@@ -714,6 +748,12 @@ pub(super) fn render_home(
                 .child(link_input),
         );
     }
+    if let Some(extra) = &engineering
+        && data.link_editor_open
+    {
+        hero = hero.child(controls.participation(extra.panel, data.connected && !data.busy));
+    }
+    hero = hero.child(div().pt(px(2.)).child(start_btn));
     if let Some(notice) = data.start_notice.or(data.notice) {
         hero = hero.child(
             div()
@@ -756,136 +796,148 @@ pub(super) fn render_home(
             b.child(caption(notice.to_owned(), p))
         });
 
-    let mut recent_section = div()
-        .id("meeting-recent-section")
-        .debug_selector(|| "meeting-recent-section".into())
-        .scene_probe("meeting-recent-section")
-        .flex()
-        .flex_col()
-        .w_full()
-        .max_w(px(824.))
-        .mx_auto()
-        .pt(px(28.))
-        .pb(px(36.))
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .min_h(px(44.))
-                .child(
-                    div()
-                        .text_size(px(19.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.ink))
-                        .child("Recent meetings"),
-                )
-                .child(row().gap(px(8.)).child(controls.button(
-                    "recents-refresh",
-                    "Load recents",
-                    Action::ListRecent,
-                    data.can_read(),
-                    None,
-                ))),
+    let recent_section = if let Some(extra) = engineering {
+        hero = hero.child(extra.setup);
+        super::engineering::history(
+            extra.panel,
+            extra.state,
+            search_field,
+            controls,
+            extra.actions,
         )
-        .child(search_field)
-        .when_some(data.read_issue, |b, issue| {
-            b.child(
-                div()
-                    .id("meeting-recents-alert")
-                    .role(Role::Alert)
-                    .text_size(px(12.))
-                    .text_color(rgb(p.danger_ink))
-                    .child(issue.to_owned()),
-            )
-        });
-
-    if visible.is_empty() {
-        recent_section = recent_section.child(
-            div()
-                .py(px(20.))
-                .border_t_1()
-                .border_color(rgb(p.divider))
-                .child(caption(
-                    if data.search_query.trim().is_empty() {
-                        "No recent meetings loaded yet."
-                    } else {
-                        "No matching meetings."
-                    },
-                    p,
-                )),
-        );
     } else {
-        for (idx, item) in visible.into_iter().enumerate() {
-            let meta = format!("{} · {}", item.status, item.updated_at);
-            let row_tx = controls.tx.clone();
-            let row_item = item.clone();
-            let row_body = div()
-                .flex()
-                .items_center()
-                .gap(px(18.))
-                .w_full()
-                .child(visuals::level_meter(
-                    "meeting-recent-meter",
-                    11,
-                    7 + idx,
-                    Some(43.),
-                    32.,
-                    p,
-                    false,
-                    false,
-                ))
-                .child(
+        let mut recent_section = div()
+            .id("meeting-recent-section")
+            .debug_selector(|| "meeting-recent-section".into())
+            .scene_probe("meeting-recent-section")
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_w(px(824.))
+            .mx_auto()
+            .pt(px(28.))
+            .pb(px(36.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .min_h(px(44.))
+                    .child(
+                        div()
+                            .text_size(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.ink))
+                            .child("Recent meetings"),
+                    )
+                    .child(row().gap(px(8.)).child(controls.button(
+                        "recents-refresh",
+                        "Load recents",
+                        Action::ListRecent,
+                        data.can_read(),
+                        None,
+                    ))),
+            )
+            .child(search_field)
+            .when_some(data.read_issue, |b, issue| {
+                b.child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.ink))
-                                .child(item.title.clone()),
-                        )
-                        .child(caption(meta, p)),
+                        .id("meeting-recents-alert")
+                        .role(Role::Alert)
+                        .text_size(px(12.))
+                        .text_color(rgb(p.danger_ink))
+                        .child(issue.to_owned()),
                 )
-                .child(
-                    super::super::shell::mono()
-                        .text_size(px(13.))
-                        .text_color(rgb(p.secondary_ink))
-                        .child(item.stamp()),
-                )
-                .child(super::super::icons::icon(
-                    super::super::icons::Icon::ChevronRight,
-                    16.,
-                    p.secondary_ink,
-                ));
-            recent_section = recent_section.child(
-                crate::gpui_view::action_button_with_body(
-                    format!("meeting-recent-row-{}", view::safe_text(&item.meeting_id)),
-                    row_body,
-                    view::safe_text(&item.title),
-                    None,
-                    Rc::new(move || {
-                        let _ = row_tx.try_send(super::super::Action::Meeting(Action::OpenRecent(
-                            row_item.clone(),
-                        )));
-                    }),
-                )
-                .min_h(px(62.))
-                .px(px(6.))
-                .border_t_1()
-                .border_color(rgb(p.divider))
-                .hover(move |style| style.bg(rgb(p.hover))),
-            );
-        }
-    }
+            });
 
+        if visible.is_empty() {
+            recent_section = recent_section.child(
+                div()
+                    .py(px(20.))
+                    .border_t_1()
+                    .border_color(rgb(p.divider))
+                    .child(caption(
+                        if data.search_query.trim().is_empty() {
+                            "No recent meetings loaded yet."
+                        } else {
+                            "No matching meetings."
+                        },
+                        p,
+                    )),
+            );
+        } else {
+            for (idx, item) in visible.into_iter().enumerate() {
+                let meta = format!("{} · {}", item.status, item.updated_at);
+                let row_tx = controls.tx.clone();
+                let row_item = item.clone();
+                let row_body = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(18.))
+                    .w_full()
+                    .child(visuals::level_meter(
+                        "meeting-recent-meter",
+                        11,
+                        7 + idx,
+                        Some(43.),
+                        32.,
+                        p,
+                        false,
+                        false,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.ink))
+                                    .child(item.title.clone()),
+                            )
+                            .child(caption(meta, p)),
+                    )
+                    .child(
+                        super::super::shell::mono()
+                            .text_size(px(13.))
+                            .text_color(rgb(p.secondary_ink))
+                            .child(item.stamp()),
+                    )
+                    .child(super::super::icons::icon(
+                        super::super::icons::Icon::ChevronRight,
+                        16.,
+                        p.secondary_ink,
+                    ));
+                recent_section = recent_section.child(
+                    crate::gpui_view::action_button_with_body(
+                        format!("meeting-recent-row-{}", view::safe_text(&item.meeting_id)),
+                        row_body,
+                        view::safe_text(&item.title),
+                        None,
+                        Rc::new(move || {
+                            let _ = row_tx.try_send(super::super::Action::Meeting(
+                                Action::OpenRecent(row_item.clone()),
+                            ));
+                        }),
+                    )
+                    .min_h(px(62.))
+                    .px(px(6.))
+                    .border_t_1()
+                    .border_color(rgb(p.divider))
+                    .hover(move |style| style.bg(rgb(p.hover))),
+                );
+            }
+        }
+
+        recent_section.into_any_element()
+    };
     div()
         .relative()
         .flex()
@@ -1395,6 +1447,7 @@ pub(super) fn render_recap_idle(
     search_field: Option<Div>,
     notes_scroll: &ScrollHandle,
     controls: &Controls<'_>,
+    review: Option<Stateful<Div>>,
 ) -> Div {
     let p = controls.palette;
     let Some(item) = data.selected_recent else {
@@ -1462,6 +1515,7 @@ pub(super) fn render_recap_idle(
         Some(rename_pencil(data.rename_open, p, controls.tx)),
         row()
             .gap(px(8.))
+            .children(review)
             .child(controls.button(
                 "recap-export",
                 "Export",

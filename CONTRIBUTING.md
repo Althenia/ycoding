@@ -66,7 +66,8 @@ Install JavaScript dependencies with `bun install` in each new worktree before r
 | The macOS app | `apps/desktop` | [`apps/desktop/DESIGN.md`](./apps/desktop/DESIGN.md) |
 | The browser workspace and public site | `apps/web`, `apps/shared` | [`apps/web/AGENTS.md`](./apps/web/AGENTS.md), [`apps/web/DESIGN.md`](./apps/web/DESIGN.md) |
 | The relay | `infra/cloudflare` | [Remote deployment](./docs/remote-deployment.md) |
-| Browser extensions and Meeting | `extensions/` | [Browser extension](./docs/browser-extension.md) |
+| Browser extensions | `extensions/` | [Browser extension](./docs/browser-extension.md) |
+| Meeting capture, evidence and review | `apps/core/src/meeting/`, `apps/runtime/src/meeting.rs`, `apps/runtime/src/meeting/`, `apps/store/src/meeting/`; embedded page and Whisper worker in `extensions/meeting/` | [Meeting paths and consumers](./docs/meeting-intelligence.md#ownership-and-checks), [v5 inventory](./specs/wire-operation-inventory.md#engineering-review) |
 | Release tooling | `script/`, `.github/workflows` | [Release targets](./docs/releases/README.md) |
 
 Every crate, and each folder with its own rules, carries an `AGENTS.md` that says what the folder owns, its layout, the rules specific to it, how to change it and which checks to run. Read the nearest one before you edit: for example [`apps/core/AGENTS.md`](./apps/core/AGENTS.md), [`apps/runtime/AGENTS.md`](./apps/runtime/AGENTS.md), [`apps/tui/AGENTS.md`](./apps/tui/AGENTS.md), [`protocol/AGENTS.md`](./protocol/AGENTS.md), [`infra/cloudflare/AGENTS.md`](./infra/cloudflare/AGENTS.md), [`script/AGENTS.md`](./script/AGENTS.md) and [`docs/AGENTS.md`](./docs/AGENTS.md). A folder guide adds to this file and the root [`AGENTS.md`](./AGENTS.md) and never replaces them.

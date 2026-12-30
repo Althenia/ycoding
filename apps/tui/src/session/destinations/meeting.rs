@@ -15,11 +15,13 @@ use ycoding_client::Scope;
 pub(super) enum Intent {
     Source(&'static str),
     Mic,
+    Audience,
     Join,
     Start,
     Refresh,
     Recording(String),
     ReadHistory,
+    Engineering(meeting::Entry),
     Open(&'static str),
     Change(Control, Target),
     Transcript,
@@ -44,6 +46,7 @@ pub(super) struct State {
     target: Option<Target>,
     source: &'static str,
     mic: bool,
+    audience: meeting::Audience,
     include: bool,
     history: Option<Vec<Value>>,
     record: Option<Record>,
@@ -61,6 +64,7 @@ impl State {
             target: app.meeting.target(),
             source,
             mic,
+            audience: meeting::Audience::default(),
             include: false,
             history: None,
             record: None,
@@ -231,6 +235,8 @@ fn capture(detail: &Detail, app: &App) -> Content {
                 Do::Edit(Field::Text),
             )
             .describe("Use a Google Meet code or canonical HTTPS link."),
+            row("Audience", state.audience.label(), Intent::Audience)
+                .describe("Participant when addressed or Private Copilot. Speech starts off."),
             mic(state),
             open("Source", source(state), "source"),
         ]
@@ -263,10 +269,11 @@ fn capture(detail: &Detail, app: &App) -> Content {
                 note
             ))
             .key(format!(
-                "{}:{}:{}:{:?}",
+                "{}:{}:{}:{:?}:{:?}",
                 label,
                 state.source,
                 state.mic,
+                state.audience,
                 app.meeting.target()
             )),
         );
@@ -322,6 +329,17 @@ fn evidence(detail: &Detail, app: &App) -> Content {
         .unwrap_or("Meeting");
     let current = live.is_some();
     let data = state.data(app);
+    if matches!(
+        detail.id,
+        "recap" | "meetingactions" | "notes" | "transcript"
+    ) && let Some(id) = detail.reviewed_id(app)
+    {
+        rows.push(row(
+            "Engineering review",
+            "E · Private",
+            Intent::Engineering(meeting::Entry::Recap(id)),
+        ));
+    }
     let list = |name: &str| {
         data.and_then(|payload| payload.get(name))
             .and_then(Value::as_array)
@@ -632,6 +650,21 @@ pub(super) fn content(detail: &Detail, app: &App) -> Content {
                 let mut rows = vec![
                     open("Start meeting", "Choose source", "source"),
                     open("Join with link", "Paste", "link"),
+                    row(
+                        "Engineering review",
+                        "e · Private",
+                        Intent::Engineering(meeting::Entry::History),
+                    ),
+                    row(
+                        "Import recording",
+                        "i · File or package",
+                        Intent::Engineering(meeting::Entry::Import),
+                    ),
+                    row(
+                        "Passive recording",
+                        "p · Local device",
+                        Intent::Engineering(meeting::Entry::Passive),
+                    ),
                     Row::link("Recent meetings", "View", "recaps"),
                     Row::link("Audio settings", "Edit", "setvoice"),
                 ];
@@ -757,12 +790,16 @@ pub(super) fn content(detail: &Detail, app: &App) -> Content {
                 }
             } else {
                 if active && room.room["capture_state"].is_null() && room.room["mode"] != "listen" {
-                    rows.push(control(
-                        "Speak response",
-                        flag(room.room["speaking_enabled"] == true),
-                        Control::Enable,
-                        &target,
-                    ));
+                    if room.live_translate_active() {
+                        rows.push(Row::fact("Live translation", "Private · no public speech"));
+                    } else {
+                        rows.push(control(
+                            "Speak response",
+                            flag(room.room["speaking_enabled"] == true),
+                            Control::Enable,
+                            &target,
+                        ));
+                    }
                     if room.can_speak() {
                         rows.push(control(
                             "Prepare response",
@@ -953,6 +990,16 @@ pub(super) fn content(detail: &Detail, app: &App) -> Content {
 }
 
 impl Detail {
+    fn reviewed_id(&self, app: &App) -> Option<String> {
+        if !app.online
+            || self.meeting.reading.is_some()
+            || self.meeting.record.is_none() && app.meeting.active()
+        {
+            return None;
+        }
+        field(self.meeting.data(app)?, "meeting_id").map(str::to_owned)
+    }
+
     pub(crate) fn live_meeting(&self, app: &App) -> Option<&'static str> {
         (matches!(
             self.id,
@@ -980,6 +1027,21 @@ impl Detail {
     pub(super) fn meeting_key(&mut self, app: &mut App, key: &Key) -> Option<Next> {
         if self.edit.is_some() {
             return None;
+        }
+        if self.prefixed.is_none() && app.keymap.select_in_scope(false, key).is_none() {
+            let entry = match (self.id, key) {
+                ("meet", Key::Char(keymap::meeting::ENGINEERING)) => Some(meeting::Entry::History),
+                ("meet", Key::Char(keymap::meeting::IMPORT)) => Some(meeting::Entry::Import),
+                ("meet", Key::Char(keymap::meeting::PASSIVE)) => Some(meeting::Entry::Passive),
+                (
+                    "recap" | "meetingactions" | "notes" | "transcript",
+                    Key::Char(keymap::meeting::RECAP),
+                ) => self.reviewed_id(app).map(meeting::Entry::Recap),
+                _ => None,
+            };
+            if let Some(entry) = entry {
+                return Some(self.meeting_action(app, Intent::Engineering(entry)));
+            }
         }
         if self.id == "live"
             && key == &Key::Char(' ')
@@ -1015,6 +1077,10 @@ impl Detail {
                 self.meeting.mic = !self.meeting.mic;
                 self.meeting.sent = false;
             }
+            Intent::Audience => {
+                self.meeting.audience.toggle();
+                self.meeting.sent = false;
+            }
             Intent::Transcript => self.meeting.include = !self.meeting.include,
             Intent::LocalSearch => self.meeting.searching = true,
             Intent::ReadHistory => return Next::dispatch(self.read_history(app)),
@@ -1042,6 +1108,9 @@ impl Detail {
                     return Next::Stay;
                 }
                 let link = matches!(action, Intent::Join).then(|| self.text.text());
+                if link.is_some() {
+                    app.meeting.audience = self.meeting.audience;
+                }
                 match meeting::capture(app, self.meeting.source, self.meeting.mic, link.as_deref())
                 {
                     Ok(()) => {
@@ -1251,6 +1320,15 @@ impl App {
         let mut record = state.record.clone();
         let mut jump = None;
         let id = match intent {
+            Intent::Engineering(entry) => {
+                if let meeting::Entry::Recap(id) = &entry
+                    && detail.reviewed_id(self).as_ref() != Some(id)
+                {
+                    return Action::None;
+                }
+                meeting::open_review(self, entry);
+                return Action::None;
+            }
             Intent::Change(Control::Speak, target)
                 if state.target(self).as_ref() == Some(&target) && self.meeting.can_speak() =>
             {
@@ -1301,6 +1379,7 @@ impl App {
         let mut next = Detail::new(self, id);
         next.meeting.source = state.source;
         next.meeting.mic = state.mic;
+        next.meeting.audience = state.audience;
         next.meeting.record = record;
         next.selected_key = jump;
         self.remember_page();

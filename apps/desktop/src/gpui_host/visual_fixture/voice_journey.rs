@@ -323,6 +323,79 @@ impl Journey {
         image
             .save(self.output.join(format!("{name}.png")))
             .map_err(|error| error.to_string())?;
+        let expected = match name {
+            "10-lab-preview-playing" => Some("Samantha · Direct"),
+            "10a-lab-other-preview" => Some("Daniel · Direct"),
+            "10b-lab-switched-preview" => Some("Samantha · Direct"),
+            "11-lab-persona" => Some("Samantha · Coach"),
+            "12-lab-sounds" => Some("Felt · Listen"),
+            _ => None,
+        };
+        if let Some(expected) = expected
+            && self.update(cx, |_, window, _| window.viewport_size().width >= px(900.))?
+        {
+            let actual = geometry
+                .keys()
+                .filter_map(|key| key.strip_prefix("voice-lab-now="))
+                .collect::<Vec<_>>();
+            let title @ [x, y, w, h] =
+                probe("voice-lab-now").ok_or("Missing voice preview heading")?;
+            let [left, top, width, height] =
+                probe("voice-lab-preview").ok_or("Missing voice preview card")?;
+            let [stop, _, _, _] = probe("voice-lab-play").ok_or("Missing Stop preview")?;
+            let [_, bars, _, _] = probe("voice-lab-bars").ok_or("Missing voice waveform")?;
+            let (scale, needed) = self.update(cx, |_, window, _| {
+                let mut run = window.text_style().to_run(expected.len());
+                run.font = crate::fonts::sans_font(gpui::FontWeight::SEMIBOLD.0, false);
+                let line = window
+                    .text_system()
+                    .shape_line(expected.into(), px(18.), &[run], None);
+                (window.scale_factor(), f32::from(line.width))
+            })?;
+            check(
+                actual == [expected]
+                    && geometry.get(&format!("voice-lab-now={expected}")) == Some(&title),
+                || {
+                    format!(
+                        "{name}: expected preview heading ‘{expected}’, got {actual:?} at {title:?}"
+                    )
+                },
+            )?;
+            check(
+                Self::lab_shows("voice-lab-now")?
+                    && x >= left
+                    && y >= top
+                    && x + w <= (left + width).min(stop)
+                    && y + h <= (top + height).min(bars)
+                    && w + 1. >= needed
+                    && h >= 18.,
+                || {
+                    format!(
+                        "{name}: ‘{expected}’ needs {needed}pt; heading {title:?} clipped or overlaps Stop or waveform"
+                    )
+                },
+            )?;
+            let ink = gpui_view::frame_palette().ink;
+            let edge = |v: f32| (v * scale).round() as u32;
+            let mut painted = (u32::MAX, 0);
+            for col in edge(x)..edge(x + w) {
+                if (edge(y)..edge(y + h)).any(|row| {
+                    image.get_pixel_checked(col, row).is_some_and(|p| {
+                        [16, 8, 0]
+                            .into_iter()
+                            .enumerate()
+                            .all(|(i, shift)| p.0[i].abs_diff((ink >> shift) as u8) <= 24)
+                    })
+                }) {
+                    painted.0 = painted.0.min(col);
+                    painted.1 = col;
+                }
+            }
+            let span = painted.1.saturating_sub(painted.0) as f32 / scale;
+            check((needed - span).abs() <= 5., || {
+                format!("{name}: ‘{expected}’ spans {span}pt of {needed}pt in the rendered heading")
+            })?;
+        }
         Ok(geometry)
     }
 
@@ -709,6 +782,8 @@ impl Journey {
                 "tab": format!("{tab:?}"),
                 "sheet": sheet,
                 "preview": hero,
+                "now": geometry.keys().find_map(|key| key.strip_prefix("voice-lab-now=")),
+                "nowBounds": geometry.get("voice-lab-now"),
                 "bars": geometry.get("voice-lab-bars"),
                 "speed": geometry.get("voice-lab-speed"),
                 "rows": rows,
@@ -892,6 +967,25 @@ impl Journey {
             self.lab(cx, |lab| !lab.draft.live_cloud)? && !live_offered && !key_offered,
             || "Switching source kept the cloud Live control opt-in".into(),
         )?;
+        let (saved, draft) = self.lab(cx, |lab| (lab.saved.clone(), lab.draft.clone()))?;
+        check(
+            saved.source == Source::GeminiLive
+                && saved.voice() == Some("Kore")
+                && draft.source == Source::Device
+                && draft.voice().is_none()
+                && draft.persona == Persona::Direct,
+            || "Expected saved Kore, Direct and no selected Mac voice before preview".into(),
+        )?;
+        let voice_file = self.output.join("voice.json");
+        let stored = fs::read(&voice_file).map_err(|e| e.to_string())?;
+        let unchanged = |cx: &mut gpui::AsyncApp| -> Result<(), String> {
+            check(
+                self.lab(cx, |lab| lab.saved == saved)?
+                    && self.update(cx, |d, _, _| d.voice.prefs == saved)?
+                    && fs::read(&voice_file).map_err(|e| e.to_string())? == stored,
+                || "Preview changed the saved voice settings".into(),
+            )
+        };
         self.click(cx, "voice-lab-voice-0-preview")?;
         self.until(cx, "device preview", |desktop, _| {
             desktop
@@ -915,17 +1009,73 @@ impl Journey {
         check(self.lab(cx, |lab| lab.played_bars() == 38)?, || {
             "Playhead did not follow playback position".into()
         })?;
+        check(
+            self.lab(cx, |lab| {
+                lab.draft == draft
+                    && lab.is_playing_voice("fixture.voice.en.samantha")
+                    && lab.is_playing_persona(Persona::Direct)
+            })?,
+            || "Row 0 must preview Samantha · Direct without selecting a voice".into(),
+        )?;
+        unchanged(cx)?;
         self.lab_frame(cx, "10-lab-preview-playing")?;
         self.click(cx, "voice-lab-voice-0-preview")?;
         self.lab_until(cx, "the playing voice stops when chosen again", |lab| {
             lab.playing().is_none()
         })
         .await?;
+        draw_scene(self.window.into(), cx)?;
+        check(
+            self.lab(cx, |lab| lab.draft == draft)?
+                && probe("voice-lab-now=Samantha · Direct").is_none(),
+            || "Stop left the preview selected or still shown as playing".into(),
+        )?;
+        unchanged(cx)?;
         self.click(cx, "voice-lab-voice-0")?;
         self.lab_until(cx, "device selected without playing", |lab| {
             lab.draft.voice().is_some() && lab.playing().is_none()
         })
         .await?;
+        let selected = self.lab(cx, |lab| lab.draft.clone())?;
+        check(
+            selected.voice() == Some("fixture.voice.en.samantha"),
+            || "Row 0 did not select Samantha".into(),
+        )?;
+        if self.update(cx, |_, window, _| window.viewport_size().width >= px(900.))? {
+            draw_scene(self.window.into(), cx)?;
+            let wave =
+                probe("voice-lab-bars").ok_or("Missing waveform before switching previews")?;
+            for (index, id, scene) in [
+                (1, "fixture.voice.en.daniel", "10a-lab-other-preview"),
+                (0, "fixture.voice.en.samantha", "10b-lab-switched-preview"),
+            ] {
+                self.click(cx, &format!("voice-lab-voice-{index}-preview"))?;
+                self.lab_until(cx, scene, |lab| {
+                    matches!(lab.playback, Playback::Playing { .. })
+                        && lab.is_playing_voice(id)
+                        && lab.is_playing_persona(Persona::Direct)
+                })
+                .await?;
+                self.lab_frame(cx, scene)?;
+                check(
+                    self.lab(cx, |lab| lab.draft == selected)?
+                        && probe("voice-lab-bars") == Some(wave),
+                    || {
+                        format!(
+                            "{scene}: switching preview changed the selected voice or moved the waveform"
+                        )
+                    },
+                )?;
+                unchanged(cx)?;
+            }
+            self.click(cx, "voice-lab-play")?;
+            self.lab_until(cx, "Stop switched preview", |lab| lab.playing().is_none())
+                .await?;
+            check(self.lab(cx, |lab| lab.draft == selected)?, || {
+                "Stopping switched preview changed the selected voice".into()
+            })?;
+            unchanged(cx)?;
+        }
         self.click_option(cx, "voice-lab-faster").await?;
         self.lab_until(cx, "speed 1.05×", |lab| lab.draft.speed.label() == "1.05×")
             .await?;
@@ -944,6 +1094,14 @@ impl Journey {
         })
         .await?;
         self.lab_frame(cx, "11-lab-persona")?;
+        check(
+            self.lab(cx, |lab| {
+                lab.is_playing_voice("fixture.voice.en.samantha")
+                    && lab.is_playing_persona(Persona::Coach)
+            })?,
+            || "The Coach preview did not play on Samantha".into(),
+        )?;
+        unchanged(cx)?;
         if probe("voice-lab-tab-sounds").is_some() {
             self.click(cx, "voice-lab-tab-sounds")?;
             self.until(cx, "sounds tab", |desktop, _| {
@@ -969,6 +1127,19 @@ impl Journey {
         })
         .await?;
         self.lab_frame(cx, "12-lab-sounds")?;
+        check(
+            self.lab(cx, |lab| {
+                matches!(
+                    lab.playing(),
+                    Some(crate::voice_audio::Audition::Cue(
+                        Cue::Felt,
+                        crate::voice_audio::CueKind::Listen
+                    ))
+                )
+            })?,
+            || "Felt did not replace the voice preview with its Listen cue".into(),
+        )?;
+        unchanged(cx)?;
         self.press(cx, "escape")?;
         self.until(cx, "cancel discards the draft", |desktop, window| {
             desktop.voice.lab.is_none()

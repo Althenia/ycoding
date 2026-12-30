@@ -128,7 +128,7 @@ function hostOffer(view) {
 
 function startAllowed() {
   if (!connected || denied || controlPending || capture.active() || current?.meeting?.status !== "ready") return false
-  return !current.meeting.engineeringSessionID || !!hostOffer(current)
+  return !current.meeting.managed || !!hostOffer(current)
 }
 
 function updateControls() {
@@ -137,7 +137,7 @@ function updateControls() {
   text("runtime-readiness", available ? "Connected" : denied ? "Invalid view key" : "Unavailable")
   node("start").disabled = !startAllowed()
   node("tab-instead").disabled = !startAllowed()
-  node("microphone").disabled = capture.active() || !!current?.meeting?.engineeringSessionID
+  node("microphone").disabled = capture.active() || !!current?.meeting?.managed
   node("decline-capture").disabled = !startAllowed()
   node("stop").disabled = stopPending || (!capture.active() && (!available || controlPending || !view?.canStop))
   node("stop").setAttribute(
@@ -180,7 +180,7 @@ function updateControls() {
 function renderCapture() {
   const view = describeView(current ?? {})
   const offer = hostOffer(current)
-  const managed = !!current?.meeting?.engineeringSessionID
+  const managed = !!current?.meeting?.managed
   const state = current?.audio?.captureState
   const recording =
     ["capturing", "reconnecting"].includes(captureState.phase) ||
@@ -360,9 +360,10 @@ function preserveReader(render) {
 }
 
 function timestamp(value) {
-  if (typeof value !== "number" || !Number.isFinite(value)) return "Unreported time"
-  const seconds = Math.max(0, Math.floor(value / 1000))
-  return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`
+  if (!Number.isFinite(value) || value < 0) return "Unreported time"
+  const millis = Math.round(value)
+  const seconds = Math.floor(millis / 1000)
+  return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}.${String(millis % 1000).padStart(3, "0")}`
 }
 
 function renderSegments() {
@@ -387,7 +388,8 @@ function renderSegments() {
     }
     row.dataset.source = segment.source
     row.dataset.state = segment.state
-    const meta = `${timestamp(segment.startMs)} · ${formatSegmentSource(segment)} · ${segment.state === "temporary" ? "Temporary" : segment.state === "final" ? "Final" : "State unreported"} · ${original ? "Original" : "Corrected"} · ${id}`
+    const time = [timestamp(segment.startMs), ...(Number.isFinite(segment.endMs) ? [timestamp(segment.endMs)] : [])].join("–")
+    const meta = [time, formatSegmentSource(segment), segment.state === "temporary" ? "Temporary" : segment.state === "final" ? "Final" : "State unreported", original ? "Original" : segment.text !== segment.rawText ? "Corrected" : "Current", segment.revision && `Revision ${segment.revision}`, segment.precision, id].filter(Boolean).join(" · ")
     const content = original ? segment.rawText : segment.text
     if (row.firstChild.textContent !== meta) row.firstChild.textContent = meta
     if (row.lastChild.textContent !== (content ?? "Text unreported")) {
@@ -417,10 +419,11 @@ function renderFindings() {
   }
   const list = records(current?.findings)
   const review = node("passage").dataset.phase === "review"
-  const version = JSON.stringify([review, list])
+  const moments = new Map(records(current.segments).map(segment => [segment.id, segment.startMs]))
+  const version = JSON.stringify([review, list, list.map(item => Array.isArray(item.sourceSegmentIds) && item.sourceSegmentIds.map(id => moments.get(id)))])
   if (node("finding-list").dataset.version === version) return
   node("finding-list").dataset.version = version
-  const remaining = review ? list.filter((finding) => !["action", "question"].includes(finding.kind)) : list
+  const remaining = review ? list.filter((finding) => !["action", "task", "question"].includes(finding.kind)) : list
   text("findings-title", `${remaining.length} ${review ? "other findings" : "findings"} · statuses from YCoding`)
   const renderList = (id, findings, empty) => {
     node(id).replaceChildren(
@@ -432,6 +435,23 @@ function renderFindings() {
         const content = document.createElement("p")
         content.textContent = finding.summary ?? "Summary unreported"
         entry.append(label, content)
+        if (finding.stale) {
+          const warning = document.createElement("p")
+          warning.dataset.tone = "warning"
+          warning.textContent = "Evidence changed · Review the correction in YCoding before using this finding."
+          entry.append(warning)
+        }
+        if (finding.acceptance) {
+          const criteria = document.createElement("p")
+          criteria.textContent = `Acceptance · ${finding.acceptance}`
+          entry.append(criteria)
+        }
+        for (const source of records(finding.citations)) {
+          const ref = document.createElement("p")
+          ref.className = "meta"
+          ref.textContent = `${source.target || "Source unavailable"} · ${source.revision || "Revision unreported"}`
+          entry.append(ref)
+        }
         if (finding.owner || finding.deadline) {
           const assignment = document.createElement("p")
           assignment.className = "hint"
@@ -450,7 +470,8 @@ function renderFindings() {
           const button = document.createElement("button")
           button.type = "button"
           button.dataset.evidenceId = id
-          button.textContent = `Evidence · ${id}`
+          button.textContent = `Evidence · ${moments.has(id) ? timestamp(moments.get(id)) : id}`
+          button.setAttribute("aria-label", `${button.textContent} · ${id}`)
           button.addEventListener("click", () => {
             follow = false
             updateFollow()
@@ -486,7 +507,7 @@ function renderFindings() {
   renderList("finding-list", remaining, "No other findings reported.")
   renderList(
     "actions-list",
-    list.filter((finding) => finding.kind === "action"),
+    list.filter((finding) => finding.kind === "action" || finding.kind === "task"),
     "No proposed actions reported.",
   )
   renderList(
@@ -559,7 +580,7 @@ function renderProposals() {
       explanation.textContent = proposal.explanation || "Explanation unreported"
       const handoff = document.createElement("p")
       handoff.className = "hint"
-      handoff.textContent = `Approve in YCoding: ycoding meeting --approve-proposal ${proposal.id} --confirm or /meeting approve ${proposal.id} confirm`
+      handoff.textContent = "Read-only here. Review the proposal privately in YCoding before changing a source."
       entry.append(label, target, explanation, handoff)
       return entry
     }),

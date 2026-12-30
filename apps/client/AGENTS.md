@@ -19,6 +19,7 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 | `src/endpoint.rs` | Endpoint kinds, registration identity checks, health parsing, digest pinning, MoQ dial |
 | `src/driver.rs` | The connection task: sends, settles, per-subscription/per-track event budgets, dynamic MoQ tracks, and resynchronization |
 | `src/voice.rs` | `Client::start_voice`, `VoiceStream`, paired voice tracks, packet sequencing and playback interruption |
+| `src/meeting.rs` | Native [Meeting review](./README.md#meeting-review) cards, moments, citations, revision-bound requests and binary preview verification. Keep the returned meeting and finding identities; a provisional or missing moment cannot support a finding. Check `Preview::from_domain` before presenting media and release the bytes when the selection changes. |
 | `src/interaction.rs` | `Client::subscribe_interaction`, `InteractionTrack`, `InteractionUpdate`: the local `session/<id>/interaction/<generation>` status and preview-frame track; `pill_claims`, `claim_pill`, `pill_claim` name the local client that last opened the floating control |
 | `src/invitation.rs` | Workspace invitation link parsing and the single `/api/auth/invite` request for the terminal and Desktop; link, token and key are never stored or printed |
 | `src/wire.rs` | Operation lookup by descriptor name, request encoding, log, index and event stream plans |
@@ -68,6 +69,7 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 cargo test --locked -p ycoding-client --lib
 cargo test --locked -p ycoding-client --lib voice_
 cargo test --locked -p ycoding-client --lib voice_device::
+cargo test --locked -p ycoding-client --lib meeting::
 cargo test --locked -p ycoding-client --test executor_contract --test executor_native --example executor_reference
 cargo test --locked -p ycoding-runtime --test native_client --test events --test subscriptions
 cargo fmt --all -- --check
@@ -78,4 +80,4 @@ Run `python3 script/rust-workspace-check.py` when dependencies or the test layou
 
 Live-control speech: `cargo test --locked -p ycoding-client --lib voice_device::` runs the envelope and listener with synthetic PCM. The real routes are ignored unless assets are supplied: set `YCODING_TEST_SHERPA_LIBRARY` (a sherpa-onnx 2.0.x `libsherpa-onnx-c-api.dylib`) and `YCODING_TEST_SHERPA_MODEL` (a streaming transducer folder), install the en-US SpeechTranscriber assets, then add `-- --include-ignored --test-threads=1`. Compile `src/voice_device/speech_test.m` the same way as `macos_test.m` below and add `-mmacosx-version-min=11.0`. It renders the system voice on the main run loop and times playback cut-off on a muted output-only engine; it never opens the microphone.
 
-On macOS, compile `src/voice_device/macos_test.m` with `xcrun clang -fobjc-arc -framework Foundation -framework AVFoundation -framework AudioToolbox` and run the resulting executable from the Session task area. It exercises fixed synthetic samples and completion cursors without opening a device or requesting microphone access.
+On macOS, compile `src/voice_device/macos_test.m` with `xcrun clang -fobjc-arc -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreAudio` and run the resulting executable from the Session task area. It exercises fixed synthetic samples and completion cursors without opening a device or requesting microphone access.

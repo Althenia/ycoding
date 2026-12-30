@@ -2139,7 +2139,7 @@ impl Desktop {
             .id("voice-lab-preview")
             .scene_probe("voice-lab-preview")
             .role(Role::Group)
-            .aria_label("Voice preview")
+            .aria_label(format!("Voice preview, {name}"))
             .flex()
             .items_center()
             .gap(px(if compact { 12. } else { 18. }))

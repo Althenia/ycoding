@@ -760,6 +760,14 @@ pub(crate) struct Player {
 }
 
 impl Player {
+    pub(crate) fn meeting_clip(bytes: &[u8]) -> Option<Self> {
+        if cfg!(test) {
+            return None;
+        }
+        let mut player = Self::default();
+        player.play_wav(bytes, 1.0).then_some(player)
+    }
+
     pub(crate) fn apply(&mut self, effect: Effect) -> bool {
         if cfg!(test) {
             return false;

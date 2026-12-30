@@ -532,7 +532,7 @@ impl App {
         Action::None
     }
 
-    pub(super) fn remember_page(&mut self) {
+    pub(crate) fn remember_page(&mut self) {
         if self.workbench.back.len() >= 24 {
             self.workbench.back.pop_front();
         }
@@ -974,6 +974,9 @@ impl App {
             if matches!(key, Key::Focus(false)) {
                 self.workbench.generation = self.workbench.generation.wrapping_add(1);
             }
+            return None;
+        }
+        if matches!(self.modal, Modal::Meeting) && self.meeting.reviewing() && !self.finder_open() {
             return None;
         }
         if matches!(

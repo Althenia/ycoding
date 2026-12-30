@@ -152,6 +152,11 @@ export function describeView(view) {
 
 export function formatSegmentSource(segment) {
   if (!segment || typeof segment !== "object") return "Source unreported"
+  if (segment.source === "ocr") return "Screen text · OCR"
+  if (segment.source === "visual") return "Visual observation"
+  if (segment.track === "mixed") return "Mixed audio · speaker unknown"
+  if (segment.track === "mic") return "Recorded microphone"
+  if (segment.track && segment.source === "remote") return `Recorded audio · ${segment.track}`
   if (segment.source === "remote") return "Remote / Meet tab"
   if (segment.source === "microphone") return "You / microphone"
   if (segment.source === "chat") {

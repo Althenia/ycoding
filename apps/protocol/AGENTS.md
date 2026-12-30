@@ -40,6 +40,7 @@ It does not own the `.proto` sources (`protocol/ycoding/v5`, see its [guide](../
 - A close category describes the peer's frames or the connection's own state. A binding never closes with `Malformed` for its own encoding, storage or conversion fault; it settles the request or ends the stream instead ([Connections and streams](../../AGENTS.md#connections-and-streams)).
 - Pacing belongs to the machine: queued requests and credits leave within the peer's advertised rate and windows. A `Limit` close is the receiver's last defense, so a binding never sends around the queue.
 - Revision-5 changes stay additive: keep operation IDs, names, field tags and types ([wire compatibility](../../specs/wire-operation-inventory.md#remote-v5-compatibility)). A change to the protocol is a public-contract change ([Boundaries](../../AGENTS.md#boundaries)).
+- Preserve Meeting operations 7000–7012, the reserved `MeetingSnapshot` tags 19–20 and optional capture and transcript fields 21–25. [Media previews](../../specs/wire-operation-inventory.md#meeting-media-previews) use the typed result of `meeting.revise` (7012), not a new media channel. Keep the preview fields optional on request and change. Test presence, the inclusive 16 MiB data bound and local Location versus Remote workspace scope on both bindings.
 
 ## Changing it
 

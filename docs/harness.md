@@ -48,6 +48,10 @@ A repeat is counted, not dropped: saving or seeing the same failure again raises
 
 Cue & Recall owns the event, the matching, the token budget, the added block and the receipt. It shows at most two memories for one event, after the tool results, so earlier request bytes stay unchanged. Harness² adds nothing to a request itself and never changes the system prompt.
 
+For [Meeting engineering review](./meeting-intelligence.md#engineering-review), the host supplies the paths it actually inspected for the current analysis input. The Session runner passes those paths to Cue & Recall as a file-read event. A path mentioned in speech, OCR or a question cannot trigger this event. With Harness² enabled, an eligible active lesson can follow the evidence as a separate, bounded block. The analysis agent has no tools, does not ask a helper to rank lessons and does not send the discussion to Harness² for reflection. The configured Session model performs inference.
+
+Inspect the analysis Session’s [Recall receipts](./cue-retrieval.md#receipts-and-restore), not the prose of a finding, to check delivery. A delivered lesson has a `harness:` source. A withheld match does not send the lesson text, and an abstention alone cannot distinguish a withheld-only selection from a missing match. No inspected paths means no Meeting path cue.
+
 ## Proof from use
 
 One match in five is withheld. The draw is made once per Session and lesson. Harness² records delivered and withheld matches separately, and marks a match when the same tool and error fail again in that Session. Only matches that carry a failure are counted. `harness status` reports both groups and states no result before each holds 30 matches.

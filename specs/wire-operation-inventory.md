@@ -119,7 +119,7 @@ The local TUI resolves the user's `/sandbox members full_access` or `/sandbox me
 | `guardrail.ts` | 2 | `session.guardrail.request.cancel`; `session.guardrail.request.retry` |
 | `session.ts` | 8 | `session.pending.remove`; `session.pending.steer`; `session.pending.edit`; `session.deleteMessage`; `session.message.rate`; `session.regenerate`; `session.scenario.save`; `session.scenario.list` |
 | `interaction.ts` | 8 | `session.interaction.status`; `session.interaction.request`; `session.interaction.preview`; `session.interaction.stop`; `session.interaction.resume`; `session.interaction.control`; `session.interaction.capabilities`; `session.interaction.detail` |
-| `meeting.proto` | 11 | `meeting.capabilities`; `meeting.start`; `meeting.join`; `meeting.snapshot`; `meeting.control`; `meeting.prompt`; `meeting.speak`; `meeting.leave`; `meeting.intelligence`; `meeting.list`; `meeting.rename` |
+| `meeting.proto` | 13 | `meeting.capabilities`; `meeting.start`; `meeting.join`; `meeting.snapshot`; `meeting.control`; `meeting.prompt`; `meeting.speak`; `meeting.leave`; `meeting.intelligence`; `meeting.list`; `meeting.rename`; `meeting.review`; `meeting.revise` |
 
 ### Explicit local transport/domain exceptions
 
@@ -163,9 +163,13 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 
 ### Meeting participant
 
+The Google `gemini-4-live-translate` route requires `mode: "private"` and `speaking_enabled: false` on Join. A mode or speaking flag cannot turn translated audio into room playback. Optional translated text on a recorded segment does not establish the presence of an original transcript.
+
+`meeting.start` prepares the live selection, including the identity and account generation of an explicitly selected key profile. `meeting.join` rechecks the [prepared route](../apps/core/src/meeting/participant/setup.rs) before admission. An unavailable or changed binding cannot be replaced by the active account. A changed connector or Meeting configuration requires fresh preparation. A successful Start is not a successful Join. Neither a control change while waiting nor a Resume before admission starts a provider stream.
+
 Speaking requires host admission, an authenticated audio connection, speaking enabled and an unmuted `when-addressed` or `active` participant. `when-addressed` releases conversational audio only after a finalized address; `active` must be explicitly selected. Deliberate disclosure additionally requires `meeting.speak` with `reviewed: true`. `listen` and `private` never play audio. Interrupt, revocation and reconnect discard old playback; reconnect does not repeat a statement. A disconnected client reads the snapshot and retained intelligence before acting again.
 
-The eleven [Meeting calls](../protocol/ycoding/v5/meeting.proto) use private, unpaged v5 requests with `COMPLETED` settlement and inline or typed-bulk results. A local client uses `LOCATION` scope and the standard `LocationQuery`. On both Remote legs (`REMOTE_CLIENT` and `RELAY`), only `WORKSPACE` scope is valid. The authenticated owner selects an authorized workspace, not a directory or Session. Send an empty `query` remotely; the runtime resolves the Location from its inventory. No request or result carries provider credentials, bridge keys or raw audio.
+The thirteen [Meeting calls](../protocol/ycoding/v5/meeting.proto) use private v5 requests (cursor paging for `meeting.review`, otherwise unpaged) with `COMPLETED` settlement and inline or typed-bulk results. A local client uses `LOCATION` scope and the standard `LocationQuery`. On both Remote legs (`REMOTE_CLIENT` and `RELAY`), only `WORKSPACE` scope is valid. The authenticated owner selects an authorized workspace, not a directory or Session. Send an empty `query` remotely; the runtime resolves the Location from its inventory. These calls carry no provider credentials, bridge keys or live capture audio. Only an explicit [media preview](#meeting-media-previews) can return a recorded clip or frame.
 
 Each mutation has a `request_id`. `meeting.start` creates one participant with a private engineering Session. Its `Model_Ref` is independent of the live provider, model, profile and voice. Opening setup, reopening a meeting and reading a snapshot never start audio or join a call. `meeting.capabilities` reports `enabled`, `configured`, provider defaults, `setup_issue` and voice availability. Check that Meeting is enabled and the selected profile and transcription route are available before requesting an offer. The bot credential is for Join, not for local audio sharing. Refuse an unsupported capture request before sending it; never silently strip the capture fields and start an ordinary room.
 
@@ -177,9 +181,65 @@ With no Meet link, one explicit Start sends `meeting.start` with `capture_source
 
 Omitting both offer fields on `meeting.start` keeps the ordinary setup path. A validated link or code uses `meeting.join` with `query`, `meeting_id`, `request_id`, `meet`, `speaking_enabled`, optional `mode`, optional `source` and optional `include_mic`. Local Join accepts a code or canonical URL. Join on a ready room, including a pending, denied or unavailable offer, supersedes that offer directly in one operation; active capture excludes Join. A configured participant requests admission immediately; Google Meet and the host decide admission. A duplicate request must not create a second bot. `source` and `include_mic` are snapshot fields rather than durable consent. Modes are `listen`, `private`, `when-addressed` (default) and `active`. Other `meeting.control` actions are `mute`, `unmute`, `pause`, `resume`, `retry`, `interrupt`, `mode`, `enable-speaking` and `disable-speaking`. Only `mode` takes a `mode` argument. A private `meeting.prompt` can opt into transcript context; `meeting.speak` is a separate request with an explicit `reviewed` flag. Neither transcript text nor a prompt grants speaking authority.
 
-`meeting.capabilities` reports availability, provider defaults and setup issues. `meeting.list` accepts optional `search` (at most 256 UTF-16 code units) and `limit` (default `50`, `1..=100`; `0` fails invalid), resolves the active coordinator or transiently opens `meetings.redb` (returning an empty list if absent), scans up to 100 matching rows sorted by `updatedAt` descending then binary `id` ascending, and includes participant and capture meetings. Only participant summaries carry the private engineering `session_id`. Reopen either kind by `meeting_id` using `meeting.intelligence` without arming capture. `meeting.rename` validates trimmed `title` with `session_create::session_title` (nonblank, control-free, at most 120 Unicode scalar values, stricter than the 256-code-unit wire bound), admits a durable external-invocation receipt keyed by SHA-256 of workspace ID, directory, meeting ID and request ID, and returns the saved `MeetingSummary` without starting capture (returning a conflict if no lazy `meetings.redb` exists). Other mutations and `meeting.snapshot` return `MeetingSnapshot`, including revision, participation mode, speaking state, partial transcript, audio metrics, `source` and `include_mic`. `meeting.intelligence` uses the same lazy history-database resolution to return finalized segments from the latest 101-row window (`next_sequence - 102`, recorded `source` defaulting to `"remote"`) separately from partial speech, with optional summary and plan, and findings and proposals referencing segment IDs. Reading these results grants no approval or write authority.
+`meeting.capabilities` reports availability, provider defaults and setup issues. `meeting.list` accepts optional `search` (at most 256 UTF-16 code units) and `limit` (default `50`, `1..=100`; `0` fails invalid), resolves the active coordinator or transiently opens `meetings.redb` (returning an empty list if absent), returns up to 100 matching rows sorted by `updatedAt` descending then binary `id` ascending, and includes participant meetings, captures and imports. Summaries carry `session_id` when bound to an engineering Session, including the project Session that authorized an import. Reopen by `meeting_id` using `meeting.intelligence` without arming capture. `meeting.rename` validates trimmed `title` with `session_create::session_title` (nonblank, control-free, at most 120 Unicode scalar values, stricter than the 256-code-unit wire bound), admits a durable external-invocation receipt keyed by SHA-256 of workspace ID, directory, meeting ID and request ID, and returns the saved `MeetingSummary` without starting capture (returning a conflict if no lazy `meetings.redb` exists). `meeting.start`, `meeting.join`, `meeting.control`, `meeting.prompt`, `meeting.speak`, `meeting.leave` and `meeting.snapshot` return `MeetingSnapshot`, including revision, participation mode, speaking state, partial transcript, audio metrics, `source` and `include_mic`. `meeting.intelligence` uses the same lazy history-database resolution to return finalized segments from the latest 101-row window (`next_sequence - 102`, recorded `source` defaulting to `"remote"`) separately from partial speech, with optional summary and plan, and findings and proposals referencing segment IDs. Reading these results grants no approval or write authority.
 
 On matching peers, `meeting.snapshot` and `meeting.intelligence` accept the optional request field `include_transcript_channels: true`. Omit it when the peer does not support the extension. Unflagged reads retain the original result shape. `MeetingSnapshot` can pair its partial transcript with optional `partial_segment_id` and `partial_start_ms`. Reconcile the partial with the finalized segment by ID, not text or arrival order. Each `MeetingSegment` retains its required `text` and can separately include `original_text`, `translated_text`, `target_language`, `provider` and `model`. These fields report recorded channels and provenance. An absent channel remains unavailable; a read neither creates a translation nor duplicates the available text into the missing channel.
+
+### Engineering review
+
+`meeting.review` (7011, read) and `meeting.revise` (7012, mutation) extend [the private Meeting contract](#meeting-participant) without renumbering 7000–7010. `meeting.list` remains 7009 and `meeting.rename` remains 7010. `MeetingSnapshot` reserves 19–20 and keeps `source`, `include_mic`, `partial_segment_id`, `partial_start_ms` and `capture_state` at 21–25. `MeetingJoinRequest` reserves 5–6. Preserve optional presence, including explicit `false`. Review does not negotiate a new media stream or change transcript-channel opt-in on earlier reads.
+
+Use a matching contract for the review pair. Send `LocationQuery` locally; on Remote, send a runtime-advertised workspace scope and an empty `query`. A payload `session_id` identifies a project Session to check, not a caller-selected Location or Session scope. The relay forwards the typed call. It cannot resolve paths, capture media or invoke MCP.
+
+**Read.** Without `meeting_id`, `meeting.review` returns title-searchable cards in updated-time descending, ID ascending order. A missing history database yields an empty page. With `meeting_id`, it returns that card, a page of moments in sequence order, conclusions and available summary, analysis Session and job state. The default page size is 40; valid limits are 1–100. Treat `cursor` as opaque and reuse it only with the same meeting, search and focus. Restart paging when that selection changes. A `finding_id` focuses the conclusion and its cited moments; `segment_id` selects a specific moment. Neither selector is a list filter. Up to 100 conclusions appear in a detail response; select a known finding by ID for a focused read.
+
+`MeetingMoment.finalised` distinguishes usable evidence from provisional observations. The local moment revision defaults to 1 and is distinct from the source evidence revision. `MeetingConclusion.citations` identifies the inspected path or document, revision and available excerpt. Project lines are inclusive; document citations have no project line range. A missing moment, changed revision, stale reason or unavailable work link must remain visible. Never infer a final quote from a partial, timeout or translation.
+
+`MeetingReview.sources` includes inspected project revisions even when no conclusion cited them. Linked work reads [the exact admitted input](../apps/core/src/meeting/work.rs) in the same Location. It stops at the next user or shell input, reports `unavailable` if more than 128 rows need inspection and bounds `diff` and `verification` separately to 1,024 UTF-16 units. A shell exit code is evidence about that command, not a verdict on the finding.
+
+`MeetingConclusion.work_state` is `previous` when a permitted `work_session` belongs to earlier evidence. The reply omits `diff` and `verification`. A correction invalidates the proof immediately. Reanalysis and confirmation do not transfer the old work to a new basis. A confirmed task with only previous work still counts as unresolved. `unavailable` is not permission to replace a missing link.
+
+**Change.** `meeting.revise` takes an action and `request_id` and returns `MeetingChange`, not a snapshot. Refresh the affected card, conclusion or Session after settlement. The [handler](../apps/runtime/src/meeting/review.rs) and [Core review logic](../apps/core/src/meeting/runtime/review.rs) check the following action-specific inputs in addition to the [wire constraints](../protocol/ycoding/v5/meeting.proto):
+
+| Action | Target and effect |
+| --- | --- |
+| `import` | `session_id` and exactly one source: `package` without provider, model or replay; or project-relative `path` with explicit `provider` and optional `model`. Synthetic provider `replay` requires `replay` instead of a model. Optional `text` is the title. Returns `imported` with the meeting ID. |
+| `passive-start` | Local runtime machine only. Send `session_id`, `provider` (`openai` or `google`), one `track` (`mic`, `remote` or `screen`) and the exact `device` ID. Optional `model` selects the live model; optional `text` names the meeting. Screen alone requires Google `gemini-4-live`. Expect a new `meeting_id` and `recording`. |
+| `passive-stop` | Send the YMinutes card's `meeting_id` and original project `session_id`, including when stopping from Remote. Do not substitute the viewing Session. Expect `imported` on the same meeting ID after evidence import. |
+| `analyze` | `meeting_id` and current card `revision`; optional question in `text`. For `paths`, also supply `session_id` for up to 12 authorized project selections. Returns `reviewed` after analysis. |
+| `cancel` | `meeting_id` identifies the registered analysis Session to interrupt. The response is not proof that no batch committed. |
+| `correct` | `meeting_id`, `segment_id`, decimal moment `revision` and nonblank `text`. Only a finalized moment can be corrected. |
+| `confirm`, `reject-finding` | `meeting_id`, `finding_id` and current conclusion `revision`. Reviewing a finding does not approve a knowledge write or submit work. |
+| `draft` | Send the current confirmed finding identity and revision with nonblank acceptance criteria. Drafting links a root Session without running it. A retry with the same basis or the draft revision returns the same `session_id`. A confirmed change of evidence needs a new draft. |
+| `implement` | Send the current finding identity and the revision returned by reading the draft. A pre-draft revision or a previous link cannot start work. The runtime holds the reviewed revision through admission of the stable linked Session input. Quoted meeting evidence cannot select skills. The reply is `pending`, not a test verdict. |
+| `frame`, `clip` | `meeting_id`, `segment_id` and project `session_id`. For [preview bytes](#meeting-media-previews), also send `preview: true` and the decimal local moment `revision`. A handle alone is not a preview. |
+| `delete` | `meeting_id`, current card `revision` and `confirmed: true`. Requires an idle Meeting runtime and an unprotected record. Remove owned private analysis and Ask history, not independent Sessions, linked work or external sources. |
+
+`track` and `device` are optional tags 17 and 18 on `MeetingReviseRequest`, not additions to `meeting.start` or to `MeetingSnapshot`. A [passive source](../docs/meeting-intelligence.md#passive-capture-inputs) is distinct from a participant's host offer. Read the YMinutes card with `meeting.review` to recover the selected meeting and original Session, not to start or stop anything. `recording` is not proof of a finalized observation.
+
+The three revision types are not interchangeable. On conflict, fetch the current evidence before making a new decision. An unknown outcome is not a failed dispatch: inspect [history, linked work and package state](../docs/meeting-intelligence.md#engineering-review) before retrying. A request ID does not promise blanket replay safety for every action.
+
+#### Meeting media previews
+
+After the owner selects a YMinutes moment, send one `meeting.revise` (7012) action, `frame` or `clip`. `MeetingReviseRequest.preview` is optional tag 19. Omission or `false` requests only a handle. Omit the field entirely on every other action; even `false` is invalid there. For `true`, send `MeetingMoment.revision` as a decimal string, not the card revision, finding revision or upstream `evidence_revision`. The runtime resolves the stored source, frame or interval. Clients do not supply a path, resource URI or chunk offset.
+
+Example input to [the Remote request encoder](../apps/shared/src/remote/wire.ts) for a frame at local revision 2. Pass the advertised `workspaceID` separately. The encoder supplies `query: {}`.
+
+```json
+{
+  "action": "frame",
+  "request_id": "req_frame",
+  "meeting_id": "meet_review",
+  "session_id": "ses_project",
+  "segment_id": "segment_2",
+  "revision": "2",
+  "preview": true
+}
+```
+
+`MeetingChange.state` of `available` can accompany a scoped handle in `MeetingChange.artifact` (tag 4). A handle alone does not satisfy a preview request. Require `MeetingChange.preview` (optional tag 6) with the selected `segment_id`, numeric local `revision` (1–9,007,199,254,740,991), `mime`, full-file `sha256`, `size_bytes` and binary `data`. Match the returned meeting, segment and revision to the current selection. Before opening, check the media type, exact length (1 through 16,777,216 bytes, or 16 MiB inclusive) and lowercase hexadecimal SHA-256 of the complete file. The [native verifier](../apps/client/README.md#meeting-review) checks PNG or RIFF/WAVE headers as well. A valid wire message alone does not verify media integrity.
+
+This is one private `MeetingChange` on the existing `TYPED_BULK` operation. The [dispatcher](../apps/runtime/src/dispatch.rs) sends an encoded result of at most [65,536 bytes](../protocol/ycoding/v5/foundation.proto) inline and a larger result as one typed bulk transfer. The [MCP reads](./plugin-mcp.md#bounded-yminutes-media) are internal to the host. They do not define v5 piece sizes or require a second client request, an asset stream or Session events. Discard partial or stale data on cancellation, selection change, deletion, loss of access or disconnect. Keep preview bytes out of prompts, logs and persistent caches.
 
 ## Complete Remote Operation Inventory
 
@@ -343,7 +403,7 @@ On matching peers, `meeting.snapshot` and `meeting.intelligence` accept the opti
 | `integration.switches.set` | 1 | RPC: change either stored switch. |
 | `agent.settings.get` | 1 | RPC: the machine's global default agent, skills and memory switches and how this runtime was started. |
 | `agent.settings.set` | 1 | RPC: change the default agent, skills or memory switch in the global configuration; nothing else. |
-| `meeting.{capabilities,start,join,snapshot,control,prompt,speak,leave,intelligence,list,rename}` | 11 | RPC: [Meeting participant](#meeting-participant), authorized workspace only. |
+| `meeting.{capabilities,start,join,snapshot,control,prompt,speak,leave,intelligence,list,rename,review,revise}` | 13 | RPC: [Meeting participant](#meeting-participant), authorized workspace only. |
 | `machine.update.get` | 1 | RPC: what this machine knows about a newer release. |
 
 ### Relay-owned notice operations
@@ -485,6 +545,8 @@ On matching peers, `meeting.snapshot` and `meeting.intelligence` accept the opti
 | meeting.intelligence | meeting.intelligence | 7008 | A | S | READ |
 | meeting.list | meeting.list | 7009 | A | S | READ |
 | meeting.rename | meeting.rename | 7010 | A | S | MUTATION |
+| meeting.review | meeting.review | 7011 | A | S | READ |
+| meeting.revise | meeting.revise | 7012 | A | S | MUTATION |
 | session.pending.remove | session.pending.remove | 4105 | A | S | MUTATION |
 | session.pending.steer | session.pending.steer | 4106 | A | S | MUTATION |
 | session.pending.edit | session.pending.edit | 4133 | A | S | MUTATION |

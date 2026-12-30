@@ -5,10 +5,14 @@ use crate::{
     terminal::{self, Editor, Key},
     wire::{self, field},
 };
+use futures_channel::oneshot;
+use futures_util::future::{Either, select};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use ycoding_client::{Client, Location, Scope, voice_device::Provider};
 
+mod engineering;
+pub(crate) use engineering::Entry;
 mod presentation;
 pub(crate) use presentation::{full_home, panel};
 #[cfg(test)]
@@ -20,6 +24,32 @@ const MODES: [(&str, &str); 4] = [
     ("listen", "Listen"),
     ("private", "Private"),
 ];
+
+const TRANSLATE: &str = "gemini-4-live-translate";
+const PRIVATE_ONLY: &str = "Live Translate is private. Choose Copilot or a speech profile.";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Audience {
+    #[default]
+    Participant,
+    Copilot,
+}
+
+impl Audience {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Participant => "Participant",
+            Self::Copilot => "Private Copilot",
+        }
+    }
+
+    pub(crate) fn toggle(&mut self) {
+        *self = match self {
+            Self::Participant => Self::Copilot,
+            Self::Copilot => Self::Participant,
+        };
+    }
+}
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct VoiceRoutes {
@@ -365,6 +395,9 @@ enum Item {
     Share,
     Source,
     Recent,
+    Engineering,
+    Import,
+    Passive,
     Search,
     Past(usize),
     Mic,
@@ -431,6 +464,8 @@ impl TranscriptView {
 #[derive(Default)]
 pub(crate) struct State {
     screen: Screen,
+    reader: Option<Box<engineering::Reader>>,
+    bookmark: Option<engineering::Bookmark>,
     transcript_view: TranscriptView,
     selected: usize,
     pub(crate) room: Value,
@@ -448,6 +483,7 @@ pub(crate) struct State {
     export_path: Option<String>,
     exporting: Option<String>,
     link: Editor,
+    pub(crate) audience: Audience,
     search: Editor,
     searching: bool,
     history: Option<Vec<Value>>,
@@ -477,6 +513,8 @@ enum Op {
     Snapshot,
     Intelligence,
     List,
+    Review,
+    Revise,
     Rename,
     Start,
     Join,
@@ -490,7 +528,12 @@ impl Op {
     fn writes(self) -> bool {
         !matches!(
             self,
-            Self::Capabilities | Self::Current | Self::Snapshot | Self::Intelligence | Self::List
+            Self::Capabilities
+                | Self::Current
+                | Self::Snapshot
+                | Self::Intelligence
+                | Self::List
+                | Self::Review
         )
     }
 
@@ -500,6 +543,8 @@ impl Op {
             Self::Current | Self::Snapshot => "meeting.snapshot",
             Self::Intelligence => "meeting.intelligence",
             Self::List => "meeting.list",
+            Self::Review => "meeting.review",
+            Self::Revise => "meeting.revise",
             Self::Rename => "meeting.rename",
             Self::Start => "meeting.start",
             Self::Join => "meeting.join",
@@ -514,11 +559,17 @@ impl Op {
 pub(crate) struct Job {
     serial: u64,
     call: Call,
+    transfer: Option<(String, oneshot::Receiver<()>)>,
+}
+
+enum Answer {
+    Text(Value),
+    Preview(ycoding_client::meeting::Preview),
 }
 
 pub(crate) struct Outcome {
     serial: u64,
-    result: Result<Value, String>,
+    result: Result<Answer, String>,
 }
 
 pub(crate) fn sanitize_request(operation: &str, body: &mut Value, matching_contract: bool) {
@@ -589,19 +640,65 @@ fn retain_channels(previous: &Value, next: &mut Value) {
 }
 
 impl Job {
-    pub(crate) async fn perform(self, client: &Client) -> Outcome {
+    fn preview_outcome(&self, response: ycoding_client::Domain) -> Outcome {
+        Outcome {
+            serial: self.serial,
+            result: ycoding_client::meeting::Preview::from_domain(response, &self.call.request)
+                .map(Answer::Preview)
+                .map_err(str::to_owned),
+        }
+    }
+
+    pub(crate) async fn perform(mut self, client: &Client) -> Outcome {
+        if let Some((epoch, cancel)) = self.transfer.take() {
+            let error = if !client.has_matching_contract() || epoch != client.source_epoch() {
+                "Reconnect to the matching runtime and refresh this review.".into()
+            } else {
+                let read = wire::read_domain(
+                    client,
+                    self.call.operation,
+                    self.call.scope.clone(),
+                    wire::encode(self.call.request.clone()),
+                );
+                match select(cancel, std::pin::pin!(read)).await {
+                    Either::Left(_) => "Preview cancelled".into(),
+                    Either::Right((Ok(response), _)) => return self.preview_outcome(response),
+                    Either::Right((Err(error), _)) => error.to_string(),
+                }
+            };
+            return Outcome {
+                serial: self.serial,
+                result: Err(error),
+            };
+        }
         let Call {
             operation,
             scope,
             mut request,
         } = self.call;
         sanitize_request(operation, &mut request, client.has_matching_contract());
-        let result = wire::read(client, operation, scope, request)
-            .await
-            .map_err(|e| e.to_string());
+        let result = if matches!(operation, "meeting.review" | "meeting.revise")
+            && !client.has_matching_contract()
+        {
+            Err(
+                "Engineering review requires a matching YCoding runtime. Reconnect after updating."
+                    .into(),
+            )
+        } else if operation == "meeting.revise" {
+            client
+                .call(operation, scope, wire::encode(request))
+                .await
+                .map_err(|e| wire::read_error(operation, e))
+                .and_then(wire::decode)
+                .map_err(|e| e.to_string())
+        } else {
+            wire::read(client, operation, scope, request)
+                .await
+                .map_err(|e| e.to_string())
+        };
         Outcome {
             serial: self.serial,
-            result,
+            result: result.map(Answer::Text),
         }
     }
 }
@@ -745,8 +842,26 @@ impl State {
     }
 
     pub(crate) fn live_translate_active(&self) -> bool {
-        field(&self.room, "live_provider") == Some("google")
-            && field(&self.room, "live_model") == Some("gemini-4-live-translate")
+        field(&self.room, "live_model") == Some(TRANSLATE)
+    }
+
+    fn participant_issue(&self, caps: &Capabilities) -> Option<&'static str> {
+        let selected = |name, fallback| {
+            (self.phase() == "ready")
+                .then(|| field(&self.room, name))
+                .flatten()
+                .or(fallback)
+        };
+        let model = selected("live_model", caps.meeting_model.as_deref());
+        if model == Some(TRANSLATE) {
+            return Some(PRIVATE_ONLY);
+        }
+        let profile = selected("live_profile", caps.meeting_profile.as_deref());
+        if model.is_none_or(|v| v.trim().is_empty()) || profile.is_none_or(|v| v.trim().is_empty())
+        {
+            return Some("Choose a compatible speech profile for Participant.");
+        }
+        None
     }
 
     fn live(&self) -> bool {
@@ -755,6 +870,7 @@ impl State {
 
     pub(crate) fn can_speak(&self) -> bool {
         self.live()
+            && !self.live_translate_active()
             && self.capture_state().is_none()
             && !self.paused()
             && !self.is_disconnected()
@@ -793,7 +909,11 @@ impl State {
     }
 
     fn request(&mut self, location: &Location, op: Op, mut body: Value) {
-        if !matches!(op, Op::Capabilities | Op::Start | Op::Current | Op::List) {
+        if !matches!(
+            op,
+            Op::Capabilities | Op::Start | Op::Current | Op::List | Op::Review | Op::Revise
+        ) && !(op == Op::Rename && self.reader.is_some())
+        {
             if let Some(id) = self.id() {
                 body["meeting_id"] = json!(id);
             } else if op != Op::Snapshot {
@@ -851,6 +971,17 @@ impl State {
     }
 
     pub(crate) fn disconnected(&mut self) {
+        if let Some(reader) = self.reader.as_mut() {
+            reader.disconnected();
+            self.serial = self.serial.wrapping_add(1);
+            self.pending = None;
+            self.queued = None;
+            self.prefixed = false;
+            self.fresh = false;
+            self.refresh = None;
+            self.watch = None;
+            return;
+        }
         self.joining = None;
         if self.writing() {
             if self.pending == Some(Op::Start) {
@@ -895,6 +1026,18 @@ pub(crate) fn reset(app: &mut App) {
         serial: app.meeting.serial,
         ..State::default()
     };
+}
+
+pub(crate) fn open_review(app: &mut App, entry: Entry) {
+    if app.meeting.writing() || app.meeting.reader.is_some() || app.meeting.polling() {
+        return;
+    }
+    let external = !matches!(app.modal, Modal::Meeting);
+    if external {
+        app.remember_page();
+        app.modal = Modal::Meeting;
+    }
+    engineering::open(app, entry, external);
 }
 
 pub(crate) fn open(app: &mut App) {
@@ -973,6 +1116,7 @@ pub(crate) fn chat_label(app: &App) -> Option<String> {
 
 pub(crate) fn refresh_at(app: &App) -> Option<Instant> {
     if app.online
+        && app.meeting.reader.is_none()
         && (matches!(app.modal, Modal::Meeting) || watching(app).is_some() || attached(app))
     {
         app.meeting.refresh
@@ -984,6 +1128,7 @@ pub(crate) fn refresh_at(app: &App) -> Option<Instant> {
 pub(crate) fn watch_at(app: &App) -> Option<Instant> {
     let state = &app.meeting;
     if app.online
+        && state.reader.is_none()
         && matches!(app.modal, Modal::Meeting)
         && state.screen == Screen::Room
         && state.pending.is_none()
@@ -997,6 +1142,7 @@ pub(crate) fn watch_at(app: &App) -> Option<Instant> {
 }
 
 pub(crate) fn due(app: &mut App, now: Instant) -> Option<Job> {
+    engineering::expire_preview(app);
     if !app.online {
         return None;
     }
@@ -1015,13 +1161,20 @@ pub(crate) fn due(app: &mut App, now: Instant) -> Option<Job> {
     }
     let state = &mut app.meeting;
     let call = state.queued.take()?;
+    let transfer = if call.request["preview"] == true {
+        Some(state.reader.as_mut()?.take_transfer()?)
+    } else {
+        None
+    };
     Some(Job {
         serial: state.serial,
         call,
+        transfer,
     })
 }
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
+    engineering::expire_preview(app);
     let visible = matches!(app.modal, Modal::Meeting);
     let detail = watching(app);
     let state = &mut app.meeting;
@@ -1029,6 +1182,19 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         return None;
     }
     let op = state.pending.take()?;
+    if op == Op::Revise && state.reader.as_ref().is_some_and(|r| r.previewing()) {
+        engineering::complete_preview(state, outcome.result);
+        return None;
+    }
+    let result = match outcome.result {
+        Ok(Answer::Text(value)) => Ok(value),
+        Ok(Answer::Preview(_)) => return None,
+        Err(error) => Err(error),
+    };
+    if matches!(op, Op::Review | Op::Revise | Op::Rename) && state.reader.is_some() {
+        engineering::apply(state, &app.location, op, result);
+        return None;
+    }
     if op == Op::Prompt {
         let Some(prompt) = &mut state.prompt else {
             return None;
@@ -1039,7 +1205,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         {
             return None;
         }
-        match &outcome.result {
+        match &result {
             Ok(value)
                 if value["meeting_id"] == prompt.target.room
                     && value["session_id"] == prompt.target.session =>
@@ -1056,7 +1222,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         }
     }
     if op == Op::Rename {
-        match outcome.result {
+        match result {
             Ok(value)
                 if field(&value, "meeting_id") == state.id()
                     && field(&value, "title").is_some() =>
@@ -1084,7 +1250,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         return None;
     }
     if op == Op::List {
-        match outcome.result {
+        match result {
             Ok(value) => {
                 let list = value.as_array().or_else(|| value["meetings"].as_array());
                 let rows = list
@@ -1104,7 +1270,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         state.watch = Some(Instant::now() + Duration::from_secs(3));
         return None;
     }
-    let mut value = match outcome.result {
+    let mut value = match result {
         Ok(value) => {
             if !op.writes() && (op == Op::Intelligence || !state.reading()) {
                 state.read_error = None;
@@ -1270,6 +1436,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
     }
     if op == Op::Join {
         state.link.clear();
+        state.audience = Audience::default();
     }
     if op == Op::Start {
         state.reset_reader();
@@ -1321,6 +1488,15 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         && let Some(body) = state.joining.take()
         && state.phase() == "ready"
     {
+        if body["mode"] == "when-addressed"
+            && let Some(issue) = state.participant_issue(&app.capabilities)
+        {
+            state.feedback = Some(issue.into());
+            if visible {
+                state.screen = Screen::Link;
+            }
+            return None;
+        }
         state.request(&app.location, Op::Join, body);
     }
     if op == Op::Start && visible {
@@ -1346,6 +1522,18 @@ fn start_body(model: Option<Value>) -> Value {
     body
 }
 
+fn link_submit_hint(app: &App) -> Option<String> {
+    app.keymap
+        .display("dialog.select.submit")
+        .split(", ")
+        .find(|binding| {
+            !binding
+                .split(' ')
+                .any(|key| matches!(key, "" | "tab" | "shift+tab" | "escape" | "⌃c"))
+        })
+        .map(str::to_owned)
+}
+
 fn join_link(app: &mut App) {
     let (source, include_mic) = audio_choice(app);
     join_with(app, source, include_mic);
@@ -1366,12 +1554,21 @@ fn join_with(app: &mut App, source: &str, include_mic: bool) {
         state.feedback = Some("Stop the current capture before joining".into());
         return;
     }
+    if state.audience == Audience::Participant
+        && let Some(issue) = state.participant_issue(&app.capabilities)
+    {
+        state.feedback = Some(issue.into());
+        return;
+    }
     let body = json!({
         "meet": meet,
         "source": source,
         "include_mic": include_mic,
         "speaking_enabled": false,
-        "mode": "when-addressed",
+        "mode": match state.audience {
+            Audience::Participant => "when-addressed",
+            Audience::Copilot => "private",
+        },
     });
     state.return_to_room(Item::Join);
     if state.phase() == "ready" {
@@ -1411,6 +1608,7 @@ impl State {
     }
 
     fn reset_reader(&mut self) {
+        self.reader = None;
         self.ask.clear();
         self.question.clear();
         self.editing = None;
@@ -1652,6 +1850,17 @@ fn audio_choice(app: &App) -> (&'static str, bool) {
 fn activate(app: &mut App, item: Item) -> Next {
     let (source, include_mic) = audio_choice(app);
     match item {
+        Item::Engineering | Item::Import | Item::Passive => {
+            open_review(
+                app,
+                match item {
+                    Item::Import => Entry::Import,
+                    Item::Passive => Entry::Passive,
+                    _ => Entry::History,
+                },
+            );
+            return Next::None;
+        }
         Item::Share | Item::Source | Item::Mic => {
             let source = match (item, source) {
                 (Item::Source, "meet-tab") => "system-audio",
@@ -1711,6 +1920,7 @@ fn activate(app: &mut App, item: Item) -> Next {
     let place = &app.location;
     let ready = state.phase() == "ready";
     match item {
+        Item::Engineering | Item::Import | Item::Passive => unreachable!(),
         Item::Recent => return Next::Recaps,
         Item::Search => {
             state.searching = true;
@@ -1796,6 +2006,10 @@ fn activate(app: &mut App, item: Item) -> Next {
         _ if !app.online || !state.fresh => {
             state.feedback = Some("Refresh Meetings before using this control".into())
         }
+        Item::Speak | Item::Enable | Item::Mode if state.live_translate_active() => {
+            state.feedback =
+                Some("Live translation is private. Public speech is unavailable.".into());
+        }
         Item::Speak if state.can_speak() => {
             state.screen = Screen::Speech;
             state.speech.clear();
@@ -1833,6 +2047,9 @@ fn activate(app: &mut App, item: Item) -> Next {
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     use SelectAction::{End, Home, Next as Down, PageDown, PageUp, Previous, Submit};
+    if app.meeting.reader.is_some() {
+        return engineering::key(app, key, size);
+    }
     if app.meeting.writing() {
         return Next::None;
     }
@@ -1874,8 +2091,14 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             }
             return Next::None;
         }
-        if key == Key::Char('/') {
-            return activate(app, Item::Search);
+        match key {
+            Key::Char('/') => return activate(app, Item::Search),
+            Key::Char(crate::keymap::meeting::ENGINEERING) => {
+                return activate(app, Item::Engineering);
+            }
+            Key::Char(crate::keymap::meeting::IMPORT) => return activate(app, Item::Import),
+            Key::Char(crate::keymap::meeting::PASSIVE) => return activate(app, Item::Passive),
+            _ => {}
         }
         if let Key::Click { row, col } = key
             && presentation::full_home(size)
@@ -1887,6 +2110,13 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
     }
     let prefixed = std::mem::take(&mut app.meeting.prefixed);
+    if app.meeting.screen == Screen::Link && matches!(key, Key::Tab | Key::BackTab) {
+        if presentation::usable(size) {
+            app.meeting.audience.toggle();
+            app.meeting.feedback = None;
+        }
+        return Next::None;
+    }
     if !prefixed && app.keymap.select_uses_leader() && app.keymap.leader(&key) {
         app.meeting.prefixed = true;
         return Next::None;
@@ -1970,6 +2200,12 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     }
     if state.reading() {
         match key {
+            Key::Char(crate::keymap::meeting::RECAP) if !state.polling() && app.online => {
+                if let Some(id) = state.id().map(str::to_owned) {
+                    open_review(app, Entry::Recap(id));
+                }
+                return Next::None;
+            }
             Key::Char('?') => return activate(app, Item::Ask),
             Key::Char('s') if state.polling() => return activate(app, Item::Leave),
             Key::Char('r') if app.online => {

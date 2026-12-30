@@ -195,7 +195,8 @@ async fn live_routes_gemini_translate_and_emits_translated_transcript() {
                 json!({"inputTranscription":{"text":"Monday","finished":true},"turnComplete":true}),
             ],
             vec![
-                json!({"inputTranscription":{"text":"API"},"outputTranscription":{"text":"API"},"turnComplete":true}),
+                json!({"inputTranscription":{"text":"API"},"outputTranscription":{"text":"API"}}),
+                json!({"inputTranscription":{"finished":true},"outputTranscription":{"finished":true},"turnComplete":true}),
             ],
         ] {
             let audio: Value =

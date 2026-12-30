@@ -1,6 +1,6 @@
 use super::{
-    Change, Duration, Error, MeetingRuntime, Mode, Phase, STORE, Shared, State, TaskHandle,
-    attendee, credential, exec, json, lock, now, records, setup, to_store,
+    Change, Duration, Error, MeetingRuntime, Mode, Phase, STORE, Selection, Shared, State,
+    TaskHandle, attendee, credential, exec, json, lock, now, records, setup, to_store,
 };
 use crate::meeting::transcription::Translation;
 use async_channel::{Receiver, Sender, bounded};
@@ -13,6 +13,12 @@ const LOST: &str = "Meeting connector stopped; verify departure with the meeting
 const VOICE: &str = "Live voice unavailable; the participant has stopped";
 const CAPACITY: &str = "Meeting audio exceeded the available capacity";
 const START_TIMEOUT: Duration = Duration::from_secs(12);
+
+impl Selection {
+    pub(super) fn is_private_translation(&self) -> bool {
+        self.provider == "google" && self.model == "gemini-4-live-translate"
+    }
+}
 
 pub(super) struct Room<Open> {
     pub provider: Open,
@@ -75,7 +81,10 @@ impl Turn {
         mut pcm: Vec<i16>,
         explicit: bool,
     ) -> Result<(), &'static str> {
-        if !state.snapshot.can_speak() || (!explicit && self.start.is_none()) {
+        if state.snapshot.live.is_private_translation()
+            || !state.snapshot.can_speak()
+            || (!explicit && self.start.is_none())
+        {
             return Ok(());
         }
         if !explicit && state.snapshot.mode == Mode::WhenAddressed {
@@ -209,7 +218,8 @@ where
         }
         let selection = {
             let state = lock(&self.state);
-            (state.snapshot.phase == Phase::Joining).then(|| state.snapshot.live.clone())
+            matches!(state.snapshot.phase, Phase::Joining | Phase::Reconnecting)
+                .then(|| state.snapshot.live.clone())
         };
         let release = || {
             let id = self.id.clone();
@@ -262,8 +272,8 @@ where
         result
     }
 
-    fn voice(&self, delay: Duration) -> Voice {
-        let selection = lock(&self.state).snapshot.live.clone();
+    fn voice(&self, generation: u64, delay: Duration) -> Voice {
+        let state = self.state.clone();
         let service = self.credentials.clone();
         let binding = self.binding.clone();
         let provider = self.provider.clone();
@@ -278,12 +288,23 @@ where
             else {
                 return;
             };
-            let translation = (selection.provider == "google"
-                && selection.model == "gemini-4-live-translate")
-                .then(|| ycoding_ai::voice::TranslationConfig {
-                    target_language_code: "en".into(),
-                    echo_target_language: false,
-                });
+            let selection = {
+                let state = lock(&state);
+                if state.generation != generation
+                    || state.paused
+                    || state.snapshot.phase == Phase::Leaving
+                {
+                    return;
+                }
+                state.snapshot.live.clone()
+            };
+            let translation =
+                selection
+                    .is_private_translation()
+                    .then(|| ycoding_ai::voice::TranslationConfig {
+                        target_language_code: "en".into(),
+                        echo_target_language: false,
+                    });
             let config = live::Config {
                 provider: if selection.provider == "openai" {
                     live::Provider::OpenAi
@@ -319,6 +340,7 @@ where
         let mut retries = 0;
         let mut turn = Turn::default();
         let mut generation = 0;
+        let mut admitted = false;
         let mut voice: Option<Voice> = None;
         loop {
             enum Next {
@@ -362,37 +384,35 @@ where
                     retries = 0;
                     state.retry_requested = false;
                 }
-                if state.paused {
-                    if let Some(previous) = voice.take() {
-                        let _ = previous.tx.try_send(live::Command::Cancel);
-                    }
-                    continue;
-                }
                 if let Some(previous) = voice.take() {
                     let _ = previous.tx.try_send(live::Command::Cancel);
-                    state.snapshot.phase = Phase::Reconnecting;
-                    drop(state);
-                    voice = Some(self.voice(Duration::ZERO));
-                    continue;
-                }
-                if voice.is_none() {
-                    drop(state);
-                    voice = Some(self.voice(Duration::ZERO));
-                    continue;
+                    if !state.paused {
+                        state.snapshot.phase = Phase::Reconnecting;
+                    }
                 }
             }
+            if !admitted {
+                state.snapshot.phase = match next {
+                    Next::Bot(Ok(attendee::Event::Waiting)) => Phase::Waiting,
+                    Next::Bot(Ok(attendee::Event::Admitted)) => {
+                        admitted = true;
+                        Phase::Joining
+                    }
+                    _ => continue,
+                };
+                state.snapshot.revision += 1;
+            }
+            if !admitted || state.paused {
+                continue;
+            }
+            if voice.is_none() {
+                drop(state);
+                voice = Some(self.voice(generation, Duration::ZERO));
+                continue;
+            }
             match next {
-                Next::Control => (),
-                Next::Bot(Ok(attendee::Event::Waiting)) => {
-                    state.snapshot.phase = Phase::Waiting;
-                    state.snapshot.revision += 1
-                }
-                Next::Bot(Ok(attendee::Event::Admitted)) => {
-                    state.snapshot.phase = Phase::Joining;
-                    state.snapshot.revision += 1;
-                    drop(state);
-                    voice = Some(self.voice(Duration::ZERO));
-                }
+                Next::Control
+                | Next::Bot(Ok(attendee::Event::Waiting | attendee::Event::Admitted)) => (),
                 Next::Bot(Ok(attendee::Event::Drained { generation: played })) => {
                     if played == state.generation && state.snapshot.speaking {
                         state.snapshot.speaking = false;
@@ -404,9 +424,6 @@ where
                     if samples > 16_000 {
                         return Err(CAPACITY);
                     }
-                    if state.paused {
-                        continue;
-                    }
                     if !voice.as_ref().is_some_and(|v| {
                         v.ready && v.tx.try_send(live::Command::Audio(pcm)).is_ok()
                     }) {
@@ -415,9 +432,6 @@ where
                     }
                 }
                 Next::Provider(None) => {
-                    if state.paused {
-                        continue;
-                    }
                     if retries >= 2 {
                         return Err(VOICE);
                     }
@@ -429,7 +443,7 @@ where
                     clear(bot, generation)?;
                     turn = Turn::default();
                     drop(state);
-                    voice = Some(self.voice(Duration::from_millis(250 * retries)));
+                    voice = Some(self.voice(generation, Duration::from_millis(250 * retries)));
                 }
                 Next::Provider(Some(event)) => {
                     let socket = voice.as_mut().ok_or(VOICE)?;
@@ -437,9 +451,7 @@ where
                         live::Event::Ready => {
                             socket.ready = true;
                             state.snapshot.phase = Phase::Listening;
-                            if !state.paused && state.snapshot.reason != Some("Paused") {
-                                state.snapshot.reason = None;
-                            }
+                            state.snapshot.reason = None;
                             state.snapshot.revision += 1;
                             if let Some(text) = state.pending.take()
                                 && state.snapshot.can_speak()
@@ -463,9 +475,6 @@ where
                             }
                         }
                         live::Event::Transcript { .. } | live::Event::Translation { .. } => {
-                            if state.paused {
-                                continue;
-                            }
                             let (raw, finalized, translation) = match event {
                                 live::Event::Transcript { text, finalized } => {
                                     (text, finalized, None)
@@ -516,6 +525,9 @@ where
                                     end: origin.elapsed().as_millis() as u64,
                                 })
                                 .map_err(|_| CAPACITY)?;
+                            if state.snapshot.live.is_private_translation() {
+                                continue;
+                            }
                             if turn.addressed.is_none() {
                                 turn.addressed = Some(addressed(text))
                             }
@@ -556,6 +568,81 @@ where
 mod tests {
     use super::super::{Control, tests::listening};
     use super::*;
+
+    #[test]
+    fn private_translation_never_queues_early_addressed_or_active_audio() {
+        for mode in [Mode::WhenAddressed, Mode::Active] {
+            let (bot, rx) = bounded(8);
+            let mut state = listening();
+            state.snapshot.live.provider = "google".into();
+            state.snapshot.live.model = "gemini-4-live-translate".into();
+            state.snapshot.mode = mode;
+            state.snapshot.speaking_enabled = true;
+            let mut turn = Turn {
+                start: Some(Instant::now()),
+                ..Default::default()
+            };
+            turn.play(&mut state, &bot, vec![1, -2], false).unwrap();
+            assert!(
+                turn.withheld.is_empty(),
+                "private audio was buffered for a public turn"
+            );
+            turn.addressed = Some(addressed("YCoding, tell the room"));
+            turn.play(&mut state, &bot, vec![3, -4], false).unwrap();
+            state.control("interrupt", Control::Interrupt).unwrap();
+            turn.play(&mut state, &bot, vec![5, -6], true).unwrap();
+            assert!(rx.is_empty(), "private audio reached the room connector");
+            assert!(!turn.played && !state.snapshot.speaking);
+            assert_eq!(state.snapshot.latency_ms, None);
+        }
+    }
+
+    #[test]
+    fn private_translation_cannot_be_enabled_or_disclosed_by_review() {
+        let mut state = listening();
+        state.snapshot.live.provider = "google".into();
+        state.snapshot.live.model = "gemini-4-live-translate".into();
+        assert!(
+            state
+                .control("enable", Control::EnableSpeaking(true))
+                .is_err()
+        );
+        assert!(!state.snapshot.speaking_enabled);
+        state.snapshot.speaking_enabled = true;
+        assert!(
+            state
+                .control(
+                    "say",
+                    Control::Speak {
+                        reviewed: true,
+                        text: "Reviewed statement".into(),
+                    }
+                )
+                .is_err()
+        );
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn private_translation_filter_preserves_public_gemini_speech() {
+        let mut state = listening();
+        state.snapshot.live.provider = "google".into();
+        state.snapshot.live.model = "gemini-4-live".into();
+        state
+            .control("enable", Control::EnableSpeaking(true))
+            .unwrap();
+        let (bot, rx) = bounded(1);
+        let mut turn = Turn {
+            start: Some(Instant::now()),
+            addressed: Some(addressed("Hello YCoding")),
+            ..Default::default()
+        };
+        turn.play(&mut state, &bot, vec![42, -42], false).unwrap();
+        assert!(
+            matches!(rx.try_recv(), Ok(attendee::Command::Play { pcm, .. }) if pcm == [42, -42])
+        );
+        assert!(rx.is_empty());
+    }
 
     #[test]
     fn address_gate_holds_early_audio_and_fails_closed_at_capacity() {

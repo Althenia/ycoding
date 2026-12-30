@@ -67,6 +67,8 @@ test("meeting operations are private Location calls locally and Workspace-only o
     "intelligence",
     "list",
     "rename",
+    "review",
+    "revise",
   ]
   expect(meeting.map((entry) => entry.diagnosticName)).toEqual(names.map((name) => `meeting.${name}`))
   expect(meeting.map((entry) => entry.operationId)).toEqual(Array.from({ length: names.length }, (_, i) => 7000 + i))

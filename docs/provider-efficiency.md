@@ -27,7 +27,11 @@ HTTP response-body read failures and normalized streams missing a terminal event
 
 A safe reconnect reuses the logical provider request and increments the physical-attempt count. An unsettled stream does not release local tool calls, and an attempt with possible unresolved provider-side effects is not replayed. Each physical attempt contributes only its last reported usage and is priced at its own route and context tier. A missing price or unmeasured attempt prevents a complete Step price. The Step totals and provider-request records retain measured token subtotals even when retry discards the draft.
 
-The [Google Meet participant](./meeting-intelligence.md#google-meet-participant) has a separate live audio connection. It does not use Session continuation, tools or prompt caches. Each reconnect starts with fresh public instructions, never the private engineering history, previous audio or pending speech.
+The [Google Meet participant](./meeting-intelligence.md#google-meet-participant) has a separate live audio connection. It does not use Session continuation, tools or prompt caches. Each reconnect starts with fresh public instructions, never the private engineering history, previous audio or pending speech. The `gemini-4-live-translate` participant does not play translated audio to the room.
+
+[Meeting analysis](./meeting-intelligence.md#engineering-review) uses the configured Session model with no tools or provider continuation. Each request starts from the analysis instructions and one bounded evidence input, with optional path-matched guidance for that input. It does not resend previous analysis prompts. Core reuses completed checkpoints for the same question and inspected sources. A changed revision matters; selection order and retrieval time do not. Opening history does not request inference. A new recording import can incur separate YMinutes provider usage; reusing a package handle does not transcribe it again.
+
+An analysis stream failure or incomplete answer is not a signal to resend the evidence. The [Session runner](../apps/core/src/session/runner/mod.rs) fails an incomplete Meeting response rather than issuing the ordinary text-only recovery request. It also stops on a provider stream error or ambiguous delivery. A pre-stream refusal can still qualify for the normal bounded attempt policy. Inspect the saved job and checkpoint before requesting another analysis.
 
 ## Defaults
 

@@ -593,7 +593,9 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const viewClass = () => view() === "/remote" || view() === "/remote/session" ? "conversation" : view().slice("/remote/".length)
   const entry = () => remoteEntryView(accountReadState({ connection: state().connection, owner: state().owner }))
   const canCreateSession = () => state().connection.kind === "connected" && state().transport.kind === "open"
-  const meeting = createMeetingWorkspace(remote.store.link, () => canCreateSession() ? remote.scope() : undefined)
+  const meetingWorkspaceID = () => selectedConnectorWorkspace(state(), newSessionWorkspaceID())
+  const meeting = createMeetingWorkspace(remote.store.link, () => canCreateSession() ? remote.scope() : undefined, meetingWorkspaceID)
+  const [meetingReturn, setMeetingReturn] = createSignal<{ sessionID: string; workspaceID: string; meetingID: string; deviceID: string }>()
   const [audioScreen, setAudioScreen] = createSignal<number>()
   const audioActive = createMemo(() => audioScreen() !== undefined)
   const [suiteOverlay, setSuiteOverlay] = createSignal<SuiteOverlayScreen>()
@@ -612,12 +614,22 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const accessPage = () => audioScreen() === 113 || audioScreen() === 114 || audioScreen() === 115
   const voicePage = () => audioScreen() === 28
   let voiceOrigin: number | undefined
-  const meetingWorkspaceID = () => selectedConnectorWorkspace(state(), newSessionWorkspaceID())
+  const meetingSession = () => {
+    const session = activeSession()
+    if (!session || session.parentID || session.scope !== "bound" || session.archived || session.removed || !session.directory || session.id !== state().activeSessionID) return undefined
+    return selectedConnectorWorkspace({ sessionGroups: state().sessionGroups, selectedSessionInfo: session }) === meetingWorkspaceID() ? session.id : undefined
+  }
+  createEffect(on(remote.select(current => current.owner?.id), (_, previous) => {
+    if (previous === undefined) return
+    setMeetingReturn(undefined)
+    meeting.clear()
+  }, { defer: true }))
   let previousDeviceID: string | undefined = untrack(() => state().activeDeviceID)
   createEffect(on(remote.select(current => current.activeDeviceID), (deviceID) => {
     const clear = shouldClearOverlayOnDeviceChange(previousDeviceID, deviceID)
     previousDeviceID = deviceID
     if (!clear) return
+    setMeetingReturn(undefined)
     setAudioScreen(undefined)
     setSuiteOverlay(undefined)
     cachedFocusPosition = undefined
@@ -2118,8 +2130,26 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       <button type="button" ref={screensButton} aria-label="Review all screens" aria-haspopup="dialog" onClick={openScreenIndex}><GridGlyph /></button>
     </div>
   </header>
+  const openMeetingWork = (sessionID: string) => {
+    const deviceID = state().activeDeviceID
+    const workspaceID = meetingWorkspaceID()
+    const meetingID = meeting.reopened()?.item.id ?? meeting.room()?.meetingID
+    if (!deviceID || !workspaceID || !meetingID || !canCreateSession()) return
+    setMeetingReturn({ deviceID, workspaceID, meetingID, sessionID })
+    clearScreenReview()
+    openSession(sessionID)
+  }
+  const returnToMeeting = () => {
+    const link = meetingReturn()
+    return link && !audioActive() && sessionStatusShown() && ownsSessionRoute() && state().activeSessionID === link.sessionID &&
+      state().activeDeviceID === link.deviceID && meetingWorkspaceID() === link.workspaceID &&
+      (meeting.reopened()?.item.id ?? meeting.room()?.meetingID) === link.meetingID
+  }
   const meetingPage = () => <MeetingScreenHost
     draft={meetingDraft()}
+    sessionID={meetingSession()}
+    deviceName={activeDeviceName()}
+    projectName={state().sessionGroups.find(group => group.id === meetingWorkspaceID())?.name}
     variant="inline"
     openScreen={meetingScreen()}
     listenScreenEvents={false}
@@ -2129,6 +2159,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     deviceID={state().activeDeviceID}
     workspaceID={meetingWorkspaceID()}
     onOpenSession={openSession}
+    onOpenWork={openMeetingWork}
     onScreenChange={changeMeetingScreen}
     onBack={backAudio}
   />
@@ -2182,6 +2213,12 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
           </Show>
           <Show when={sessionStatusShown() && meeting.room()?.sessionID === state().activeSessionID && meeting.room()?.scope.deviceID === state().activeDeviceID}>
             <MeetingBar managedByHost meeting={meeting} activity={state().view?.id === meeting.room()?.sessionID ? activity()?.word : undefined} connected={canCreateSession()} generation={state().generation} />
+          </Show>
+          <Show when={returnToMeeting()}>
+            <div class="meeting-bar" role="region" aria-label="Linked meeting">
+              <button type="button" class="button button--ghost button--small" onClick={() => navigateAudio(27)}><Icon name="arrow-left" size={16} />Back to meeting</button>
+              <span>{meeting.reopened()?.item.title ?? textOf(meeting.room()?.snapshot.title)}</span>
+            </div>
           </Show>
         </>} opsNav={<Show when={componentState() === undefined && !suitePageActive() && shouldShowOpsNav({ audioActive: audioActive(), settingsVisible: settingsVisible(), floorDesks: floorDesks(), usageActive: usageActive(), sessionsActive: sessionsActive(), workspacesActive: view() === "/remote/workspaces", projectsActive: view() === "/remote/projects" && !projectsOverview(), reviewAt: reviewAt() })}>
           <WorkspaceOpsNav

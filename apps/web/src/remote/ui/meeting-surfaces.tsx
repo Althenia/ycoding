@@ -17,11 +17,13 @@ import {
   isAgentCapture,
   isDisconnectedSnapshot,
   isPausedSnapshot,
+  liveTranslate,
   MEETING_PREFERENCES_KEY,
   meetingGate,
   meetingPhaseKind,
   meetingPreferences,
   meetingReadiness,
+  participation,
   phaseOf,
   readMeetingPreferences,
   readMeetingScreen,
@@ -31,6 +33,8 @@ import {
   snapshotCaptureSource,
   snapshotIncludeMic,
   textOf,
+  translationIssue,
+  validLabel,
   validMeet,
   writeStoredBookmarks,
   type Join,
@@ -61,9 +65,13 @@ import {
   transcriptRows,
 } from "./meeting-transcript"
 import { MeetingEmptyState, MeetingTranslationView } from "./meeting-translation"
+import { EvidenceReview, RecordingImport } from "./meeting-engineering"
 import "./meeting.css"
 
 export type RecentMeetingSummary = {
+  readonly source?: string
+  readonly unresolved?: number
+  readonly coverage?: string
   readonly id: string
   readonly title: string
   readonly when: string
@@ -76,11 +84,30 @@ export function createMeetingDraft() {
     source: createSignal<MeetingSource>(prefs.source),
     mic: createSignal(prefs.includeMic),
     link: createSignal(""),
+    mode: createSignal("when-addressed"),
   }
 }
 
+export function MeetingParticipation(props: { mode: string; change: (mode: string) => void; disabled?: boolean; translate?: boolean }) {
+  return <label class="field"><span class="field__label">Participation</span>
+    <select class="select" aria-label="Participation" disabled={props.disabled} onChange={event => {
+      const mode = event.currentTarget.value
+      event.currentTarget.value = props.mode
+      if (!props.translate || mode === "private") props.change(mode)
+    }}>
+      <For each={participation}>{item => <option value={item.value} disabled={props.translate && item.value !== "private"} selected={props.mode === item.value}>{item.label}</option>}</For>
+    </select>
+  </label>
+}
+
 export type MeetingSurfaceProps = {
+  readonly sessionID?: string
+  readonly onOpenSession?: (sessionID: string) => void
+  readonly onOpenWork?: (sessionID: string) => void
   readonly historyStatus?: string
+  readonly historySource?: string
+  readonly projectName?: string
+  readonly deviceName?: string
   readonly draft?: ReturnType<typeof createMeetingDraft>
   readonly meeting: MeetingWorkspace
   readonly connected: boolean
@@ -94,10 +121,12 @@ export type MeetingSurfaceProps = {
   readonly elapsedMs?: number
   readonly recent?: readonly RecentMeetingSummary[]
   readonly recentError?: string
+  readonly recentLoading?: boolean
   readonly initialScreen?: MeetingScreen
   readonly onScreenChange?: (next: MeetingScreen) => void
   readonly onStart?: (source: MeetingSource, mic: boolean, join?: Join) => void
   readonly onOpenRecent?: (id: string) => void
+  readonly onOpenImport?: (id: string) => Promise<boolean>
   readonly onSearchRecent?: (query: string) => void
   readonly onRename?: (title: string) => Promise<string | undefined>
   readonly onBack?: () => void
@@ -221,6 +250,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   const [sourceMenuOpen, setSourceMenuOpen] = createSignal(props.initialScreen === "sources")
   const [draftMic, setMicEnabled] = draft.mic
   const [attachedLink, setAttachedLink] = draft.link
+  const [mode, setMode] = draft.mode
   const [editingLink, setEditingLink] = createSignal<string>()
   const linkOpen = () => editingLink() !== undefined
   const meetLink = () => editingLink() ?? attachedLink()
@@ -262,6 +292,33 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     const notes = activeNotes()
     return notes ? textOf(notes.meetingId) : undefined
   })
+
+  const project = createMemo(() => {
+    const deviceID = props.deviceID
+    const workspaceID = props.workspaceID
+    if (!deviceID || !workspaceID) return undefined
+    const scope = () => ({ deviceID, generation: props.generation })
+    if (props.connected && !props.meeting.supportsReview(scope())) return undefined
+    return { get scope() { return scope() }, workspaceID, get sessionID() { return props.sessionID }, desk: props.meeting,
+      get connected() { return props.connected && props.meeting.supportsReview(scope()) },
+      get device() { return props.deviceName ?? deviceID }, get project() { return props.projectName ?? props.meeting.recentProject() ?? workspaceID } }
+  }, undefined, { equals: (a, b) => a?.workspaceID === b?.workspaceID && a?.scope.deviceID === b?.scope.deviceID })
+  const [recapView, setRecapView] = createSignal<"transcript" | "evidence">()
+  const reviewOpen = createMemo(() => {
+    const owner = project()
+    const id = activeMeetingID()
+    if (screen() !== "recap" || !owner || !id) return false
+    if (recapView()) return recapView() === "evidence"
+    return props.historyStatus !== undefined || !!owner.desk.reader(owner.scope, owner.workspaceID, id).finding
+  })
+  const recapSwitchLabel = () => reviewOpen() ? "Transcript and bookmarks" : "Review evidence"
+  let mounted = true
+  onCleanup(() => { mounted = false })
+  createEffect(on([project, activeMeetingID, () => props.historyStatus !== undefined], () => setRecapView(undefined), { defer: true }))
+  createEffect(on(createMemo(() => JSON.stringify([props.deviceID, props.workspaceID])), () => {
+    setRecentQuery("")
+    setRecentSearchOpen(false)
+  }, { defer: true }))
 
   const scrollViewKey = createMemo(() => {
     const id = activeMeetingID()
@@ -565,8 +622,8 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     }
     if (typeof queueMicrotask === "function") queueMicrotask(restoreScrollPosition)
   })
-  createEffect(on([scrollViewKey, isTranscriptFiltered], ([, filtered], previous) => {
-    if (!previous || filtered) return
+  createEffect(on([scrollViewKey, isTranscriptFiltered, reviewOpen], ([, filtered, reviewing], previous) => {
+    if (!previous || filtered || reviewing) return
     if (typeof queueMicrotask === "function") queueMicrotask(restoreScrollPosition)
     else restoreScrollPosition()
   }, { defer: true }))
@@ -646,6 +703,23 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   const languageLabel = () => prefs().language === "th" ? "Thai" : "English"
   const linkValid = () => !meetLink().trim() || validMeet(meetLink().trim())
   const meetAttached = () => Boolean(meetLink().trim() && validMeet(meetLink().trim()))
+  const route = () => ready() || live() ? activeSnapshot() : undefined
+  const translate = () => liveTranslate(textOf(route()?.liveModel) ?? currentReadiness()?.model)
+  const incompatible = () => meetAttached() && translate() && mode() !== "private"
+  const participant = () => {
+    const snapshot = route()
+    const defaults = currentReadiness()
+    const voice = snapshot?.liveModel ? [textOf(snapshot.liveProvider), textOf(snapshot.liveModel), textOf(snapshot.liveProfile), textOf(snapshot.voice)]
+      : [defaults?.provider, defaults?.model, defaults?.profile, defaults?.voice]
+    return voice.filter(value => value && validLabel(value)).join(" · ")
+  }
+  const audience = () => <Show when={!live() && meetAttached()}>
+    <div class="meeting-audience">
+      <MeetingParticipation mode={mode()} change={setMode} translate={translate()} disabled={!props.connected || props.meeting.pending() || !!setupIssue()} />
+      <span class="meeting-meta">Visible Meet participant · Room speech off<br />{participant()}</span>
+      <Show when={incompatible()}><span class="field__error" role="status">{translationIssue}</span></Show>
+    </div>
+  </Show>
 
   const readyInstructions = () => {
     if (!props.meeting.verified()) return "Checking audio status…"
@@ -793,7 +867,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     )
   }
 
-  const startDisabled = () => phase() === "leaving" || !live() && (props.meeting.pending() || !props.connected || !!setupIssue() ||
+  const startDisabled = () => phase() === "leaving" || !live() && (props.meeting.pending() || !props.connected || !!setupIssue() || incompatible() ||
     ready() && (!readyRoom() || !props.meeting.verified() || captureState() === "pending" && !meetLink().trim()))
   const startRecording = () => {
     if (live()) {
@@ -808,7 +882,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
       return
     }
     setStartStatus("")
-    const joinPayload: Join | undefined = trimmed ? { meet: trimmed, mode: "when-addressed", speaking_enabled: false, source: source(), include_mic: micEnabled() } : undefined
+    const joinPayload: Join | undefined = trimmed ? { meet: trimmed, mode: mode(), speaking_enabled: false, source: source(), include_mic: micEnabled() } : undefined
     if (ready()) {
       const current = readyRoom()
       if (!current) return
@@ -1185,10 +1259,11 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
             </Show>
             {sourcePicker()}
             {linkEditor()}
+            {audience()}
             <div class="meeting-actions">
               <button type="button" class="button button--primary meeting-record-cta" disabled={startDisabled()} onClick={startRecording}>
-                <Show when={!live() && !ready()}><span class="meeting-record-dot" aria-hidden="true" /></Show>
-                {live() ? "Return to meeting" : ready() && meetLink().trim() ? "Join meeting" : captureState() === "pending" ? "Waiting for permission" : canRetryCapture(captureState()) ? "Retry" : "Start recording"}
+                <Show when={!live() && !ready() && !meetAttached()}><span class="meeting-record-dot" aria-hidden="true" /></Show>
+                {live() ? "Return to meeting" : meetAttached() ? "Join meeting" : captureState() === "pending" ? "Waiting for permission" : canRetryCapture(captureState()) ? "Retry" : "Start recording"}
               </button>
               <Show when={(hostCapture() || agentCapture()) && disconnected()}>
                 <button type="button" class="button button--secondary button--small" disabled={controlsDisabled()} onClick={() => sendControl("retry")}>Retry</button>
@@ -1208,6 +1283,8 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
                     ? readyInstructions()
                     : hostCapture() || agentCapture()
                       ? listening() ? "Listening" : inactiveLabel()
+                    : !live() && meetAttached()
+                      ? "Join requests admission as a visible participant. Remove the link to share audio without joining."
                     : source() === "system-audio"
                       ? `${nextSource()}${micEnabled() ? " and microphone" : " only"} · Native capture requires macOS 14.2 or newer. Browser capture uses Meet tab.`
                       : `${nextSource()}${micEnabled() ? " and microphone" : " only"} · A Meet link alone does not confirm capture.`}
@@ -1220,10 +1297,13 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
                 <Icon name="search" size={16} />
               </button>
             </div>
+            <Show when={project()} keyed>{owner => <RecordingImport owner={owner} onOpen={props.onOpenImport} />}</Show>
             <Show when={recentSearchOpen()}>
               <input
                 class="input meeting-search-input"
                 type="search"
+                maxLength={256}
+                disabled={!props.connected}
                 aria-label="Filter recent meetings"
                 placeholder="Search meetings…"
                 value={recentQuery()}
@@ -1235,20 +1315,25 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
               />
             </Show>
             <Show when={props.recentError}>
-              <p class="meeting-alert" role="alert">{props.recentError}</p>
+              <div class="meeting-alert meeting-alert--row" role="alert">{props.recentError}<button type="button" class="button button--secondary" disabled={!props.connected || props.recentLoading} onClick={() => props.onSearchRecent?.(recentQuery())}>Refresh meetings</button></div>
             </Show>
-            <div class="meeting-recent__list">
-              <For each={filteredRecent()} fallback={<p class="meeting-empty">{recentQuery() ? "No matching meetings." : "No recent meetings recorded yet."}</p>}>
+            <Show when={!props.connected || props.recentLoading || props.meeting.opening()}><p class="meeting-meta" role="status">{!props.connected ? "Reconnect to review meetings." : props.meeting.opening() ? "Opening meeting…" : "Loading meetings…"}</p></Show>
+            <div class="meeting-recent__list" aria-busy={props.recentLoading}>
+              <For each={filteredRecent()} fallback={<Show when={props.connected && !props.recentLoading && !props.recentError}><p class="meeting-empty">{recentQuery() ? "No matching meetings." : "No recent meetings recorded yet."}</p></Show>}>
                 {(item, index) => (
-                  <button type="button" class="meeting-recent__row" onClick={() => props.onOpenRecent?.(item.id)}>
+                  <button type="button" class="meeting-recent__row" disabled={!props.connected || props.meeting.opening()} onClick={() => props.onOpenRecent?.(item.id)}>
                     <MeetingMeter count={11} seed={7 + index()} />
-                    <strong>{item.title}</strong>
+                    <strong>{item.title}<Show when={item.source}><span class="meeting-meta">{item.source} · {item.coverage} · {item.unresolved} to review</span></Show></strong>
                     <time class="meeting-meta" datetime={item.when}>{formatMeetingWhen(item.when)}</time>
                     <time class="meeting-meta">{item.elapsedMs === undefined ? "--:--" : formatElapsedClock(item.elapsedMs)}</time>
                     <Icon name="chevron-right" size={16} />
                   </button>
                 )}
               </For>
+              <Show when={project() && props.meeting.recentCursor()}>{cursor => <button type="button" class="button button--ghost" disabled={props.recentLoading || !props.connected} onClick={() => {
+                const owner = project()
+                if (owner) void owner.desk.listRecent(owner.scope, owner.workspaceID, recentQuery(), 50, cursor())
+              }}>More meetings</button>}</Show>
             </div>
           </section>
         </div>
@@ -1259,6 +1344,10 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
           {headBar(false)}
           {renameEditor()}
           {linkEditor()}
+          <Show when={ready()}>{audience()}</Show>
+          <Show when={live() && !hostCapture() && !agentCapture()}>
+            <p class="meeting-meta">Visible Meet participant · {participation.find(item => item.value === textOf(activeSnapshot()?.mode))?.label ?? "Mode not reported"} · {translate() || !activeSnapshot()?.speakingEnabled ? "Room speech off" : "Room speech enabled"}</p>
+          </Show>
           <div class={`meeting-controls-card${disconnected() ? " meeting-controls-card--lost" : paused() ? " meeting-controls-card--paused" : ""}`} role="region" aria-label="Recording controls">
             <div class="meeting-readout">
               <span class={`meeting-led${disconnected() || paused() ? " meeting-led--warn" : !listening() ? " meeting-led--idle" : ""}`} aria-hidden="true" />
@@ -1447,10 +1536,11 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
 
       <Show when={screen() === "recap"}>
         <div class="meeting-page meeting-recap">
+          <Show when={!props.meeting.revoked()} fallback={<div class="meeting-alert meeting-alert--row" role="alert">{props.meeting.revoked()}<button type="button" class="button button--secondary" onClick={() => setScreen("home")}>Back to meetings</button></div>}>
           {headBar(true)}
           {renameEditor()}
           <div class="meeting-meta-row">
-            <span>{activeSnapshot() && snapshotCaptureSource(activeSnapshot()!) === "system-audio" ? "System audio" : activeSnapshot() && snapshotCaptureSource(activeSnapshot()!) === "meet-tab" ? "Meet tab" : "Source not reported"}</span>
+            <span>{props.historySource ?? (activeSnapshot() && snapshotCaptureSource(activeSnapshot()!) === "system-audio" ? "System audio" : activeSnapshot() && snapshotCaptureSource(activeSnapshot()!) === "meet-tab" ? "Meet tab" : "Source not reported")}</span>
             <span class="meeting-meta-sep" aria-hidden="true" />
             <time>{formatElapsedClock(displayElapsedMs())}</time>
             <Show when={interrupted()}><span class="meeting-meta" role="status">Interrupted · {hasRecapContent(activeNotes()) ? "Retained notes shown below" : "No finalized notes reported"}</span></Show>
@@ -1459,11 +1549,21 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
               <span class="meeting-saved"><Icon name="check" size={14} /> Saved</span>
             </Show>
             <Show when={copyNotice()}><span role="status">{copyNotice()}</span></Show>
+            <Show when={project() && activeMeetingID() && (!reviewOpen() || hasRecapContent(activeNotes()))}>
+              <button type="button" class="button button--ghost meeting-recap-switch" aria-label={recapSwitchLabel()} onClick={() => setRecapView(reviewOpen() ? "transcript" : "evidence")}>{recapSwitchLabel()}</button>
+            </Show>
           </div>
           <Show when={props.meeting.error()}>
             <p class="meeting-alert" role="alert">{props.meeting.error()}</p>
           </Show>
           {readErrorBanner()}
+          <Show when={reviewOpen() && project()} keyed>{owner => <Show when={activeMeetingID()} keyed>{id =>
+            <EvidenceReview owner={owner} meetingID={id} openSession={props.onOpenWork} onDeleted={() => {
+              if (!mounted || screen() !== "recap" || props.workspaceID !== owner.workspaceID || props.deviceID !== owner.scope.deviceID || props.meeting.reopened()) return
+              setScreen("home")
+            }} />
+          }</Show>}</Show>
+          <Show when={!reviewOpen()}>
           <Show
             when={hasRecapContent(activeNotes())}
             fallback={emptyState(false)}
@@ -1568,6 +1668,8 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
                 {askComposer()}
               </section>
             </div>
+          </Show>
+          </Show>
           </Show>
         </div>
       </Show>

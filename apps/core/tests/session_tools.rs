@@ -2126,6 +2126,162 @@ async fn subagent_denial_invalid_variant_depth_and_ownership_reject_before_effec
     h.close().await;
 }
 
+fn child_launch_input(timeout: Option<serde_json::Value>) -> serde_json::Value {
+    let mut input = serde_json::json!({"agent":"explore","description":"Wait","prompt":"Review"});
+    if let Some(timeout) = timeout {
+        input["timeout"] = timeout;
+    }
+    input
+}
+
+#[compio::test]
+async fn subagent_timeout_advertises_no_deadline_when_omitted_or_null() {
+    let h = Harness::new(TitleMode::Local, "{}").await;
+    let mut definitions = h.registry.materialize(&[]).definitions;
+    h.tools.decorate(&h.context(), &mut definitions).unwrap();
+    h.close().await;
+    let advertised = definitions
+        .iter()
+        .find(|definition| definition.name.as_str() == Some("subagent"))
+        .unwrap();
+    let schema: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&advertised.input_schema)).unwrap();
+    let timeout = &schema["properties"]["timeout"];
+    let description = timeout["description"].as_str().unwrap();
+    assert!(
+        description.contains("No deadline when omitted or null."),
+        "{description}"
+    );
+    assert!(!description.contains("3600000"));
+    assert!(timeout["default"].is_null());
+    let validator = jsonschema::options().offline().build(&schema).unwrap();
+    assert!(validator.is_valid(&child_launch_input(None)));
+    assert!(validator.is_valid(&child_launch_input(Some(serde_json::Value::Null))));
+    for ms in [1, 3_600_000, 86_400_000] {
+        assert!(
+            validator.is_valid(&child_launch_input(Some(ms.into()))),
+            "{ms}"
+        );
+    }
+    for ms in [0.0, -1.0, 1.5, 86_400_001.0] {
+        assert!(
+            !validator.is_valid(&child_launch_input(Some(ms.into()))),
+            "{ms}"
+        );
+    }
+}
+
+#[compio::test]
+async fn subagent_timeout_omitted_or_null_allows_parent_cancellation_while_waiting() {
+    use ycoding_schema::session_orchestration::State;
+
+    for timeout in [None, Some(serde_json::Value::Null)] {
+        let h = Harness::new(TitleMode::Local, "{}").await;
+        h.server.hold();
+        let input = child_launch_input(timeout);
+        let result = h.call("subagent", &input.to_string()).await;
+        assert!(result.error.is_none(), "{input}: {:?}", result.error);
+        let id = child(&result);
+        let job_id = id.as_lossless().as_str().unwrap();
+        let parent = h.context().session_id;
+        assert_eq!(text(get(output(&result), "status")), "running");
+        assert_eq!(
+            h.store.get(&id).unwrap().unwrap().parent_id.as_ref(),
+            Some(&parent)
+        );
+        let task = h.orchestration.get(&parent, &id).unwrap();
+        assert!(task.background);
+        assert_eq!(task.state, State::Running);
+        h.server.entered().await;
+        assert_eq!(h.jobs.get(job_id).unwrap().status, job::Status::Running);
+        assert!(h.execution.interrupted.lock().unwrap().is_empty());
+
+        let cancel = serde_json::json!({"action":"cancel","sessionID":job_id}).to_string();
+        let cancelled = h.call("subagent_control", &cancel).await;
+        assert_eq!(
+            text(get(get(output(&cancelled), "task"), "state")),
+            "cancelled"
+        );
+        let finished = within(h.jobs.wait(job_id, None)).await.info.unwrap();
+        assert_eq!(finished.status, job::Status::Cancelled);
+        assert!(finished.error.is_none());
+        assert_eq!(
+            h.orchestration.get(&parent, &id).unwrap().state,
+            State::Cancelled
+        );
+        assert_eq!(h.execution.interrupted.lock().unwrap().as_slice(), &[id]);
+        assert_eq!(h.server.seen.lock().unwrap().len(), 1);
+        h.close().await;
+    }
+}
+
+#[compio::test]
+async fn subagent_timeout_preserves_explicit_minimum_hour_and_maximum() {
+    use ycoding_schema::session_orchestration::State;
+
+    for ms in [1, 3_600_000, 86_400_000] {
+        let h = Harness::new(TitleMode::Local, "{}").await;
+        if ms == 1 {
+            h.server.hold();
+        }
+        let input = child_launch_input(Some(ms.into()));
+        let result = h.call("subagent", &input.to_string()).await;
+        assert!(result.error.is_none(), "{ms}: {:?}", result.error);
+        let id = child(&result);
+        let finished = within(h.jobs.wait(id.as_lossless().as_str().unwrap(), None))
+            .await
+            .info
+            .unwrap();
+        let task = h.orchestration.get(&h.context().session_id, &id).unwrap();
+        if ms == 1 {
+            assert_eq!(finished.status, job::Status::Error);
+            assert_eq!(
+                finished.error.as_deref(),
+                Some("Subagent timed out after 1 ms.")
+            );
+            assert_eq!(task.state, State::Failed);
+        } else {
+            assert_eq!(finished.status, job::Status::Completed, "{ms}");
+            assert_eq!(task.state, State::Completed, "{ms}");
+            assert!(h.execution.interrupted.lock().unwrap().is_empty());
+            assert_eq!(h.server.seen.lock().unwrap().len(), 1);
+        }
+        h.close().await;
+    }
+}
+
+#[compio::test]
+async fn subagent_timeout_rejects_invalid_values_before_any_child_or_job() {
+    let h = Harness::new(TitleMode::Local, "{}").await;
+    let before = h.events();
+    let context = h.context();
+    let id =
+        orchestration::Launch::new(&context.session_id, &context.source, &context.invocation_id)
+            .child_id;
+    for ms in [0.0, -1.0, 1.5, 86_400_001.0] {
+        let input = child_launch_input(Some(ms.into()));
+        let result = h.call("subagent", &input.to_string()).await;
+        assert!(result.output.is_none(), "{ms}");
+        assert!(
+            matches!(result.result, llm::ToolResultValue::Error(_)),
+            "{ms}"
+        );
+        assert!(h.jobs.list().is_empty(), "{ms}");
+        assert!(h.store.get(&id).unwrap().is_none(), "{ms}");
+        assert!(
+            h.orchestration
+                .list(&context.session_id)
+                .unwrap()
+                .is_empty(),
+            "{ms}"
+        );
+        assert_eq!(h.events(), before, "{ms}");
+        assert!(h.server.seen.lock().unwrap().is_empty(), "{ms}");
+        assert!(h.ledger().is_empty(), "{ms}");
+    }
+    h.close().await;
+}
+
 #[compio::test]
 async fn bounded_child_timeout_interrupts_once_and_records_one_failed_task() {
     let h = Harness::new(TitleMode::Local, "{}").await;

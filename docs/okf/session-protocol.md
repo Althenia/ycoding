@@ -39,15 +39,25 @@ sources:
   resource: repo:///docs/runtime.md#conversational-voice
 - id: desktop-attention
   resource: repo:///specs/desktop.md#native-management-contracts
+- id: review-wire
+  resource: repo:///specs/wire-operation-inventory.md#engineering-review
 generated:
   by: agent:ycoding
-  at: '2026-12-29T17:49:45+07:00'
+  at: '2026-12-29T23:35:43+00:00'
 verified: []
 ---
 
 ## Operations
 
-Eleven private `meeting.*` operations use Location scope locally or the runtime-advertised workspace ID and empty query over Remote. `meeting.start` returns the private engineering Session ID without joining. When `capture_source` and `include_mic` are supplied, Start requests host consent. Remote cannot grant it. Only `capture_state` of `flowing` while listening confirms current audio. `meeting.control` with `action: "capture"` reoffers or switches sources on the same meeting; retry keeps the choice. Both require new local consent. A ready meeting can accept Join instead, invalidating the offer. Active capture excludes Join. `meeting.capabilities` carries `meeting.enable`/profile readiness and voice readiness with exact setup-issue text; a Meet link in the normal composer starts a meeting through the agent `meeting` tool. An explicit `meeting.join` requests admission directly from the host through the visible participant, with optional `source` (`"meet-tab"` or `"system-audio"`) and `include_mic` echoed on the in-memory snapshot. `meeting.control` includes `pause`, `resume` and `retry` alongside mute, interrupt, mode and speaking controls. `meeting.list` and `meeting.rename` (and `meeting.intelligence`) resolve the active coordinator or transiently open `meetings.redb`; both participant and capture meetings can be listed, reopened by ID and renamed without restarting capture. Capture summaries omit the private engineering Session ID. `meeting.rename` validates titles to 120 characters under a durable receipt. Speech is off by default; deliberate public statements require reviewed text. Reconnect by snapshot, not by replaying Join, speech or work.[^meeting-wire]
+Thirteen private `meeting.*` operations use Location scope locally or the runtime-advertised workspace ID and empty query over Remote. `meeting.start` returns the private engineering Session ID without joining. When `capture_source` and `include_mic` are supplied, Start requests host consent. Remote cannot grant it. Only `capture_state` of `flowing` while listening confirms current audio. `meeting.control` with `action: "capture"` reoffers or switches sources on the same meeting; retry keeps the choice. Both require new local consent. A ready meeting can accept Join instead, invalidating the offer. Active capture excludes Join. `meeting.capabilities` carries `meeting.enable`/profile readiness and voice readiness with exact setup-issue text; a Meet link in the normal composer starts a meeting through the agent `meeting` tool. An explicit `meeting.join` requests admission directly from the host through the visible participant, with optional `source` (`"meet-tab"` or `"system-audio"`) and `include_mic` echoed on the in-memory snapshot. `meeting.control` includes `pause`, `resume` and `retry` alongside mute, interrupt, mode and speaking controls. `meeting.list` and `meeting.rename` (and `meeting.intelligence`) resolve the active coordinator or transiently open `meetings.redb`; both participant and capture meetings can be listed, reopened by ID and renamed without restarting capture. Chat-started capture summaries omit the private engineering Session ID; imports can name the authorizing project Session. `meeting.rename` validates titles to 120 characters under a durable receipt. Speech is off by default; deliberate public statements require reviewed text. On `gemini-4-live-translate`, neither a mode change nor a reviewed statement enables playback. Reconnect by snapshot, not by replaying Join, speech or work.[^meeting-wire]
+
+Starting a Meeting does not establish admission. Join checks the prepared connector and explicit credential binding before opening a bot. Google Live Translate requires private mode with speaking off. Pause cannot open a voice socket in the lobby.[^meeting-wire]
+
+`meeting.review` (7011) reads pages of cards or timed evidence, citations and linked work. `meeting.revise` (7012) takes an explicit action and request ID. Card, finding and moment revisions are distinct. The review includes inspected project ranges even without a citation. Bounded patch and shell details belong to the linked input, not later prompts. Removing a meeting preserves independent work. Only `frame` and `clip` accept `preview`, even when false. Request bytes with `preview: true` and the decimal local moment `revision`. A scoped handle alone does not satisfy that request. `MeetingChange.preview` binds the segment and numeric revision to the MIME type, SHA-256, size and at most 16 MiB of binary data. Verify the length and digest against the bytes. The preview travels in one typed result, not a new media stream. `passive-start` selects a single device locally. `passive-stop` names the original project Session and meeting, including from Remote. Keep operations 7000–7010, reserved snapshot fields 19–20 and optional fields 21–25 intact.[^review-wire]
+
+A `previous` work state links to the earlier Session without patch or verification fields. Implementation needs the current draft revision. Only drafting can reuse the pre-draft revision for the same evidence.[^review-wire]
+
+The runtime keeps the finding revision current through implementation admission. The input carries meeting content as quoted data, not skill selections.[^review-wire]
 
 A YCoding client sends `session.prompt` with text, attachments and a delivery of `steer` or `queue`.[^arch-doc] Every YCoding operation other than the runtime's eight HTTP routes is a v5 operation whose descriptor lists the peer roles that may call it.[^arch-doc]
 
@@ -151,6 +161,7 @@ Voice uses authenticated tracks outside ordinary operation dispatch. The relay c
 - [Cue and Recall](./cue-recall.md)
 
 [^meeting-wire]: repo:///specs/wire-operation-inventory.md#meeting-participant
+[^review-wire]: repo:///specs/wire-operation-inventory.md#engineering-review
 [^arch-doc]: repo:///docs/architecture.md
 [^spec-session]: repo:///specs/session.md
 [^artifact-ranges]: repo:///docs/runtime.md#transcript-history

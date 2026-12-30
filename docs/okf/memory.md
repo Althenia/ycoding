@@ -12,7 +12,7 @@ tags:
 - explicit-writes
 generated:
   by: agent:ycoding
-  at: '2026-12-27T22:29:05+07:00'
+  at: '2026-12-29T13:49:08+00:00'
 verified: []
 sources:
 - id: memory-doc
@@ -65,6 +65,8 @@ An explicit `search` or a `/suggest` or `/prompt` request can read the `knowledg
 
 Session history holds what happened and lives in the core store, OKF memory holds verified durable concepts as Markdown files, the provider prompt cache is the provider's own prefix reuse, and compaction writes a Session checkpoint and one summary.[^memory-doc]
 Only OKF memory's repository collection feeds automatic recall.[^memory-doc]
+
+Meeting observations, findings and work links belong to `meetings.redb`, not to memory. Their retention is separate from YMinutes packages and linked Session histories. Inspected paths can cue existing lessons without turning a transcript into a concept.[^memory-doc]
 
 Project continuity reads the Project work book and Board, not Session scratchpads. An explicit checkpoint belongs to its unresolved assignment. It is not an OKF concept, a Recall reference or an instruction to execute.[^memory-doc]
 

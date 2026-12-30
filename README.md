@@ -28,12 +28,12 @@ YCoding is for developers who want an agent that works in their own checkout wit
 - Authority is explicit. Permissions, guardrails and automatic answers are three separate settings, and a configured permission deny wins in every permission mode.
 - Work can be delegated. Subagents run as background child Sessions, and Projects coordinate several root Sessions under one Master.
 - Knowledge is kept apart from transcripts. Repository memory is linked Markdown that the agent writes on purpose and the runtime recalls with a receipt.
-- [Meeting](./docs/meeting-intelligence.md) supports local tab capture or an optional self-hosted Google Meet participant. Private Session work stays separate from room speech.
+- [Meetings](./docs/meeting-intelligence.md) lets you compare a recorded discussion with specific lines of code or tests. Capture a tab or supported system audio, use a visible Google Meet participant, or [import a recording with YMinutes](./docs/meeting-intelligence.md#yminutes-setup). Private work stays out of room speech.
 - Customization lives next to your code: agents, commands, skills, guardrail rules, process extensions and MCP servers.
 
 ## Quick start
 
-**Apple Silicon:** [0.5.0-alpha.3](./docs/releases/v0.5.0-alpha.3.md) is an opt-in pre-release of the terminal, runtime and Mac app. The stable installer below does not select it.
+**Apple Silicon:** [0.5.0-alpha.4](./docs/releases/v0.5.0-alpha.4.md) is an opt-in pre-release of the terminal, runtime and Mac app. The stable installer below does not select it.
 
 **Apple Silicon:** the stable installer needs `curl`, `tar`, and `shasum` or `sha256sum`.
 
@@ -60,10 +60,10 @@ Type `/connect` in the composer to add a provider profile, then describe your ta
 
 `ycoding --help` lists every option. See [installation](https://ycoding.althenia.app/docs/installation) for version selection and signature checks.
 
-To try the Mac alpha, quit YCoding, run `ycoding service stop` and [back up the closed store](./docs/configuration.md#core-store-downgrade) with your current programs. Versions before alpha.1 cannot read the upgraded store. From a managed alpha.1 or alpha.2 installation, run `ycoding update --version 0.5.0-alpha.3`. For a new installation, use the tagged installer:
+To try the Mac alpha, quit YCoding, run `ycoding service stop` and [back up the closed store](./docs/configuration.md#core-store-downgrade) with your current programs. Versions before alpha.1 cannot read the upgraded store. From a managed alpha.1, alpha.2 or alpha.3 installation, run `ycoding update --version 0.5.0-alpha.4`. For a new installation, use the tagged installer:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.5.0-alpha.3/script/install.sh | YCODING_VERSION=0.5.0-alpha.3 sh
+curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.5.0-alpha.4/script/install.sh | YCODING_VERSION=0.5.0-alpha.4 sh
 ```
 
 **Linux x64:** use [0.4.3-alpha.3](./docs/releases/v0.4.3-alpha.3.md) and the [Ubuntu guide](./docs/ubuntu.md). Neither the stable installer nor the Mac alpha above provides a Linux download.
@@ -82,6 +82,10 @@ Desktop starts its own private runtime or attaches to the shared one. Use **Sett
 ### Find a conversation or a tool
 
 In the terminal, press F2 or Ctrl+P to find a screen. F3 opens Chat, F4 Board, F5 Timeline and F6 Meetings. Choosing a meeting source does not start a recording.
+
+### Check a meeting against the project
+
+Open a project Session and choose **Meetings**. In [engineering review](./docs/meeting-intelligence.md#engineering-review), open a saved meeting and select the files or line ranges that answer your question. Follow a finding back to the timed evidence and the project excerpt. Confirming the finding does not start work. Review its acceptance criteria, then draft a linked Session or explicitly start implementation.
 
 ### Compare two test runs
 

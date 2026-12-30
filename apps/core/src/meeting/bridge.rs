@@ -517,26 +517,93 @@ async fn route(shared: &Arc<Shared>, request: Request) -> Reply {
     }
 }
 
+fn page_state(mut view: Map<String, Value>, host: bool) -> Value {
+    view.retain(|key, _| VIEW_FIELDS.contains(&key.as_str()));
+    if !host && let Some(Value::Object(audio)) = view.get_mut("audio") {
+        audio.remove("offer");
+    }
+    let meeting = |record: &mut Value, current: bool| {
+        if let Some(row) = record.as_object_mut() {
+            let managed = row.contains_key("engineeringSessionID");
+            row.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "id" | "title" | "status" | "createdAt" | "updatedAt" | "coverage"
+                ) || current
+                    && (matches!(key.as_str(), "error" | "meet") || host && key == "captureID")
+            });
+            if current && managed {
+                row.insert("managed".into(), Value::Bool(true));
+            }
+        }
+    };
+    if let Some(row) = view.get_mut("meeting") {
+        meeting(row, true);
+    }
+    if let Some(Value::Array(rows)) = view.get_mut("meetings") {
+        for row in rows {
+            meeting(row, false);
+        }
+    }
+    if let Some(Value::Array(rows)) = view.get_mut("findings") {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            row.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "id" | "kind"
+                        | "status"
+                        | "summary"
+                        | "owner"
+                        | "deadline"
+                        | "stale"
+                        | "sourceSegmentIds"
+                        | "citations"
+                        | "acceptance"
+                )
+            });
+            if let Some(Value::Array(refs)) = row.get_mut("citations") {
+                for source in refs.iter_mut().filter_map(Value::as_object_mut) {
+                    source.retain(|key, _| {
+                        matches!(key.as_str(), "id" | "server" | "target" | "revision")
+                    });
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(rows)) = view.get_mut("proposals") {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            row.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "id" | "operation"
+                        | "server"
+                        | "target"
+                        | "explanation"
+                        | "status"
+                        | "sourceSegmentIds"
+                )
+            });
+        }
+    }
+    if let Some(Value::Object(summary)) = view.get_mut("summary") {
+        summary.remove("basis");
+    }
+    Value::Object(view)
+}
+
 async fn view_state(shared: &Arc<Shared>, host: Option<[u8; 32]>) -> Reply {
     match run_optional(shared.handlers.clone(), |handlers| handlers.view()).await {
         Some(None) => reply(503, json!({ "error": "view_unavailable" })),
-        Some(Some(Ok(Value::Object(mut view)))) => {
-            if let Some(key) = host {
-                if shared
+        Some(Some(Ok(Value::Object(view)))) => {
+            if let Some(key) = host
+                && shared
                     .handlers
                     .host_key()
                     .is_none_or(|current| digest(&current) != key)
-                {
-                    return reply(401, json!({ "error": "unauthorized" }));
-                }
-            } else if let Some(Value::Object(audio)) = view.get_mut("audio") {
-                audio.remove("offer");
+            {
+                return reply(401, json!({"error":"unauthorized"}));
             }
-            let visible: Map<String, Value> = view
-                .into_iter()
-                .filter(|(key, _)| VIEW_FIELDS.contains(&key.as_str()))
-                .collect();
-            reply(200, Value::Object(visible))
+            reply(200, page_state(view, host.is_some()))
         }
         _ => reply(500, json!({ "error": "view_failed" })),
     }
@@ -556,7 +623,7 @@ async fn view_control(shared: &Arc<Shared>, body: Value) -> Reply {
     })
     .await
     {
-        Some(Ok(value)) => reply(200, value),
+        Some(Ok(Value::Object(view))) => reply(200, page_state(view, false)),
         _ => reply(500, json!({ "error": "control_failed" })),
     }
 }

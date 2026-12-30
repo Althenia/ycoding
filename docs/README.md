@@ -37,7 +37,7 @@ These pages specify what the source does.
 | [`executor-bridge.md`](./executor-bridge.md) | The local app-server and the Dot integration. |
 | [`browser-extension.md`](./browser-extension.md) | Chrome pairing, tab control, installation and mutation limits. |
 | [`computer-use.md`](./computer-use.md) | Native macOS desktop control, permissions and packaging. |
-| [`meeting-intelligence.md`](./meeting-intelligence.md) | Opt-in tab capture, Google Meet participation and private Session work, started with `ycoding-runtime serve --meeting`. |
+| [`meeting-intelligence.md`](./meeting-intelligence.md) | Host capture, Google Meet participation, YMinutes setup and import, private evidence review, linked work and retention. |
 | [`task-mcp.md`](./task-mcp.md) | The runtime's local MCP endpoint and the `ycoding mcp` stdio bridge. |
 | [`remote-deployment.md`](./remote-deployment.md) | Operating the relay: deployment inputs, logging and privacy limits, backup and recovery. |
 | [`product-direction.md`](./product-direction.md) | Maintained product scope and priorities. |
@@ -76,6 +76,7 @@ These pages record proposals, deferred work or plans. Do not cite them as behavi
 | What survives a restart and what does not | [Architecture: failure and recovery](./architecture.md#failure-and-recovery), [Runtime: restart safety](./runtime.md#restart-safety) |
 | How a client catches up after a gap | [Architecture: a reconnect](./architecture.md#trace-a-reconnect) |
 | Talk to a Session | [Voice behavior](./runtime.md#conversational-voice), [provider credentials and microphone access](./configuration.md#conversational-voice-providers) |
+| Compare a meeting with project files and tests | [Set up YMinutes](./meeting-intelligence.md#yminutes-setup), [review the evidence](./meeting-intelligence.md#engineering-review), [check the linked work](./meeting-intelligence.md#linked-work) |
 | Local and remote transport | [Architecture: transport](./architecture.md#transport), [MoQ transport](../specs/moq-transport.md) |
 | Which side runs inference and tools on each provider route | [Architecture: provider routes](./architecture.md#who-performs-inference-and-who-runs-tools) |
 | What was recalled into a request and why | [Architecture: a recall receipt](./architecture.md#trace-a-recall-receipt), [Cue & Recall: receipts](./cue-retrieval.md#receipts-and-restore) |

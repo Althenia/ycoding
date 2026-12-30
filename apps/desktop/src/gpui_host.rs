@@ -1323,6 +1323,7 @@ impl Desktop {
             let _ = closing.update(cx, |root, cx| {
                 if let Some(desktop) = &mut root.0 {
                     desktop.voice.close();
+                    desktop.dismiss_meeting_preview(window, cx);
                     desktop.save_window_state(window, cx);
                     desktop
                         .drafts
@@ -2858,6 +2859,14 @@ impl Desktop {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        let multiline = matches!(
+            id,
+            "request-field-child"
+                | companion::GOAL_FIELD
+                | "meeting-engineering-paths"
+                | "meeting-engineering-correction"
+                | "meeting-engineering-question"
+        );
         if !self.inputs.contains_key(id) {
             let sender = self.sender.clone();
             let id = id.to_owned();
@@ -2866,7 +2875,7 @@ impl Desktop {
                 window,
                 cx,
                 label,
-                matches!(id.as_str(), "request-field-child" | companion::GOAL_FIELD),
+                multiline,
                 Rc::new(move |event| match event {
                     InputEvent::Changed(_) => {
                         sender.try_send(Action::Changed(field.clone())).is_ok()
@@ -2875,9 +2884,21 @@ impl Desktop {
                         command: InputCommand::Enter,
                         shift,
                     } => {
-                        if field == companion::GOAL_FIELD || field == "request-field-child" && shift
+                        if field == companion::GOAL_FIELD
+                            || field == "request-field-child" && shift
+                            || matches!(
+                                field.as_str(),
+                                "meeting-engineering-paths"
+                                    | "meeting-engineering-correction"
+                                    | "meeting-engineering-question"
+                            )
                         {
                             return false;
+                        }
+                        if field == "meeting-recent-search" {
+                            return sender
+                                .try_send(Action::Meeting(meeting::Action::ListRecent))
+                                .is_ok();
                         }
                         if field == "palette" {
                             let _ = sender.try_send(Action::PaletteKey(InputCommand::Enter));
@@ -2898,6 +2919,14 @@ impl Desktop {
                         shift,
                     } => sender
                         .try_send(Action::Traverse(shift || command == InputCommand::Backtab))
+                        .is_ok(),
+                    InputEvent::Command {
+                        command: InputCommand::Escape,
+                        ..
+                    } if field.starts_with("meeting-engineering-") => sender
+                        .try_send(Action::Meeting(meeting::Action::Engineering(
+                            meeting::EngineeringAction::Back,
+                        )))
                         .is_ok(),
                     InputEvent::Command {
                         command: InputCommand::Escape,
@@ -2984,16 +3013,31 @@ impl Desktop {
                 }
             }
         }
+        let engineering = id.starts_with("meeting-engineering-");
+        let scale = if engineering {
+            f32::from(window.rem_size()) / 16.
+        } else {
+            1.
+        };
+        let size = 13. * scale;
+        if engineering
+            && let Some(input) = self.inputs.get_mut(id)
+            && let Err(error) = input.set_field_size(size, multiline)
+        {
+            return div()
+                .id(format!("input-size-error-{id}"))
+                .role(Role::Alert)
+                .child(error)
+                .into_any_element();
+        }
         div()
             .flex_none()
             .w_full()
-            .h(px(
-                if matches!(id, "request-field-child" | companion::GOAL_FIELD) {
-                    44.
-                } else {
-                    gpui_input::FIELD_HEIGHT
-                },
-            ))
+            .h(px(if multiline {
+                44. * scale
+            } else {
+                gpui_input::FIELD_HEIGHT
+            }))
             .when(self.appearance_dialog.is_none(), |field| {
                 if self.mirror_inputs() {
                     let dark = matches!(
@@ -3006,7 +3050,8 @@ impl Desktop {
                     let shown = div()
                         .scene_probe(&format!("app-field-{id}"))
                         .truncate()
-                        .text_size(px(13.))
+                        .text_size(px(size))
+                        .when(engineering, |text| text.line_height(px(20. * scale)))
                         .text_color(rgb(if text.is_empty() {
                             palette.tertiary_ink
                         } else {
@@ -3199,7 +3244,12 @@ impl Desktop {
             }
             Action::Files(action) => self.files_action(action),
             Action::SettingsPage(id) => self.open_settings_page(id, window, cx),
-            Action::OpenScreen(id) => self.open_screen_destination(id, window, cx),
+            Action::OpenScreen(id) => {
+                if self.meeting.is_some() && meeting::Screen::from_id(id).is_none() {
+                    self.dismiss_meeting_preview(window, cx);
+                }
+                self.open_screen_destination(id, window, cx);
+            }
             Action::OpenWeb(url) => cx.open_url(&url),
             Action::WorkspaceNewChat(directory) => {
                 self.new_chat_in(directory);
@@ -3811,6 +3861,7 @@ impl Desktop {
                         self.model_scroll.scroll_to_top_of_item(0);
                     }
                     "interaction-url" => self.clear_chrome_error(),
+                    "meeting-engineering-filter" => self.dismiss_meeting_preview(window, cx),
                     live_control::PILL_INPUT_FIELD => self.sync_pill_draft(&field),
                     field if field.starts_with("request-field-") => self.keep_answer(),
                     _ => (),
@@ -6107,6 +6158,14 @@ impl Desktop {
             .is_some_and(|panel| panel.review.is_some())
         {
             Some(Action::Meeting(meeting::Action::Cancel))
+        } else if self
+            .meeting
+            .as_ref()
+            .is_some_and(meeting::Panel::engineering_open)
+        {
+            Some(Action::Meeting(meeting::Action::Engineering(
+                meeting::EngineeringAction::Back,
+            )))
         } else if self.meeting.is_some() && self.state.meeting.room.is_none() {
             Some(Action::Meeting(meeting::Action::Close))
         } else if self.reading.menu {
@@ -7318,6 +7377,9 @@ fn field_hint(id: &str) -> &'static str {
         "find" => "Find in conversation…",
         "meeting-url" => "https://meet.google.com/abc-defg-hij",
         "meeting-speech" => "Type only what everyone should hear…",
+        "meeting-engineering-question" => "What changed, and where does the code disagree?",
+        "meeting-engineering-paths" => "src/api.ts#L1-L24",
+        "meeting-engineering-filter" => "Find a speaker or phrase…",
         "meeting-profile" => "Stored profile label · not a key",
         "meeting-model" | "meeting-voice" => "Runtime default",
         "management-mcp-search" => "Search MCP servers",
