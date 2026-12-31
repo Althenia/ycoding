@@ -2840,6 +2840,110 @@ message UsageDashboard_Ready {
   optional ProviderRequest_Report monthly = 8 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/usage-dashboard.ts#UsageDashboard.Ready" }];
   optional ProviderRequest_Report breakdown = 9 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/usage-dashboard.ts#UsageDashboard.Ready" }];
   optional bool backfilling = 10;
+  optional FeatureValue_Report features = 11;
+}
+
+message FeatureValue_Report {
+  required LosslessString scope = 1 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  required LosslessString status = 2 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  required LosslessString collection = 3 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  required LosslessString revision = 4 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  required uint64 asOf = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 legacy = 6 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 unknown = 7 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required FeatureValue_Report_rows rows = 8;
+  optional uint64 from = 9 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 to = 10 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 droppedSamples = 11 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+}
+
+message FeatureValue_Report_rows {
+  repeated FeatureValue_Row items = 1 [(ycoding.v5.constraints) = { count_max: 64 }];
+}
+
+message FeatureValue_Row {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  required LosslessString label = 2 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  required LosslessString coverage = 3 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  required LosslessString status = 4 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  required LosslessString basis = 5 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  required LosslessString unit = 6 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  required LosslessString receipt = 7 [(ycoding.v5.constraints) = { utf16_max: 1024 }];
+  required uint64 version = 8 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
+  optional uint64 observations = 9 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 eligible = 10 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 assigned = 11 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 attempted = 12 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 exposed = 13 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 verified = 14 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 failed = 15 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 cancelled = 16 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 pending = 17 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 unknown = 18 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 logical = 19 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 physical = 20 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 reported = 21 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 priced = 22 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 fallback = 23 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 overlap = 24 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 contextTokens = 25 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 latencySamples = 26 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 p50Ms = 27 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 p95Ms = 28 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 p99Ms = 29 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional double knownCost = 30;
+  optional double costPerVerified = 31;
+  optional double effect = 32;
+  optional double lower = 33;
+  optional double upper = 34;
+  optional LosslessString reason = 35 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  optional LosslessString costBasis = 36 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  optional LosslessString uncertainty = 37 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  optional LosslessString providerID = 38 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  optional LosslessString modelID = 39 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  optional LosslessString route = 40 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  optional LosslessString build = 41 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  optional LosslessString taskClass = 42 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  optional TokenUsage_Info tokens = 43;
+  optional FeatureValue_Row_arms arms = 44;
+  optional FeatureValue_Row_trend trend = 45;
+  optional double cacheReadTokens = 46;
+  optional double cacheWriteTokens = 47;
+}
+
+message FeatureValue_Row_arms {
+  repeated FeatureValue_Arm items = 1 [(ycoding.v5.constraints) = { count_max: 2 }];
+}
+
+message FeatureValue_Arm {
+  required LosslessString name = 1 [(ycoding.v5.constraints) = { utf16_max: 64 }];
+  required uint64 observations = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 attempted = 3 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 exposed = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 unknown = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 verified = 6 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 failed = 7 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 cancelled = 8 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 pending = 9 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 confirmed = 10 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 rejected = 11 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 ambiguous = 12 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 timedOut = 13 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 evicted = 14 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 recurring = 15 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 pathFailures = 16 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+}
+
+message FeatureValue_Row_trend {
+  repeated FeatureValue_Point items = 1 [(ycoding.v5.constraints) = { count_max: 14 }];
+}
+
+message FeatureValue_Point {
+  required uint64 from = 1 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 observations = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 failed = 3 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 physical = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional double knownCost = 5;
 }
 
 message UsageDashboard_Quota {

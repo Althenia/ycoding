@@ -4186,13 +4186,26 @@ async fn managing_a_root_over_the_connector_keeps_forks_idle_and_requires_an_adv
         },
         payload: v5::SessionRelocateRequestPayload { workspace_id },
     };
+    let path = relocate(text(&fixture.child_directory));
+    let path = if fixture.child_directory.encode_utf16().count() <= 128 {
+        path
+    } else {
+        assert!(
+            ycoding_protocol::validate_binary(
+                &v5::SessionRelocateRequest::full_name(),
+                &path.encode_to_vec(),
+            )
+            .is_err()
+        );
+        relocate(text(&format!("/{}/child", fixture.root)))
+    };
+    ycoding_protocol::validate_binary(
+        &v5::SessionRelocateRequest::full_name(),
+        &path.encode_to_vec(),
+    )
+    .unwrap();
     harness
-        .refuse(
-            "session.relocate",
-            session_scope(&fixture.root),
-            relocate(text(&fixture.child_directory)),
-            1,
-        )
+        .refuse("session.relocate", session_scope(&fixture.root), path, 1)
         .await;
     let list: v5::WorkspaceListResult = harness
         .ask(

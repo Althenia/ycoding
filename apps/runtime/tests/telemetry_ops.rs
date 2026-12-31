@@ -4,8 +4,16 @@ use prost::{Message, Name};
 use std::sync::Arc;
 use support::*;
 use telemetry_support::{batch, consent, query};
+use ycoding_core::{
+    session::{
+        execution::{Execution, Locations, Runner},
+        run_coordinator,
+        store::Service,
+    },
+    ycoding_store::{self, Metadata, Options, Store, analytics},
+};
 use ycoding_protocol::{decode_strict, v5};
-use ycoding_runtime::{LocalAuth, standard};
+use ycoding_runtime::{Core, LocalAuth, standard};
 
 fn sample() -> v5::TelemetrySample {
     v5::TelemetrySample {
@@ -29,15 +37,62 @@ fn ordinal_at(ordinal: usize) -> String {
 fn current_operations() -> Vec<i32> {
     (1..=77).chain(86..=92).chain(105..=124).collect()
 }
-#[compio::test]
-async fn authenticated_global_consent_append_page_opt_out_and_keep_awake_wire() {
+
+struct NoSessions;
+
+impl Locations for NoSessions {
+    fn get(
+        &self,
+        _: &ycoding_core::ycoding_schema::session::Info,
+    ) -> Result<Arc<dyn Runner>, run_coordinator::Error> {
+        panic!("machine telemetry must not start a Session")
+    }
+}
+
+#[test]
+fn authenticated_global_consent_append_page_opt_out_and_keep_awake_wire() {
+    let store = Store::disposable(Options::core(), CATALOG, Metadata::new([7; 16], 1)).unwrap();
+    let reports = report_support::start(store.client());
+    let writer = store.analytics().unwrap();
+    let execution = Execution::install(
+        Service::new(store.client()),
+        Arc::new(NoSessions),
+        ycoding_core::job::Jobs::new(),
+        None,
+    )
+    .unwrap();
+    let mut core = Core::new(
+        store.client(),
+        execution,
+        configuration(),
+        ycoding_core::generation_activity::Service::new(0, 0),
+        snapshot_data().join("state"),
+    );
+    core.keep_awake = ycoding_core::platform::keep_awake::Service::with_command(
+        false,
+        Arc::new(|| panic!("unsupported should not spawn")),
+    );
+    compio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(telemetry_wire(core));
+    drop(reports);
+    let probe = writer.maintain();
+    assert!(
+        matches!(probe, Err(analytics::Error::Closed)),
+        "telemetry fixture left the analytics writer open: {probe:?}"
+    );
+    let client = store.client();
+    store.shutdown().unwrap();
+    assert!(matches!(
+        client.snapshot(),
+        Err(ycoding_store::Error::Closed)
+    ));
+}
+
+async fn telemetry_wire(core: Core) {
     ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
-        let mut settings = services(LocalAuth::with_password("telemetry-test"), true);
-        settings.core.as_mut().unwrap().keep_awake =
-            ycoding_core::platform::keep_awake::Service::with_command(
-                false,
-                Arc::new(|| panic!("unsupported should not spawn")),
-            );
+        let mut settings = services(LocalAuth::with_password("telemetry-test"), false);
+        settings.core = Some(core.clone());
         let server = start(settings, standard().unwrap()).await;
         assert_eq!(
             Socket::connect(server.address(), &[]).await.err(),
@@ -227,7 +282,9 @@ async fn authenticated_global_consent_append_page_opt_out_and_keep_awake_wire() 
                 .await,
         );
         assert_eq!(changed.data, awake.data);
+        drop(client);
         server.shutdown().await.unwrap();
+        core.shutdown().await.unwrap();
     })
     .await
     .unwrap();

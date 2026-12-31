@@ -3,6 +3,7 @@ pub mod anthropic;
 pub mod auth;
 pub mod cache;
 pub mod claude_code;
+pub mod codex_images;
 pub mod effort;
 pub mod framing;
 pub mod gemini;

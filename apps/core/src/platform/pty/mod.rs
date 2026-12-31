@@ -1,6 +1,7 @@
 use crate::{
     exec::{Drained, TaskHandle},
     resources::config::Configuration,
+    session::orchestration::retirement::{ResourceHold, ResourceOwners},
 };
 use futures_channel::oneshot;
 use futures_util::FutureExt;
@@ -174,6 +175,7 @@ struct ActiveState {
     subscribers: HashMap<String, Arc<Subscription>>,
 }
 struct Active {
+    _ownership: ResourceHold,
     state: Mutex<ActiveState>,
     terminal: Arc<Terminal>,
     control: async_channel::Sender<Request>,
@@ -204,6 +206,7 @@ pub enum Event {
 }
 pub struct Pty {
     pub event_source: crate::event_feed::EventSource,
+    resources: ResourceOwners,
     directory: PathBuf,
     state: Arc<Mutex<State>>,
     events: async_broadcast::Sender<Event>,
@@ -233,6 +236,7 @@ impl Pty {
         Self {
             directory,
             event_source: Default::default(),
+            resources: ResourceOwners::default(),
             state: Arc::new(Mutex::new(State {
                 sessions: HashMap::new(),
                 exited: VecDeque::new(),
@@ -243,6 +247,10 @@ impl Pty {
             system: Arc::new(super::process::NativeGroupSystem),
             creating: maitake_sync::Mutex::new(()),
         }
+    }
+    pub fn with_resource_owners(mut self, owners: ResourceOwners) -> Self {
+        self.resources = owners;
+        self
     }
     pub fn with_process_system(mut self, system: Arc<dyn super::process::GroupSystem>) -> Self {
         self.system = system;
@@ -260,6 +268,7 @@ impl Pty {
         input: CreateInput,
         config: Option<&Configuration>,
     ) -> io::Result<Info> {
+        let ownership = self.resources.hold(input.session_id.as_lossless().clone());
         let _creating = self.creating.lock().await;
         let (info, session, native, requests) = {
             {
@@ -395,6 +404,7 @@ impl Pty {
             };
             let (control, requests) = async_channel::bounded(16);
             let session = Arc::new(Active {
+                _ownership: ownership,
                 state: Mutex::new(ActiveState {
                     info: info.clone(),
                     retained: VecDeque::new(),

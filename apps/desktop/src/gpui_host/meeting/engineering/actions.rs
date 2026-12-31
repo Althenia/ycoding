@@ -746,14 +746,20 @@ impl Desktop {
                 form.provider = Some(*provider);
                 return Ok(());
             }
-            Event::Track(track) if matches!(*track, "screen" | "remote" | "mic") => {
+            Event::Track(track) => {
                 let form = reader
                     .form
                     .as_mut()
                     .filter(|form| form.edit == Edit::Passive)
                     .ok_or(CHANGED)?;
-                form.track = Some(*track);
-                return Ok(());
+                form.track = PASSIVE_SOURCES
+                    .iter()
+                    .find(|(id, _)| id == track)
+                    .map(|&(id, _)| id);
+                return form
+                    .track
+                    .map(|_| ())
+                    .ok_or("Choose Remote audio or Microphone.");
             }
             Event::Import | Event::Passive | Event::Correct(_) | Event::Delete | Event::Rename => {
                 if matches!(event, Event::Import | Event::Passive) && owner.is_none() {

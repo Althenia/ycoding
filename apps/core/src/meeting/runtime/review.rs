@@ -1013,6 +1013,7 @@ impl MeetingRuntime {
         id: &str,
         expected: &str,
         question: Option<String>,
+        reviewer: Option<ycoding_schema::session::Id>,
         sources: Vec<Value>,
     ) -> Result<(), String> {
         let analysis = {
@@ -1021,8 +1022,14 @@ impl MeetingRuntime {
             if self.intelligence.busy(id) || self.state().shutdown {
                 return Err("Analysis already in progress or closing".into());
             }
-            self.intelligence
-                .inspect(id, Inspection { question, sources })
+            self.intelligence.inspect(
+                id,
+                Inspection {
+                    question,
+                    sources,
+                    reviewer,
+                },
+            )
         };
         analysis.wait().await
     }

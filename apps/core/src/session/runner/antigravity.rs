@@ -327,6 +327,7 @@ pub(crate) fn launch_context(
         invocation_id: call_id,
         current: None,
         invocation_settled: None,
+        history: Default::default(),
         progress: None,
         cancellation: crate::tools::code_mode::Cancellation::default(),
         attribution: crate::session::usage_attribution::Attribution::Unset,

@@ -260,6 +260,52 @@ async fn tampered_references_and_files_read_as_not_found_and_size_is_capped_befo
 }
 
 #[compio::test]
+async fn generated_original_uses_the_managed_limit_only_in_its_own_session() {
+    let temp = Temp::new();
+    let attachments = Store::new(temp.0.join("data")).unwrap();
+    let store = support::store();
+    let sessions = Service::new(store.client());
+    let bytes = vec![37; 20 * 1024 * 1024];
+    let content = attachments.import(&bytes).unwrap();
+    let file = file(&content, "image/png");
+    let uri = ycoding_core::resources::attachment_store::managed_uri(&content);
+    let row = Message {
+        id: "msg_generated".into(),
+        session_id: "ses_one".into(),
+        type_: "assistant".into(),
+        seq: 1,
+        time_created: 1,
+        time_updated: 2,
+        data: parse_json(&format!(
+            r#"{{"time":{{"created":1}},"agent":"build","model":{{"providerID":"local","id":"fixture"}},"content":[{{"type":"tool","id":"gen","name":"image_gen","executed":false,"time":{{"created":1,"ran":2}},"state":{{"status":"completed","input":{{}},"content":[],"structured":{{"image":{{"uri":"{uri}","file":{file},"provider":"gpt_image","operation":"generate","width":2048,"height":2048,"transparent":false}}}}}}}}]}}"#
+        ))
+        .unwrap(),
+    };
+    store
+        .submit(move |tx| MessageTable::insert(tx, &row))
+        .unwrap()
+        .await
+        .unwrap();
+    let one = session::Id::new("ses_one").unwrap();
+    let two = session::Id::new("ses_two").unwrap();
+    assert!(matches!(
+        sessions.attachment_read(&attachments, &two, &digest(&content)),
+        Err(ReadError::NotFound)
+    ));
+    user_message(&store, "ses_two", "msg_ordinary", &[file]).await;
+    assert!(matches!(
+        sessions.attachment_read(&attachments, &two, &digest(&content)),
+        Err(ReadError::TooLarge)
+    ));
+    let read = sessions
+        .attachment_read(&attachments, &one, &digest(&content))
+        .unwrap();
+    assert_eq!(read.mime.as_str(), Some("image/png"));
+    assert_eq!(read.bytes.len(), bytes.len());
+    assert!(read.bytes == bytes);
+}
+
+#[compio::test]
 async fn digest_miss_and_replacement_have_constant_read_work() {
     let temp = Temp::new();
     let attachments = Store::new(temp.0.join("data")).unwrap();

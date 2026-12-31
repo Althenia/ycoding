@@ -284,16 +284,33 @@ struct Rect(f64, f64, f64, f64);
 
 pub(crate) struct Player {
     pub source: MediaSource,
+    pub native: Option<gpui::NativeView>,
+    view: Id,
     delegate: Id,
     panel: Id,
 }
 
 impl Player {
     pub(crate) fn open(source: MediaSource, app: Rc<dyn Application>) -> Option<Self> {
-        Self::create(source, app, true)
+        Self::create(source, app, None, false)
     }
 
-    fn create(source: MediaSource, app: Rc<dyn Application>, present: bool) -> Option<Self> {
+    pub(crate) fn inline(
+        source: MediaSource,
+        app: Rc<dyn Application>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+        muted: bool,
+    ) -> Option<Self> {
+        Self::create(source, app, Some((window, cx)), muted)
+    }
+
+    fn create(
+        source: MediaSource,
+        app: Rc<dyn Application>,
+        inline: Option<(&mut gpui::Window, &mut gpui::App)>,
+        muted: bool,
+    ) -> Option<Self> {
         if !source.current(&app.snapshot()) {
             return None;
         }
@@ -336,10 +353,16 @@ impl Player {
         }
         let delegate = msg!(ty,c"new"; Id);
         let rect = Rect(0., 0., 720., 420.);
-        let panel = msg!(class(c"NSPanel"), c"alloc"; Id);
-        let panel = msg!(panel, c"initWithContentRect:styleMask:backing:defer:", rect => Rect, 11usize => usize, 2usize => usize, false as Bool => Bool; Id);
-        let player = Self {
+        let panel = if inline.is_some() {
+            NIL
+        } else {
+            let panel = msg!(class(c"NSPanel"), c"alloc"; Id);
+            msg!(panel, c"initWithContentRect:styleMask:backing:defer:", rect => Rect, 11usize => usize, 2usize => usize, false as Bool => Bool; Id)
+        };
+        let mut player = Self {
             source,
+            native: None,
+            view: NIL,
             delegate,
             panel,
         };
@@ -365,19 +388,28 @@ impl Player {
         msg!(av, c"setAllowsExternalPlayback:", false as Bool => Bool);
         let view = msg!(class(c"AVPlayerView"), c"alloc"; Id);
         let view = msg!(view,c"initWithFrame:", rect => Rect; Id);
-        msg!(view, c"setShowsFullScreenToggleButton:", true as Bool => Bool);
+        player.view = view;
+        if view.is_null() || av.is_null() {
+            return None;
+        }
+        msg!(view, c"setShowsFullScreenToggleButton:", inline.is_none() as Bool => Bool);
         LOADERS.with_borrow_mut(|loaders| {
             if let Some(loader) = loaders.get_mut(&delegate) {
                 loader.view = view;
             }
         });
         msg!(view, c"setPlayer:", av => Id);
-        msg!(panel, c"setContentView:", view => Id);
-        msg!(view, c"release");
-        if present {
+        if let Some((window, cx)) = inline {
+            let ptr = std::ptr::NonNull::new(view)?;
+            player.native = Some(unsafe { gpui::NativeView::new(ptr, window, cx) }.ok()?);
+        } else {
+            msg!(panel, c"setContentView:", view => Id);
+        }
+        if !panel.is_null() && !muted {
             msg!(panel, c"center");
             msg!(panel,c"makeKeyAndOrderFront:", NIL => Id);
-        } else {
+        }
+        if muted {
             msg!(av, c"setMuted:", true as Bool => Bool);
         }
         msg!(av, c"play");
@@ -388,9 +420,11 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         msg!(self.panel,c"setDelegate:", NIL => Id);
-        let view = msg!(self.panel, c"contentView"; Id);
-        msg!(view, c"setPlayer:", NIL => Id);
+        let av = msg!(self.view,c"player"; Id);
+        msg!(av, c"pause");
+        msg!(self.view, c"setPlayer:", NIL => Id);
         stop(self.delegate);
+        msg!(self.view, c"release");
         msg!(self.panel, c"close");
         msg!(self.panel, c"release");
         msg!(self.delegate, c"release");
@@ -398,18 +432,55 @@ impl Drop for Player {
 }
 
 #[cfg(feature = "visual-fixture")]
+pub(crate) fn fixture_poster(png: &[u8]) -> Option<Vec<u8>> {
+    let data = msg!(class(c"NSData"), c"dataWithBytes:length:",png.as_ptr() => *const u8,png.len() => usize; Id);
+    let image = msg!(class(c"NSBitmapImageRep"),c"imageRepWithData:",data => Id; Id);
+    let properties = msg!(class(c"NSDictionary"),c"dictionary"; Id);
+    let jpeg =
+        msg!(image,c"representationUsingType:properties:",3usize => usize, properties => Id; Id);
+    let bytes = msg!(jpeg,c"bytes"; *const u8);
+    let length = msg!(jpeg,c"length"; usize);
+    if bytes.is_null() || !(1..=1_048_576).contains(&length) {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec())
+}
+
+#[cfg(feature = "visual-fixture")]
 impl Player {
+    pub(crate) fn check_audio(&self) -> Result<(), String> {
+        let av = msg!(self.view,c"player"; Id);
+        let item = msg!(av,c"currentItem"; Id);
+        let tracks = msg!(item,c"tracks"; Id);
+        let audio = (0..msg!(tracks,c"count"; usize)).any(|i| {
+            let track = msg!(tracks,c"objectAtIndex:",i => usize; Id);
+            let asset = msg!(track,c"assetTrack"; Id);
+            msg!(track,c"isEnabled"; Bool) != false as Bool
+                && rust_string(msg!(asset,c"mediaType"; Id)) == "soun"
+        });
+        if !audio
+            || msg!(av,c"isMuted"; Bool) == false as Bool
+            || msg!(self.view,c"controlsStyle"; isize) == 0
+        {
+            return Err("Missing muted audio track or native playback controls".into());
+        }
+        msg!(av,c"setVolume:",0.5f32 => f32);
+        if (msg!(av,c"volume"; f32) - 0.5).abs() > 0.01 {
+            return Err("Audio volume did not change".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn released() -> bool {
         LOADERS.with_borrow(|loaders| loaders.is_empty())
     }
 
     pub(crate) fn hidden(source: MediaSource, app: Rc<dyn Application>) -> Option<Self> {
-        Self::create(source, app, false)
+        Self::create(source, app, None, true)
     }
 
     pub(crate) fn sample(&self, seek: bool) -> Result<f64, String> {
-        let view = msg!(self.panel, c"contentView"; Id);
-        let av = msg!(view, c"player"; Id);
+        let av = msg!(self.view, c"player"; Id);
         let item = msg!(av, c"currentItem"; Id);
         if msg!(item, c"status"; isize) == 2 {
             let err = msg!(item,c"error"; Id);
@@ -417,12 +488,17 @@ impl Player {
         }
         if seek {
             let time = Time {
-                value: 22,
+                value: if self.native.is_some() { 2 } else { 22 },
                 scale: 1,
                 flags: 1,
                 epoch: 0,
             };
-            msg!(av,c"seekToTime:", time => Time);
+            if self.native.is_some() {
+                let zero = Time { value: 0, ..time };
+                msg!(av,c"seekToTime:toleranceBefore:toleranceAfter:",time => Time,zero => Time,zero => Time);
+            } else {
+                msg!(av,c"seekToTime:", time => Time);
+            }
         }
         let time: Time =
             unsafe { objc2::msg_send![av.cast::<objc2::runtime::AnyObject>(), currentTime] };

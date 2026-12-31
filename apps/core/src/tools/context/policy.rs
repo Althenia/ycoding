@@ -17,6 +17,24 @@ pub struct DirectLeaf {
     pub cancellation: Cancellation,
 }
 
+impl DirectLeaf {
+    pub fn cue_profile(self, current: super::CurrentCheck) -> Context {
+        let source = Identity::from(&self).source;
+        Context {
+            session_id: self.session_id,
+            agent: self.agent,
+            history: Default::default(),
+            source,
+            invocation_id: self.invocation_id,
+            current: Some(current),
+            invocation_settled: None,
+            progress: None,
+            cancellation: self.cancellation,
+            attribution: crate::session::usage_attribution::Attribution::Unanchored,
+        }
+    }
+}
+
 struct Identity<'a> {
     provider: Option<crate::tools::builtin::antigravity::acp::Launch>,
     session: &'a session::Id,
@@ -66,6 +84,40 @@ pub struct LeafPolicy {
 }
 
 impl LeafPolicy {
+    pub(crate) async fn permitted(&self, context: &Context, action: &str, resource: &str) -> bool {
+        use crate::tools::policy::Effect;
+        let policy = self.clone();
+        let context = context.clone();
+        let action = action.to_owned();
+        let resource = LosslessString::from(resource);
+        crate::exec::spawn_read_blocking(move || {
+            !context.cancellation.is_cancelled()
+                && matches!(
+                    policy.permissions.evaluate_effective(
+                        &context.session_id,
+                        Some(&context.agent),
+                        &action.as_str().into(),
+                        &resource,
+                    ),
+                    Ok(Effect::Allow | Effect::Ask)
+                )
+                && policy
+                    .guardrails
+                    .evaluate(&Input {
+                        session_id: context.session_id,
+                        action,
+                        resources: vec![resource],
+                        metadata: None,
+                        skip_review: false,
+                        holder: Some(context.invocation_id),
+                        source: Some(context.source),
+                    })
+                    .is_ok_and(|evaluation| evaluation.effect != Effect::Deny)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub async fn assert(
         &self,
         context: &Context,

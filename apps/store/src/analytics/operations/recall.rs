@@ -31,6 +31,20 @@ workloads!(
     QueueDepth = 10 => "embedding_queue_depth",
     Cancelled = 11 => "cancelled",
     Correction = 12 => "correction",
+    ReconcileRequested = 13 => "reconcile_requested",
+    ReconcileCoalesced = 14 => "reconcile_coalesced",
+    ReconcileRecovered = 15 => "reconcile_recovered",
+    ConstraintPrepared = 16 => "constraint_prepared",
+    ConstraintWithheld = 17 => "constraint_withheld",
+    OmittedRead = 18 => "omitted_read",
+    ReferenceUsed = 19 => "reference_used",
+    VerifiedWork = 20 => "verified_work",
+    CorrectedReference = 21 => "corrected_reference",
+    IndexInputBytes = 22 => "index_input_bytes",
+    ValidationDenied = 23 => "validation_denied",
+    ValidationConflict = 24 => "validation_conflict",
+    ValidationInvalid = 25 => "validation_invalid",
+    ReconcileDeferred = 26 => "reconcile_deferred",
 );
 impl Work {
     pub fn record(self, n: u64) {
@@ -58,6 +72,9 @@ workloads!(
     Replay = 2 => "replay",
     Delegated = 3 => "delegated",
     FreshMemory = 4 => "fresh_memory",
+    Harness = 5 => "harness",
+    Notice = 6 => "notice",
+    Other = 7 => "other",
 );
 
 impl Opportunity {
@@ -120,5 +137,28 @@ mod tests {
         assert_eq!(workload_label(Metric::RecallMicros, 1), None);
         assert_eq!(workload_label(Metric::RecallContextTokens, 0), None);
         assert_eq!(workload_label(Metric::RecallOpportunity, u16::MAX), None);
+    }
+    #[test]
+    fn background_receipts_distinguish_omission_use_validation_and_outcome() {
+        let labels = [
+            "reconcile_requested",
+            "reconcile_coalesced",
+            "reconcile_recovered",
+            "constraint_prepared",
+            "constraint_withheld",
+            "omitted_read",
+            "reference_used",
+            "verified_work",
+            "corrected_reference",
+            "index_input_bytes",
+            "validation_denied",
+            "validation_conflict",
+            "validation_invalid",
+            "reconcile_deferred",
+        ];
+        for (code, label) in (13..).zip(labels) {
+            assert_eq!(workload_label(Metric::RecallWork, code), Some(label));
+            assert_eq!(workload_label(Metric::RecallOpportunity, code), None);
+        }
     }
 }

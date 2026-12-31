@@ -76,6 +76,23 @@ fn launch_private(cx: &mut gpui::AsyncApp, output: &Path) -> Result<(), String> 
             Ok(child)
         })
         .map_err(|error| error.to_string())??;
+    for (target, sibling, expected) in [
+        (main, child, "atelier-views"),
+        (child, main, "meeting-room"),
+    ] {
+        draw_scene(target.into(), cx)?;
+        let bounds = probe(expected).ok_or_else(|| format!("Missing {expected} before redraw"))?;
+        cx.update_window(sibling.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .map_err(|error| error.to_string())?;
+        if probe(expected) != Some(bounds) {
+            return Err(format!(
+                "Sibling redraw replaced the target's {expected} geometry"
+            ));
+        }
+    }
     child.update(cx, |root,window,cx| {
         let desktop = root.0.as_mut().ok_or("Missing private Meeting host")?;
         if desktop.meeting.is_none() || desktop.state.chat.selected_session != private.snapshot().chat.selected_session || !private.admissions.borrow().is_empty() {
@@ -253,6 +270,26 @@ pub(super) async fn run(
                     return Err("Work did not open private Activity".into());
                 }
                 save(cx, "04-work")?;
+                let [x, y, w, h] = probe("focus-tool-msg_atelier_reply_1-part_audit-chip")
+                    .ok_or("Missing subagent disclosure")?;
+                let [sx, sy, sw, sh] = probe("focus-tool-msg_atelier_reply_1-part_audit-status")
+                    .ok_or("Missing subagent status")?;
+                let [ax, ay, aw, ah] = probe("inspect-shell:msg_atelier_reply_1:part_audit")
+                    .ok_or("Missing subagent Inspect")?;
+                if sw <= 0.
+                    || sh <= 0.
+                    || aw <= 0.
+                    || ah <= 0.
+                    || sx < x
+                    || sy < y
+                    || sx + sw > x + w + 0.5
+                    || sy + sh > y + h + 0.5
+                    || (sx < ax + aw && ax < sx + sw && sy < ay + ah && ay < sy + sh)
+                {
+                    return Err(format!(
+                        "Subagent status {sx},{sy} {sw}×{sh} escapes disclosure {x},{y} {w}×{h} or overlaps Inspect {ax},{ay} {aw}×{ah}"
+                    ));
+                }
             }
             ("companion-close", None) => (),
             ("notes", None) => save(cx, "05-notes")?,

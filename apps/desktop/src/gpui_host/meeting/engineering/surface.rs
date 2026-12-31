@@ -170,6 +170,9 @@ impl Controls<'_> {
             true,
             Some(selected),
         )
+        .when(selected, |button| {
+            button.scene_probe(&format!("meeting-engineering-selected-{id}"))
+        })
     }
 }
 
@@ -567,10 +570,10 @@ impl Desktop {
             ),
             Edit::Passive => (
                 "Passive recording",
-                "Device ID on the runtime computer",
+                "YMinutes device ID on the runtime computer",
                 "",
                 "Start recording",
-                "No participant joins. Select a source, its device and the provider that receives it. Stop here to save the recording.",
+                "Choose the audio source, the exact device ID and the provider that receives the audio. No participant joins. Stop here to save the recording.",
             ),
             Edit::Rename(..) => (
                 "Rename meeting",
@@ -613,18 +616,14 @@ impl Desktop {
             })
             .child(words(explanation, p));
         if capturing {
-            body = body.child(
-                row().children(
-                    [
-                        ("remote", "Remote audio"),
-                        ("mic", "Microphone"),
-                        ("screen", "Screen"),
-                    ]
-                    .map(|(id, name)| {
-                        controls.option(id, name, Event::Track(id), form.track == Some(id), &scope)
-                    }),
-                ),
-            );
+            body = body
+                .child(meta(
+                    "For screen evidence, cancel and choose Import recording. Use an authorized YMinutes package.",
+                    p,
+                ))
+                .child(row().gap_2().children(PASSIVE_SOURCES.map(|(id, name)| {
+                    controls.option(id, name, Event::Track(id), form.track == Some(id), &scope)
+                })));
         }
         if let Some(id) = input {
             body = body.child(self.meeting_field(id, label, initial, p, window, cx));
@@ -660,12 +659,8 @@ impl Desktop {
                 p,
             ));
         }
-        if capturing && form.track == Some("screen") && form.provider == Some("openai") {
-            enabled = false;
-            body = body.child(warning(
-                "Screen capture needs Google Live. Switch provider or choose an audio source.",
-                p,
-            ));
+        if capturing {
+            enabled &= form.track.is_some() && form.provider.is_some() && !value.is_empty();
         }
         if capturing && !local_runtime(state) {
             enabled = false;

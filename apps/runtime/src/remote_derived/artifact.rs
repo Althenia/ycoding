@@ -1,4 +1,7 @@
-use super::target;
+use super::{
+    file::{check_public_path, video_root},
+    target,
+};
 use crate::{
     Core, convert,
     dispatch::{Failure, Invocation},
@@ -12,6 +15,7 @@ use std::{
 };
 use ycoding_core::exec::budgets::{AllocationLease, BudgetRegistry, CacheOwner};
 use ycoding_core::platform::{git, worktree};
+use ycoding_core::tools::builtin::video_gen;
 use ycoding_core::ycoding_schema::{
     JsonObject, JsonValue, LosslessString, llm, parse_json, session, session_message,
 };
@@ -200,6 +204,17 @@ struct ArtifactContext {
     outside: Option<PathBuf>,
 }
 
+impl ArtifactContext {
+    fn video_root(&self) -> Option<PathBuf> {
+        self.core.as_ref().and_then(|(core, _)| video_root(core))
+    }
+
+    fn check_path(&self, directory: &Path, relative: &Path) -> Result<(), Failure> {
+        check_public_path(self.video_root().as_deref(), &directory.join(relative))
+            .map_err(map_io_error)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ResolvedTarget {
     artifact_id: String,
@@ -221,10 +236,42 @@ pub async fn resolve(
     request: v5::SessionArtifactResolveRequest,
 ) -> Result<v5::SessionArtifactResolveResult, Failure> {
     let params = request.params;
-    invocation.session(&params.session_id)?;
+    let owner = invocation.session(&params.session_id)?;
     let path = params.path.as_ref().map(lossless_utf8).transpose()?;
     let artifact_id = params.artifact_id.as_ref().map(lossless_utf8).transpose()?;
     let subpath = params.subpath.as_ref().map(lossless_utf8).transpose()?;
+    if let Some(id) = artifact_id.as_deref().filter(|id| id.starts_with("video:")) {
+        if path.is_some() || subpath.is_some() {
+            return Err(target::error(1, "Video artifacts do not accept paths"));
+        }
+        let asset = video_artifact(&invocation, id, None).await?;
+        let (name, kind) = match asset.mime {
+            "video/mp4" => ("Generated video.mp4", "video"),
+            "image/jpeg" => ("Video poster.jpg", "image"),
+            "application/json" => ("Video status.json", "json"),
+            _ => return Err(target::error(7, "Video artifact not found")),
+        };
+        let mut actions = vec![wire_string("preview")];
+        if kind != "json" {
+            actions.push(wire_string("download"));
+        }
+        return Ok(v5::SessionArtifactResolveResult {
+            artifact_id: wire_string(id),
+            owner_session_id: convert::wire(owner.as_lossless()),
+            run_id: None,
+            display_name: wire_string(name),
+            resolved_path: wire_string(id),
+            kind: wire_string(kind),
+            mime: wire_string(asset.mime),
+            size: asset.size,
+            modified_ms: asset.modified_ms,
+            revision: wire_string(asset.revision),
+            status: wire_string("ready"),
+            report_entry: None,
+            entry_count: None,
+            actions,
+        });
+    }
     if path.is_none() && artifact_id.is_none() {
         return Err(target::error(1, "Artifact path or artifactID is required"));
     }
@@ -299,6 +346,25 @@ pub async fn read(
         .as_ref()
         .map(lossless_utf8)
         .transpose()?;
+    if let Some(id) = artifact_id.as_deref().filter(|id| id.starts_with("video:")) {
+        if path != id || resource.is_some() {
+            return Err(target::error(1, "Invalid video artifact reference"));
+        }
+        let revision = expected_revision
+            .ok_or_else(|| target::error(1, "Video artifact revision required"))?;
+        let asset = video_artifact(
+            &invocation,
+            id,
+            Some((revision, params.offset, params.length)),
+        )
+        .await?;
+        return Ok(v5::SessionArtifactReadResult {
+            data: asset.bytes,
+            size: asset.size,
+            revision: Some(wire_string(asset.revision)),
+            mime: Some(wire_string(asset.mime)),
+        });
+    }
     let context = load_context(&invocation, Some(&path), artifact_id.as_deref()).await?;
     ycoding_core::exec::spawn_read_blocking(move || {
         read_blocking(
@@ -313,6 +379,40 @@ pub async fn read(
     })
     .await
     .map_err(|_| target::error(10, "Artifact read worker failed"))?
+}
+
+async fn video_artifact(
+    invocation: &Invocation,
+    id: &str,
+    range: Option<(String, u64, u32)>,
+) -> Result<video_gen::Artifact, Failure> {
+    let owner = target::session_recorded_async(invocation).await?.id;
+    let core = invocation.core()?;
+    let sessions = core.sessions.clone();
+    let data = core.roots.as_ref().map(|roots| roots.data.clone());
+    let id = id.to_owned();
+    ycoding_core::exec::spawn_read_blocking(move || {
+        let owner = owner
+            .as_lossless()
+            .as_str()
+            .ok_or_else(|| target::error(1, "Invalid Session ID"))?;
+        let range = range
+            .as_ref()
+            .map(|(pin, offset, length)| (pin.as_str(), *offset, *length));
+        let _budget = range
+            .map(|(_, _, length)| reserve_read(u64::from(length)))
+            .transpose()?;
+        video_gen::artifact(&sessions, data.as_deref(), owner, &id, range).map_err(
+            |code| match code {
+                "invalid_handle" => target::error(1, "Invalid video artifact reference"),
+                "invalid_range" => target::error(1, "Invalid video artifact range"),
+                "stale_revision" => revision_changed(),
+                _ => target::error(7, "Video artifact not found"),
+            },
+        )
+    })
+    .await
+    .map_err(|_| target::error(10, "Video artifact worker failed"))?
 }
 
 fn lossless_utf8(value: &v5::LosslessString) -> Result<String, Failure> {
@@ -330,6 +430,11 @@ async fn load_context(
     raw_path: Option<&str>,
     artifact_id: Option<&str>,
 ) -> Result<ArtifactContext, Failure> {
+    if raw_path.is_some_and(|path| path.starts_with("video:"))
+        || artifact_id.is_some_and(|id| id.starts_with("video:"))
+    {
+        return Err(target::error(1, "Video artifacts are not filesystem paths"));
+    }
     let Some(v5::scope::Target::Session(id)) = &invocation.scope.target else {
         return Err(target::error(4, "Session scope required"));
     };
@@ -382,8 +487,10 @@ async fn load_context(
     };
     if let Some(candidate) = outside_candidate(&context, raw_path, artifact_id)? {
         let requested = candidate.clone();
+        let video = context.video_root();
         let (path, is_dir) = ycoding_core::exec::spawn_read_blocking(move || {
-            let path = std::fs::canonicalize(candidate)?;
+            let path = std::fs::canonicalize(&candidate)?;
+            check_public_path(video.as_deref(), &path)?;
             let is_dir = std::fs::metadata(&path)?.is_dir();
             Ok::<_, io::Error>((path, is_dir))
         })
@@ -534,6 +641,7 @@ fn resolve_blocking(
     if target_ref.is_task_artifact {
         reject_private_task_path(&full_relative)?;
     }
+    context.check_path(&target_ref.root_dir, &full_relative)?;
     let opened = match open_file_or_dir(&target_ref.root_dir, &full_relative) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -571,6 +679,7 @@ fn resolve_blocking(
             &target_ref.root_dir,
             &full_relative,
             &metadata,
+            context.video_root().as_deref(),
             target_ref.is_task_artifact,
             if normalized_subpath.is_empty() {
                 target_ref.manifest_report_entry.as_deref()
@@ -691,6 +800,7 @@ fn list_blocking(
     if target_ref.is_task_artifact {
         reject_private_task_path(&full_relative)?;
     }
+    context.check_path(&target_ref.root_dir, &full_relative)?;
     let opened = open_file_or_dir(&target_ref.root_dir, &full_relative).map_err(map_io_error)?;
     let metadata = opened.metadata().map_err(map_io_error)?;
     if !metadata.is_dir() {
@@ -700,6 +810,7 @@ fn list_blocking(
         &target_ref.root_dir,
         &full_relative,
         &metadata,
+        context.video_root().as_deref(),
         target_ref.is_task_artifact,
         if normalized_subpath.is_empty() {
             target_ref.manifest_report_entry.as_deref()
@@ -818,6 +929,7 @@ fn read_blocking(
     if target.expired {
         return Err(target::error(12, "Artifact grant expired"));
     }
+    context.check_path(&target.root_dir, &target.relative_path)?;
     let root = open_file_or_dir(&target.root_dir, &target.relative_path).map_err(map_io_error)?;
     if root.metadata().map_err(map_io_error)?.is_dir() {
         let member = resource.unwrap_or(raw_path);
@@ -832,6 +944,7 @@ fn read_blocking(
         if !target.legacy_scope.allows_file(&relative) {
             return Err(target::error(12, "Artifact path is not allowed"));
         }
+        context.check_path(&target.root_dir, &target.relative_path.join(&relative))?;
         let file = open_relative(&root, &relative).map_err(map_io_error)?;
         return read_range_with_revision(file, &relative, expected_revision, offset, length);
     }
@@ -848,13 +961,14 @@ fn read_blocking(
         );
     };
     let resource_path = parse_safe_relative(resource)?;
+    let sibling = target
+        .relative_path
+        .parent()
+        .ok_or_else(|| target::error(12, "Invalid report entry"))?
+        .join(&resource_path);
+    context.check_path(&target.root_dir, &sibling)?;
     if target.is_task_artifact {
         reject_private_task_path(&resource_path)?;
-        let sibling = target
-            .relative_path
-            .parent()
-            .ok_or_else(|| target::error(12, "Invalid report entry"))?
-            .join(&resource_path);
         let owner_relative = sibling
             .strip_prefix(&target.owner_session_id)
             .map_err(|_| target::error(12, "Invalid report entry"))?;
@@ -871,6 +985,16 @@ fn read_blocking(
     )
     .map_err(map_io_error)?;
     read_range_with_revision(file, &resource_path, expected_revision, offset, length)
+}
+
+fn revision_changed() -> Failure {
+    target::error(1, "Artifact revision changed. Refresh the preview.")
+}
+
+fn reserve_read(bytes: u64) -> Result<AllocationLease<'static>, Failure> {
+    BudgetRegistry::global()
+        .try_reserve(CacheOwner::EventAndQueueBuffers, bytes, bytes, false)
+        .map_err(|_| target::error(10, "Artifact read capacity exhausted"))
 }
 
 fn read_range_with_revision(
@@ -895,15 +1019,10 @@ fn read_range_with_revision(
     if let Some(expected) = expected_revision
         && expected != revision
     {
-        return Err(target::error(
-            1,
-            "Artifact revision changed. Refresh the preview.",
-        ));
+        return Err(revision_changed());
     }
     let bounded = u64::from(length).min(size.saturating_sub(offset));
-    let _budget = BudgetRegistry::global()
-        .try_reserve(CacheOwner::EventAndQueueBuffers, bounded, bounded, false)
-        .map_err(|_| target::error(10, "Artifact read capacity exhausted"))?;
+    let _budget = reserve_read(bounded)?;
     let mut data = vec![0; bounded as usize];
     if bounded != 0 {
         file.seek(SeekFrom::Start(offset)).map_err(map_io_error)?;
@@ -912,10 +1031,7 @@ fn read_range_with_revision(
     let after = file.metadata().map_err(map_io_error)?;
     let (after_revision, _) = compute_file_revision(&file, &after).map_err(map_io_error)?;
     if data.len() as u64 != bounded || revision != after_revision {
-        return Err(target::error(
-            1,
-            "Artifact revision changed. Refresh the preview.",
-        ));
+        return Err(revision_changed());
     }
     Ok(v5::SessionArtifactReadResult {
         data,
@@ -2162,6 +2278,7 @@ fn index_directory(
     root_dir: &Path,
     relative_dir: &Path,
     metadata: &std::fs::Metadata,
+    video: Option<&Path>,
     is_task_artifact: bool,
     manifest_report_entry: Option<&str>,
     scope: &LegacyScope,
@@ -2169,6 +2286,9 @@ fn index_directory(
     let identity = file_identity(metadata);
     let mtime_ns = metadata_mtime_ns(metadata);
     let dir_handle = open_file_or_dir(root_dir, relative_dir)?;
+    let private = video
+        .and_then(|path| path.metadata().ok())
+        .map(|meta| file_identity(&meta));
     let mut entries = Vec::new();
     let mut report_entry: Option<String> = None;
     let mut max_mtime_ns = mtime_ns;
@@ -2190,6 +2310,13 @@ fn index_directory(
             continue;
         };
         let sym_meta = opened.metadata()?;
+        if sym_meta.is_dir()
+            && private
+                .as_ref()
+                .is_some_and(|id| *id == file_identity(&sym_meta))
+        {
+            continue;
+        }
         let entry_mtime_ns = metadata_mtime_ns(&sym_meta);
         if entry_mtime_ns > max_mtime_ns {
             max_mtime_ns = entry_mtime_ns;

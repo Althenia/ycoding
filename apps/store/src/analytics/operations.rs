@@ -162,6 +162,27 @@ labels!(Metric {
     AnalyticsQueueLagMicros => "analytics_queue_lag_micros",
     AnalyticsQueueDepth => "analytics_queue_depth",
     AnalyticsQueueDrops => "analytics_queue_drops",
+    MediaFlowIncludedEstimateCredits => "media_flow_included_estimate_credits",
+    MediaFlowItemConfirmedCredits => "media_flow_item_confirmed_credits",
+    MediaWidthPixels => "media_width_pixels",
+    MediaHeightPixels => "media_height_pixels",
+    MediaDurationMs => "media_duration_ms",
+    MediaBytes => "media_bytes",
+    MediaInputTokens => "media_input_tokens",
+    MediaOutputTokens => "media_output_tokens",
+    MediaTotalTokens => "media_total_tokens",
+    MediaResults => "media_results",
+    MediaCompleted => "media_completed",
+    MediaCancelled => "media_cancelled",
+    MediaInterrupted => "media_interrupted",
+    MediaUncertain => "media_uncertain",
+    MediaFailureAccess => "media_failure_access",
+    MediaFailureQuota => "media_failure_quota",
+    MediaFailurePolicy => "media_failure_policy",
+    MediaFailureProvider => "media_failure_provider",
+    MediaFailureVerification => "media_failure_verification",
+    MediaFailureStorage => "media_failure_storage",
+    MediaFailureTimeout => "media_failure_timeout",
     AnalyticsExecutionMicros => "analytics_execution_micros",
 });
 
@@ -184,12 +205,26 @@ pub enum ProviderRoute {
     Antigravity = 21,
 }
 impl ProviderRoute {
-    pub fn cohort(self, recall: bool, harness: bool) -> u16 {
-        self as u16 + u16::from(recall) + 2 * u16::from(harness)
+    const CONTEXT_BASE: u16 = 101;
+
+    pub fn context(self, recall: Option<bool>, harness: Option<bool>) -> u16 {
+        let group = match (recall, harness) {
+            (Some(r), Some(h)) => u16::from(r) + 2 * u16::from(h),
+            _ => 4,
+        };
+        Self::CONTEXT_BASE + (self as u16 - 1) / 4 * 5 + group
     }
     fn label(workload: u16) -> Option<&'static str> {
         macro_rules! cohorts {
-            ($($route:literal),+) => {[$($route, concat!($route,"_recall"), concat!($route,"_harness"), concat!($route,"_recall_harness")),+]};
+            ($($route:literal),+) => {{
+                if let Some(index) = workload.checked_sub(Self::CONTEXT_BASE) {
+                    [$(concat!($route,"_v2_neither"), concat!($route,"_v2_recall"), concat!($route,"_v2_harness"), concat!($route,"_v2_both"), concat!($route,"_v2_unknown")),+]
+                        .get(usize::from(index)).copied()
+                } else {
+                    [$($route, concat!($route,"_recall"), concat!($route,"_harness"), concat!($route,"_recall_harness")),+]
+                        .get(usize::from(workload.checked_sub(1)?)).copied()
+                }
+            }};
         }
         cohorts!(
             "openai_api",
@@ -199,6 +234,46 @@ impl ProviderRoute {
             "gemini_api",
             "antigravity"
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum MediaCohort {
+    GptImageGenerate = 1,
+    GptImageEdit,
+    NanoBananaGenerate,
+    NanoBananaEdit,
+    OmniGenerate,
+    OmniAnimate,
+    OmniReference,
+    OmniEdit,
+    OmniExtend,
+    VeoGenerate,
+    VeoAnimate,
+    VeoReference,
+}
+
+impl MediaCohort {
+    pub fn record(self, metric: Metric, value: u64, outcome: Outcome) {
+        record_workload(metric, value, outcome, self as u16, 0);
+    }
+
+    fn label(workload: u16) -> Option<&'static str> {
+        [
+            "gpt_image_generate",
+            "gpt_image_edit",
+            "nano_banana_generate",
+            "nano_banana_edit",
+            "flow_omni_flash_1_2_generate",
+            "flow_omni_flash_1_2_animate",
+            "flow_omni_flash_1_2_reference",
+            "flow_omni_flash_1_2_edit",
+            "flow_omni_flash_1_2_extend",
+            "flow_veo_3_1_lite_generate",
+            "flow_veo_3_1_lite_animate",
+            "flow_veo_3_1_lite_reference",
+        ]
         .get(usize::from(workload.checked_sub(1)?))
         .copied()
     }
@@ -324,7 +399,13 @@ impl Metric {
 
     pub const fn unit(self) -> &'static str {
         match self {
-            Self::TranscriptRetiredDisplayBytes
+            Self::MediaFlowIncludedEstimateCredits | Self::MediaFlowItemConfirmedCredits => {
+                "credits"
+            }
+            Self::MediaWidthPixels | Self::MediaHeightPixels => "pixels",
+            Self::MediaDurationMs => "milliseconds",
+            Self::MediaBytes
+            | Self::TranscriptRetiredDisplayBytes
             | Self::TranscriptExportBytes
             | Self::TranscriptReplacementReclaimedBytes
             | Self::TranscriptSessionBytes
@@ -380,7 +461,10 @@ impl Metric {
             | Self::AnalyticsExecutionMicros
             | Self::RemoteReconnectDurationMicros
             | Self::CancelLatencyMicros => "microseconds",
-            Self::RecallContextTokens
+            Self::MediaInputTokens
+            | Self::MediaOutputTokens
+            | Self::MediaTotalTokens
+            | Self::RecallContextTokens
             | Self::ProviderInputTokens
             | Self::ProviderOutputTokens
             | Self::ProviderCacheReadTokens
@@ -391,7 +475,19 @@ impl Metric {
 
             Self::RecallTopBm25Milliscore => "bm25_x1000",
             Self::RecallTopCosineMilliscore => "cosine_plus_one_x1000",
-            Self::RuntimeThreads
+            Self::MediaResults
+            | Self::MediaCompleted
+            | Self::MediaCancelled
+            | Self::MediaInterrupted
+            | Self::MediaUncertain
+            | Self::MediaFailureAccess
+            | Self::MediaFailureQuota
+            | Self::MediaFailurePolicy
+            | Self::MediaFailureProvider
+            | Self::MediaFailureVerification
+            | Self::MediaFailureStorage
+            | Self::MediaFailureTimeout
+            | Self::RuntimeThreads
             | Self::RetiringWorkers
             | Self::BlockingActiveWorkers
             | Self::BlockingQueuedJobs
@@ -464,7 +560,28 @@ impl Metric {
             Self::RuntimeStall
             | Self::CoreReactorHeartbeatAgeMicros
             | Self::ReadReactorHeartbeatAgeMicros => IncidentClass::Runtime,
-            Self::ProviderInputTokens
+            Self::MediaFlowIncludedEstimateCredits
+            | Self::MediaFlowItemConfirmedCredits
+            | Self::MediaWidthPixels
+            | Self::MediaHeightPixels
+            | Self::MediaDurationMs
+            | Self::MediaBytes
+            | Self::MediaInputTokens
+            | Self::MediaOutputTokens
+            | Self::MediaTotalTokens
+            | Self::MediaResults
+            | Self::MediaCompleted
+            | Self::MediaCancelled
+            | Self::MediaInterrupted
+            | Self::MediaUncertain
+            | Self::MediaFailureAccess
+            | Self::MediaFailureQuota
+            | Self::MediaFailurePolicy
+            | Self::MediaFailureProvider
+            | Self::MediaFailureVerification
+            | Self::MediaFailureStorage
+            | Self::MediaFailureTimeout
+            | Self::ProviderInputTokens
             | Self::ProviderOutputTokens
             | Self::ProviderCacheReadTokens
             | Self::ProviderCacheWriteTokens
@@ -581,8 +698,38 @@ pub struct Report {
     pub regressions: Vec<Regression>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rpc {
+    pub operation: u32,
+    pub remote: bool,
+}
+
+impl Rpc {
+    const PAGE: u16 = 4096;
+    const MAX: u16 = 4 * Self::PAGE;
+
+    pub fn encode(self) -> Option<u16> {
+        let index = u16::try_from(self.operation).ok()?.checked_sub(1)?;
+        (index < 2 * Self::PAGE).then(|| {
+            1 + index % Self::PAGE
+                + (2 * (index / Self::PAGE) + u16::from(self.remote)) * Self::PAGE
+        })
+    }
+    fn decode(workload: u16) -> Option<Self> {
+        if !(1..=Self::MAX).contains(&workload) {
+            return None;
+        }
+        let index = workload - 1;
+        Some(Self {
+            operation: u32::from(1 + index % Self::PAGE + (index / (2 * Self::PAGE)) * Self::PAGE),
+            remote: !(index / Self::PAGE).is_multiple_of(2),
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct MetricSummary {
+    pub rpc: Option<Rpc>,
     pub last_observed_at_ms: u64,
     pub cohort: Option<&'static str>,
     pub metric: Metric,
@@ -648,7 +795,9 @@ pub fn record_workload(metric: Metric, value: u64, outcome: Outcome, workload: u
             metric,
             value,
             outcome,
-            workload: if workload <= 8192
+            workload: if (workload <= 8192
+                || matches!(metric, Metric::RpcReadMicros | Metric::RpcWriteMicros)
+                    && workload <= Rpc::MAX)
                 && (metric != Metric::TranscriptColdWindow || (1..=3).contains(&workload))
             {
                 workload

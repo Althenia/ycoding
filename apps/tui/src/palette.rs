@@ -37,6 +37,11 @@ pub(crate) enum Command {
     RetryChanges,
     Shells,
     Running,
+    Team,
+    RecordedHistory,
+    WorkspaceIndex,
+    Landscape,
+    LandscapeMotion,
     Processes,
     Models,
     Agents,
@@ -857,6 +862,30 @@ const ENTRIES: &[Entry] = &[
         Scope::Reverted,
     ),
     entry(
+        Command::WorkspaceIndex,
+        "Toggle workspace sidebar",
+        "Workspace",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Landscape,
+        "Fold or restore landscape",
+        "Workspace",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::LandscapeMotion,
+        "Pause or resume landscapes",
+        "Workspace",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
         Command::Sidebar,
         "Hide sidebar",
         "Session",
@@ -1058,6 +1087,22 @@ const ENTRIES: &[Entry] = &[
         &["cd"],
         "",
         Scope::SessionSlash,
+    ),
+    entry(
+        Command::Team,
+        "Team & shells",
+        "Session",
+        &["team-shells"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::RecordedHistory,
+        "Recorded session history calls",
+        "Session",
+        &["history-calls"],
+        "",
+        Scope::Session,
     ),
     entry(
         Command::Running,
@@ -1807,9 +1852,24 @@ mod tests {
         let added = rows
             .iter()
             .filter(|row| listed(row).is_none())
-            .map(|row| row[4].as_str())
+            .map(|row| row.each_ref().map(String::as_str))
             .collect::<Vec<_>>();
-        assert_eq!(added, ["/composer-states", "/motion"]);
+        assert_eq!(added.len(), 5);
+        assert_eq!([added[0][4], added[1][4]], ["/composer-states", "/motion"]);
+        assert_eq!(
+            &added[2..],
+            &[
+                [
+                    "Workspace",
+                    "Return to Chat with sidebar",
+                    "",
+                    "b, shift+b",
+                    ""
+                ],
+                ["Workspace", "Fold landscape", "", "l, shift+l", ""],
+                ["Workspace", "Pause landscapes", "", "m, shift+m", ""],
+            ]
+        );
         let at = rows.iter().filter_map(listed).collect::<Vec<_>>();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{rows:#?}");
         let session = |rows: Vec<Vec<String>>| {
@@ -1823,9 +1883,52 @@ mod tests {
         );
         let (_, commands) = options(&app);
         assert!(commands.contains(&Command::Chrome));
+        for command in [
+            Command::WorkspaceIndex,
+            Command::Landscape,
+            Command::LandscapeMotion,
+        ] {
+            assert_eq!(commands.iter().filter(|&&item| item == command).count(), 1);
+        }
         assert_eq!(slash(&app, "daybreak"), Some(Command::Daybreak));
+        let mut folded = home();
+        folded.apply_settings(crate::settings::Settings::with(json!({
+            "landscape": {"home":false, "sidebar":false, "index":false, "motion":false}
+        })));
+        let workspace = |app: &App| {
+            shown(app)
+                .into_iter()
+                .filter(|row| row[0] == "Workspace")
+                .map(|row| row[1].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            workspace(&folded),
+            [
+                "Return to Chat with sidebar",
+                "Show landscape",
+                "Resume landscapes"
+            ]
+        );
+        folded.id = Some("ses_palette_keyboard".into());
+        assert_eq!(
+            workspace(&folded),
+            [
+                "Expand workspace sidebar",
+                "Show landscape",
+                "Resume landscapes"
+            ]
+        );
         let mut session = home();
         session.id = Some("ses_palette_keyboard".into());
+        assert_eq!(
+            workspace(&session),
+            [
+                "Collapse workspace sidebar",
+                "Fold landscape",
+                "Pause landscapes"
+            ]
+        );
         let titles = shown(&session)
             .into_iter()
             .map(|row| row[1].clone())
@@ -1861,7 +1964,8 @@ mod tests {
                 let name = format!("palette-home-{}x{}", size.0, size.1);
                 compare(
                     &name,
-                    &fixture(&format!("{name}.panel")),
+                    &crate::testing::selection_fixture(&format!("{name}.panel"))
+                        .replace("1 / 62   esc", "1 / 65   esc"),
                     &encode(&frame, crate::dialog::palette_geometry(size)),
                 )
             })

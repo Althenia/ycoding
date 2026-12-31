@@ -1,13 +1,15 @@
 //! Requests and presentation for the native Desktop Usage route.
 
+use std::sync::Arc;
+
 use ycoding_client::usage::{Coverage, cache_hit, coverage};
 use ycoding_client::wording::{self, NO_RECORDED_COST, NOT_PRICED, PriceCoverage};
 
 use serde_json::{Value, json};
-use ycoding_schema::{DomainEncode as _, usage_reports};
+use ycoding_schema::{DomainDecode as _, DomainEncode as _, feature_value, usage_reports};
 
 use crate::{
-    ui::AtRevision,
+    ui::{AtRevision, Read},
     workspace::{Lease, Source, Workspace, WorkspaceError, field, location_request, machine},
 };
 
@@ -264,6 +266,7 @@ fn parse_range(value: &str) -> Option<(u64, u64)> {
 
 const INCIDENT_PAGE_SIZE: u64 = 50;
 const REPORT_PAGE_SIZE: usize = 100;
+const PROVIDER_PAGE_SIZE: usize = 200;
 const OVERVIEW_MODELS: usize = 8;
 const INCIDENT_RANGE_ERROR: &str = "Enter valid UTC timestamps with From before Through.";
 
@@ -906,6 +909,7 @@ pub struct RecentIncident {
 pub struct Report {
     pub task_links: Vec<TaskLink>,
     pub freshness: Freshness,
+    pub features: Read<Arc<feature_value::Report>>,
     pub rows: Vec<Row>,
     pub next: Option<u64>,
     pub status: Option<String>,
@@ -920,6 +924,7 @@ pub struct Report {
     pub ledger: Option<Ledger>,
     pub summary: Option<ReportSummary>,
     pub bars: Vec<ReportBar>,
+    pub providers: Vec<(String, u64)>,
 }
 
 /// The Overview ledger over the last seven UTC days: totals, one entry per day and the
@@ -1384,6 +1389,7 @@ impl Query {
             Control::Select(view) if self.view != view => {
                 let retain = self.scope_filters() && view.group().is_some();
                 *self = Self {
+                    zone: self.zone.clone(),
                     view,
                     days: retain.then_some(self.days).flatten(),
                     period_offset: if retain { self.period_offset } else { 0 },
@@ -1546,6 +1552,14 @@ impl Query {
         self.group.or_else(|| self.view.group())
     }
 
+    fn period_slot(&self) -> Option<(&'static str, &'static str, usize)> {
+        match (self.view, self.group_key()) {
+            (View::Hourly, Some("hour")) => Some(("daily", "hour", 1)),
+            (View::Monthly, Some("month")) => Some(("monthly", "provider", PROVIDER_PAGE_SIZE)),
+            _ => None,
+        }
+    }
+
     pub fn supports_period_nav(&self) -> bool {
         self.view == View::Overview || self.controls()
     }
@@ -1587,7 +1601,7 @@ impl Query {
         }
         if self.period_offset == 0 && self.custom.is_none() {
             return match self.days {
-                Some(1) => "Last 24 hours".into(),
+                Some(1) => "Today".into(),
                 Some(7) => "Last 7 days".into(),
                 Some(30) => "Last 30 days".into(),
                 Some(days) => format!("Last {days} days"),
@@ -1602,6 +1616,16 @@ impl Query {
                 self.zone.suffix()
             ),
             None => "All time".into(),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn chart_period_label(&self, now: u64) -> String {
+        let label = self.period_label(now);
+        if self.zone.utc && (self.period_offset > 0 || self.custom.is_some()) {
+            label
+        } else {
+            format!("{label} · {}", self.zone.label())
         }
     }
 
@@ -1746,6 +1770,15 @@ impl Query {
                 if let Some(value) = value {
                     query[key] = json!(value);
                 }
+            }
+            if let Some((slot, group, limit)) = self.period_slot() {
+                let mut period = query.clone();
+                period["group"] = json!(group);
+                period["offset"] = json!(0);
+                period["limit"] = json!(limit);
+                period["sort"] = json!("steps");
+                period["order"] = json!("desc");
+                payload[slot] = period;
             }
             if self.view == View::Stats {
                 let mut model = query.clone();
@@ -3654,6 +3687,261 @@ fn bar_from_entry(entry: &Value, label: String, group: Option<&str>) -> ReportBa
     }
 }
 
+fn feature_report(dashboard: &Value) -> Read<Arc<feature_value::Report>> {
+    let Some(features) = dashboard.get("features") else {
+        return Read::Unavailable;
+    };
+    let Some(mut report) = ycoding_schema::parse_json(&features.to_string())
+        .ok()
+        .and_then(|value| feature_value::Report::decode(&value).ok())
+    else {
+        return Read::Failed("The feature report could not be read. Use Refresh to retry.".into());
+    };
+    if report.revision.as_str() != dashboard["revision"].as_str()
+        || dashboard["asOf"].as_i64() != Some(report.as_of.get())
+    {
+        return Read::Failed(
+            "The feature report is for a different Usage update. Use Refresh to retry.".into(),
+        );
+    }
+    for row in &mut report.rows {
+        if !row.id.as_str().is_some_and(|id| {
+            id.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        }) {
+            return Read::Failed(
+                "The feature report has an invalid ID. Use Refresh to retry.".into(),
+            );
+        }
+        for field in [
+            &mut row.label,
+            &mut row.coverage,
+            &mut row.status,
+            &mut row.basis,
+            &mut row.unit,
+            &mut row.receipt,
+        ]
+        .into_iter()
+        .chain(
+            [
+                &mut row.reason,
+                &mut row.cost_basis,
+                &mut row.uncertainty,
+                &mut row.provider_id,
+                &mut row.model_id,
+                &mut row.route,
+                &mut row.build,
+                &mut row.task_class,
+            ]
+            .into_iter()
+            .flatten(),
+        )
+        .chain(row.arms.iter_mut().flatten().map(|arm| &mut arm.name))
+        {
+            *field = crate::view::safe_text(field.as_str().unwrap_or_default()).into();
+        }
+    }
+    Read::Ready(Arc::new(report))
+}
+
+fn period_page<'a>(
+    section: &'a Value,
+    group: &str,
+    offset: u64,
+    limit: usize,
+) -> Option<(&'a [Value], u64)> {
+    let rows = section["rows"].as_array()?;
+    let count = section["rowCount"].as_u64()?;
+    let logical = section["total"]["logical"].as_u64()?;
+    let remaining = count.checked_sub(offset)?;
+    let next = if remaining > limit as u64 {
+        section["nextOffset"].as_u64()? == offset + limit as u64
+    } else {
+        section["nextOffset"].is_null()
+    };
+    if section["scope"] != "backend"
+        || section["group"] != group
+        || rows.len() as u64 != remaining.min(limit as u64)
+        || !next
+        || count > logical
+    {
+        return None;
+    }
+    let mut keys = std::collections::HashSet::with_capacity(rows.len());
+    let mut sum = 0u64;
+    for entry in rows {
+        let steps = entry["logical"].as_u64()?;
+        if steps == 0
+            || !keys.insert(text(entry, "key")?)
+            || text(entry, "label")?.trim().is_empty()
+        {
+            return None;
+        }
+        sum = sum.checked_add(steps)?;
+    }
+    let omitted = count - rows.len() as u64;
+    let unshown = logical.checked_sub(sum)?;
+    if unshown < omitted || omitted == 0 && unshown != 0 {
+        return None;
+    }
+    Some((rows, count))
+}
+
+enum Period {
+    Empty,
+    Peak(String, u64),
+    Providers(Vec<(String, u64)>, u64),
+}
+
+fn period_comparison(query: &Query, value: &Value) -> Option<Period> {
+    let (slot, group, limit) = query.period_slot()?;
+    let main = &value["breakdown"];
+    let extra = &value[slot];
+    let (primary, count) = period_page(main, query.group_key()?, query.offset, REPORT_PAGE_SIZE)?;
+    let (rows, groups) = period_page(extra, group, 0, limit)?;
+    if main["total"] != extra["total"] {
+        return None;
+    }
+    if groups == 0 {
+        return Some(Period::Empty);
+    }
+    if query.view == View::Hourly {
+        let peak = rows.first()?;
+        let key = text(peak, "key")?;
+        let requests = peak["logical"].as_u64()?;
+        if count != groups {
+            return None;
+        }
+        let mut found = false;
+        for row in primary {
+            let steps = row["logical"].as_u64()?;
+            if steps > requests || steps == requests && text(row, "key")? < key {
+                return None;
+            }
+            if row["key"] == key {
+                if steps != requests || row["label"] != peak["label"] {
+                    return None;
+                }
+                found = true;
+            }
+        }
+        if !found && count == primary.len() as u64 {
+            return None;
+        }
+        return Some(Period::Peak(
+            crate::view::safe_text(text(peak, "label")?),
+            requests,
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    let mut providers = Vec::with_capacity(rows.len());
+    for row in rows {
+        let dimensions = &row["dimensions"];
+        let id = text(dimensions, "providerID")?;
+        if dimensions["group"] != "provider"
+            || id.trim().is_empty()
+            || query.filters[0]
+                .as_deref()
+                .is_some_and(|selected| selected != id)
+            || !seen.insert(id)
+        {
+            return None;
+        }
+        providers.push((crate::view::safe_text(id), row["logical"].as_u64()?));
+    }
+    Some(Period::Providers(providers, groups))
+}
+
+fn step_unit(count: u64) -> &'static str {
+    if count == 1 { "step" } else { "steps" }
+}
+
+fn calendar_summary(query: &Query, value: &Value, report: &mut Report, now: u64) -> ReportSummary {
+    let main = &value["breakdown"];
+    let total = &main["total"];
+    let hourly = query.view == View::Hourly;
+    let mut summary = if hourly {
+        ReportSummary {
+            primary_caption: "Busiest hour".into(),
+            primary_value: NOT_REPORTED.into(),
+            primary_note: spend_note(total),
+            secondary_caption: "Peak requests".into(),
+            secondary_value: NOT_REPORTED.into(),
+            secondary_note: total["logical"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .map(|n| format!("{} total {}", wording::grouped(n), step_unit(n))),
+        }
+    } else {
+        ReportSummary {
+            primary_caption: "Monthly spend".into(),
+            primary_value: spend(total).label(),
+            primary_note: PriceCoverage::read(total).map(|cov| cov.label()),
+            secondary_caption: "Providers".into(),
+            secondary_value: NOT_REPORTED.into(),
+            secondary_note: main["rowCount"].as_u64().filter(|n| *n > 0).and_then(|n| {
+                let steps = total["logical"].as_u64().filter(|steps| *steps > 0)?;
+                Some(format!(
+                    "{} {} · {} {}",
+                    wording::grouped(n),
+                    if n == 1 { "month" } else { "months" },
+                    wording::grouped(steps),
+                    step_unit(steps)
+                ))
+            }),
+        }
+    };
+    match period_comparison(query, value) {
+        Some(Period::Peak(label, requests)) => {
+            summary.primary_value = label;
+            summary.secondary_value = wording::grouped(requests);
+        }
+        Some(Period::Providers(providers, count)) => {
+            let shown = providers.len() as u64;
+            summary.secondary_value = wording::grouped(count);
+            report.providers = providers;
+            if shown < count {
+                if report.freshness != Freshness::Stale {
+                    report.freshness = Freshness::Partial;
+                }
+                report.status = Some(format!(
+                    "Showing {shown} of {} providers for the selected period.",
+                    wording::grouped(count)
+                ));
+            }
+        }
+        Some(Period::Empty) if report.freshness == Freshness::Empty => {
+            report.status = Some(query.empty_period(now));
+            if hourly {
+                summary.primary_value = "No usage".into();
+                summary.secondary_note = Some("0 total steps".into());
+            } else {
+                summary.secondary_caption = "Months".into();
+                summary.secondary_note = Some("0 steps".into());
+            }
+            summary.secondary_value = "0".into();
+        }
+        Some(Period::Empty) => {}
+        None => {
+            if report.freshness != Freshness::Stale {
+                report.freshness = Freshness::Partial;
+            }
+            report.preparing = query
+                .period_slot()
+                .is_some_and(|(slot, _, _)| value[slot].is_null());
+            let subject = if hourly {
+                "Peak requests"
+            } else {
+                "Provider counts"
+            };
+            report.status = Some(format!(
+                "{subject} unavailable for the selected period. Refresh to retry."
+            ));
+        }
+    }
+    summary
+}
+
 pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
     let mut report = Report::default();
     if query.view == View::Incidents {
@@ -3746,6 +4034,9 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
         Some("preparing") => {
             report.preparing = true;
             report.freshness = Freshness::Loading;
+            if query.view == View::Overview {
+                report.features = Read::Loading;
+            }
             report.status = Some(
                 text(value, "notice")
                     .unwrap_or("This report is still being prepared on this machine. Refresh to read it again.")
@@ -3831,6 +4122,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
     }
     match query.view {
         View::Overview => {
+            report.features = feature_report(value);
             let live = &value["live"];
             let mut live_metrics = record(
                 live,
@@ -4021,6 +4313,16 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
         }
         _ => {
             let breakdown = &value["breakdown"];
+            if query.period_slot().is_some()
+                && (text(breakdown, "scope").is_some_and(|scope| scope != "backend")
+                    || text(breakdown, "group")
+                        .is_some_and(|group| Some(group) != query.group_key()))
+            {
+                report.freshness = Freshness::Unavailable;
+                report.status =
+                    Some("The report does not match the selected scope. Refresh to retry.".into());
+                return report;
+            }
             report.next = breakdown["nextOffset"]
                 .as_u64()
                 .filter(|next| *next > query.offset);
@@ -4035,7 +4337,9 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                 }
             }
             if breakdown.is_object() {
-                if breakdown["rowCount"] == 0
+                if query.period_slot().is_none()
+                    && report.freshness == Freshness::Empty
+                    && breakdown["rowCount"] == 0
                     && breakdown["rows"].as_array().is_some_and(Vec::is_empty)
                 {
                     report.status = Some(query.empty_period(now));
@@ -4196,7 +4500,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                 let cost_note = spend_note(breakdown_total);
                 let steps_label = breakdown_total["logical"]
                     .as_u64()
-                    .map_or_else(|| "No steps".into(), wording::grouped);
+                    .map(|count| format!("{} {}", wording::grouped(count), step_unit(count)));
                 let summary = match query.view {
                     View::Models => ReportSummary {
                         primary_caption: "Top model".into(),
@@ -4204,7 +4508,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                         primary_note: cost_note,
                         secondary_caption: "Models".into(),
                         secondary_value: wording::grouped(row_count),
-                        secondary_note: Some(format!("{steps_label} steps")),
+                        secondary_note: steps_label,
                     },
                     View::Daily => ReportSummary {
                         primary_caption: "Total spend".into(),
@@ -4212,35 +4516,15 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                         primary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
                         secondary_caption: "Active days".into(),
                         secondary_value: wording::grouped(row_count),
-                        secondary_note: Some(format!("{steps_label} steps")),
+                        secondary_note: steps_label,
                     },
-                    View::Hourly => {
-                        let peak = bars.iter().max_by_key(|bar| bar.requests);
-                        ReportSummary {
-                            primary_caption: "Busiest hour".into(),
-                            primary_value: peak
-                                .map(|bar| bar.label.clone())
-                                .unwrap_or_else(|| "No usage".into()),
-                            primary_note: cost_note,
-                            secondary_caption: "Peak requests".into(),
-                            secondary_value: peak
-                                .map(|bar| wording::grouped(bar.requests))
-                                .unwrap_or_else(|| "0".into()),
-                            secondary_note: Some(format!("{steps_label} total steps")),
-                        }
+                    View::Hourly | View::Monthly if query.period_slot().is_some() => {
+                        calendar_summary(query, value, &mut report, now)
                     }
-                    View::Monthly => ReportSummary {
-                        primary_caption: "Monthly spend".into(),
-                        primary_value: total_spend,
-                        primary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
-                        secondary_caption: "Months".into(),
-                        secondary_value: wording::grouped(row_count),
-                        secondary_note: Some(format!("{steps_label} steps")),
-                    },
                     View::Sessions => ReportSummary {
                         primary_caption: "Sessions".into(),
                         primary_value: wording::grouped(row_count),
-                        primary_note: Some(format!("{steps_label} steps")),
+                        primary_note: steps_label,
                         secondary_caption: "Total spend".into(),
                         secondary_value: total_spend,
                         secondary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
@@ -4248,7 +4532,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                     View::Projects => ReportSummary {
                         primary_caption: "Projects".into(),
                         primary_value: wording::grouped(row_count),
-                        primary_note: Some(format!("{steps_label} steps")),
+                        primary_note: steps_label,
                         secondary_caption: "Total spend".into(),
                         secondary_value: total_spend,
                         secondary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
@@ -5231,7 +5515,7 @@ mod tests {
                 payload.as_object().unwrap().len(),
                 match view {
                     View::Usage => 0,
-                    View::Overview => 2,
+                    View::Overview | View::Hourly | View::Monthly => 2,
                     View::Stats => 3,
                     _ => 1,
                 }
@@ -7327,6 +7611,240 @@ mod tests {
         let midnight = utc_date("2026-12-26").unwrap() - 19_800_000;
         assert_eq!(query.zone.start(query.zone.day(midnight)), midnight);
         assert_ne!(query.zone.day(midnight - 1), query.zone.day(midnight));
+    }
+
+    #[test]
+    fn calendar_reports_request_independent_period_totals_in_the_same_dashboard() {
+        let now = utc_date("2026-12-26").unwrap();
+        for (view, group, slot, comparison, limit) in [
+            (View::Hourly, "hour", "daily", "hour", 1),
+            (View::Monthly, "month", "monthly", "provider", 200),
+        ] {
+            let mut query = zoned("Asia/Bangkok", |_| 25_200);
+            query.view = view;
+            query.offset = 100;
+            query.sort = Some("tokens");
+            query.ascending = Some(true);
+            query.filters = ["local", "editor", "small", "medium"].map(|s| Some(s.into()));
+            let (from, to) = query.period_bounds(now).unwrap();
+            let (operation, input) = query.operation(false, now);
+            assert_eq!(operation, "usage.dashboard");
+            let scope = json!({
+                "timeZone":"Asia/Bangkok", "from":from, "to":to,
+                "providerID":"local", "profile":"editor", "modelID":"small", "selectedEffort":"medium"
+            });
+            let mut primary = scope.clone();
+            primary.as_object_mut().unwrap().extend(
+                serde_json::from_value::<serde_json::Map<String, Value>>(
+                    json!({"group":group,"offset":100,"limit":100,"sort":"tokens","order":"asc"}),
+                )
+                .unwrap(),
+            );
+            let mut auxiliary = scope;
+            auxiliary.as_object_mut().unwrap().extend(serde_json::from_value::<serde_json::Map<String,Value>>(
+                json!({"group":comparison,"offset":0,"limit":limit,"sort":"steps","order":"desc"})
+            ).unwrap());
+            assert_eq!(
+                input,
+                json!({"payload":{"breakdown":primary,(slot):auxiliary}})
+            );
+            query.group = Some("model");
+            let (_, changed) = query.operation(false, now);
+            assert!(changed["payload"].get(slot).is_none());
+            assert_eq!(changed["payload"]["breakdown"]["group"], "model");
+        }
+    }
+
+    #[test]
+    fn calendar_reports_peak_uses_the_full_period_before_pagination_not_the_first_twelve_bars() {
+        let now = utc_date("2026-12-26").unwrap();
+        let winner = json!({"key":"2026-10-25T01:00:00+00:00","label":"2026-10-25T01:00 +00:00","logical":71});
+        let repeated = json!({"key":"2026-10-25T01:00:00+01:00","label":"2026-10-25T01:00 +01:00","logical":3});
+        for (count, offset) in [(13, 0), (101, 0), (101, 100)] {
+            let mut query = zoned("Europe/London", |_| 0);
+            query.view = View::Hourly;
+            query.days = None;
+            query.offset = offset;
+            let mut rows:Vec<_>=(0..count-2).map(|index| {
+                let stamp=format!("2026-10-{:02}T{:02}:00",20+index/24,index%24);
+                json!({"label":format!("{stamp} +01:00"),"key":format!("{stamp}:00+01:00"),"logical":1})
+            }).collect();
+            rows.extend([repeated.clone(), winner.clone()]);
+            let total = json!({"logical":count-2+3+71});
+            let mut data = json!({"status":"ready","asOf":now,"revision":"scope-1",
+                "breakdown":{"scope":"backend","group":"hour","rowCount":count,"total":total,
+                    "rows":&rows[offset as usize..rows.len().min(offset as usize+100)]},
+                "daily":{"scope":"backend","group":"hour","rowCount":count,"nextOffset":1,"total":total,"rows":[winner]}
+            });
+            if count > 100 && offset == 0 {
+                data["breakdown"]["nextOffset"] = json!(100);
+            }
+            let report = present(&query, &data, now);
+            assert_eq!(report.bars.len(), if offset == 0 { 12 } else { 1 });
+            let shown = report.summary.unwrap();
+            assert_eq!(shown.primary_value, "2026-10-25T01:00 +00:00");
+            assert_eq!(shown.secondary_value, "71");
+            assert_eq!(shown.secondary_caption, "Peak requests");
+        }
+    }
+
+    #[test]
+    fn calendar_reports_count_a_single_step_and_month() {
+        for (view, group, slot, expected) in [
+            (View::Monthly, "month", "monthly", "1 month · 1 step"),
+            (View::Hourly, "hour", "daily", "1 total step"),
+        ] {
+            let query = Query {
+                view,
+                ..Default::default()
+            };
+            let total =
+                json!({"logical":1,"costCoverage":{"pricedRequests":0,"unpricedRequests":1}});
+            let key = if view == View::Hourly {
+                "2026-12-31T03:00:00.000Z"
+            } else {
+                "2026-12"
+            };
+            let section = json!({"group":group,"scope":"backend","total":total,"rowCount":1,
+                "rows":[{"key":key,"label":key,"logical":1}]});
+            let mut data =
+                json!({"status":"ready","asOf":5,"revision":"period","breakdown":section});
+            data[slot] = if view == View::Hourly {
+                section
+            } else {
+                json!({"group":"provider","scope":"backend","total":total,"rowCount":1,
+                    "rows":[{"key":r#"["provider","local"]"#,"label":"local","logical":1,
+                        "dimensions":{"group":"provider","providerID":"local"}}]})
+            };
+            let summary = present(&query, &data, 6).summary.unwrap();
+            assert_eq!(summary.secondary_value, "1");
+            assert_eq!(summary.secondary_note.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn calendar_reports_distinguish_a_partial_provider_page_from_invalid_and_empty_results() {
+        let query = Query {
+            view: View::Monthly,
+            ..Default::default()
+        };
+        let providers: Vec<_> = (0..200)
+            .map(|index| {
+                let id = format!("service-{index:03}");
+                json!({"key":format!(r#"["provider","{id}"]"#),"label":id,"logical":1,
+                "dimensions":{"group":"provider","providerID":id}})
+            })
+            .collect();
+        let mut data = json!({"status":"ready","asOf":5,"revision":"period",
+            "breakdown":{"scope":"backend","group":"month","rowCount":1,"total":{"logical":201},
+                "rows":[{"key":"2026-12","label":"2026-12","logical":201}]},
+            "monthly":{"scope":"backend","group":"provider","total":{"logical":201},
+                "rows":providers,"rowCount":201,"nextOffset":200}});
+        let page = present(&query, &data, 6);
+        assert_eq!(page.freshness, Freshness::Partial);
+        assert_eq!(page.providers.len(), 200);
+        assert_eq!(page.providers[199], ("service-199".into(), 1));
+        assert_eq!(page.summary.unwrap().secondary_value, "201");
+        assert_eq!(
+            page.status.as_deref(),
+            Some("Showing 200 of 201 providers for the selected period.")
+        );
+        for (path, replacement) in [
+            ("/monthly/nextOffset", json!(199)),
+            (
+                "/monthly/rows/1/dimensions/providerID",
+                json!("service-000"),
+            ),
+            ("/monthly/rows/1/logical", json!(0)),
+            ("/monthly/total/logical", json!(200)),
+        ] {
+            let mut invalid = data.clone();
+            *invalid.pointer_mut(path).unwrap() = replacement;
+            let report = present(&query, &invalid, 6);
+            assert_eq!(report.freshness, Freshness::Partial, "{path}");
+            assert_eq!(report.bars.len(), 1);
+            assert!(report.providers.is_empty());
+            assert_eq!(report.summary.unwrap().secondary_value, NOT_REPORTED);
+        }
+        data["breakdown"] =
+            json!({"scope":"backend","group":"month","rowCount":0,"total":{"logical":0},"rows":[]});
+        data.as_object_mut().unwrap().remove("monthly");
+        let waiting = present(&query, &data, 6);
+        assert_eq!(waiting.freshness, Freshness::Partial);
+        assert!(waiting.preparing);
+        assert_eq!(waiting.summary.unwrap().secondary_value, NOT_REPORTED);
+        data["monthly"] = json!({"scope":"backend","group":"provider","rowCount":0,"total":{"logical":0},"rows":[]});
+        let confirmed = present(&query, &data, 6);
+        assert_eq!(confirmed.freshness, Freshness::Empty);
+        assert!(!confirmed.preparing);
+        assert_eq!(confirmed.summary.unwrap().secondary_value, "0");
+    }
+
+    #[test]
+    fn calendar_reports_preserve_rows_but_never_claim_a_peak_from_a_missing_or_unrelated_section() {
+        let query = Query {
+            view: View::Hourly,
+            ..Default::default()
+        };
+        let total = json!({"logical":4});
+        let mut data = json!({"status":"ready","asOf":10,"revision":"backend-1",
+            "breakdown":{"scope":"backend","group":"hour","total":total,"rowCount":1,
+            "rows":[{"key":"2026-10-25T00:00:00.000Z","label":"2026-10-25T00:00 UTC","logical":4}]}});
+        let valid = data["breakdown"].clone();
+        for (path, replacement) in [
+            ("scope", json!("session")),
+            ("group", json!("model")),
+            ("rows", json!([])),
+            ("total", json!({"logical":5})),
+        ] {
+            data["daily"] = valid.clone();
+            data["daily"][path] = replacement;
+            let partial = present(&query, &data, 10);
+            assert_eq!(partial.bars.len(), 1);
+            assert_eq!(partial.freshness, Freshness::Partial, "{path}");
+            if let Some(summary) = partial.summary {
+                assert_ne!(summary.primary_value, "2026-10-25T00:00 UTC");
+                assert!(!matches!(summary.secondary_value.as_str(), "0" | "4"));
+            }
+        }
+        data.as_object_mut().unwrap().remove("daily");
+        let missing = present(&query, &data, 10);
+        assert_eq!(missing.bars.len(), 1);
+        assert_eq!(missing.freshness, Freshness::Partial);
+        assert!(missing.preparing);
+        data["daily"] = valid;
+        let restored = present(&query, &data, 10);
+        assert_eq!(restored.summary.unwrap().secondary_value, "4");
+        data["backfilling"] = json!(true);
+        assert_eq!(present(&query, &data, 10).freshness, Freshness::Stale);
+    }
+
+    #[test]
+    fn revamp_usage_today_is_a_local_calendar_day_across_a_clock_change() {
+        let mut query = zoned("Europe/London", |ms| {
+            if ms >= 1_774_746_000_000 { 3_600 } else { 0 }
+        });
+        query.change(Control::Select(View::Hourly), None).unwrap();
+        query.change(Control::SetRange(Some(1)), None).unwrap();
+        let now = utc_date("2026-03-29").unwrap() + hours(12);
+        let (from, to) = query.period_bounds(now).unwrap();
+        assert_eq!(to - from, hours(23));
+        assert_eq!(query.period_label(now), "Today");
+        assert_eq!(query.chart_period_label(now), "Today · Europe/London");
+        let (_, request) = query.operation(false, now);
+        let group = &request["payload"]["breakdown"];
+        assert_eq!(group["timeZone"], "Europe/London");
+        assert_eq!(group["from"], from);
+        assert_eq!(group["to"], to);
+        query.change(Control::ShiftPeriod(-1), None).unwrap();
+        assert_eq!(query.period_label(now), "2026-03-28 – 2026-03-28");
+        assert_eq!(
+            query.chart_period_label(now),
+            "2026-03-28 – 2026-03-28 · Europe/London"
+        );
+        query.change(Control::Select(View::Monthly), None).unwrap();
+        assert_eq!(query.zone.label(), "Europe/London");
+        assert_eq!(query.period_bounds(now), Some((from - DAY, from)));
     }
 
     #[test]

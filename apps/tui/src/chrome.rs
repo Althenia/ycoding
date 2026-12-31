@@ -13,7 +13,17 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 pub(crate) const BACKGROUND: Color = rgb(13, 14, 19);
 pub(crate) const CHROME: Color = rgb(18, 19, 25);
 pub(crate) const SHEET: Color = rgb(24, 25, 34);
-pub(crate) const SELECTED: Color = rgb(42, 43, 56);
+pub(crate) const SELECTED: Color = rgb(38, 40, 53);
+pub(crate) const PROMPT: Color = rgb(21, 26, 36);
+pub(crate) const PROMPT_LABEL: Color = rgb(161, 204, 246);
+pub(crate) const PROMPT_TEXT: Color = rgb(242, 245, 252);
+pub(crate) const PROMPT_TIME: Color = rgb(168, 180, 199);
+pub(crate) const PROMPT_DOT: Color = rgb(105, 123, 145);
+pub(crate) const PROMPT_EDGE: Color = rgb(133, 179, 222);
+pub(crate) const PROMPT_HOVER: Color = rgb(28, 37, 51);
+pub(crate) const PROMPT_SELECTED: Color = rgb(36, 55, 75);
+pub(crate) const BODY: Color = rgb(210, 212, 225);
+pub(crate) const EDGE: Color = rgb(65, 68, 87);
 pub(crate) const BORDER: Color = rgb(42, 43, 54);
 pub(crate) const TEXT: Color = rgb(242, 242, 250);
 pub(crate) const SUBDUED: Color = rgb(180, 182, 199);
@@ -57,6 +67,7 @@ pub(crate) struct Identity<'a> {
     pub agent: Option<(String, Color)>,
     pub model: Option<String>,
     pub model_speed_ink: Option<Color>,
+    pub profile: Option<&'a str>,
     pub variant: Option<&'a str>,
     pub pending: Vec<String>,
 }
@@ -64,7 +75,6 @@ pub(crate) struct Identity<'a> {
 pub(crate) struct Status {
     pub label: String,
     pub color: Color,
-    pub spinner: Option<&'static str>,
 }
 
 pub(crate) fn agent_color(agents: &[Value], id: &str) -> Color {
@@ -371,7 +381,7 @@ pub(crate) fn small_caps(text: &str) -> String {
 mod tests {
     use crate::{
         session::App,
-        testing::{compare, encode, fixture},
+        testing::{encode, fixture},
         view,
     };
     use serde_json::json;
@@ -502,15 +512,17 @@ mod tests {
         for size in [(80, 24), (110, 50), (160, 48), (200, 52)] {
             let frame = view::session_frame(&app, size, "local", None, 0);
             let grid = crate::testing::grid(&frame);
-            let (row, text) = chip_row(&grid, "OpenAI/Solver");
-            assert_eq!(
-                row,
-                size.1 - crate::atelier::bar_rows(size.1) + 1,
-                "the model sits on the status footer"
-            );
-            assert!(text.contains("ϟ OpenAI/Solver high"), "{text}");
+            let (row, text) = chip_row(&grid, "Solver · work · high ▾");
+            assert_eq!(row, size.1 - 6, "model belongs on the composer action line");
+            let full = if size.0 == 80 {
+                "ϟ Solver · work · high ▾"
+            } else {
+                "ϟ OpenAI/Solver · work · high ▾"
+            };
+            assert!(text.contains(full), "{text}");
+            assert!(!grid.rows()[size.1 - 3].contains("Solver"));
             let bolt = bolt(&grid, row);
-            assert_eq!(bolt.bg, crate::testing::rgb(super::CHROME), "no chip fill");
+            assert_eq!(bolt.bg, crate::testing::rgb(super::SHEET), "no chip fill");
             assert_eq!(
                 bolt.fg,
                 iocraft::Color::Rgb {
@@ -545,7 +557,7 @@ mod tests {
             assert!(
                 chip_row(&crate::testing::grid(&frame), label)
                     .1
-                    .contains(&format!("ϟ {label} high"))
+                    .contains(&format!("ϟ {label} · high ▾"))
             );
             for (index, (r, g, b)) in [dark, light].into_iter().enumerate() {
                 if index != 0 {
@@ -565,7 +577,10 @@ mod tests {
             let frame = view::session_frame(&app, (110, 50), "local", None, 0);
             let grid = crate::testing::grid(&frame);
             let (row, text) = chip_row(&grid, "OpenAI");
-            assert!(text.contains(" high"), "{id}: {text}");
+            assert!(
+                text.contains(" · high ▾") && !text.contains("work"),
+                "{id}: {text}"
+            );
             assert_eq!(
                 bolt(&grid, row).fg,
                 crate::testing::rgb(super::LABEL),
@@ -582,7 +597,7 @@ mod tests {
         let frame = crate::home::frame(&app, (80, 24), &[]).0;
         let grid = crate::testing::grid(&frame);
         let (row, text) = chip_row(&grid, "OpenAI/Solver");
-        assert!(text.contains("ϟ OpenAI/Solver"), "{text}");
+        assert!(text.contains("ϟ OpenAI/Solver · work ▾"), "{text}");
         assert_eq!(
             bolt(&grid, row).fg,
             iocraft::Color::Rgb {
@@ -626,9 +641,8 @@ mod tests {
             let app = app(autonomy);
             let frame = view::session_frame(&app, size, "local", None, 0);
             let actual = encode(&frame, (0, 0, size.0, size.1));
-            failures.extend(compare(
-                name,
-                &fixture(&format!("screen-{name}.panel")),
+            failures.extend(crate::testing::shell::check(
+                &format!("screen-{name}"),
                 &actual,
             ));
         }
@@ -639,18 +653,10 @@ mod tests {
     fn live_session_footer_matches_the_bun_oracle() {
         let app = app(view_of("manual", "manual", "manual", false));
         for size in [(110, 50), (80, 24)] {
-            // Compare only the footer: the live header carries the real version.
-            let footer = |panel: &str| {
-                let lines = panel.lines().collect::<Vec<_>>();
-                lines[lines.len() - 4..].join("\n")
-            };
-            let failure = compare(
-                &format!("live-session-footer-{}x{}", size.0, size.1),
-                &footer(&fixture(&format!(
-                    "screen-session-empty-{}x{}.panel",
-                    size.0, size.1
-                ))),
-                &footer(&encode(&view::frame(&app, size), (0, 0, size.0, size.1))),
+            let actual = encode(&view::frame(&app, size), (0, 0, size.0, size.1));
+            let failure = crate::testing::shell::check(
+                &format!("screen-session-empty-{}x{}", size.0, size.1),
+                &actual,
             );
             assert!(failure.is_none(), "{}", failure.unwrap_or_default());
         }
@@ -724,11 +730,10 @@ mod tests {
             setup(&mut app);
             let frame = view::session_frame(&app, size, "local", None, 0);
             let actual = encode(&frame, (0, 0, size.0, size.1));
-            let tail = |text: &str| text.lines().skip(skip).collect::<Vec<_>>().join("\n");
-            failures.extend(compare(
-                name,
-                &tail(&fixture(&format!("screen-{name}.panel"))),
-                &tail(&actual),
+            assert_eq!(skip, 0);
+            failures.extend(crate::testing::shell::check(
+                &format!("screen-{name}"),
+                &actual,
             ));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -813,11 +818,10 @@ mod tests {
             setup(&mut app);
             let frame = view::session_frame(&app, size, "local", None, 0);
             let actual = encode(&frame, (0, 0, size.0, size.1));
-            let tail = |text: &str| text.lines().skip(skip).collect::<Vec<_>>().join("\n");
-            failures.extend(compare(
-                name,
-                &tail(&fixture(&format!("screen-{name}.panel"))),
-                &tail(&actual),
+            assert_eq!(skip, 0);
+            failures.extend(crate::testing::shell::check(
+                &format!("screen-{name}"),
+                &actual,
             ));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -832,9 +836,8 @@ mod tests {
         rail_sections(&mut app);
         app.rail.toggle_section(crate::rail::Section::Mcp);
         let frame = view::session_frame(&app, size, "local", None, 0);
-        let failure = compare(
+        let failure = crate::testing::shell::check(
             "screen-rail-overflow-140x24",
-            &fixture("screen-rail-overflow-140x24.panel"),
             &encode(&frame, (0, 0, size.0, size.1)),
         );
         assert!(failure.is_none(), "{}", failure.unwrap_or_default());
@@ -910,7 +913,7 @@ mod tests {
             app.slash = Some(selected);
             editor.completions(&app, &mut frame, &entries);
             let actual = encode(&frame, (0, 0, size.0, size.1));
-            failures.extend(compare(name, &fixture(&format!("{name}.panel")), &actual));
+            failures.extend(crate::testing::shell::check(name, &actual));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }

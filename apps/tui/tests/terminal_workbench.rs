@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod cue_profile;
+
 use ring::{
     digest::{Context, SHA256},
     rand::{SecureRandom, SystemRandom},
@@ -210,7 +212,9 @@ impl Private {
         terminal.until("", "open the selected Session", |s| {
             s.rows(37, 127).nth(1).unwrap().contains(title)
                 && s.contents().contains("F2  All screens")
-                && s.rows(35, 7).next().unwrap() == "● ready"
+                && s.rows(37, 127).nth(45).unwrap().contains("F1 Keys")
+                && s.contents().contains("Message YCoding…")
+                && !s.contents().contains("● ready")
         });
         terminal
     }
@@ -468,6 +472,23 @@ impl Terminal {
         self.until(keys, expected, |s| s.contents().contains(expected));
     }
 
+    fn edit_draft(&mut self) {
+        self.until("i", "composer owns input", |screen| {
+            !screen.hide_cursor()
+                && screen.cursor_position() == (40, 43)
+                && screen.rows(37, 88).nth(40).unwrap().starts_with("▌  ❯")
+        });
+    }
+
+    fn park_draft(&mut self, draft: &str) {
+        self.until("\x1b", "draft parked without submission", |screen| {
+            screen.hide_cursor()
+                && screen.contents().matches(draft).count() == 1
+                && screen.contents().contains("+ Attach")
+                && !screen.contents().contains("ALL SCREENS")
+        });
+    }
+
     fn open(&mut self, title: &str) {
         self.show("\x1bOQ", "ALL SCREENS");
         self.until(title, "select an exact finder match", |s| {
@@ -690,6 +711,62 @@ impl Terminal {
 }
 
 #[test]
+fn cold_home_loads_recent_sessions_without_opening_the_library() {
+    let private = Private::new();
+    let (server, origin) = private.runtime();
+    let id = private.create(&origin, TITLE);
+    let selector = format!("sessionID={id}");
+    let read = |op| private.api(&origin, op, &["--param", &selector]);
+    let before = read("session.snapshot");
+    let recent = |s: &vt100::Screen| {
+        header(s, "New session")
+            && !s.contents().contains("Loading recent Sessions")
+            && s.rows(0, s.size().1)
+                .any(|row| row.contains(TITLE) && row.contains('›'))
+    };
+    let mut command = private.command(cli());
+    command.args(["--server", &origin]);
+    let mut terminal = Terminal::start(command);
+    terminal.until("", "cold Home shows the existing recent Session", recent);
+    assert!(terminal.parser.screen().hide_cursor());
+    terminal.until("i", "Home editor takes focus", |s| {
+        recent(s) && !s.hide_cursor()
+    });
+    terminal.show(&format!("\x1b[200~{DRAFT}\x1b[201~"), DRAFT);
+    let caret = terminal.parser.screen().cursor_position();
+    for (cols, rows) in [(80, 24), (168, 48)] {
+        terminal.resize(cols, rows);
+        terminal.until("", "recent Session and draft survive redraw", |s| {
+            s.size() == (rows, cols)
+                && recent(s)
+                && !s.hide_cursor()
+                && s.rows(0, cols)
+                    .nth(s.cursor_position().0.into())
+                    .unwrap()
+                    .contains(DRAFT)
+        });
+    }
+    assert_eq!(terminal.parser.screen().cursor_position(), caret);
+    terminal.park_draft(DRAFT);
+    terminal.until("c", "open the recent Session", |s| {
+        header(s, TITLE) && !s.contents().contains(DRAFT)
+    });
+    terminal.terminate();
+
+    let mut selected = private.session(&origin, &id, TITLE);
+    selected.until("n", "Home after an explicit Session launch", recent);
+    selected.terminate();
+    let after = read("session.snapshot");
+    assert_eq!(after["session"]["id"], id);
+    assert_eq!(after["messages"], before["messages"]);
+    assert_eq!(read("session.pending.list")["data"], json!([]));
+    let inventory = private.api(&origin, "session.list", &[]);
+    assert_eq!(inventory["data"].as_array().unwrap().len(), 1);
+    assert_eq!(inventory["data"][0]["id"], id);
+    server.stop();
+}
+
+#[test]
 fn connected_finder_resize_and_paste_keep_one_session_and_restore_the_terminal() {
     let private = Private::new();
     let (server, origin) = private.runtime();
@@ -721,10 +798,7 @@ fn connected_finder_resize_and_paste_keep_one_session_and_restore_the_terminal()
     let mut command = private.command(cli());
     command.args(["--server", &origin]);
     let mut terminal = Terminal::start(command);
-    terminal.until("", "Home", |s| {
-        s.rows(37, 127).nth(1).unwrap().contains("/ New session  ")
-            && s.contents().contains("Start a conversation")
-    });
+    terminal.until("", "Home", |s| header(s, "New session"));
     terminal.show("\x10", "ALL SCREENS");
     terminal.until("\x1b[B", "request Board", |s| {
         s.rows(41, 85).nth(15).unwrap().starts_with("▌ Board  ")
@@ -760,11 +834,11 @@ fn connected_finder_resize_and_paste_keep_one_session_and_restore_the_terminal()
     terminal.show("meetings", "/  meetings");
     terminal.show("\r", "/ Meetings");
     terminal.until("\x1bOR", "selected Session after Meetings", |s| {
-        s.rows(37, 127).nth(1).unwrap().contains(TITLE) && s.contents().contains("↵  Compose")
+        header(s, TITLE) && s.hide_cursor() && s.contents().contains("Message YCoding…")
     });
-    terminal.show("i", "Keep draft");
+    terminal.edit_draft();
     terminal.show(&format!("\x1b[200~{DRAFT}\x1b[201~"), DRAFT);
-    terminal.show("\x1b", "↵  Compose");
+    terminal.park_draft(DRAFT);
     terminal.resize(80, 24);
     terminal.until("", "80×24 with intact draft", |s| {
         s.rows(70, 8).nth(1).unwrap() == "F2  Menu" && s.contents().contains(DRAFT)
@@ -822,6 +896,132 @@ fn connected_finder_resize_and_paste_keep_one_session_and_restore_the_terminal()
 }
 
 #[test]
+fn usage_features_match_the_prepared_dashboard_and_keep_the_draft() {
+    let private = Private::new();
+    let (server, origin) = private.runtime();
+    let id = private.create(&origin, TITLE);
+    let selector = format!("sessionID={id}");
+    let pending = || private.api(&origin, "session.pending.list", &["--param", &selector]);
+    let queued = private.api(
+        &origin,
+        "session.prompt",
+        &[
+            "--param",
+            &selector,
+            "--data",
+            &json!({"text":"Keep this input queued", "delivery":"queue", "resume":false})
+                .to_string(),
+        ],
+    );
+    let before = pending();
+    assert_eq!(before["data"][0]["id"], queued["data"]["id"]);
+    let mut terminal = private.session(&origin, &id, TITLE);
+    terminal.edit_draft();
+    terminal.show(&format!("\x1b[200~{DRAFT}\x1b[201~"), DRAFT);
+    terminal.park_draft(DRAFT);
+    terminal.show("\x18U", "Features");
+    terminal.until("\r", "feature evidence for the admitted input", |s| {
+        let text = s.contents();
+        text.contains("FEATURE COMPARISON")
+            && text.contains("Admit prompt once")
+            && text.contains("Harness² guidance")
+    });
+    let dashboard = private.api(&origin, "usage.dashboard", &[]);
+    let data = &dashboard["data"];
+    assert_eq!(data["status"], "ready");
+    let report = &data["features"];
+    let revision = report["revision"].as_str().unwrap();
+    assert!(!revision.is_empty());
+    assert_eq!(data["revision"], revision);
+    let rows = report["rows"].as_array().unwrap();
+    let admission = rows
+        .iter()
+        .find(|row| row["id"] == "run.admission")
+        .unwrap();
+    assert_eq!(
+        admission["pending"].as_u64().unwrap(),
+        before["data"].as_array().unwrap().len() as u64
+    );
+    let harness = rows
+        .iter()
+        .find(|row| row["id"] == "service.harness")
+        .unwrap();
+    let label = harness["label"].as_str().unwrap();
+    terminal.show("d", "name ▲");
+    terminal.show("f", "Feature filters");
+    terminal.until("feature name", "choose feature name", |s| {
+        !s.hide_cursor()
+            && s.contents().contains("feature name")
+            && s.contents().contains("Feature name")
+    });
+    terminal.show("\r", "Filter by feature name");
+    terminal.until("guidance", "find Harness² guidance", |s| {
+        s.contents().contains("guidance") && !s.hide_cursor()
+    });
+    terminal.until("\r", "filter down to the selected feature", |s| {
+        let text = s.contents();
+        !text.contains("Filter by feature name")
+            && !text.contains("Admit prompt once")
+            && text
+                .lines()
+                .any(|line| line.contains('▌') && line.contains(label))
+    });
+    terminal.show("\r", "Evidence receipt");
+    let pane = terminal.parser.screen().rows(52, 98).collect::<String>();
+    let compact = |text: &str| text.split_whitespace().collect::<String>();
+    let shown = compact(&pane);
+    for expected in [
+        label.to_owned(),
+        format!("Revision: {revision}"),
+        format!(
+            "Observations: {}",
+            harness["observations"].as_u64().unwrap()
+        ),
+        format!("Exposed: {}", harness["exposed"].as_u64().unwrap()),
+        format!("Overlap: {}", harness["overlap"].as_u64().unwrap()),
+        harness["receipt"].as_str().unwrap().to_owned(),
+    ] {
+        assert!(
+            !expected.is_empty() && shown.contains(&compact(&expected)),
+            "receipt differs from the published feature"
+        );
+    }
+    for forbidden in [
+        private.password.as_str(),
+        id.as_str(),
+        "Keep this input queued",
+        DRAFT,
+        "$0.00",
+    ] {
+        assert!(!pane.contains(forbidden));
+    }
+    terminal.resize(80, 24);
+    terminal.until("", "narrow receipt", |s| {
+        s.contents().contains("Evidence receipt") && s.contents().contains(label)
+    });
+    terminal.show("\x1b[F", "Revision:");
+    terminal.until("\x1b", "return to selected feature", |s| {
+        let text = s.contents();
+        !text.contains("Evidence receipt")
+            && text
+                .lines()
+                .any(|line| line.contains('▌') && line.contains(label))
+    });
+    terminal.show("\x1b", "BACKEND ANALYTICS");
+    terminal.show("\x1b", DRAFT);
+    terminal.terminate();
+    assert_eq!(pending(), before);
+    assert!(
+        private.api(&origin, "session.active", &[])["data"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(private.outputs().is_empty());
+    server.stop();
+}
+
+#[test]
 fn private_preview_and_export_require_explicit_save_and_reject_retired_sessions() {
     let private = Private::new();
     let (server, origin) = private.runtime();
@@ -876,6 +1076,20 @@ fn private_preview_and_export_require_explicit_save_and_reject_retired_sessions(
         Some("unavailable" | "stopped")
     ));
     let mut terminal = private.session(&origin, &id, TITLE);
+    let ready = |screen: &vt100::Screen| {
+        let text = screen.contents();
+        text.contains("trail-bridge")
+            && text.contains("✓ Queued")
+            && text.contains("uncommitted paragraph")
+            && text.contains("not-for-preview.txt")
+            && text
+                .lines()
+                .any(|line| line.contains("ACTIVITY") && line.contains("Idle"))
+    };
+    if !ready(terminal.parser.screen()) {
+        terminal.until("", "synchronized Chat before Share", ready);
+    }
+    assert!(private.outputs().is_empty());
     let mut saved = BTreeMap::new();
     for (format, prefix, suffix) in [
         ("Private preview", "preview-", ".txt"),
@@ -933,6 +1147,14 @@ fn private_preview_and_export_require_explicit_save_and_reject_retired_sessions(
         });
         assert_eq!(saved, private.outputs());
     }
+    let previews = saved
+        .iter()
+        .filter_map(|(name, text)| name.starts_with("preview-").then_some(text))
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(previews.as_slice(), [first, second] if first == second),
+        "repeated Save must produce two separate, identical private previews"
+    );
     assert_eq!(grant, read("session.interaction.status"));
     assert_eq!(inbox, read("session.pending.list"));
     assert_eq!(snapshot["messages"], read("session.snapshot")["messages"]);
@@ -1145,12 +1367,26 @@ impl Capture<'_> {
 }
 
 fn header(screen: &vt100::Screen, title: &str) -> bool {
-    screen
-        .rows(0, screen.size().1)
-        .nth(1)
-        .unwrap()
-        .contains(&format!("/ {title}  "))
-        && !screen.contents().contains("ALL SCREENS")
+    let text = screen.contents();
+    if text.contains("ALL SCREENS") {
+        return false;
+    }
+    if title == "Team & shells" {
+        return text.contains("Team & shells")
+            && text.contains("Esc Close")
+            && text.contains("Finished")
+            && text.contains("Running shells");
+    }
+    if text.contains("Esc Close") && text.contains("Running shells") {
+        return false;
+    }
+    let heading = screen.rows(0, screen.size().1).nth(1).unwrap();
+    if title == "New session" {
+        return heading.trim_start().starts_with("▚▞  YCoding")
+            && text.contains("Start a conversation")
+            && !text.contains("WORKSPACE");
+    }
+    heading.contains(&format!("/ {title}  "))
 }
 
 fn atlas(checklist: &Path, output: &Path) {
@@ -1261,7 +1497,13 @@ fn atlas(checklist: &Path, output: &Path) {
         let mut terminal = private.session(&origin, &session, TITLE);
         for (index, page) in chunk.iter().enumerate() {
             let id = page["id"].as_str().unwrap();
-            let title = page["title"].as_str().unwrap();
+            let original = page["title"].as_str().unwrap();
+            let title = if id == "team" {
+                assert_eq!(original, "Team & processes");
+                "Team & shells"
+            } else {
+                original
+            };
             let destination = if id == "focus" { TITLE } else { title };
             if id == "home" {
                 continue;
@@ -1295,7 +1537,9 @@ fn atlas(checklist: &Path, output: &Path) {
                 format!("\x1b[<0;44;{}M\x1b[<0;44;{}m", row + 1, row + 1)
             };
             terminal.until(&input, destination, |s| header(s, destination));
-            terminal.finder_edges(destination, (168, 48));
+            if id != "team" {
+                terminal.finder_edges(destination, (168, 48));
+            }
             capture.save(&mut terminal, id, "initial");
             assert!(
                 header(terminal.parser.screen(), destination),
@@ -1305,7 +1549,9 @@ fn atlas(checklist: &Path, output: &Path) {
             terminal.until("", destination, |s| {
                 header(s, destination) && s.rows(70, 8).nth(1).unwrap() == "F2  Menu"
             });
-            terminal.finder_edges(destination, (80, 24));
+            if id != "team" {
+                terminal.finder_edges(destination, (80, 24));
+            }
             capture.save(&mut terminal, id, "compact");
             assert!(
                 header(terminal.parser.screen(), destination),
@@ -1324,15 +1570,22 @@ fn atlas(checklist: &Path, output: &Path) {
                     !s.contents().contains("Esc  Cancel") && header(s, destination)
                 });
             }
-            if id != "focus" {
+            if id == "team" {
+                terminal.until(
+                    "\x1b[<0;150;2M\x1b[<0;150;2m\x1b",
+                    "dismiss Team without opening the covered finder",
+                    |s| header(s, TITLE),
+                );
+                terminal.finder_edges(TITLE, (168, 48));
+            } else if id != "focus" {
                 terminal.until("\x1bOR", "return to the same Session", |s| header(s, TITLE));
             }
         }
         if part == 0 {
-            terminal.show("i", "Keep draft");
+            terminal.edit_draft();
             terminal.show("ก", "ก");
             capture.save(&mut terminal, "focus", "draft");
-            terminal.show("\x1b", "↵  Compose");
+            terminal.park_draft("ก");
         }
         capture.finish(terminal);
     }
@@ -1468,11 +1721,9 @@ fn exercise(capture: &Capture<'_>, mut server: Running, origin: &str, session: &
     let mut history = count();
     assert_eq!(history, 120);
     let mut terminal = private.session(origin, session, TITLE);
-    terminal.until("i", "keep input ready", |s| {
-        s.contents().contains("Keep draft")
-    });
+    terminal.edit_draft();
     terminal.show("retained draft", "retained draft");
-    terminal.show("\x1b", "↵  Compose");
+    terminal.park_draft("retained draft");
     let port = origin.rsplit_once(':').unwrap().1.parse::<u16>().unwrap();
     let mut streams = 0;
     let mut restarts = 0;
@@ -1572,7 +1823,7 @@ fn exercise(capture: &Capture<'_>, mut server: Running, origin: &str, session: &
                     if active {
                         for _ in 0..3 {
                             for (keys, expected) in
-                                [("\x10", "ALL SCREENS"), ("\x1b", "↵  Compose")]
+                                [("\x10", "ALL SCREENS"), ("\x1b", "retained draft")]
                             {
                                 let clock = Instant::now();
                                 terminal.until(keys, expected, |s| {
@@ -1664,7 +1915,7 @@ fn interactions(capture: &mut Capture<'_>, origin: &str, session: &str) {
     terminal.until("\r", "Session skills", |s| header(s, "Session skills"));
     capture.save(&mut terminal, "sessionSkills", "search");
     terminal.until("\x1bOR", "F3", |s| header(s, TITLE));
-    terminal.until("\x1b[<0;7;19M\x1b[<0;7;19m", "Board by pointer", |s| {
+    terminal.until("\x1b[<0;7;17M\x1b[<0;7;17m", "Board by pointer", |s| {
         header(s, "Board")
     });
     capture.save(&mut terminal, "board", "railClick");
@@ -1699,7 +1950,7 @@ fn interactions(capture: &mut Capture<'_>, origin: &str, session: &str) {
     terminal.until("", "wide finder button", |s| {
         header(s, TITLE) && s.rows(149, 15).nth(1).unwrap() == "F2  All screens"
     });
-    terminal.show("i", "Keep draft");
+    terminal.edit_draft();
     terminal.show(&format!("\x1b[200~{DRAFT}\x1b[201~"), DRAFT);
     capture.save(&mut terminal, "focus", "paste");
     for (width, height) in [
@@ -1729,7 +1980,7 @@ fn interactions(capture: &mut Capture<'_>, origin: &str, session: &str) {
         });
         capture.save(&mut terminal, "focus", &format!("resize{width}x{height}"));
     }
-    terminal.show("\x1b", "↵  Compose");
+    terminal.park_draft(DRAFT);
     capture.finish(terminal);
     for (state, mode, name, bg) in [
         (

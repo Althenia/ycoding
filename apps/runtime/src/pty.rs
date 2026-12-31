@@ -101,8 +101,12 @@ pub async fn create(
     )
     .await?;
     let session_id = convert::identifier(&request.payload.session_id)?;
-    let owner = invocation
-        .core()?
+    let core = invocation.core()?;
+    let _admission = core
+        .orchestration
+        .guard_resource_admission(&session_id)
+        .await;
+    let owner = core
         .sessions
         .get_async(&session_id)
         .await

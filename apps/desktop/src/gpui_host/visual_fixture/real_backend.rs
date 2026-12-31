@@ -14,6 +14,7 @@ use url::Host;
 
 #[path = "script.rs"]
 mod script;
+pub(super) use script::key as script_key;
 
 const SPEC_VERSION: u32 = 1;
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -236,7 +237,7 @@ impl StepId {
             Self::Settings => &["#49"],
             Self::QuickSettings => &["#06"],
             Self::Projects => &["#07"],
-            Self::Team => &["#08", "#09", "#10", "#11", "#12", "#13"],
+            Self::Team => &["#08"],
             Self::Office => &["#87"],
             Self::Usage => &["#117"],
             Self::TokenUsageDock => &["#16"],
@@ -528,7 +529,7 @@ impl StepOutcome {
     fn to_json(&self) -> Value {
         json!({
             "id": self.id.as_str(),
-            "screenIds": self.id.screen_ids(),
+            "screenIds": if self.status == "passed" && self.error.is_none() { self.id.screen_ids() } else { &[] },
             "status": self.status,
             "durationMs": self.duration_ms,
             "sessionId": self.session_id,
@@ -547,6 +548,33 @@ struct BackendInfo {
     generation: u64,
 }
 
+fn journey_problem(spec: &ValidatedJourney, steps: &[StepOutcome]) -> Option<String> {
+    if steps.is_empty() || steps.len() != spec.steps.len() {
+        return Some(format!(
+            "Expected {} steps, observed {}",
+            spec.steps.len(),
+            steps.len()
+        ));
+    }
+    for (expected, actual) in spec.steps.iter().zip(steps) {
+        if *expected != actual.id {
+            return Some(format!(
+                "Expected {}, observed {}",
+                expected.as_str(),
+                actual.id.as_str()
+            ));
+        }
+        if actual.status != "passed" || actual.error.is_some() {
+            return Some(format!(
+                "Step {} did not complete successfully ({})",
+                actual.id.as_str(),
+                actual.status
+            ));
+        }
+    }
+    None
+}
+
 fn build_result_json(
     spec: &ValidatedJourney,
     backend: Option<&BackendInfo>,
@@ -555,10 +583,9 @@ fn build_result_json(
     activation: ActivationGuard,
     error: Option<&str>,
 ) -> Value {
-    let status = if error.is_none()
-        && activation.passed()
-        && steps.iter().all(|step| step.status != "failed")
-    {
+    let incomplete = journey_problem(spec, steps);
+    let error = error.or(incomplete.as_deref());
+    let status = if error.is_none() && activation.passed() {
         "passed"
     } else {
         "failed"
@@ -3667,18 +3694,20 @@ async fn run_step(
                     .update(cx, |root, window, cx| {
                         let desktop = root.0.as_mut().ok_or("Desktop root missing")?;
                         desktop.office_store.set_visible(false);
-                        desktop.handle(Action::Intent(Intent::Show(Page::Team)), window, cx);
+                        desktop.handle(Action::OpenScreen(8), window, cx);
                         Ok::<_, String>(())
                     })
                     .map_err(|error| error.to_string())??;
                 wait_until(window, cx, deadline, "Team page ready", |desktop, _, _| {
-                    Ok(desktop.state.page == Page::Team
-                        && !desktop.office_store.is_rendering()
-                        && !matches!(desktop.state.team, Read::Loading))
+                    if desktop.state.page == Page::Team && matches!(desktop.state.team, Read::Failed(_)) {
+                        return Err("Team read failed".into());
+                    }
+                    Ok(!desktop.office_store.is_rendering() && crate::team::current(&desktop.state).is_some())
                 })
                 .await?;
                 settle_frames(window, cx, 2).await;
-                Ok(("passed", json!({ "page": "Team" }), CapturePlan::After))
+                wait_for_probes(window, cx, deadline, "Team tree", &["team-lead-open"]).await?;
+                Ok(("passed", json!({ "page": "Team", "view": "tree", "probe": "team-lead-open" }), CapturePlan::After))
             }
             StepId::Office => {
                 window
@@ -5067,12 +5096,7 @@ async fn run_step(
                 window
                     .update(cx, |root, window, cx| {
                         let desktop = root.0.as_mut().ok_or("Desktop root missing")?;
-                        desktop.handle(Action::Intent(Intent::Show(Page::Chat)), window, cx);
-                        desktop.handle(
-                            Action::Companion(companion::Action::Show(model::Tab::Review)),
-                            window,
-                            cx,
-                        );
+                        desktop.handle(Action::OpenScreen(22), window, cx);
                         Ok::<_, String>(())
                     })
                     .map_err(|error| error.to_string())??;
@@ -5080,16 +5104,24 @@ async fn run_step(
                     window,
                     cx,
                     deadline,
-                    "Review companion tab open",
+                    "Review changes for the current Session",
                     |desktop, _, _| {
+                        if matches!(desktop.state.chat.captured_origins, Read::Failed(_)) {
+                            return Err("Could not read captured changes for review".into());
+                        }
                         Ok(desktop.state.page == Page::Chat
-                            && desktop.companion.state.open
-                            && desktop.companion.state.tab == model::Tab::Review)
+                            && desktop.inspector_open()
+                            && desktop.visible_companion_tab() == model::Tab::Changes
+                            && desktop.files_panel.review
+                            && desktop.files_panel.active == Some(crate::files::Screen::CompareRevisions)
+                            && crate::captured_origin::current(&desktop.state).is_some_and(|data| {
+                                model::Owner::current(&desktop.state).as_ref() == Some(&data.owner)
+                            }))
                     },
                 )
                 .await?;
-                settle_frames(window, cx, 2).await;
-                Ok(("passed", json!({ "companionTab": "Review" }), CapturePlan::After))
+                wait_for_probes(window, cx, deadline, "Review changes", &["screen-22-file-review"]).await?;
+                Ok(("passed", json!({ "companionTab": "Changes", "surface": "screen-22-file-review" }), CapturePlan::After))
             }
         }
     }
@@ -5292,6 +5324,7 @@ pub fn real_backend_journey(
                 ));
             }
 
+            run_error = run_error.or_else(|| journey_problem(&spec, &step_outcomes));
             let report = build_result_json(
                 &spec,
                 backend_info.as_ref(),
@@ -5529,10 +5562,62 @@ mod tests {
     }
 
     #[test]
+    fn revamp_team_step_never_claims_unopened_views_and_skips_are_not_passes() {
+        assert_eq!(StepId::Team.screen_ids(), &["#08"]);
+        let project = temp_dir("partial-report");
+        let spec = format!(
+            r#"{{"version":1,"origin":"http://127.0.0.1:4123","projectDir":"{}","journey":"workspace","steps":["connect","focus"]}}"#,
+            project.display()
+        );
+        let spec = parse_and_validate_spec(&spec, None).unwrap();
+        let mut steps = vec![StepOutcome {
+            id: StepId::Connect,
+            status: "passed",
+            duration_ms: 1,
+            session_id: None,
+            screenshot: None,
+            geometry_json: None,
+            observed: json!({}),
+            error: None,
+        }];
+        let report = |steps: &[StepOutcome]| {
+            build_result_json(&spec, None, None, steps, ActivationGuard::clean(), None)
+        };
+        assert_ne!(report(&[])["status"], "passed");
+        assert_ne!(report(&steps)["status"], "passed");
+        steps.push(StepOutcome {
+            id: StepId::Focus,
+            status: "skipped",
+            duration_ms: 0,
+            session_id: None,
+            screenshot: None,
+            geometry_json: None,
+            observed: json!({}),
+            error: None,
+        });
+        assert_ne!(report(&steps)["status"], "passed");
+        assert_eq!(report(&steps)["steps"][1]["screenIds"], json!([]));
+        assert!(
+            report(&steps)["error"]
+                .as_str()
+                .unwrap()
+                .contains("skipped")
+        );
+        steps[1].status = "passed";
+        steps[1].error = Some("unverified".into());
+        assert_ne!(report(&steps)["status"], "passed");
+        steps[1].error = None;
+        assert_eq!(report(&steps)["status"], "passed");
+        steps.swap(0, 1);
+        assert_ne!(report(&steps)["status"], "passed");
+        fs::remove_dir_all(&project).unwrap();
+    }
+
+    #[test]
     fn result_json_distinguishes_offscreen_real_backend_from_installed_acceptance() {
         let project = temp_dir("result");
         let spec_json = format!(
-            r#"{{"version":1,"origin":"http://127.0.0.1:4123","projectDir":"{}","journey":"workspace"}}"#,
+            r#"{{"version":1,"origin":"http://127.0.0.1:4123","projectDir":"{}","journey":"workspace","steps":["connect","focus"]}}"#,
             project.display()
         );
         let validated = parse_and_validate_spec(&spec_json, None).unwrap();
@@ -5542,16 +5627,28 @@ mod tests {
             pid: 4242,
             generation: 1,
         };
-        let steps = vec![StepOutcome {
-            id: StepId::Focus,
-            status: "passed",
-            duration_ms: 42,
-            session_id: Some("ses_real".into()),
-            screenshot: Some("focus.png".into()),
-            geometry_json: Some("focus.json".into()),
-            observed: json!({ "messageCount": 2 }),
-            error: None,
-        }];
+        let steps = vec![
+            StepOutcome {
+                id: StepId::Connect,
+                status: "passed",
+                duration_ms: 1,
+                session_id: None,
+                screenshot: None,
+                geometry_json: None,
+                observed: json!({}),
+                error: None,
+            },
+            StepOutcome {
+                id: StepId::Focus,
+                status: "passed",
+                duration_ms: 42,
+                session_id: Some("ses_real".into()),
+                screenshot: Some("focus.png".into()),
+                geometry_json: Some("focus.json".into()),
+                observed: json!({ "messageCount": 2 }),
+                error: None,
+            },
+        ];
         let report = build_result_json(
             &validated,
             Some(&backend),
@@ -5569,7 +5666,8 @@ mod tests {
         assert_eq!(report["status"], "passed");
         assert_eq!(report["connectedRevision"], 7);
         assert_eq!(report["sessionId"], "ses_real");
-        assert_eq!(report["steps"][0]["screenIds"], json!(["#01"]));
+        assert_eq!(report["steps"][0]["screenIds"], json!([]));
+        assert_eq!(report["steps"][1]["screenIds"], json!(["#01"]));
 
         let _ = fs::remove_dir_all(&project);
     }

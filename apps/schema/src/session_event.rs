@@ -117,7 +117,7 @@ pub fn definitions() -> Vec<crate::event::Definition> {
         durable("session.skill.activated", 1),
         durable("session.skill.deactivated", 1),
         durable("session.cue.detected", 1),
-        durable("session.recall.recorded", 1),
+        durable("session.recall.recorded", 2),
         durable("session.lifecycle.recorded", 1),
         durable("session.harness.evaluated", 1),
         durable("session.harness.proposed", 1),
@@ -166,6 +166,7 @@ pub fn durable_definitions() -> Vec<crate::event::Definition> {
         .filter(|d| matches!(d.durability, crate::event::Durability::Durable { .. }))
         .collect();
     result.extend([
+        durable("session.recall.recorded", 1),
         durable("session.tool.progress", 1),
         durable("session.compaction.admitted", 1),
         durable("session.compaction.started", 1),
@@ -175,6 +176,7 @@ pub fn durable_definitions() -> Vec<crate::event::Definition> {
         durable("session.usage.recorded", 1),
         durable("session.provider.request.recorded", 1),
         durable("session.provider.request.recorded", 2),
+        durable("session.provider.request.recorded", 3),
         durable("session.harness.before", 1),
         durable("session.harness.after", 1),
         durable("session.input.edited", 1),
@@ -249,7 +251,9 @@ impl DomainEncode for DurableEvent {
 pub struct PublicDurableEvent(pub Event);
 impl DomainDecode for PublicDurableEvent {
     fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
-        decode_event(value, path, public_durable_definitions()).map(Self)
+        let mut definitions = public_durable_definitions();
+        definitions.push(durable("session.recall.recorded", 1));
+        decode_event(value, path, definitions).map(Self)
     }
 }
 impl DomainEncode for PublicDurableEvent {
@@ -331,9 +335,11 @@ fn encode_event(event: &Event) -> JsonValue {
 fn all_definitions() -> Vec<crate::event::Definition> {
     let mut result = definitions();
     result.extend([
+        durable("session.recall.recorded", 1),
         durable("session.usage.recorded", 1),
         durable("session.provider.request.recorded", 1),
         durable("session.provider.request.recorded", 2),
+        durable("session.provider.request.recorded", 3),
         durable("session.harness.before", 1),
         durable("session.harness.after", 1),
         durable("session.input.edited", 1),
@@ -387,7 +393,18 @@ fn decode_event_data(
         .ok_or_else(|| path.error(DecodeErrorKind::Expected("known Session event data")))?;
     let object = ObjectDecoder::new(value, path)?;
     let mut data = crate::JsonObject::new();
+    let measured =
+        event_type.as_str() == Some("session.provider.request.recorded") && version == Some(3);
     for (key, optional) in fields {
+        if measured && *key == "attempts" {
+            data.insert(
+                "attempts".into(),
+                object
+                    .field::<crate::schema::NonNegativeInt>("attempts")?
+                    .encode(),
+            );
+            continue;
+        }
         if *optional {
             if let Some(value) = object.optional::<JsonValue>(key)? {
                 if matches!(value, JsonValue::Null)
@@ -416,7 +433,29 @@ fn decode_event_data(
             );
         }
     }
-    if event_type.as_str() == Some("session.provider.request.recorded") && version == Some(2) {
+    if event_type.as_str() == Some("session.recall.recorded")
+        && version == Some(1)
+        && let Some(JsonValue::Array(items)) = data.get(&"items".into())
+    {
+        for item in items {
+            if let JsonValue::Object(item) = item
+                && let Some(JsonValue::Object(scores)) = item.get(&"scores".into())
+                && scores.iter().any(|(key, _)| {
+                    !matches!(key.as_str(), Some("bm25" | "semantic" | "rrf" | "rank"))
+                })
+            {
+                return Err(path
+                    .key("items")
+                    .error(DecodeErrorKind::Expected("version 1 Recall scores")));
+            }
+        }
+    }
+    if measured {
+        crate::provider_request::read_measurement(&object, path, &mut data)?;
+    }
+    if event_type.as_str() == Some("session.provider.request.recorded")
+        && matches!(version, Some(2 | 3))
+    {
         data.insert(
             "usageReported".into(),
             object.field::<bool>("usageReported")?.encode(),
@@ -1747,7 +1786,7 @@ event_data_type!(Synthetic, "session.synthetic", Some(1));
 event_data_type!(SkillActivated, "session.skill.activated", Some(1));
 event_data_type!(SkillDeactivated, "session.skill.deactivated", Some(1));
 event_data_type!(CueDetected, "session.cue.detected", Some(1));
-event_data_type!(RecallRecorded, "session.recall.recorded", Some(1));
+event_data_type!(RecallRecorded, "session.recall.recorded", Some(2));
 event_data_type!(LifecycleRecorded, "session.lifecycle.recorded", Some(1));
 event_data_type!(HarnessEvaluated, "session.harness.evaluated", Some(1));
 event_data_type!(HarnessProposed, "session.harness.proposed", Some(1));

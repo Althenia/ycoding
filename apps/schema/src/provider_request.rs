@@ -23,7 +23,10 @@ literal_type!(Scope["session","family","subtree","backend"]);
 crate::schema::literal_enum_type!(Selection, { Session => "session", Subtree => "subtree" });
 literal_type!(ReportGroup["model","hour","day","month","session","project","agent","provider","provider-profile-model","provider-model","model-id","profile","prompt","task","source"]);
 mod dimensions;
+mod measurement;
 pub use dimensions::{Attribution, ReportDimensions};
+pub(crate) use measurement::read_measurement;
+pub use measurement::{AttemptContext, ContextItem, MAX_CONTEXT_ATTEMPTS};
 literal_type!(ReportOrder["asc","desc"]);
 literal_type!(ReportSort["key","tokens","cost","steps","input","output","reasoning","cacheRead","cacheWrite"]);
 #[derive(Clone, Debug, PartialEq)]

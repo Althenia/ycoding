@@ -1,6 +1,6 @@
 use super::{
     Budget, Error, EvalOptions, EvalResult, Invocation, Service,
-    feedback::{Cohort, Contest, Decision, Feedback, Settlement},
+    feedback::{Cohort, Contest, Decision, Delivery, Feedback, Observation, Settlement},
     judgment, workspace,
 };
 use crate::{
@@ -660,6 +660,7 @@ pub struct DecisionEngine {
 
 impl DecisionEngine {
     pub fn new(service: Arc<Service>) -> Self {
+        service.feedback.follow(&service.store.client);
         Self {
             feedback: service.feedback.clone(),
             backend: Arc::new(ServiceEngineBackend {
@@ -699,6 +700,40 @@ impl DecisionEngine {
         match model {
             Ok(model) => self.feedback.off(&basis.cohort(model.as_ref())),
             Err(_) => true,
+        }
+    }
+
+    pub(crate) fn assess_local_recall(
+        &self,
+        session: &session::Id,
+        input: super::workflows::LocalRecall<'_>,
+        cancellation: &Cancellation,
+    ) -> Option<super::workflows::Proposal> {
+        super::workflows::assess_local_recall(&self.feedback, session, input, cancellation)
+    }
+
+    pub(crate) fn applies(&self, session: &session::Id, cohort: &Cohort) -> bool {
+        session
+            .as_lossless()
+            .as_str()
+            .is_some_and(|id| self.feedback.applies(id, cohort))
+    }
+
+    pub(crate) fn recalled(&self, contest: Contest, delivery: Delivery<'_>) {
+        self.feedback.recalled(contest, delivery);
+    }
+
+    pub(crate) fn observe_recall(
+        &self,
+        session: &session::Id,
+        prompt: &ycoding_schema::session_message::Id,
+        observation: Observation<'_>,
+    ) {
+        if let (Some(owner), Some(input)) = (
+            session.as_lossless().as_str(),
+            prompt.as_lossless().as_str(),
+        ) {
+            self.feedback.observe(owner, input, observation);
         }
     }
 
@@ -1084,7 +1119,7 @@ impl Basis {
         &self.identity
     }
 
-    fn cohort(&self, model: Option<&model::Ref>) -> Cohort {
+    pub(super) fn cohort(&self, model: Option<&model::Ref>) -> Cohort {
         Cohort {
             workflow: self.component.to_owned(),
             version: self.version.clone(),

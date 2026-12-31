@@ -333,22 +333,30 @@ impl Usage {
         if !self.controls.on || surface > 1 {
             return None;
         }
+        if self.features.open {
+            self.features.chart_due = true;
+            return None;
+        }
         let now = if self.now() > 0.0 {
             self.now()
         } else {
-            self.as_of.unwrap_or(0.0)
+            self.as_of?
         };
         let zone = &self.controls.zone;
         let days = self.controls.charts[surface].days();
         let today = zone.day(now);
         let first = today - days as i64 + 1;
+        let from = zone.start(first) as i64;
+        if from < 0 {
+            return None;
+        }
         let mut query = json!({
             "group": "day",
             "offset": 0,
             "limit": days,
             "sort": "key",
             "order": "asc",
-            "from": zone.start(first) as i64,
+            "from": from,
             "to": zone.start(today + 1) as i64,
         });
         if let Some(name) = zone.wire(now) {
@@ -410,7 +418,11 @@ impl Usage {
                 });
                 chart.failed = false;
             }
-            Ok(info) if info["status"] == "preparing" && attempt < CHART_ATTEMPTS => {
+            Ok(info)
+                if attempt < CHART_ATTEMPTS
+                    && (info["status"] == "preparing"
+                        || info["status"] == "ready" && info["breakdown"].is_null()) =>
+            {
                 return self
                     .chart_request(surface, attempt + 1)
                     .into_iter()
@@ -1030,6 +1042,328 @@ mod tests {
             let shown = screen(&usage, (size.0, 60));
             assert!(!shown.contains("esc restores totals"), "{shown}");
             assert!(usage.key(Key::Escape, &Keymap::default()).is_none());
+        }
+    }
+
+    fn one_quota_chart(mut requests: Vec<Request>) -> Request {
+        assert!(matches!(
+            requests.as_slice(),
+            [Request::Chart {
+                surface: 1,
+                attempt: 0,
+                ..
+            }]
+        ));
+        requests.pop().unwrap()
+    }
+
+    #[test]
+    fn cold_quota_waits_for_a_clock_then_requests_one_current_spend_window() {
+        for draw_first in [false, true] {
+            let (mut usage, mut requests) = app();
+            assert!(matches!(
+                requests.as_slice(),
+                [Request::Dashboard { refresh: false, .. }]
+            ));
+            let early = usage.open_destination("quota");
+            assert!(
+                early.is_empty(),
+                "chart before any clock: {:?}",
+                early.iter().map(Request::payload).collect::<Vec<_>>()
+            );
+            assert!(usage.on_quota());
+            assert!(usage.open_destination("quota").is_empty());
+            if draw_first {
+                let shown = screen(&usage, (168, 48));
+                assert!(!shown.contains("chart could not be loaded"));
+            }
+            let as_of = if draw_first {
+                1_797_854_400_000_i64
+            } else {
+                1_797_940_800_000_i64
+            };
+            let request = one_quota_chart(usage.apply(Response {
+                request: requests.pop().unwrap(),
+                result: Ok(json!({"status":"ready","asOf":as_of})),
+            }));
+            assert_eq!(
+                request.payload(),
+                json!({"breakdown":{
+                    "group":"day","offset":0,"limit":28,"sort":"key","order":"asc",
+                    "from":1_795_564_800_000_i64,"to":1_797_984_000_000_i64
+                }})
+            );
+            let mut follow = usage.event("session.usage.updated");
+            assert!(matches!(
+                follow.as_slice(),
+                [Request::Dashboard { refresh: false, .. }]
+            ));
+            assert!(
+                usage
+                    .apply(Response {
+                        request: follow.pop().unwrap(),
+                        result: Ok(json!({"status":"ready","asOf":1_797_940_800_000_i64})),
+                    })
+                    .is_empty()
+            );
+            assert!(!screen(&usage, (80, 24)).contains("chart could not be loaded"));
+            chart(&mut usage, request, vec![day("2026-12-22", 10, 1, 3.5)]);
+            for size in SIZES {
+                let shown = screen(&usage, size);
+                assert!(shown.contains("SPEND · LAST 4 WEEKS"));
+                assert!(!shown.contains("chart could not be loaded"));
+            }
+        }
+    }
+
+    #[test]
+    fn cold_quota_coalesces_period_and_zone_edits_before_the_first_clock() {
+        let (mut usage, mut requests) = app();
+        usage.controls.zone.offset = london;
+        usage.controls.zone.name = Some("Europe/London".into());
+        assert!(usage.open_destination("quota").is_empty());
+        for key in ['p', 'p', 'p', 'z'] {
+            assert!(
+                press(&mut usage, Key::Char(key)).is_empty(),
+                "premature read on {key}"
+            );
+        }
+        assert_eq!(usage.take_zone(), Some("local"));
+        let request = one_quota_chart(usage.apply(Response {
+            request: requests.pop().unwrap(),
+            result: Ok(json!({"status":"ready","asOf":1_774_872_000_000_i64})),
+        }));
+        assert_eq!(
+            request.payload(),
+            json!({"breakdown":{
+                "group":"day","offset":0,"limit":7,"sort":"key","order":"asc",
+                "timeZone":"Europe/London","from":1_774_310_400_000_i64,"to":1_774_911_600_000_i64
+            }})
+        );
+        chart(&mut usage, request, vec![day("2026-03-30", 10, 1, 3.5)]);
+        let shown = encode(
+            &usage.frame((140, 42), 1_774_872_000_000.0, &Keymap::default()),
+            (0, 0, 140, 42),
+        );
+        assert!(shown.contains("SPEND · LAST 7 DAYS"));
+        assert!(!shown.contains("chart could not be loaded"));
+        let utc = one_quota_chart(press(&mut usage, Key::Char('z')));
+        let payload = utc.payload();
+        let query = &payload["breakdown"];
+        assert!(query.get("timeZone").is_none());
+        assert_eq!(query["from"], 1_774_310_400_000_i64);
+        assert_eq!(query["to"], 1_774_915_200_000_i64);
+    }
+
+    #[test]
+    fn cold_quota_first_and_repeated_chart_errors_stay_visible_until_recovery() {
+        let (mut usage, _) = app();
+        screen(&usage, (168, 48));
+        let mut request = one_quota_chart(usage.open_destination("quota"));
+        let payload = request.payload();
+        for result in [
+            Err(io::Error::other("connection lost")),
+            Ok(json!({"status":"error","message":"report failed"})),
+        ] {
+            assert!(usage.apply(Response { request, result }).is_empty());
+            for size in SIZES {
+                let shown = screen(&usage, size);
+                assert_eq!(
+                    shown
+                        .matches("SPEND chart could not be loaded · r retry")
+                        .count(),
+                    1
+                );
+                assert!(!shown.contains("SPEND · LAST"));
+            }
+            let mut retry = press(&mut usage, Key::Char('r'));
+            assert!(matches!(
+                retry.as_slice(),
+                [Request::Dashboard { refresh: true, .. }]
+            ));
+            request = one_quota_chart(ready_dashboard(&mut usage, retry.pop().unwrap()));
+            assert_eq!(request.payload(), payload);
+        }
+        chart(&mut usage, request, vec![day("2026-12-22", 10, 1, 3.5)]);
+        let shown = screen(&usage, (168, 48));
+        assert!(shown.contains("SPEND · LAST 4 WEEKS") && shown.contains("$3.50"));
+        assert!(!shown.contains("chart could not be loaded"));
+    }
+
+    #[test]
+    fn staged_chart_waits_for_its_own_report_after_the_summary_is_ready() {
+        for (surface, days, title) in [
+            (1, 28, "SPEND · LAST 4 WEEKS"),
+            (0, 7, "TOKENS · LAST 7 DAYS"),
+        ] {
+            let (mut usage, mut requests) = app();
+            if surface == 1 {
+                assert!(usage.open_destination("quota").is_empty());
+            }
+            screen(&usage, (168, 48));
+            let mut charts = ready_dashboard(&mut usage, requests.pop().unwrap());
+            assert_eq!(charts.len(), 1);
+            let mut request = charts.pop().unwrap();
+            let payload = request.payload();
+            assert_eq!(payload["breakdown"]["limit"], days);
+            for (attempt, result) in [
+                (
+                    1,
+                    json!({"status":"ready", "revision":"r1", "asOf":NOW, "quota":{"status":"ready","providers":[]}}),
+                ),
+                (2, json!({"status":"preparing"})),
+                (3, json!({"status":"ready", "revision":"r2", "asOf":NOW})),
+            ] {
+                let mut next = usage.apply(Response {
+                    request,
+                    result: Ok(result),
+                });
+                assert!(usage.controls.charts[surface].data.is_none());
+                for size in [(80, 24), (168, 48), (140, 60)] {
+                    let shown = screen(&usage, size);
+                    assert!(
+                        !shown.contains("chart could not be loaded"),
+                        "{title} at {attempt}: {size:?}"
+                    );
+                    assert!(!shown.contains(title), "unpublished chart: {title}");
+                }
+                assert!(
+                    matches!(next.as_slice(), [Request::Chart { surface: active, attempt: retry, .. }] if *active == surface && *retry == attempt)
+                );
+                request = next.pop().unwrap();
+                assert_eq!(request.payload(), payload);
+                let mut update = usage.event("session.usage.updated");
+                assert!(matches!(
+                    update.as_slice(),
+                    [Request::Dashboard { refresh: false, .. }]
+                ));
+                assert!(ready_dashboard(&mut usage, update.pop().unwrap()).is_empty());
+            }
+            chart(&mut usage, request, vec![day("2026-12-22", 3000, 500, 3.5)]);
+            let shown = screen(&usage, (140, 60));
+            assert!(shown.contains(title) && !shown.contains("chart could not be loaded"));
+            assert!(shown.contains(if surface == 1 { "$3.50" } else { "input 3,000" }));
+        }
+    }
+
+    #[test]
+    fn staged_chart_keeps_last_good_spend_until_the_new_window_is_ready() {
+        let (mut usage, mut requests) = app();
+        assert!(usage.open_destination("quota").is_empty());
+        screen(&usage, (168, 48));
+        let first = one_quota_chart(ready_dashboard(&mut usage, requests.pop().unwrap()));
+        chart(&mut usage, first, vec![day("2026-12-22", 3000, 500, 3.5)]);
+        let mut update = usage.event("session.usage.updated");
+        let refresh = one_quota_chart(ready_dashboard(&mut usage, update.pop().unwrap()));
+        let mut next = ready_dashboard(&mut usage, refresh);
+        let shown = screen(&usage, (168, 48));
+        assert!(shown.contains("SPEND · LAST 4 WEEKS") && shown.contains("$3.50"));
+        assert!(!shown.contains("chart could not be loaded"));
+        assert!(matches!(
+            next.as_slice(),
+            [Request::Chart {
+                surface: 1,
+                attempt: 1,
+                ..
+            }]
+        ));
+        let week = one_quota_chart(press(&mut usage, Key::Char('p')));
+        let shown = screen(&usage, (168, 48));
+        assert!(!shown.contains("SPEND · LAST 7 DAYS"));
+        assert!(
+            usage
+                .apply(Response {
+                    request: week,
+                    result: Ok(json!({"status":"ready","breakdown":{"rows":[],"total":{}}})),
+                })
+                .is_empty()
+        );
+        let settled = screen(&usage, (168, 48));
+        assert!(
+            settled.contains("SPEND · LAST 7 DAYS")
+                && settled.contains("spend · total No recorded cost")
+        );
+        assert!(!settled.contains("$3.50") && !settled.contains("$0.00"));
+        assert!(
+            usage
+                .apply(Response {
+                    request: next.pop().unwrap(),
+                    result: Err(io::Error::other("stale timeout")),
+                })
+                .is_empty()
+        );
+        assert_eq!(screen(&usage, (168, 48)), settled);
+    }
+
+    #[test]
+    fn staged_chart_exhausts_one_bounded_wait_then_accepts_an_explicit_retry() {
+        let (mut usage, mut requests) = app();
+        assert!(usage.open_destination("quota").is_empty());
+        screen(&usage, (168, 48));
+        let mut request = one_quota_chart(ready_dashboard(&mut usage, requests.pop().unwrap()));
+        let payload = request.payload();
+        for expected in 1..=CHART_ATTEMPTS {
+            let mut next = ready_dashboard(&mut usage, request);
+            assert!(
+                matches!(next.as_slice(), [Request::Chart { surface: 1, attempt, .. }] if *attempt == expected),
+                "settle {expected}"
+            );
+            request = next.pop().unwrap();
+            assert_eq!(request.payload(), payload);
+            assert!(!screen(&usage, (80, 24)).contains("chart could not be loaded"));
+        }
+        assert!(ready_dashboard(&mut usage, request).is_empty());
+        let shown = screen(&usage, (168, 48));
+        assert_eq!(
+            shown
+                .matches("SPEND chart could not be loaded · r retry")
+                .count(),
+            1
+        );
+        assert!(!shown.contains("SPEND · LAST"));
+        let mut retry = press(&mut usage, Key::Char('r'));
+        assert!(matches!(
+            retry.as_slice(),
+            [Request::Dashboard { refresh: true, .. }]
+        ));
+        let request = one_quota_chart(ready_dashboard(&mut usage, retry.pop().unwrap()));
+        assert_eq!(request.payload(), payload);
+        chart(&mut usage, request, vec![day("2026-12-22", 20, 4, 3.5)]);
+        let shown = screen(&usage, (168, 48));
+        assert!(shown.contains("$3.50") && !shown.contains("chart could not be loaded"));
+    }
+
+    #[test]
+    fn staged_chart_rejects_malformed_sections_and_ignores_superseded_settlement() {
+        for invalid in [
+            json!({"status":"ready", "breakdown":{}}),
+            json!({"status":"ready", "breakdown":{"rows":"missing"}}),
+            json!({"status":"error", "message":"report unavailable"}),
+        ] {
+            let (mut usage, mut requests) = app();
+            assert!(usage.open_destination("quota").is_empty());
+            screen(&usage, (168, 48));
+            let old = one_quota_chart(ready_dashboard(&mut usage, requests.pop().unwrap()));
+            let week = one_quota_chart(press(&mut usage, Key::Char('p')));
+            assert!(ready_dashboard(&mut usage, old).is_empty());
+            assert!(!screen(&usage, (80, 24)).contains("chart could not be loaded"));
+            assert_eq!(week.payload()["breakdown"]["limit"], 7);
+            assert!(
+                usage
+                    .apply(Response {
+                        request: week,
+                        result: Ok(invalid),
+                    })
+                    .is_empty()
+            );
+            let shown = screen(&usage, (80, 24));
+            assert_eq!(
+                shown
+                    .matches("SPEND chart could not be loaded · r retry")
+                    .count(),
+                1
+            );
+            assert!(!shown.contains("SPEND · LAST"));
         }
     }
 

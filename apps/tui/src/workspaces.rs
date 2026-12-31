@@ -1347,7 +1347,7 @@ fn recent_titles(sessions: &[Value]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{compare, encode, fixture};
+    use crate::testing::{compare, encode};
 
     const NOW: u64 = 1_000 * 24 * 60 * 60_000;
     const MINUTE: u64 = 60_000;
@@ -1692,7 +1692,7 @@ mod tests {
                 let frame = state.render(size, now, "/tmp/ycoding/palette-keyboard", Some("/root"));
                 compare(
                     name,
-                    &fixture(&format!("{name}.panel")),
+                    &crate::testing::selection_fixture(&format!("{name}.panel")),
                     &encode(&frame, (0, 0, size.0, size.1)),
                 )
             })
@@ -1732,7 +1732,7 @@ mod tests {
             );
             compare(
                 name,
-                &fixture(&format!("{name}.panel")),
+                &crate::testing::selection_fixture(&format!("{name}.panel")),
                 &encode(&frame, (0, 0, 110, 30)),
             )
         })
@@ -1796,9 +1796,8 @@ mod tests {
         ]
         .into_iter()
         .filter_map(|(name, app)| {
-            compare(
+            crate::testing::shell::check(
                 name,
-                &fixture(&format!("{name}.panel")),
                 &encode(&crate::view::frame(&app, (110, 30)), (0, 0, 110, 30)),
             )
         })

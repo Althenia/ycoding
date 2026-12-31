@@ -1,4 +1,7 @@
-use super::{execution::interrupted, index::SessionIndex, key, removal, store::Service};
+use super::{
+    execution::interrupted, index::SessionIndex, key, orchestration::retirement, removal,
+    review_fold, store::Service,
+};
 use crate::{resources::config::Configuration, skip};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,7 +15,7 @@ use ycoding_store::{
     resources,
     session::{
         EventTable, InstructionBlobTable, InstructionStateTable, PendingTable, SequenceTable,
-        SessionTable, delete_aggregate,
+        SessionTable, TaskTable, delete_aggregate,
     },
     tuple_key,
 };
@@ -177,6 +180,8 @@ impl Service {
                 }
             }
         }
+        self.retain_children(now, cutoff, active, &needed, &mut sweep, &mut instructions)
+            .await?;
         if sweep.deleted > 0 {
             match self.remove_unreferenced_instructions(instructions).await {
                 Ok(()) => {}
@@ -185,6 +190,150 @@ impl Service {
             }
         }
         Ok(sweep)
+    }
+
+    async fn retain_children<F>(
+        &self,
+        now: i64,
+        cutoff: i64,
+        active: F,
+        needed: &BTreeSet<LosslessString>,
+        sweep: &mut Sweep,
+        instructions: &mut BTreeSet<LosslessString>,
+    ) -> Result<(), Error>
+    where
+        F: Fn() -> Vec<session::Id> + Clone + Send + 'static,
+    {
+        let sessions = self.clone();
+        let candidates = crate::exec::spawn_blocking(move || {
+            let mut snapshot = sessions.client.snapshot()?;
+            let mut cursor = sessions
+                .index
+                .retention_cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let page = skip::page::<TaskTable>(&snapshot, cursor.as_deref(), PAGE, STAGE)?;
+            *cursor = page.next;
+            drop(cursor);
+            let mut candidates = Vec::new();
+            for task in page.records {
+                if task.time_updated >= cutoff
+                    || !matches!(
+                        task.state.as_str(),
+                        Some("completed" | "failed" | "cancelled")
+                    )
+                {
+                    continue;
+                }
+                let Ok(parent) = session::Id::new(task.parent_id.clone()) else {
+                    continue;
+                };
+                if let Some(target) = skip::usable(
+                    retirement::Target::from_row(&mut snapshot, &task),
+                    STAGE,
+                    &skip::item(&key(&task.session_id)),
+                    skip::UNUSABLE,
+                )? {
+                    candidates.push((parent, target));
+                }
+            }
+            Ok::<_, Error>(candidates)
+        })
+        .await
+        .map_err(|_| Error::WriterPanicked)??;
+        let mut ready = false;
+        for (parent, target) in candidates {
+            let child = target.child_id.clone();
+            if needed.contains(child.as_lossless()) {
+                continue;
+            }
+            let result = async {
+                let sessions = self.clone();
+                let running = active.clone();
+                let candidate = crate::exec::spawn_blocking(move || {
+                    let mut snapshot = sessions.client.snapshot()?;
+                    let proof = retirement::Proof::read(&snapshot);
+                    let index = sessions.index_snapshot()?;
+                    if running().contains(&target.child_id)
+                        || retirement::protection(
+                            &mut snapshot,
+                            &sessions,
+                            &index,
+                            &parent,
+                            &target,
+                            Some(cutoff),
+                            false,
+                        )?
+                        .is_some()
+                    {
+                        return Ok::<_, Error>(None);
+                    }
+                    Ok(Some((parent, target, proof)))
+                })
+                .await
+                .map_err(|_| Error::WriterPanicked)??;
+                let Some((parent, target, proof)) = candidate else {
+                    return Ok(None);
+                };
+                if !ready {
+                    ready = self.prepare_history_pruning(now).await?;
+                    if !ready {
+                        return Ok(None);
+                    }
+                }
+                let Some(permit) = retirement::Permit::acquire(self, &child) else {
+                    return Ok(None);
+                };
+                let sessions = self.clone();
+                let running = active.clone();
+                let removed = self
+                    .client
+                    .submit_reclaim(move |tx| {
+                        let index = sessions.index_snapshot()?;
+                        if running().contains(&target.child_id)
+                            || !proof.current(tx, &sessions, &index)?
+                            || retirement::protection(
+                                tx,
+                                &sessions,
+                                &index,
+                                &parent,
+                                &target,
+                                Some(cutoff),
+                                true,
+                            )?
+                            .is_some()
+                        {
+                            return Ok(None);
+                        }
+                        let id = target.child_id.as_lossless();
+                        let hashes = instruction_hashes(tx, std::slice::from_ref(id))?;
+                        retirement::delete(tx, &parent, &target, now)?;
+                        delete_aggregate(tx, id)?;
+                        Ok(Some(hashes))
+                    })?
+                    .await?;
+                if removed.is_some() {
+                    permit.retire();
+                    super::autonomy::release_removed(
+                        &self.client,
+                        std::slice::from_ref(child.as_lossless()),
+                    )
+                    .await;
+                    removal::finish(&self.client).await;
+                }
+                Ok(removed)
+            }
+            .await;
+            match result {
+                Ok(Some(hashes)) => {
+                    sweep.deleted += 1;
+                    instructions.extend(hashes);
+                }
+                Ok(None) => {}
+                Err(error) => skipped(sweep, child, error)?,
+            }
+        }
+        Ok(())
     }
 
     pub fn idle_roots(&self, cutoff: i64) -> Result<Vec<session::Id>, Error> {
@@ -330,7 +479,7 @@ impl Service {
     }
 }
 
-trait ReadStore {
+pub(super) trait ReadStore {
     fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error>;
     fn index_range<T: TableSpec>(
         &mut self,
@@ -338,6 +487,10 @@ trait ReadStore {
         query: IndexQuery<'_>,
     ) -> Result<Vec<IndexEntry<T::Record>>, Error>;
     fn execution_open(&mut self, id: &LosslessString) -> Result<bool, Error>;
+    fn requires_repair(&mut self, id: &LosslessString) -> Result<bool, Error>;
+    fn review_revision(&mut self, id: &LosslessString) -> Result<i64, Error>;
+    fn reverted_after(&mut self, id: &session::Id, seq: i64) -> Result<bool, Error>;
+    fn has_prefix(&mut self, prefix: &LosslessString) -> Result<bool, Error>;
     fn family(&mut self, root: &LosslessString) -> Result<Vec<LosslessString>, Error>;
 }
 
@@ -356,6 +509,22 @@ impl ReadStore for Write<'_> {
 
     fn execution_open(&mut self, id: &LosslessString) -> Result<bool, Error> {
         interrupted::open(self, id)
+    }
+
+    fn requires_repair(&mut self, id: &LosslessString) -> Result<bool, Error> {
+        interrupted::requires_repair_in(self, id)
+    }
+
+    fn review_revision(&mut self, id: &LosslessString) -> Result<i64, Error> {
+        review_fold::latest_in(self, id)
+    }
+
+    fn reverted_after(&mut self, id: &session::Id, seq: i64) -> Result<bool, Error> {
+        super::revert::committed_after_in(self, id, seq)
+    }
+
+    fn has_prefix(&mut self, prefix: &LosslessString) -> Result<bool, Error> {
+        Ok(resources::first_kv(self, prefix)?.is_some())
     }
 
     fn family(&mut self, root: &LosslessString) -> Result<Vec<LosslessString>, Error> {
@@ -378,6 +547,30 @@ impl ReadStore for Snapshot {
 
     fn execution_open(&mut self, id: &LosslessString) -> Result<bool, Error> {
         Ok(interrupted::open_in_snapshot(self, id)?.is_some())
+    }
+
+    fn requires_repair(&mut self, id: &LosslessString) -> Result<bool, Error> {
+        interrupted::requires_repair(self, id)
+    }
+
+    fn review_revision(&mut self, id: &LosslessString) -> Result<i64, Error> {
+        review_fold::latest_at(self, id)
+    }
+
+    fn reverted_after(&mut self, id: &session::Id, seq: i64) -> Result<bool, Error> {
+        super::revert::committed_after(self, id, seq)
+    }
+
+    fn has_prefix(&mut self, prefix: &LosslessString) -> Result<bool, Error> {
+        Ok(self
+            .scan::<resources::KvTable>(Bound::Included(&key(prefix)), Bound::Unbounded, 1)?
+            .first()
+            .is_some_and(|row| {
+                row.key
+                    .code_units()
+                    .take(prefix.len())
+                    .eq(prefix.code_units())
+            }))
     }
 
     fn family(&mut self, root: &LosslessString) -> Result<Vec<LosslessString>, Error> {
@@ -519,7 +712,14 @@ fn exempt<R: ReadStore + ?Sized>(
         let Some(row) = store.get::<SessionTable>(&key(member))? else {
             return Ok(true);
         };
-        if row.time_updated.max(row.time_active.unwrap_or(0)) >= cutoff
+        if store.get::<TaskTable>(&key(member))?.is_some()
+            || !store
+                .index_range::<TaskTable>(
+                    "session_task_parent_state_updated_idx",
+                    prefixed(&key(member), 1),
+                )?
+                .is_empty()
+            || row.time_updated.max(row.time_active.unwrap_or(0)) >= cutoff
             || row.time_pinned.is_some()
             || row.time_suspended.is_some()
             || goal_active(row.autonomy.as_ref())
@@ -550,7 +750,7 @@ fn exempt<R: ReadStore + ?Sized>(
         }))
 }
 
-fn goal_active(autonomy: Option<&JsonValue>) -> bool {
+pub(super) fn goal_active(autonomy: Option<&JsonValue>) -> bool {
     let Some(JsonValue::Object(autonomy)) = autonomy else {
         return false;
     };
@@ -688,7 +888,7 @@ fn values(value: &JsonValue) -> impl Iterator<Item = LosslessString> + '_ {
         })
 }
 
-fn prefixed(prefix: &[u8], limit: usize) -> IndexQuery<'_> {
+pub(super) fn prefixed(prefix: &[u8], limit: usize) -> IndexQuery<'_> {
     IndexQuery {
         lower: Bound::Unbounded,
         upper: Bound::Unbounded,

@@ -11,7 +11,7 @@ tags:
 - session-handoff
 generated:
   by: agent:ycoding
-  at: '2026-12-29T23:35:43+00:00'
+  at: '2026-12-30T20:19:52+00:00'
 verified: []
 sources:
 - id: review
@@ -38,9 +38,9 @@ The native Meeting service owns history. Opening a saved review does not open a 
 
 [Configure](./configuration.md) the independent `yminutes` stdio server in the Location. Use a project file with an explicit provider or a scoped package handle without a new transcription. After a lost reply, inspect the saved meeting and YMinutes status. If a package was saved before its evidence page failed, reopen the package in the original Session to finish that meeting without another transcription.[^setup][^mcp]
 
-Select a visual moment with a frame ID or an unmixed speech interval of up to 5 minutes. A preview requires retained media and `artifact_read_v1` on that result. A handle alone is not playable. Requesting a clip does not start playback. Only play verified audio on a private output. The host must read at most 16 MiB in 524,288-byte chunks and check the full length and SHA-256. Without the descriptor, update YMinutes and continue with the transcript. Do not fetch a whole resource or submit the recording again.[^review][^mcp][^wire]
+Select a visual moment with a frame ID or an unmixed speech interval of up to 5 minutes. A preview requires retained media and `artifact_read_v1` on that result. A handle alone is not playable. Read the specified revision in aligned 524,288-byte chunks and verify the complete size and digest before opening. Requesting a clip does not start playback. Only play verified audio on a private output. The host must read at most 16 MiB in 524,288-byte chunks and check the full length and SHA-256. Without the descriptor, update YMinutes and continue with the transcript. Do not fetch a whole resource or submit the recording again.[^review][^mcp][^wire]
 
-Passive capture selects one source on the runtime computer. Screen alone requires Google `gemini-4-live`. YMinutes receives `record: false`; a provider can still receive the input. Use the original project Session to stop. Recovery checks the original capture before requesting another stop. A gap counts towards partial coverage, not as a quotation.[^setup][^mcp][^wire]
+Passive capture selects one microphone or remote audio source on the runtime computer. Import screen evidence from a recording or package. YMinutes receives `record: false`; a provider can still receive the input. Use the original project Session to stop. Recovery checks the original capture before requesting another stop. A gap counts towards partial coverage, not as a quotation.[^setup][^mcp][^wire]
 
 Only finalized moments can support a finding. Project citations identify the inspected line range and a content digest, not a Git commit. A project impact needs a project citation. The tool-free Session model performs analysis; only inspected paths can cue [Harness² lessons](./harness.md). Corrections retain the original and invalidate dependent confirmations. An interrupted analysis may have a committed checkpoint. Inspect the private Session before continuing; the same unresolved batch is blocked.[^review]
 

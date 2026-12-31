@@ -465,17 +465,32 @@ fn hide_project_sessions(app: &mut App, family: &BTreeSet<String>) {
     }
 }
 
+pub(crate) fn retired_child(app: &mut App, id: &str) {
+    apply_lifecycle(
+        app,
+        id,
+        Lifecycle::Deleted,
+        Some(BTreeSet::from([id.to_owned()])),
+    );
+}
+
 fn commit(app: &mut App, id: &str, change: Lifecycle) {
+    apply_lifecycle(app, id, change, None);
+}
+
+fn apply_lifecycle(app: &mut App, id: &str, change: Lifecycle, exact: Option<BTreeSet<String>>) {
     if deleted(app, id) {
         return;
     }
     if change == Lifecycle::Deleted {
-        let family = deletion_family(app, id);
+        let single = exact.is_some();
+        let family = exact.unwrap_or_else(|| deletion_family(app, id));
         hide_project_sessions(app, &family);
         let remove = |rows: &mut Vec<Value>| {
             rows.retain(|row| {
                 field(row, "id").is_none_or(|key| !family.contains(key))
-                    && field(row, "parentID").is_none_or(|parent| !family.contains(parent))
+                    && (single
+                        || field(row, "parentID").is_none_or(|parent| !family.contains(parent)))
             })
         };
         remove(&mut app.list);
@@ -626,6 +641,10 @@ pub(crate) fn heading(app: &App) -> &'static str {
         _ if app.choosing_session() && !app.choosing_primary() => "Choose a Session",
         _ => TITLE,
     }
+}
+
+pub(crate) fn browsing_retired(app: &App) -> bool {
+    matches!(app.modal, Modal::Sessions(_)) && app.switcher.tab != 0
 }
 
 pub(crate) fn disconnected(app: &mut App) {

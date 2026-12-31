@@ -9,6 +9,7 @@ pub mod dots;
 pub mod event_feed;
 pub mod exec;
 pub mod extension;
+pub mod feature_value;
 pub mod generation_activity;
 pub mod harness;
 pub mod instructions;

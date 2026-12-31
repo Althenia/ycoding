@@ -6,6 +6,9 @@ use ycoding_core::tools::{
 };
 use ycoding_schema::{JsonValue, parse_json};
 
+#[path = "code_mode_unified_native_cases/mod.rs"]
+mod cases;
+
 fn registry() -> Registry {
     let roots = ycoding_core::resources::config::Roots::development(
         &std::env::temp_dir().join("ycoding-unified-native-tests"),

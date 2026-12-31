@@ -343,6 +343,40 @@ const OFF: telemetry::ConsentInput = telemetry::ConsentInput {
 };
 
 #[compio::test]
+async fn changing_collection_period_drops_the_verified_work_window_but_not_operational_state() {
+    let (store, service, clock) = world();
+    let client = store.client();
+    let present = |key: &str| {
+        resources::get_kv(&client.snapshot().unwrap(), &key.into())
+            .unwrap()
+            .is_some()
+    };
+    consent(&service, true).await;
+    client
+        .submit(|tx| {
+            let empty = Document::new(parse_json("[]").unwrap())?;
+            resources::set_kv(tx, &"telemetry.verified.v1".into(), &empty, 1)?;
+            resources::set_kv(tx, &"learning.control".into(), &empty, 1)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(present("telemetry.verified.v1"));
+    clock.store(2, Ordering::SeqCst);
+    consent(&service, false).await;
+    assert!(
+        !present("telemetry.verified.v1"),
+        "withdrawal must immediately forget the learning window"
+    );
+    clock.store(3, Ordering::SeqCst);
+    consent(&service, true).await;
+    assert!(!present("telemetry.verified.v1"));
+    assert!(present("learning.control"));
+    drop(service);
+    store.shutdown().unwrap();
+}
+
+#[compio::test]
 async fn turning_off_answers_before_anything_is_erased_and_erases_behind() {
     let (store, service, _) = world();
     consent(&service, true).await;
@@ -778,43 +812,78 @@ async fn retention_boundary_read_write_housekeeping_and_ten_thousand_cap() {
 
 #[compio::test]
 async fn append_acknowledges_committed_samples_while_the_mirror_is_offline() {
-    let store = Store::disposable(Options::core(), CATALOG, Metadata::new([1; 16], 1)).unwrap();
-    let client = store.client();
-    let service = Service::with_clock(
-        client.clone(),
-        Arc::new(|| RETENTION_MS + 1),
-        Arc::new(Settings::default),
-    );
-    consent(&service, true).await;
-    let expired = Document::new(sample().encode()).unwrap();
-    client
-        .submit(move |tx| resources::append_latency(tx, 0, &expired).map(|_| ()))
-        .unwrap()
+    for privacy_purge in [false, true] {
+        let store = Store::disposable(Options::core(), CATALOG, Metadata::new([1; 16], 1)).unwrap();
+        let client = store.client();
+        let service = Service::with_clock(
+            client.clone(),
+            Arc::new(|| RETENTION_MS + 1),
+            Arc::new(Settings::default),
+        );
+        consent(&service, true).await;
+        let expired = Document::new(sample().encode()).unwrap();
+        client
+            .submit(move |tx| resources::append_latency(tx, 0, &expired).map(|_| ()))
+            .unwrap()
+            .await
+            .unwrap();
+        if privacy_purge {
+            client
+                .submit(|tx| analytics::privacy_changed(tx, Vec::new(), true).map(|_| ()))
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        let before = privacy_generation(&store);
+        assert!(matches!(
+            client.analytics(),
+            Err(analytics::Error::Unavailable)
+        ));
+        assert_eq!(service.append(vec![sample()]).await, Ok(1));
+        assert_eq!(count_rows(&store), 1);
+        assert_eq!(privacy_generation(&store), before);
+        if !privacy_purge {
+            assert_trim_left_reports_readable(&store);
+        }
+        ycoding_core::exec::spawn_blocking(move || {
+            let _reports = report_support::start(client.clone());
+            let handle = client.analytics().unwrap();
+            let query = || {
+                vec![
+                    analytics::Query {
+                        sql: "SELECT count(*) FROM web_latency",
+                        parameters: vec![],
+                        max_rows: 1,
+                    },
+                    analytics::Query {
+                        sql: "SELECT id, received_at FROM web_latency",
+                        parameters: vec![],
+                        max_rows: 1,
+                    },
+                ]
+            };
+            let one_sample = vec![
+                vec![vec![analytics::Value::BigInt(1)]],
+                vec![vec![
+                    analytics::Value::BigInt(2),
+                    analytics::Value::BigInt(RETENTION_MS + 1),
+                ]],
+            ];
+            if privacy_purge {
+                assert!(matches!(
+                    handle.report(query()),
+                    Err(analytics::Error::Privacy)
+                ));
+            } else {
+                assert_eq!(handle.report(query()).unwrap(), one_sample);
+            }
+            while handle.maintain().unwrap() == analytics::Maintenance::Pending {}
+            assert_eq!(handle.report(query()).unwrap(), one_sample);
+        })
         .await
         .unwrap();
-    let accepted = service.append(vec![sample()]).await;
-    assert_eq!(count_rows(&store), 1);
-    let reports = report_support::start(client.clone());
-    let handle = client.analytics().unwrap();
-    let query = || {
-        vec![analytics::Query {
-            sql: "SELECT count(*) FROM web_latency",
-            parameters: vec![],
-            max_rows: 1,
-        }]
-    };
-    assert!(matches!(
-        handle.report(query()),
-        Err(analytics::Error::Privacy)
-    ));
-    while handle.maintain().unwrap() == analytics::Maintenance::Pending {}
-    assert_eq!(
-        handle.report(query()).unwrap(),
-        vec![vec![vec![analytics::Value::BigInt(1)]]]
-    );
-    assert_eq!(accepted, Ok(1));
-    drop(reports);
-    store.shutdown().unwrap();
+        store.shutdown().unwrap();
+    }
 }
 
 #[compio::test]

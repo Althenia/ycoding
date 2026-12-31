@@ -1,6 +1,43 @@
 use super::*;
 use gpui::{PlatformInput, ScrollDelta, ScrollEvent};
 
+pub(super) fn reveal(
+    id: &str,
+    viewport: [f32; 4],
+    window: &Window,
+    cx: &mut App,
+) -> Result<bool, String> {
+    let [left, top, width, height] = viewport;
+    let [x, y, w, h] = probe(id).ok_or_else(|| format!("Missing {id}"))?;
+    let size = window.viewport_size();
+    if left < 0.
+        || top < 0.
+        || left + width > f32::from(size.width)
+        || top + height > f32::from(size.height)
+        || x < left
+        || x + w > left + width
+        || w <= 0.
+        || h <= 0.
+        || h > height
+    {
+        return Err(format!("{id} cannot fit: {x},{y} {w}x{h} in {viewport:?}"));
+    }
+    if y >= top && y + h <= top + height {
+        return Ok(true);
+    }
+    let middle = top + height / 2.;
+    defer_input(
+        window,
+        cx,
+        [PlatformInput::Scroll(ScrollEvent {
+            position: gpui::point(px(left + width / 2.), px(middle)),
+            delta: ScrollDelta::Pixels(gpui::point(px(0.), px(middle - y - h / 2.))),
+            ..Default::default()
+        })],
+    );
+    Ok(false)
+}
+
 pub(super) fn pull(scroll: &ScrollHandle, window: &mut Window, cx: &mut App) {
     let position = scroll.bounds().center();
     defer_input(

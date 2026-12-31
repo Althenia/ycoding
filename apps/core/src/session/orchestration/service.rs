@@ -1,6 +1,7 @@
 use super::{
     ceiling,
     identity::Launch,
+    retirement::ResourceAdmission,
     view::{self, Rendered, TEAM_VIEW_BYTES, task_from_row, truncate_utf8},
 };
 use crate::{
@@ -20,7 +21,6 @@ use crate::{
         shared_context, step_boundary, store,
         usage_attribution::{self, Attribution},
     },
-    skip,
     tools::policy::{
         ANSWER_THRESHOLD,
         goal_answer::{GOAL_VIA, GoalReconsider},
@@ -298,7 +298,7 @@ pub struct Service {
     pub(super) sessions: store::Service,
     pub(super) execution: Arc<dyn Execution>,
     autonomy: autonomy::Service,
-    locks: Arc<Mutex<BTreeMap<LosslessString, Arc<maitake_sync::Mutex<()>>>>>,
+    locks: step_boundary::Registry<TaskLock>,
     held: Arc<Mutex<BTreeMap<LosslessString, Reservation>>>,
     reconciled: Arc<ReconciliationState>,
     reviews: Option<crate::tools::policy::Reviews>,
@@ -315,6 +315,14 @@ pub struct QuestionSnapshot {
 }
 
 pub type Atomic = Arc<dyn Fn(&mut Write<'_>) -> Result<bool, ycoding_store::Error> + Send + Sync>;
+
+type TaskLock = Arc<maitake_sync::Mutex<()>>;
+
+pub(super) struct TaskGuard {
+    _admission: ResourceAdmission,
+    _lock: maitake_sync::OwnedMutexGuard<(), maitake_sync::blocking::DefaultMutex>,
+    _entry: Arc<step_boundary::Keyed<TaskLock>>,
+}
 
 struct Automatic {
     via: &'static str,
@@ -688,6 +696,10 @@ impl Service {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(child_id.as_lossless());
+        self.reviewed_questions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(owner, _)| owner != child_id.as_lossless());
     }
 
     pub fn list(&self, parent_id: &session::Id) -> Result<Vec<Task>, Error> {
@@ -2258,11 +2270,11 @@ impl Service {
             return Ok(0);
         }
         let retry = remaining.clone();
-        let client = self.sessions.client.clone();
+        let sessions = self.sessions.clone();
         let rows = crate::exec::spawn_blocking(
             move || -> Result<Vec<ycoding_store::session::Task>, ycoding_store::Error> {
-                let snapshot = client.snapshot()?;
                 if let Some(retry) = retry {
+                    let snapshot = sessions.client.snapshot()?;
                     let mut rows = Vec::new();
                     for (id, revision) in retry {
                         if let Some(row) = snapshot.get::<TaskTable>(&key(&id))?
@@ -2274,12 +2286,7 @@ impl Service {
                     }
                     return Ok(rows);
                 }
-                let mut rows = skip::all::<TaskTable>(&snapshot, "stale tasks")?
-                    .into_iter()
-                    .filter(|row| ACTIVE.contains(&state_of(row).as_str()))
-                    .collect::<Vec<_>>();
-                rows.sort_by(|left, right| left.session_id.cmp(&right.session_id));
-                Ok(rows)
+                super::recovery::registered_tasks(&sessions, false)
             },
         )
         .await
@@ -2396,18 +2403,13 @@ impl Service {
             .get::<TaskTable>(&key(child_id.as_lossless()))?)
     }
 
-    pub(super) async fn lock(
-        &self,
-        id: &LosslessString,
-    ) -> maitake_sync::OwnedMutexGuard<(), maitake_sync::blocking::DefaultMutex> {
-        let lock = self
-            .locks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry(id.clone())
-            .or_default()
-            .clone();
-        lock.lock_owned().await
+    pub(super) async fn lock(&self, id: &LosslessString) -> TaskGuard {
+        let entry = step_boundary::Keyed::acquire(&self.locks, id.clone(), TaskLock::default);
+        TaskGuard {
+            _admission: ResourceAdmission::acquire(&self.sessions, id).await,
+            _lock: Arc::clone(&*entry).lock_owned().await,
+            _entry: entry,
+        }
     }
 
     async fn request_cancel(&self, child_id: &session::Id) -> Result<(), Error> {
@@ -2538,10 +2540,7 @@ impl Service {
             );
         }
         if settles {
-            self.held
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(child_id.as_lossless());
+            self.release_reservation(child_id);
         }
         Ok(())
     }
@@ -2766,7 +2765,7 @@ pub(super) const ACTIVE: [&str; 5] = [
     "supervising",
     "cancelling",
 ];
-pub(super) const TERMINAL: [&str; 4] = ["cancelled", "completed", "failed", "lost"];
+pub(in crate::session) const TERMINAL: [&str; 4] = ["cancelled", "completed", "failed", "lost"];
 
 pub(super) fn question_fingerprint(
     row: &ycoding_store::session::Task,

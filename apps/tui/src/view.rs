@@ -38,7 +38,10 @@ enum RowSource<'a> {
 
 struct DeferredRows<'a> {
     app: &'a App,
+    videos: Option<Arc<[crate::video::Card]>>,
     source: RowSource<'a>,
+    history: Option<std::rc::Rc<crate::session::recorded_history::Rows>>,
+    prompt: crate::message::Prompt,
     root: bool,
     closing: (bool, bool),
     now: u64,
@@ -77,7 +80,13 @@ impl TranscriptBlock<'_> {
                 (rows.root, rows.closing),
                 rows.now,
                 rows.width,
-                (rows.selected.as_ref(), rows.latest),
+                Adornments {
+                    history: rows.history.as_deref(),
+                    prompt: rows.prompt,
+                    active_find: rows.selected.as_ref(),
+                    latest_todo: rows.latest,
+                    videos: rows.videos.as_deref().unwrap_or_default(),
+                },
                 &mut Default::default(),
             )
             .into();
@@ -353,6 +362,7 @@ impl LayoutContext<'_> {
 
 struct CachedMessage {
     bytes: usize,
+    videos: Option<Arc<[crate::video::Card]>>,
     markdown_bytes: usize,
     line_bytes: usize,
     height: usize,
@@ -362,6 +372,8 @@ struct CachedMessage {
     closing: (bool, bool),
     time: Option<u64>,
     receipt: Option<(String, Color, bool)>,
+    history: Option<std::rc::Rc<crate::session::recorded_history::Rows>>,
+    prompt: crate::message::Prompt,
     highlight: Option<(String, usize, String)>,
     todo_key: Option<(bool, Option<String>)>,
     markdown: crate::message::MarkdownCache,
@@ -417,6 +429,75 @@ pub(crate) fn repair_lines(notice: &str, width: usize) -> Vec<Line> {
     lines
 }
 
+fn prompt_rows(
+    app: &App,
+    messages: &[&Value],
+    changes: &BTreeMap<&str, Vec<&Value>>,
+) -> Vec<crate::message::Prompt> {
+    use crate::message::{Prompt, displayed_minute};
+    let selected = app.selected_prompt();
+    let mut rows = vec![Prompt::default(); messages.len()];
+    let mut start = 0;
+    let mut previous = None;
+    for (index, &message) in messages.iter().enumerate() {
+        let Some(id) = field(message, "id").filter(|_| message["type"] == "user") else {
+            previous = None;
+            continue;
+        };
+        let meta = &message["metadata"];
+        let minute = displayed_minute(app, message);
+        let origin = field(meta, "inputOrigin");
+        let speaker = match origin {
+            Some("coordination") => Some("Project"),
+            Some("subagent") => Some("Subagent"),
+            Some("runtime") => Some("Runtime"),
+            Some("plugin") => Some("Plugin"),
+            Some("review") => Some("Review"),
+            _ => None,
+        };
+        let key = (app.settings.grouping()
+            && origin == Some("direct")
+            && minute.is_some()
+            && field(message, "text").is_some_and(|text| !text.trim().is_empty())
+            && message["time"]["consumed"].is_u64()
+            && message["retry"].is_null()
+            && message["error"].is_null()
+            && meta["coordination"].is_null()
+            && meta["ycoding.shortened"] != true
+            && meta["remoteMcp"].is_null()
+            && field(message, "sessionID")
+                .is_none_or(|session| Some(session) == app.id.as_deref()))
+        .then_some((
+            minute,
+            &meta["nativeSource"],
+            &meta["authorID"],
+            &message["authorID"],
+            &message["delivery"],
+        ));
+        let continuation = key.is_some() && previous == key;
+        if !continuation {
+            start = index;
+        }
+        let focused = selected == Some(id);
+        rows[index] = Prompt {
+            continuation,
+            selected: focused,
+            minute,
+            speaker,
+            feedback: if focused { app.prompt_feedback() } else { None },
+            ..Default::default()
+        };
+        if focused {
+            rows[start].position = Some((index - start + 1, 0));
+        }
+        if let Some((_, count)) = &mut rows[start].position {
+            *count = index - start + 1;
+        }
+        previous = if changes.contains_key(id) { None } else { key };
+    }
+    rows
+}
+
 fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let resident = &app.transcript.messages;
     let sequence = crate::recall::Sequence::new(app);
@@ -433,6 +514,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let end = (start + WINDOW).min(count);
     let messages = (start..end).map(message).collect::<Vec<_>>();
     let latest_todo = std::cell::OnceCell::new();
+    let video_index = std::cell::OnceCell::new();
     let replaced_activations = messages
         .iter()
         .filter(|message| message["type"] == "recall")
@@ -533,7 +615,9 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             captured.entry(id).or_default().push(group);
         }
     }
-    for &message in &messages {
+    let prompts = prompt_rows(app, &messages, &captured);
+    let history = crate::session::recorded_history::project(&messages, app.settings.grouping());
+    for ((&message, prompt), history) in messages.iter().zip(prompts).zip(history) {
         let Some(id) = field(message, "id") else {
             continue;
         };
@@ -568,11 +652,26 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 latest.and_then(|(message, part)| (message == id).then(|| part.to_owned())),
             )
         });
+        let videos = message["content"]
+            .as_array()
+            .filter(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part["type"] == "tool" && crate::video::tool(part))
+            })
+            .and_then(|_| {
+                video_index
+                    .get_or_init(|| crate::video::Index::new(app))
+                    .rows(id)
+            });
         let cached = cache.messages.get(id).filter(|entry| {
             entry.message.as_ref() == message
+                && entry.videos == videos
                 && entry.closing == closing
                 && entry.time == time
                 && entry.receipt == receipt
+                && entry.prompt == prompt
+                && entry.history == history
                 && entry.todo_key == todo_key
                 && entry.highlight == highlight
         });
@@ -593,7 +692,13 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 (root, closing),
                 now,
                 width,
-                (selected, latest),
+                Adornments {
+                    prompt,
+                    history: history.as_deref(),
+                    active_find: selected,
+                    latest_todo: latest,
+                    videos: videos.as_deref().unwrap_or_default(),
+                },
                 &mut markdown,
             )
             .into();
@@ -602,6 +707,8 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 + size_of::<Value>()
                 + id.len()
                 + value_bytes(message)
+                + history.as_ref().map_or(0, |rows| rows.bytes())
+                + videos.as_deref().map_or(0, crate::video::Card::storage)
                 + receipt.as_ref().map_or(0, |(text, _, _)| text.capacity())
                 + highlight
                     .as_ref()
@@ -640,6 +747,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                         id.into(),
                         CachedMessage {
                             bytes,
+                            videos: videos.clone(),
                             markdown_bytes,
                             line_bytes,
                             height: lines.len(),
@@ -649,6 +757,8 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                             closing,
                             time,
                             receipt,
+                            history: history.clone(),
+                            prompt,
                             highlight,
                             todo_key,
                             markdown,
@@ -697,7 +807,10 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             lines: Default::default(),
             deferred: Some(DeferredRows {
                 app,
+                videos,
                 source,
+                history,
+                prompt,
                 root,
                 closing,
                 now,
@@ -730,7 +843,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             result.push(
                 id,
                 crate::message::user_as(
-                    true,
+                    Some(app.pending_prompt(id)),
                     text,
                     pending["data"]["files"]
                         .as_array()
@@ -758,7 +871,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             result.push(
                 &submission.id,
                 crate::message::user_as(
-                    true,
+                    Some(app.pending_prompt(&submission.id)),
                     submission.text(),
                     &submission.files(),
                     submission.skills(),
@@ -848,18 +961,34 @@ fn captured_lines(
     changes
 }
 
+#[derive(Default)]
+struct Adornments<'a> {
+    history: Option<&'a crate::session::recorded_history::Rows>,
+    prompt: crate::message::Prompt,
+    active_find: Option<&'a crate::find::Match>,
+    latest_todo: Option<(&'a str, &'a str)>,
+    videos: &'a [crate::video::Card],
+}
+
 fn message_lines(
     app: &App,
     message: &Value,
     (root, (closing, waiting)): (bool, (bool, bool)),
     now: u64,
     width: usize,
-    (active_find, latest_todo): (Option<&crate::find::Match>, Option<(&str, &str)>),
+    Adornments {
+        history,
+        prompt,
+        active_find,
+        latest_todo,
+        videos,
+    }: Adornments<'_>,
     markdown_cache: &mut crate::message::MarkdownCache,
 ) -> Vec<Line> {
     let width = width + 2;
     let mut context = crate::message::Assistant {
         app,
+        videos,
         root,
         closing,
         waiting,
@@ -911,7 +1040,7 @@ fn message_lines(
         Some("user") => {
             let still = app.transcript.still || !app.settings.animations();
             let mut lines = crate::message::user_as(
-                true,
+                Some(prompt),
                 message["text"].as_str().unwrap_or_default(),
                 message["files"]
                     .as_array()
@@ -932,7 +1061,7 @@ fn message_lines(
             terminal::mark(&mut lines, 0, terminal::Node::Prompt);
             lines
         }
-        Some("assistant") => crate::message::assistant(&mut context, message, width),
+        Some("assistant") => crate::message::assistant_rows(&mut context, message, width, history),
         _ => crate::message::other(&context, message, width),
     }
 }
@@ -1350,6 +1479,45 @@ fn viewport_layout(
     ))
 }
 
+pub(crate) fn step_prompt(app: &mut App, size: Size, down: bool) -> bool {
+    let Some((viewport, layout)) = viewport_layout(app, size) else {
+        return false;
+    };
+    let prompts = layout
+        .blocks
+        .iter()
+        .filter(|block| app.prompt_text(block.id).is_some())
+        .collect::<Vec<_>>();
+    if prompts.is_empty() {
+        return false;
+    }
+    let current = app
+        .selected_prompt()
+        .and_then(|id| prompts.iter().position(|b| b.id == id));
+    let next = if down {
+        current.map_or(0, |n| (n + 1).min(prompts.len() - 1))
+    } else {
+        current.map_or(prompts.len() - 1, |n| n.saturating_sub(1))
+    };
+    let target = prompts[next];
+    let top = target.start;
+    let bottom = top + target.height.min(viewport.rows);
+    let anchor = if top < viewport.start {
+        layout.anchor_at(top)
+    } else if bottom > viewport.start + viewport.rows {
+        layout.anchor_at(bottom - viewport.rows)
+    } else {
+        None
+    };
+    let id = target.id.to_owned();
+    if anchor.is_some() {
+        crate::navigate::scrolled(app);
+        app.transcript.anchor = anchor;
+    }
+    app.select_prompt(Some(id));
+    true
+}
+
 fn resolve_point(layout: &TranscriptLayout<'_>, point: &Point) -> Option<usize> {
     layout
         .blocks
@@ -1702,6 +1870,10 @@ fn item(id: String, row: usize, cols: std::ops::Range<usize>) -> Hotspot {
 }
 
 fn foreground(app: &App, size: Size, frame: &mut Frame) {
+    if app.inspecting() {
+        app.render_inspection(frame, size);
+        return;
+    }
     if let Some(menu) = &app.message_menu {
         let mut hits = app.page_spots.borrow_mut();
         hits.clear();
@@ -1741,6 +1913,8 @@ fn foreground(app: &App, size: Size, frame: &mut Frame) {
 }
 
 pub(crate) fn frame(app: &App, size: Size) -> Frame {
+    app.landscape.begin(app);
+    let _layout = atelier::layout_scope(app, size);
     let now = std::time::Instant::now();
     app.page_spots.borrow_mut().clear();
     let reconnect = app.reconnect_overlay_age(now);
@@ -1768,6 +1942,7 @@ pub(crate) fn frame(app: &App, size: Size) -> Frame {
             );
         }
         foreground(app, size, &mut frame);
+        crate::video::resolve(app, &mut frame);
         crate::image_view::resolve(app, &mut frame);
         frame
     };
@@ -1780,6 +1955,7 @@ pub(crate) fn frame(app: &App, size: Size) -> Frame {
     }
     crate::theme::accent(&mut frame, app.settings.accent(), theme, light);
     if reconnect.is_none()
+        && !app.inspecting()
         && !app.finder_open()
         && app.more_tools.is_none()
         && app.message_menu.is_none()
@@ -1821,7 +1997,7 @@ fn steering_notice(app: &App) -> Option<String> {
         })
 }
 
-fn modal_overlay_open(app: &App) -> bool {
+pub(crate) fn modal_overlay_open(app: &App) -> bool {
     let modal = match &app.modal {
         Modal::None | Modal::Mcp(_) => false,
         Modal::Workspaces(state) => state.overlay_open(),
@@ -2689,10 +2865,14 @@ fn workspace_frame(app: &App, size: Size) -> Frame {
             || crate::actions::engaged(app)
             || crate::drafting::overlay_open(app)
             || crate::navigate::engaged(app)
-            || crate::skills::dialog_open(app)
+            || crate::skills::dialog_open(app) && !crate::skills::page(app)
             || crate::composer::project_confirmation(app).is_some()
         {
             app.page_spots.borrow_mut().clear();
+        } else if crate::skills::page(app) {
+            app.page_spots.borrow_mut().retain(|hit| {
+                hit.row < atelier::bar_rows(size.1) && hit.intent == atelier::Intent::Finder
+            });
         }
         crate::history::overlay(app, &mut frame, size);
         crate::actions::overlay(app, &mut frame, size);
@@ -3070,7 +3250,7 @@ fn frame_for(app: &App, size: Size, tick: usize) -> Frame {
         Modal::Usage(usage) => {
             let skip = crate::usage::PAGE_SKIP;
             let body = crate::atelier::page_body(size, skip);
-            let body = usage.frame(body, now as f64, &app.keymap);
+            let body = usage.session_frame(app, body, now as f64);
             crate::atelier::page_frame(app, size, "Usage", tick, body, skip)
         }
         Modal::Context(page) => {
@@ -3342,6 +3522,7 @@ pub(crate) fn session_identity(app: &App) -> chrome::Identity<'_> {
         }),
         model: chrome::model_label(model, &app.models, &app.providers),
         model_speed_ink: chrome::model_speed_ink(model, &app.models),
+        profile: field(model, "profile"),
         variant: field(model, "variant"),
         pending: pending_agent(app).into_iter().collect(),
     }
@@ -3353,31 +3534,6 @@ fn pending_agent(app: &App) -> Option<String> {
     let current = resolved_session_agent(app).map(|id| agent_display_name(&app.agents, id));
     (current.map(|agent| agent.to_lowercase()) != Some(name.to_lowercase()))
         .then(|| format!("→ {name}"))
-}
-
-fn review_count_label(app: &App) -> Option<String> {
-    let count = crate::composer::review_count(app);
-    (app.online && app.id.is_some() && count > 0).then(|| format!(" · Review {count}"))
-}
-
-pub(crate) fn review_cue_at(
-    app: &App,
-    frame: &Frame,
-    size: (usize, usize),
-    row: usize,
-    col: usize,
-) -> bool {
-    if !app.online || app.id.is_none() || row != 0 || col >= size.0 {
-        return false;
-    }
-    let (Some(line), Some(review)) = (frame.lines.get(row), review_count_label(app)) else {
-        return false;
-    };
-    let label = review.trim_start_matches(" · ");
-    line.text.rfind(label).is_some_and(|start| {
-        let first = terminal::cell_width(&line.text[..start]);
-        (first..first + terminal::cell_width(label)).contains(&col)
-    })
 }
 
 pub(crate) fn top_status(app: &App, tick: usize) -> chrome::Status {
@@ -3422,7 +3578,6 @@ pub(crate) fn top_status(app: &App, tick: usize) -> chrome::Status {
                 format!("then: {}", hints.join(" · "))
             },
             color: chrome::INFO,
-            spinner: None,
         };
     }
     if app.answer_pending() || app.approval_pending() {
@@ -3434,7 +3589,6 @@ pub(crate) fn top_status(app: &App, tick: usize) -> chrome::Status {
             }
             .into(),
             color: chrome::INFO,
-            spinner: None,
         };
     }
     if let Some((message, failed)) = app.discovery_notice() {
@@ -3445,21 +3599,18 @@ pub(crate) fn top_status(app: &App, tick: usize) -> chrome::Status {
             } else {
                 chrome::INFO
             },
-            spinner: None,
         };
     }
     if app.danger && app.online && (app.id.is_none() || app.fresh) {
         return chrome::Status {
             label: terminal::safe(&app.notice),
             color: chrome::ERROR,
-            spinner: None,
         };
     }
     if app.message_menu.is_some() && app.notice.starts_with(crate::message_menu::NOTICE) {
         return chrome::Status {
             label: terminal::safe(&app.notice),
             color: chrome::INFO,
-            spinner: None,
         };
     }
     session_status(app, tick)
@@ -3472,6 +3623,7 @@ pub(crate) fn chosen(app: &App) -> crate::atelier::Chosen {
             agent: identity.agent,
             model: identity.model,
             speed: identity.model_speed_ink,
+            profile: identity.profile.map(str::to_owned),
             variant: identity.variant.map(str::to_owned),
             pending: identity.pending.into_iter().next(),
         };
@@ -3498,6 +3650,10 @@ pub(crate) fn chosen(app: &App) -> crate::atelier::Chosen {
         speed: model
             .as_ref()
             .and_then(|model| chrome::model_speed_ink(model, &app.models)),
+        profile: model
+            .as_ref()
+            .and_then(|model| field(model, "profile"))
+            .map(str::to_owned),
         variant: model
             .as_ref()
             .and_then(|model| field(model, "variant"))
@@ -3506,8 +3662,8 @@ pub(crate) fn chosen(app: &App) -> crate::atelier::Chosen {
     }
 }
 
-pub(crate) fn session_status(app: &App, tick: usize) -> chrome::Status {
-    use crate::chrome::{SUBDUED, SUCCESS, WARNING};
+pub(crate) fn session_status(app: &App, _tick: usize) -> chrome::Status {
+    use crate::chrome::{SUBDUED, WARNING};
     if !app.online {
         let label = if app.notice == "Connecting" {
             "Connecting…"
@@ -3517,89 +3673,64 @@ pub(crate) fn session_status(app: &App, tick: usize) -> chrome::Status {
         return chrome::Status {
             label: label.into(),
             color: SUBDUED,
-            spinner: None,
         };
     }
     if let Some(error) = &app.session_sync_error {
         return chrome::Status {
             label: format!("{} · Ctrl+R", terminal::safe(error)),
             color: WARNING,
-            spinner: None,
         };
     }
     if app.id.is_some() && !app.transcript.info.is_object() {
         return chrome::Status {
             label: "Loading session…".into(),
             color: SUBDUED,
-            spinner: None,
         };
     }
     if let Some(problem) = app.model_switch_problem() {
         return chrome::Status {
             label: terminal::safe(problem),
             color: WARNING,
-            spinner: None,
         };
     }
     if app.preferred_models.contains_key(&app.id) && app.id.is_some() {
         return chrome::Status {
             label: "Model pending".into(),
             color: chrome::INFO,
-            spinner: None,
         };
     }
-    let (label, color, spinner) = if app.transcript.running {
-        let frame = if app.settings.animations() {
-            ["..●", ".●.", "●.."][tick % 3]
-        } else {
-            "⋯"
-        };
-        ("", SUCCESS, Some(frame))
-    } else if app
-        .transcript
-        .messages
-        .iter()
-        .rev()
-        .find(|message| message["type"] == "assistant")
-        .and_then(|message| field(&message["error"], "type"))
-        .is_some_and(|kind| kind.starts_with("provider."))
-    {
-        ("provider error", crate::chrome::ERROR, None)
-    } else if app.id.is_some() && !app.fresh {
-        ("", SUBDUED, None)
-    } else {
-        ("ready", SUBDUED, None)
-    };
-    let deferred = app.autonomy["effective"]["deferred"] == true;
-    let color = chrome::autonomy_accent(&app.autonomy).unwrap_or(color);
-    let mut label = if deferred {
-        format!("deferred · {label}")
-    } else {
-        label.into()
-    };
-    if let Some(review) = review_count_label(app) {
-        label.push_str(&review);
-    }
+    let failed = !app.transcript.running
+        && app
+            .transcript
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message["type"] == "assistant")
+            .and_then(|message| field(&message["error"], "type"))
+            .is_some_and(|kind| kind.starts_with("provider."));
     chrome::Status {
-        label,
-        color,
-        spinner,
+        label: if failed { "provider error" } else { "" }.into(),
+        color: if failed { chrome::ERROR } else { SUBDUED },
     }
 }
 
 pub(crate) fn track(app: &App, size: Size) -> std::ops::Range<usize> {
+    let _layout = atelier::layout_scope(app, size);
     let (x, _, width, _) = atelier::page_geometry(size);
-    let Some(side) = activity_columns(app, size).filter(|_| size.0 >= 120) else {
-        return x..x + width;
+    let pane = match activity_columns(app, size).filter(|_| size.0 >= 120) {
+        Some(side) if app.settings.panel_left() => side.end + 2..x + width,
+        Some(side) => x..side.start - 2,
+        None => x..x + width,
     };
-    if app.settings.panel_left() {
-        side.end + 2..x + width
-    } else {
-        x..side.start - 2
+    if app.sheets.view != crate::sheet::View::Focus || pane.len() <= 105 {
+        return pane;
     }
+    let left = pane.start + (pane.len() - 105) / 2;
+    left..left + 105
 }
 
 pub(crate) fn activity_columns(app: &App, size: Size) -> Option<std::ops::Range<usize>> {
+    let _layout = atelier::layout_scope(app, size);
     let (x, _, width, height) = atelier::page_geometry(size);
     if app.sheets.view != crate::sheet::View::Focus
         || app.id.is_none()
@@ -4416,13 +4547,13 @@ fn activity(app: &App, frame: &mut Frame, size: Size) {
         Some(&p.parent) == app.id.as_ref()
             && app.settings.builtin_enabled("internal:sidebar-subagents")
     });
-    let total = tasks.map(|p| p.summary["total"].as_u64().unwrap_or(p.tasks.len() as u64));
+    let total = tasks.map(|p| p.active_count());
     title(
         &mut paper,
         11,
         "TEAM",
         &total.map_or_else(String::new, |n| {
-            crate::sheet_view::plural(n as usize, "agent")
+            crate::sheet_view::plural(n, "active agent")
         }),
         Intent::Destination("team"),
     );
@@ -4520,7 +4651,13 @@ fn activity(app: &App, frame: &mut Frame, size: Size) {
     } else {
         paper.text(2, 5, end, "No measured steps", LABEL, false);
     }
-    for (at, task) in tasks.into_iter().flat_map(|p| &p.tasks).take(2).enumerate() {
+    for (at, task) in tasks
+        .into_iter()
+        .flat_map(|p| &p.tasks)
+        .filter(|task| field(task, "state").is_some_and(crate::operations::active))
+        .take(2)
+        .enumerate()
+    {
         let line = 13 + 4 * at;
         let state = field(task, "state").unwrap_or("State unknown");
         let value = terminal::trim_cells(&terminal::safe(state), width / 3);
@@ -4640,36 +4777,56 @@ fn conversation(app: &App, frame: &mut Frame, layout: &SessionGeometry) {
     lines.resize_with(rows, || chrome::empty(layout.main));
     let scrolling = app.settings.scrollbar() && app.id.is_some() && layout.main >= 6;
     for (i, line) in lines.iter_mut().enumerate() {
-        if !matches!(
-            line.node,
-            Some(terminal::Node::Prompt | terminal::Node::Reply)
-        ) {
-            continue;
-        }
         let Some(index) = all.block_at(start + i) else {
             continue;
         };
         let id = all.blocks[index].id;
-        let Some(message) = app.transcript.find(id) else {
+        if let Some(Hit::Toggle { target, part, .. }) = &line.hit
+            && target == "prompt-copy"
+        {
+            let end = x + terminal::cell_width(line.text.trim_end());
+            if end <= x + layout.main
+                && let Some(source) = app.prompt_text(id)
+            {
+                app.page_spots.borrow_mut().push(Hotspot {
+                    row: layout.top + i,
+                    cols: end.saturating_sub(part.len())..end,
+                    intent: Intent::CopyPrompt(
+                        id.to_owned(),
+                        crate::session::destinations::fingerprint(source.as_bytes()),
+                    ),
+                });
+            }
+            line.hit = None;
+        }
+        if app
+            .hover
+            .is_some_and(|(row, col)| row == layout.top + i && (x..x + layout.main).contains(&col))
+            && !line.text.starts_with("▏♙")
+        {
+            for (ink, _) in &mut line.spans {
+                if ink.background_color == Some(chrome::PROMPT) {
+                    ink.background_color = Some(chrome::PROMPT_HOVER);
+                }
+            }
+        }
+        if line.node != Some(terminal::Node::Reply) {
             continue;
-        };
-        let Some(ms) = message["time"]["created"].as_i64() else {
-            continue;
-        };
-        let offset = app
+        }
+        let Some(minute) = app
             .transcript
-            .zone
-            .unwrap_or_else(|| crate::fork::local_offset(ms));
-        let minutes = (ms.div_euclid(1000) + offset).rem_euclid(86400) / 60;
-        let time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
-        let right = layout
-            .main
-            .saturating_sub(time.len() + if scrolling { 3 } else { 1 });
-        if terminal::cell_width(line.text.trim_end()) + 2 < right {
+            .find(id)
+            .and_then(|message| crate::message::displayed_minute(app, message))
+        else {
+            continue;
+        };
+        let time = crate::message::clock(minute);
+        let at = terminal::cell_width(line.text.trim_end()) + 2;
+        if at + time.len() + usize::from(scrolling) * 3 <= layout.main {
             *line = atelier::overlay(
                 line,
                 layout.main,
-                right,
+                at,
                 &time,
                 crate::dialog::style(chrome::LABEL, chrome::BACKGROUND, false),
             );
@@ -4871,7 +5028,7 @@ fn panels(app: &App, frame: &mut Frame, size: Size) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{compare, encode, fixture};
+    use crate::testing::{encode, fixture};
     use serde_json::json;
 
     #[test]
@@ -5086,11 +5243,20 @@ mod tests {
                     .any(|line| line.text.contains("1 all Manual · 2 all Auto"))
             );
             let overlay = frame(&app, size);
-            assert_eq!(
-                overlay.lines[0].text.trim_end(),
-                home.lines[0].text.trim_end()
-            );
+            if size == (120, 36) {
+                assert_eq!(overlay.lines[0].text.trim_end(), "  ▄   ▄");
+                assert!(overlay.lines[1].text.contains("Autonomy"));
+            } else {
+                assert_eq!(
+                    overlay.lines[0].text.trim_end(),
+                    home.lines[0].text.trim_end()
+                );
+            }
+            assert!(overlay.lines[y + heading].text.contains("Autonomous"));
             assert!(overlay.cursor.is_none());
+            app.press(terminal::Key::Escape, size);
+            assert!(matches!(app.modal, Modal::None));
+            assert_eq!(frame(&app, size), home, "Home must be restored at {size:?}");
         }
     }
 
@@ -5348,13 +5514,14 @@ mod tests {
         let mut app = crate::browse::sample();
         app.transcript.running = true;
         let prompt = json!({"id":"next","type":"user","text":"Next prompt","time":{"created":3,"consumed":4}});
+        app.transcript.zone = Some(0);
         for width in [80, 140, 80] {
             app.transcript.messages = vec![prompt.clone()];
             let rows = |app: &App| {
                 let layout = transcript(app, width);
                 layout.visible(0, layout.len).collect::<Vec<_>>()
             };
-            assert!(rows(&app)[0].text.contains("▰  You"));
+            assert_eq!(rows(&app)[0].text.trim_end(), "▏♙ You  00:00  ✓✓");
             for text in ["Previous reply", "```rust\nlet n = 1;\n```"] {
                 app.transcript.messages = vec![
                     json!({"id":"reply","type":"assistant","time":{"created":1},"content":[{"type":"text","text":text}]}),
@@ -5363,15 +5530,24 @@ mod tests {
                 let lines = rows(&app);
                 let top = lines
                     .iter()
-                    .position(|line| line.text.contains("▰  You"))
+                    .position(|line| line.text.trim_end() == "▏♙ You  00:00  ✓✓")
                     .unwrap();
                 assert!(lines[top - 1].blank(), "expected a gap after {text}");
                 assert!(!lines[top - 2].blank());
                 assert_eq!(lines[top - 1].selectable, terminal::SelectionArea::None);
                 assert!(lines[top - 1].spans.is_empty());
-                assert!(lines[top + 1].blank());
-                assert!(lines[top + 2].text.contains("Next prompt"));
-                assert!(lines[top + 3].text.trim_end().ends_with("✓✓"));
+                assert_eq!(lines[top + 1].text.trim_end(), "▏");
+                assert_eq!(lines[top + 2].text.trim_end(), "▏· Next prompt");
+                assert_eq!(lines.len(), top + 3);
+                assert_eq!(
+                    lines.iter().filter(|line| line.text.contains("✓✓")).count(),
+                    1
+                );
+                assert_eq!(lines[top].selectable, terminal::SelectionArea::None);
+                assert_eq!(
+                    lines[top + 2].selectable,
+                    terminal::SelectionArea::Text(3..14)
+                );
             }
         }
     }
@@ -5389,7 +5565,7 @@ mod tests {
             .iter()
             .enumerate()
             .skip(bar_rows(30))
-            .find(|(_, line)| line.text.contains("▰  You"))
+            .find(|(_, line)| line.text.contains("▏♙ You") && line.text.contains("✓✓"))
             .unwrap()
             .0;
         let bottom = frame
@@ -5397,7 +5573,7 @@ mod tests {
             .iter()
             .enumerate()
             .skip(top + 1)
-            .find(|(_, line)| line.text.contains("✓✓"))
+            .find(|(_, line)| line.text.trim_end().ends_with("boundary."))
             .unwrap()
             .0;
         assert!(bottom >= top + 2);
@@ -5411,12 +5587,24 @@ mod tests {
         let mut painted = frame.clone();
         selection.highlight(&mut painted);
         let buffer = &crate::testing::draw(&painted, false);
-        let left = 2;
-        let right = 68;
+        assert_eq!(frame.lines[top].selectable, terminal::SelectionArea::None);
         for (row, line) in painted.lines.iter().enumerate().take(bottom + 1).skip(top) {
             let cells = terminal::cells(line, 70);
+            let text = match &frame.lines[row].selectable {
+                terminal::SelectionArea::Text(range) => {
+                    assert_eq!(range.start, 5);
+                    assert!(range.end <= 68);
+                    assert_eq!(
+                        cells[range.start].0.background_color,
+                        Some(crate::style::Color::DarkGrey)
+                    );
+                    range.clone()
+                }
+                terminal::SelectionArea::None if row == top => 0..0,
+                _ => panic!("unexpected selection at {row}"),
+            };
             for (index, (style, _)) in cells.iter().enumerate() {
-                if row == top || row == bottom || index <= left + 1 || index >= right - 1 {
+                if !text.contains(&index) {
                     assert_ne!(style.background_color, Some(crate::style::Color::DarkGrey));
                     assert_ne!(
                         buffer.cell((index as u16, row as u16)).unwrap().bg,
@@ -5619,6 +5807,8 @@ mod tests {
                 .all(|cell| cell.0.background_color == background)
         );
         assert_ne!(cells[col + 8].0.background_color, background);
+        assert_eq!(background, Some(chrome::INFO_TONE));
+        assert!(frame.lines[row].text.contains("$HOME $20"));
         painted(&frame, row, col);
         let mut selection = crate::text_selection::Selection::new(frame, row, col, false);
         selection.update(row, col + 7);
@@ -5704,11 +5894,32 @@ mod tests {
         app.settings
             .update(&["scroll", "speed"], json!(step))
             .unwrap();
-        let wheel = |up| terminal::Key::Wheel {
-            up,
-            row: 5,
-            col: 12,
-        };
+        let (row, col) = before
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let (prefix, _) = line.text.split_once("Working on parser case")?;
+                Some((row, terminal::cell_width(prefix)))
+            })
+            .expect("streamed reply is visible");
+        assert_eq!(
+            transcript_point(&app, size, (row, col), false).unwrap().id,
+            "msg_live"
+        );
+        app.press(
+            terminal::Key::Wheel {
+                up: true,
+                row,
+                col: 12,
+            },
+            size,
+        );
+        assert!(
+            app.transcript.anchor.is_none(),
+            "margin wheel scrolled the conversation"
+        );
+        let wheel = |up| terminal::Key::Wheel { up, row, col };
         app.press(wheel(true), size);
         assert_eq!(app.transcript.anchor.as_ref(), Some(&expected));
         let moved = frame(&app, size);
@@ -6159,9 +6370,11 @@ mod tests {
             ];
             assert_eq!(
                 chat_geometry(&app, size).0,
-                140,
-                "the transcript uses the bounded track"
+                99,
+                "the 105-cell track reserves three cells on either side"
             );
+            assert_eq!(track(&app, size), 62..167);
+            assert_eq!(transcript_columns(&app, size), 65..164);
             let frame = frame(&app, size);
             assert!(
                 frame
@@ -7213,9 +7426,8 @@ mod tests {
             app.draft.insert(text);
             app.slash = Some(selected);
             let frame = crate::home::frame(&app, (width, height), &entries).0;
-            failures.extend(compare(
+            failures.extend(crate::testing::shell::check(
                 name,
-                &fixture(&format!("{name}.panel")),
                 &encode(&frame, (0, 0, width, height)),
             ));
         }
@@ -7377,14 +7589,14 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_a".into()),
         );
-        assert!(message_lines(&app, &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"subagent","state":{"status":"running"}}]}),(true,(false,false)),0,20,(None,None),&mut Default::default()).is_empty());
+        assert!(message_lines(&app, &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"subagent","state":{"status":"running"}}]}),(true,(false,false)),0,20,Default::default(),&mut Default::default()).is_empty());
         let lines = message_lines(
             &app,
             &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"decision","state":{"status":"completed","content":"secret"}},{"type":"text","text":"Reply"}]}),
             (true, (false, false)),
             0,
             70,
-            (None, None),
+            Default::default(),
             &mut Default::default(),
         );
         let text = lines
@@ -7419,7 +7631,7 @@ mod tests {
         app.session_preview = Some(json!({
             "id": "ses_root",
             "agent": "god",
-            "model": {"providerID": "test", "id": "m1"},
+            "model": {"providerID": "test", "id": "m1", "profile":"review", "variant":"high"},
         }));
         let loading_identity = session_identity(&app);
         assert_eq!(
@@ -7430,6 +7642,14 @@ mod tests {
             Some("God")
         );
         assert_eq!(loading_identity.model.as_deref(), Some("test/Model 1"));
+        let loading = frame(&app, (110, 50));
+        assert!(
+            loading.lines[44]
+                .text
+                .contains("test/Model 1 · review · high ▾"),
+            "{}",
+            loading.lines[44].text
+        );
         assert_eq!(session_status(&app, 0).label, "Loading session…");
         assert!(!crate::rail::visible(&app));
 

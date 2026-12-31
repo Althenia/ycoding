@@ -66,6 +66,7 @@ mod ui_state_tests;
 mod unsent;
 mod updates;
 pub mod usage;
+pub mod video;
 mod view;
 #[cfg(target_os = "macos")]
 pub mod voice;

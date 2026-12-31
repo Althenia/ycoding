@@ -218,6 +218,107 @@ fn filters_apply_before_the_limit() {
 }
 
 #[test]
+fn seen_content_cannot_take_the_last_scoring_slot() {
+    let retriever = Retriever::open(
+        None,
+        None,
+        Calibration {
+            pool: 1,
+            ..open_calibration()
+        },
+    );
+    let docs = corpus();
+    sync(&retriever, &docs);
+    let mut q = query("linker");
+    q.limit = 1;
+    let first = retriever.search(&q).candidates.remove(0);
+    q.seen.push(first.content_hash);
+    let next = retriever.search(&q).candidates;
+    assert_eq!(next.len(), 1);
+    assert_ne!(first.id, next[0].id);
+    assert_eq!(next[0].score(Method::Bm25).unwrap().rank, 1);
+}
+
+#[test]
+fn an_exact_okf_id_filling_the_shortlist_needs_no_semantic_verification() {
+    use ycoding_core::resources::recall::router::{Profile, Route};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/okf");
+    let docs = ycoding_core::resources::memory::document_snapshot(
+        &root.canonicalize().unwrap(),
+        Default::default(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let target = docs.iter().find(|doc| doc.id == "memory").unwrap();
+    let retriever = Retriever::open(
+        None,
+        None,
+        Calibration {
+            bm25_floor: f64::EPSILON,
+            ..Calibration::default()
+        },
+    );
+    sync(&retriever, &docs);
+    let mut request = query(&target.id);
+    request.implicit = true;
+    let broad = retriever.search(&request);
+    assert!(broad.candidates.iter().any(|c| c.method == Method::Bm25));
+    request.limit = 1;
+    let (original, baseline) = retriever.search_profile(&request, Profile::Scaled);
+    assert_eq!(baseline.route, Route::Hybrid);
+    assert_eq!(original.signals.semantic, Used::Unavailable);
+    let (routed, active) = retriever.search_profile(&request, Profile::Routed);
+    assert_eq!(active.scaled, baseline.route);
+    assert_eq!(active.route, Route::Exact);
+    assert_eq!(routed.candidates, original.candidates);
+    let result = retriever.search(&request);
+    assert_eq!(routed, result);
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].id, target.id);
+    assert_eq!(result.candidates[0].reason, Reason::ExactId);
+    assert_eq!(result.signals.semantic, Used::NotNeeded);
+    assert!(result.signals.query_embedding_micros.is_none());
+    assert!(result.signals.semantic_coverage.is_none());
+    request.budget.total_bytes = Some(target.fields.body.len().saturating_sub(1));
+    assert_eq!(
+        retriever.search_profile(&request, Profile::Routed).1.route,
+        Route::Hybrid
+    );
+    request.budget = Budget::default();
+    request.seen.push(target.source.content_hash.clone());
+    let without = retriever.search(&request);
+    assert!(!without.candidates.iter().any(|c| c.id == target.id));
+    assert_eq!(without.signals.semantic, Used::Unavailable);
+}
+
+#[test]
+fn analyzer_preserves_thai_marks_and_exact_numeric_components_from_sources() {
+    use ycoding_core::resources::recall::analysis::{analyzer, positioned};
+    let media = include_str!("meeting_passive_support/media.rs");
+    let text = media
+        .lines()
+        .find_map(|line| line.strip_prefix("const SPEECH: &str = "))
+        .unwrap();
+    let terms: Vec<_> = positioned(&mut analyzer(), text)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(terms.concat(), "ไม่บังคับdata_date");
+    assert!(terms.iter().any(|term| term == "ไม่"));
+    assert!(terms.iter().any(|term| term == "บังคับ"));
+    let revision = include_str!("../../../protocol/ycoding/v5/session.proto");
+    let tag = revision
+        .lines()
+        .find(|line| line.contains("retirement = 15;"))
+        .unwrap();
+    assert!(
+        positioned(&mut analyzer(), tag)
+            .iter()
+            .any(|(_, word)| word == "15")
+    );
+}
+
+#[test]
 fn tag_filters_exclude_keywords_and_follow_updates_after_reopen() {
     let scratch = Scratch::new("tag-filter");
     let index = scratch.0.join("index");
@@ -562,10 +663,14 @@ fn fixture_embedder_fuses_lexical_and_semantic_results() {
         Box::new(FixtureEmbedder),
     );
     let docs = corpus();
+    use ycoding_core::resources::recall::semantic::embedding_chunks;
     for doc in &docs {
-        semantic
-            .cache()
-            .insert(&doc.source.content_hash, vec![1.0; 384]);
+        let chunks = embedding_chunks(doc);
+        assert!(!chunks.is_empty());
+        for (key, _) in chunks {
+            semantic.cache().insert(&key, vec![1.0; 384]);
+        }
+        assert!(!semantic.cache().contains(&doc.source.content_hash));
     }
     let retriever = Retriever::open(
         None,
@@ -583,6 +688,13 @@ fn fixture_embedder_fuses_lexical_and_semantic_results() {
     let coverage = result.signals.semantic_coverage.unwrap();
     assert_eq!(coverage.eligible_documents, docs.len());
     assert_eq!(coverage.scored_documents, docs.len());
+    let semantic_only = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.score(Method::Bm25).is_none())
+        .expect("a non-lexical match from the existing fixture");
+    assert_eq!(semantic_only.method, Method::Semantic);
+    assert!(semantic_only.score(Method::Rrf).is_none());
     assert!(
         result
             .candidates
@@ -591,6 +703,25 @@ fn fixture_embedder_fuses_lexical_and_semantic_results() {
                 && candidate.score(Method::Bm25).is_some()
                 && candidate.score(Method::Semantic).is_some())
     );
+    let lexical_keys = embedding_chunks(&docs[1])
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    let model = retriever.semantic().unwrap();
+    assert!(model.cache().remove_many(&lexical_keys));
+    let partial = retriever.search(&query("mutations concurrent"));
+    assert_eq!(
+        partial.signals.semantic_coverage.unwrap().scored_documents,
+        docs.len() - 1
+    );
+    let single = partial
+        .candidates
+        .iter()
+        .find(|c| c.id == docs[1].id)
+        .unwrap();
+    assert_eq!(single.method, Method::Bm25);
+    assert!(single.score(Method::Semantic).is_none());
+    assert!(single.score(Method::Rrf).is_none());
 }
 
 #[test]

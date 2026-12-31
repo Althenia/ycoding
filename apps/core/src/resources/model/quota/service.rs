@@ -376,6 +376,69 @@ fn snapshot_account(location: &location::Ref, account: &LosslessString) -> Lossl
     .into()
 }
 
+fn snapshot_keys(provider: &provider::Id, account: &LosslessString) -> [Vec<u8>; 2] {
+    use ycoding_store::{KeyPart, tuple_key};
+    ["provider_api", "provider_internal_api"].map(|source| {
+        tuple_key(&[
+            KeyPart::String(&provider.0),
+            KeyPart::String(account),
+            KeyPart::String(&source.into()),
+        ])
+    })
+}
+
+pub fn stored(
+    store: &ycoding_store::Client,
+    location: &location::Ref,
+    provider: &provider::Id,
+    selected: &Info,
+) -> Result<Option<Snapshot>, Error> {
+    use ycoding_store::{
+        KeyPart,
+        resources::{CredentialTable, ProviderQuotaSnapshotTable},
+        tuple_key,
+    };
+    let snapshot = store.snapshot().map_err(|_| Error::Storage)?;
+    let read = snapshot.read_statement(3);
+    let current = read
+        .get::<CredentialTable>(&tuple_key(&[KeyPart::String(selected.id())]))
+        .map_err(|_| Error::Storage)?;
+    if !current.is_some_and(|row| {
+        row.integration_id.as_ref() == Some(selected.integration_id())
+            && row.label == *selected.label()
+            && row.account_generation == selected.account_generation()
+    }) {
+        return Ok(None);
+    }
+    let account = snapshot_account(location, &super::super::account_identity(selected));
+    let candidates =
+        snapshot_keys(provider, &account).map(|key| read.get::<ProviderQuotaSnapshotTable>(&key));
+    let [api, internal] = candidates;
+    let Some(row) = [
+        api.map_err(|_| Error::Storage)?,
+        internal.map_err(|_| Error::Storage)?,
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|row| (row.updated_at, row.status.as_str() == Some("unauthorized"))) else {
+        return Ok(None);
+    };
+    if row.profile != safe_profile(selected) {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(Some(Snapshot {
+        provider_id: provider.clone(),
+        label: row.label,
+        profile: row.profile,
+        source: row.source,
+        stability: row.stability,
+        status: row.status,
+        updated_at: NonNegativeInt::new(row.updated_at).map_err(|_| Error::InvalidResponse)?,
+        message: row.message,
+        windows: row.windows.domain().map_err(|_| Error::InvalidResponse)?,
+    }))
+}
+
 struct AlertJob {
     observation: super::pace_alerts::Observation,
     events: Option<crate::event_feed::Feed>,
@@ -1760,22 +1823,15 @@ impl Service {
         account: &LosslessString,
         now: i64,
     ) -> Option<Snapshot> {
-        use ycoding_store::{KeyPart, resources::ProviderQuotaSnapshotTable, tuple_key};
+        use ycoding_store::resources::ProviderQuotaSnapshotTable;
         let store = self.store.clone()?;
         let provider = provider.clone();
         let account = account.clone();
         crate::exec::spawn_blocking(move || {
             let view = store.snapshot().ok()?;
-            let row = ["provider_api", "provider_internal_api"]
+            let row = snapshot_keys(&provider, &account)
                 .into_iter()
-                .filter_map(|source| {
-                    let key = tuple_key(&[
-                        KeyPart::String(&provider.0),
-                        KeyPart::String(&account),
-                        KeyPart::String(&source.into()),
-                    ]);
-                    view.get::<ProviderQuotaSnapshotTable>(&key).ok().flatten()
-                })
+                .filter_map(|key| view.get::<ProviderQuotaSnapshotTable>(&key).ok().flatten())
                 .filter(|row| {
                     row.updated_at <= now
                         && matches!(row.status.as_str(), Some("available" | "stale"))
@@ -3929,6 +3985,99 @@ mod pure_read_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use ycoding_schema::{DomainDecode, parse_json};
     use ycoding_store::{Metadata, Options, Store, native};
+
+    #[compio::test]
+    async fn cold_quota_lookup_preserves_a_local_refusal_only_for_its_location_and_current_account()
+    {
+        use crate::resources::{auth::claude, credential};
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new(crate::platform::random().unwrap(), 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let credentials = credential::Service::new(client.clone());
+        let provider = provider::Id(claude::PROVIDER_ID.into());
+        let now = chrono::Utc::now().timestamp_millis();
+        let profile = crate::platform::identifier("local_")
+            .unwrap()
+            .to_ascii_lowercase();
+        let selected = credentials
+            .create(
+                crate::platform::identifier("cred_").unwrap().into(),
+                provider.0.clone(),
+                Some(profile.as_str().into()),
+                claude::managed_secret(&profile).unwrap(),
+                now,
+            )
+            .await
+            .unwrap();
+        let here = |dir: &std::path::Path| location::Ref {
+            directory: ycoding_schema::schema::AbsolutePath::new(dir.to_str().unwrap()).unwrap(),
+            workspace_id: None,
+        };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let location = here(root);
+        let other = here(root.parent().unwrap());
+        let service = Service::new(credentials.clone(), Endpoints::provider())
+            .unwrap()
+            .with_store(client.clone());
+        assert!(service.claude.is_none());
+        let observed = service
+            .get(provider.clone(), Some(selected.id()), false, now)
+            .await;
+        assert_eq!(observed.status.as_str(), Some("unauthorized"));
+        assert!(observed.windows.is_empty());
+        let prepared = service
+            .snapshots(std::slice::from_ref(&provider), now)
+            .unwrap();
+        service.persist_snapshots(&location, &prepared).await;
+        service.shutdown().await.unwrap();
+        drop(service);
+
+        let cold = Service::new(credentials.clone(), Endpoints::default())
+            .unwrap()
+            .with_store(client.clone());
+        let read = |location: &location::Ref, account: &Info| {
+            let bound = client.read_statement(3);
+            let position = client.projection_position();
+            assert!(cold.read_prepared(location, 0).unwrap().is_none());
+            let result = stored(bound.client(), location, &provider, account).unwrap();
+            assert_eq!(client.projection_position(), position);
+            assert!(matches!(bound.usage().work, 1 | 3));
+            assert_eq!(client.active_snapshots(), 0);
+            assert!(!cold.requested(location, 0));
+            result
+        };
+        assert!(read(&other, &selected).is_none());
+        assert_eq!(read(&location, &selected), Some(observed.clone()));
+        assert_eq!(read(&location, &selected), Some(observed));
+        let replacement = credentials
+            .create(
+                crate::platform::identifier("cred_").unwrap().into(),
+                provider.0.clone(),
+                Some(selected.label().clone()),
+                claude::managed_secret(&profile).unwrap(),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            replacement.account_generation(),
+            selected.account_generation()
+        );
+        assert!(read(&location, &selected).is_none());
+        assert!(read(&location, &replacement).is_none());
+        credentials
+            .remove(replacement.id().clone(), now)
+            .await
+            .unwrap();
+        assert!(read(&location, &replacement).is_none());
+        cold.shutdown().await.unwrap();
+        credentials.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
 
     #[test]
     fn quota_feedback_requires_subscription_source_and_real_percentages() {

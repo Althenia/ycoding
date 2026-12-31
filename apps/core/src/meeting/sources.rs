@@ -223,32 +223,21 @@ pub(super) fn capture_args(recording: &Recording) -> Result<Value, String> {
     else {
         return Err("Select one passive source, device and provider".into());
     };
-    if !matches!(track.as_str(), "mic" | "remote" | "screen")
+    if track == "screen" {
+        return Err("For screen evidence, import an authorized YMinutes package. No audio source was added.".into());
+    }
+    if !matches!(track.as_str(), "mic" | "remote")
         || device.trim().is_empty()
         || device.trim() != device
         || device.chars().any(char::is_control)
         || units(device) > 256
     {
-        return Err("Select one passive source and an exact YMinutes device ID".into());
+        return Err("Select one audio source and an exact YMinutes device ID".into());
     }
-    if !matches!(
-        (provider.as_str(), model.as_deref()),
-        (
-            "openai",
-            None | Some("gpt-live-1.2" | "gpt-live-transcribe")
-        ) | (
-            "google",
-            None | Some("gemini-4-live" | "gemini-transcribe-live-1")
-        )
-    ) {
-        return Err("Select a supported YMinutes live provider and model".into());
-    }
-    if track == "screen"
-        && (provider != "google" || model.as_deref().is_some_and(|m| m != "gemini-4-live"))
-    {
-        return Err(
-            "A screen alone requires Google gemini-4-live. No audio source was added.".into(),
-        );
+    let expected =
+        passive_model(provider).ok_or("Select a supported YMinutes transcription provider")?;
+    if model.as_deref().is_some_and(|value| value != expected) {
+        return Err("Select the transcription model for this YMinutes provider".into());
     }
     let mut args = json!({"sources":{(track):device},"provider":provider,"record":false});
     if let Some(model) = model {
@@ -282,22 +271,27 @@ pub(super) fn matches_start(row: &Value, args: &Value) -> bool {
     row["state"] == "active" && matches_source(row, args)
 }
 
+fn passive_model(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openai" => Some("gpt-live-transcribe"),
+        "google" => Some("gemini-transcribe-live-1"),
+        _ => None,
+    }
+}
+
 fn matches_source(row: &Value, args: &Value) -> bool {
-    row["sources"] == args["sources"]
+    let Some(model) = args["provider"].as_str().and_then(passive_model) else {
+        return false;
+    };
+    row["provider"] == args["provider"]
+        && row["sources"] == args["sources"]
         && row["capabilities"]["recording"] == false
-        && row["model"]
-            == args["model"]
-                .as_str()
-                .unwrap_or(if args["provider"] == "google" {
-                    "gemini-4-live"
-                } else {
-                    "gpt-live-1.2"
-                })
-        && if args["sources"].get("screen").is_some() {
-            row["capabilities"]["video"] == true && row["capabilities"]["audio"] == false
-        } else {
-            row["capabilities"]["audio"] == true
-        }
+        && row["capabilities"]["audio"] == true
+        && row["capabilities"]["video"] == false
+        && row["model"] == model
+        && args["model"]
+            .as_str()
+            .is_none_or(|selected| selected == model)
 }
 
 const BINDING: &str = "Configure yminutes as uv run --frozen --project <absolute project> yminutes mcp in this Location";

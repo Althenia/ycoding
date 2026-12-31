@@ -130,6 +130,7 @@ impl Transport {
             ended: AtomicBool::new(false),
             stage: AtomicU64::new(0),
             version: AtomicU64::new(0),
+            flow: AtomicBool::new(false),
             requests: AtomicU64::new(0),
             pending_count: AtomicU64::new(0),
             profile: Mutex::new(None),
@@ -334,6 +335,7 @@ struct Connection {
     ended: AtomicBool,
     stage: AtomicU64,
     version: AtomicU64,
+    flow: AtomicBool,
     requests: AtomicU64,
     pending_count: AtomicU64,
     profile: Mutex<Option<String>>,
@@ -440,6 +442,10 @@ impl Connection {
             return Err(Error("authentication"));
         };
         self.version.store(version, Ordering::Release);
+        self.flow.store(
+            version == LIVE_CONTROL_VERSION && frame["flowVersion"] == 1,
+            Ordering::Release,
+        );
         let credential = match text(&frame, "type") {
             "enroll" => {
                 let label = text(&frame, "profileLabel");
@@ -848,6 +854,54 @@ impl Driver for ChromeDriver {
     fn platform(&self) -> &'static str {
         "chrome"
     }
+    fn supports_flow(&self) -> bool {
+        self.live().is_some_and(|c| c.flow.load(Ordering::Acquire))
+    }
+    fn flow(
+        &self,
+        input: Value,
+        cancel: watch::Receiver<bool>,
+    ) -> Future<'_, Result<Value, Error>> {
+        Box::pin(async move {
+            let c = self
+                .live()
+                .filter(|c| c.flow.load(Ordering::Acquire))
+                .ok_or(Error("unsupported"))?;
+            let id = text(&input, "id");
+            let mut wire = {
+                let leases = c.leases.lock().unwrap_or_else(|e| e.into_inner());
+                let lease = leases.get(id).ok_or(Error("target_lost"))?;
+                if lease.awaiting
+                    || lease.input["revision"] != input["revision"]
+                    || now() < lease.inhibited_until
+                    || *cancel.borrow()
+                {
+                    return Err(Error("stale"));
+                }
+                lease.input.clone()
+            };
+            wire["flow"] = input["flow"].clone();
+            let result = c
+                .invoke("flow", wire, cancel, Duration::from_secs(8))
+                .await?;
+            if let Some(path) = result.get("pathname") {
+                if input["flow"]["kind"] != "prepare"
+                    || result["state"] != "preparing"
+                    || !path.as_str().is_some_and(super::flow::project_path)
+                {
+                    return Err(Error("invalid"));
+                }
+                let mut leases = c.leases.lock().unwrap_or_else(|e| e.into_inner());
+                let lease = leases
+                    .get_mut(id)
+                    .filter(|l| l.input["revision"] == input["revision"])
+                    .ok_or(Error("stale"))?;
+                lease.input["pathname"] = path.clone();
+                lease.awaiting = true;
+            }
+            Ok(result)
+        })
+    }
     fn capabilities(&self) -> Capabilities {
         let live = self.live().is_some();
         Capabilities {
@@ -981,6 +1035,9 @@ impl Driver for ChromeDriver {
                 return c.invoke("detach", wire, cancel, timeout).await;
             }
             if op == Operation::Observe {
+                if let Some(job) = input.get("flowJobID") {
+                    wire["flowJobID"] = job.clone();
+                }
                 if let Some(check) = input.get("check") {
                     wire["check"] = check.clone();
                 }

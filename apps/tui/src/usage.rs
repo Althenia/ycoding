@@ -24,6 +24,7 @@ use ycoding_client::{Client, Location, Scope};
 
 mod controls;
 mod dashboard;
+mod features;
 pub(crate) use controls::Jump;
 
 /// The leading rows the Usage page hides under the top bar: the blank row and the title row.
@@ -336,6 +337,7 @@ enum Dialog {
     Range(usize),
     Filter(usize, Editor),
     Custom(Editor),
+    Receipt(features::Receipt),
     Details {
         row: Value,
         group: &'static str,
@@ -351,6 +353,7 @@ enum Click {
     Key(Key),
     Row(String),
     Incident(String),
+    Feature(ycoding_schema::LosslessString),
     Metric(usize),
 }
 
@@ -437,10 +440,16 @@ struct Paging {
     sessions: f64,
 }
 
+#[derive(Default)]
 enum Range {
+    #[default]
     All,
     Last(usize),
-    Custom { from: f64, to: f64, label: String },
+    Custom {
+        from: f64,
+        to: f64,
+        label: String,
+    },
 }
 
 impl Range {
@@ -541,6 +550,7 @@ struct Report {
 }
 
 pub(crate) struct Usage {
+    session_facts: RefCell<Vec<String>>,
     asked: std::collections::BTreeMap<(String, String), String>,
     view: usize,
     summary: Option<Value>,
@@ -561,6 +571,7 @@ pub(crate) struct Usage {
     loading: bool,
     queued: bool,
     dashboard_token: u64,
+    features: features::Comparison,
     overview_sort: (Sort, bool),
     details: bool,
     scroll: Cell<usize>,
@@ -623,6 +634,7 @@ fn view_label(view: usize) -> String {
 impl Usage {
     pub(crate) fn open() -> (Self, Vec<Request>) {
         let mut usage = Self {
+            session_facts: RefCell::default(),
             asked: Default::default(),
             view: 0,
             summary: None,
@@ -643,6 +655,7 @@ impl Usage {
             loading: false,
             queued: false,
             dashboard_token: 0,
+            features: features::Comparison::default(),
             overview_sort: (Sort::Cost, false),
             details: false,
             scroll: Cell::new(0),
@@ -1156,7 +1169,8 @@ impl Usage {
         self.report.preparing = false;
     }
 
-    fn settle_dashboard(&mut self, quiet: bool, result: io::Result<Value>) {
+    fn settle_dashboard(&mut self, quiet: bool, mut result: io::Result<Value>) {
+        self.features.publish(&mut result);
         let mut info = match result {
             Ok(info) => info,
             Err(_) => {
@@ -1360,6 +1374,18 @@ impl Usage {
         if self.dialog.is_some() {
             return Some(self.dialog_key(key, keymap, false));
         }
+        if self.features.open
+            && !matches!(
+                key,
+                Key::Tab | Key::BackTab | Key::Left | Key::Right | Key::Char('z')
+            )
+        {
+            return Some(self.feature_key(key));
+        }
+        if self.view == 0 && key == Key::Enter {
+            self.features.open = true;
+            return Some(Vec::new());
+        }
         if let Some(requests) = self.control_key(&key) {
             return Some(requests);
         }
@@ -1415,7 +1441,7 @@ impl Usage {
 
     fn click(&mut self, col: usize, row: usize, keymap: &Keymap) -> Option<Vec<Request>> {
         if let Some(panel) = self.dialog_panel(self.size.get(), keymap) {
-            return Some(self.dialog_click(panel, col, row));
+            return Some(self.dialog_click(panel, col, row, keymap));
         }
         let hit = self
             .hits
@@ -1426,6 +1452,7 @@ impl Usage {
             .map(|hit| hit.3.clone());
         match hit {
             None => Some(Vec::new()),
+            Some(Click::Back) if self.features.open => self.key(Key::Escape, keymap),
             Some(Click::Back) => None,
             Some(Click::Refresh) => self.key(Key::Char('r'), keymap),
             Some(Click::View(view)) => Some(self.select_view(view)),
@@ -1439,6 +1466,10 @@ impl Usage {
                 Some(Vec::new())
             }
             Some(Click::Incident(key)) => Some(self.select_incident(Some(key))),
+            Some(Click::Feature(id)) => {
+                self.select_feature(id);
+                Some(Vec::new())
+            }
             Some(Click::Metric(metric)) => {
                 self.metric = metric;
                 Some(Vec::new())
@@ -1446,9 +1477,28 @@ impl Usage {
         }
     }
 
-    fn dialog_click(&mut self, panel: Panel, col: usize, row: usize) -> Vec<Request> {
+    fn dialog_click(
+        &mut self,
+        panel: Panel,
+        col: usize,
+        row: usize,
+        keymap: &Keymap,
+    ) -> Vec<Request> {
         let inside = (panel.x..panel.x + panel.width).contains(&col)
             && (panel.y..panel.y + panel.lines.len()).contains(&row);
+        if let Some(Dialog::Receipt(receipt)) = &self.dialog {
+            let esc = panel.x + panel.width.saturating_sub(7);
+            if !inside || row == panel.y + 1 && (esc..esc + 3).contains(&col) {
+                return self.dialog_key(Key::Escape, keymap, false);
+            }
+            if row + 2 == panel.y + panel.lines.len()
+                && (panel.x + 3..panel.x + 13).contains(&col)
+                && self.learning_link(receipt)
+            {
+                return self.dialog_key(Key::Char('l'), keymap, false);
+            }
+            return Vec::new();
+        }
         if !inside {
             self.dialog = None;
             return Vec::new();
@@ -1526,6 +1576,13 @@ impl Usage {
     }
 
     fn select_view(&mut self, view: usize) -> Vec<Request> {
+        if self.features.open {
+            if view == self.view {
+                return self.feature_key(Key::Escape);
+            }
+            self.features.open = false;
+            self.features.chart_due = false;
+        }
         let mounted = self.reports_mounted();
         let incidents = self.incidents.is_some();
         self.view = view;
@@ -1688,6 +1745,10 @@ impl Usage {
             return Vec::new();
         };
         match dialog {
+            Dialog::Receipt(receipt) => {
+                self.dialog = self.receipt_key(receipt, key);
+                Vec::new()
+            }
             Dialog::Group(mut select) => {
                 let options = self.group_options();
                 let list = crate::dialog::View::new(&options, &select.filter.text());
@@ -1723,6 +1784,10 @@ impl Usage {
                     .commands(prefixed, &key)
                     .contains(&DIALOG_PROMPT_SUBMIT) =>
                 {
+                    if self.features.open {
+                        self.features.filter(field, value.text().trim());
+                        return Vec::new();
+                    }
                     let Some(view) = self.table_view() else {
                         return Vec::new();
                     };
@@ -1750,6 +1815,10 @@ impl Usage {
                     match Range::parse(&value.text()) {
                         Some(range) => self.change_range(range),
                         None => {
+                            if self.features.open {
+                                self.features.invalid_range = true;
+                                return Vec::new();
+                            }
                             match &mut self.incidents {
                                 Some(state) => state.range_error = Some(RANGE_ERROR.into()),
                                 None => self.range_error = Some(RANGE_ERROR.into()),
@@ -1801,6 +1870,10 @@ impl Usage {
     }
 
     fn change_range(&mut self, range: Range) -> Vec<Request> {
+        if self.features.open {
+            self.features.set_range(range);
+            return Vec::new();
+        }
         if let Some(state) = &mut self.incidents {
             state.range = range;
             state.range_error = None;
@@ -1818,6 +1891,10 @@ impl Usage {
     }
 
     fn select_group(&mut self, index: usize) -> Vec<Request> {
+        if self.features.open {
+            self.dialog = self.features.choose_filter(index);
+            return Vec::new();
+        }
         if let Some(state) = &mut self.incidents {
             let group = ["model", "agent"][index];
             let changed = state.group != group || state.offset != 0;
@@ -1838,6 +1915,9 @@ impl Usage {
     }
 
     fn group_options(&self) -> Vec<SelectOption> {
+        if self.features.open {
+            return self.features.options();
+        }
         let (titles, current) = match &self.incidents {
             Some(state) => (vec!["Model", "Agent"], usize::from(state.group == "agent")),
             None => (
@@ -2133,11 +2213,14 @@ impl Usage {
         let y = 0;
         let header = 2.min(capacity.saturating_sub(3));
         let mut rows: Vec<Vec<(usize, Span, Option<Color>)>> = vec![Vec::new(); header];
-        let title = match dialog {
+        let filter_title;
+        let title: &str = match dialog {
             Dialog::Group(select) => {
                 let options = self.group_options();
                 let list = crate::dialog::View::new(&options, &select.filter.text());
-                let title = if self.incidents.is_some() {
+                let title = if self.features.open {
+                    "Feature filters"
+                } else if self.incidents.is_some() {
                     "Incident grouping"
                 } else {
                     "Usage group"
@@ -2154,7 +2237,13 @@ impl Usage {
             Dialog::Details { row, group, scroll } => {
                 return Some(self.details_panel(row, group, *scroll, size));
             }
+            Dialog::Receipt(receipt) => return Some(self.receipt_panel(receipt, size)),
+            Dialog::Range(_) if self.features.open => "Trend dates · totals unchanged",
             Dialog::Range(_) => "Usage range",
+            Dialog::Filter(field, _) if self.features.open => {
+                filter_title = features::filter_title(*field);
+                &filter_title
+            }
             Dialog::Filter(field, _) => FILTERS[*field].2,
             Dialog::Custom(_) if self.controls.zone.utc => "Date range (UTC)",
             Dialog::Custom(_) => "Date range (local time)",
@@ -2197,7 +2286,12 @@ impl Usage {
                             label
                         },
                         index == *selected,
-                        index == self.range.index(),
+                        index
+                            == if self.features.open {
+                                self.features.range.index()
+                            } else {
+                                self.range.index()
+                            },
                     );
                 }
             }
@@ -2224,7 +2318,11 @@ impl Usage {
                 if value.text().is_empty() {
                     rows.push(vec![(6, span(placeholder, SUBDUED), None)]);
                 } else {
-                    rows.push(vec![(6, span(&value.text(), TEXT), None)]);
+                    rows.push(vec![(
+                        6,
+                        span(&crate::terminal::safe(&value.text()), TEXT),
+                        None,
+                    )]);
                 }
                 cursor = (panel > 6 && rows.len() <= capacity).then(|| {
                     (
@@ -2248,7 +2346,7 @@ impl Usage {
                     ]);
                 }
             }
-            Dialog::Group(_) | Dialog::Details { .. } => {}
+            Dialog::Group(_) | Dialog::Details { .. } | Dialog::Receipt(_) => {}
         }
         rows.push(Vec::new());
         rows.truncate(capacity);
@@ -2286,6 +2384,61 @@ impl Usage {
             .unwrap_or_default()
     }
 
+    pub(crate) fn session_frame(
+        &self,
+        app: &crate::session::App,
+        size: (usize, usize),
+        now: f64,
+    ) -> Frame {
+        let mut facts = Vec::new();
+        if self.view == 0 && !self.features.open && app.id.is_some() {
+            let mut context = Vec::new();
+            if let Some((used, prefix)) = crate::rail::context_percent(app) {
+                context.push(format!("Context {prefix}{}%", used.round()));
+            }
+            if let Some(total) = crate::rail::last_reported(app) {
+                context.push(total);
+            }
+            if let Some(hit) = crate::rail::cache_hit(app) {
+                context.push(format!("Step cache {hit}%"));
+            }
+            if !context.is_empty() {
+                facts.push(context.join(" · "));
+            }
+            let (cost, _) = crate::atelier::cost(app);
+            let mut prices = format!("Session cost: {cost}");
+            if let Some(models) = app
+                .usage_summary()
+                .and_then(|summary| summary["models"].as_array())
+            {
+                prices.push_str(&format!(" · Models used: {}", models.len()));
+            }
+            facts.push(prices);
+            let goal = match app.autonomy["goalRequest"]["status"].as_str() {
+                Some("accepted" | "generating") => "pending",
+                _ => match app.autonomy["goal"]["status"].as_str() {
+                    Some("active") => "on",
+                    Some("completed") => "completed",
+                    Some("stopped") => "stopped",
+                    Some("exhausted") => "exhausted",
+                    _ if app.autonomy.get("goal").is_some_and(Value::is_null) => "off",
+                    _ => "not reported",
+                },
+            };
+            let defer = match app.autonomy["effective"]["deferred"].as_bool() {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "not reported",
+            };
+            facts.push(format!(
+                "Goal {goal} · Defer {defer} · Graphics {}",
+                app.settings.graphics_mode()
+            ));
+        }
+        self.session_facts.replace(facts);
+        self.frame(size, now, &app.keymap)
+    }
+
     pub(crate) fn frame(&self, size: (usize, usize), now: f64, keymap: &Keymap) -> Frame {
         self.size.set(size);
         self.now.set(now);
@@ -2311,6 +2464,9 @@ impl Usage {
         if scope_at >= 6 + cell_width(kicker) {
             canvas.draw(scope_at, 2, right, &[span(&scope, SUBDUED)]);
         }
+        if self.view == 0 && (self.controls.on || self.features.report_available()) {
+            self.feature_heading(&mut canvas);
+        }
         let (footer, footer_lines) = self.footer(width);
         let footer_top = height.saturating_sub(footer.max(3));
         for (y, line) in footer_lines.iter().enumerate() {
@@ -2325,7 +2481,9 @@ impl Usage {
         }
         let top = 6 + notices.len();
         let bottom = footer_top.max(top);
-        if self.report_view().is_none() {
+        if self.features.open {
+            self.draw_features(&mut canvas, top, bottom);
+        } else if self.report_view().is_none() {
             self.draw_simple(&mut canvas, top, bottom);
         } else if self.table_view().is_some() {
             self.draw_report(&mut canvas, top, bottom);
@@ -2349,6 +2507,9 @@ impl Usage {
 
     /// The view's kicker for the first visible row and the data scope shown at its right.
     fn kicker(&self) -> (&'static str, String) {
+        if self.features.open {
+            return ("FEATURE COMPARISON", self.feature_scope());
+        }
         match VIEWS[self.view] {
             "overview" => (
                 "BACKEND ANALYTICS · RETAINED REQUEST HISTORY",
@@ -2383,6 +2544,9 @@ impl Usage {
     /// One `▌` notice per loading, refresh or failure state of the active view, in priority order.
     fn notices(&self) -> Vec<(Cow<'_, str>, Color)> {
         let mut notices: Vec<(Cow<'_, str>, Color)> = Vec::new();
+        if self.features.open {
+            return notices;
+        }
         let shown = self.as_of.map_or_else(
             || "stale data".to_owned(),
             |as_of| {
@@ -2489,6 +2653,9 @@ impl Usage {
     }
 
     fn footer(&self, width: usize) -> (usize, Vec<Vec<Glyph>>) {
+        if self.features.open {
+            return self.feature_footer(width);
+        }
         let mut items = vec![("←→", "views")];
         items.push((
             "↑↓",
@@ -2658,7 +2825,7 @@ impl Usage {
         for (index, row) in rows.iter().skip(scroll).take(viewport).enumerate() {
             let mut line = vec![Glyph::blank(); 3];
             line.extend(row.iter().cloned());
-            line.truncate(canvas.width - 3);
+            line.truncate(canvas.width.saturating_sub(3));
             canvas.place(top + index, &line);
         }
         if long {
@@ -2744,6 +2911,21 @@ impl Usage {
             self.chart_blocks(self.view, measure, &mut blocks);
         }
         if self.view == 0 {
+            let facts = self.session_facts.borrow();
+            if !facts.is_empty() {
+                blocks.push(Block::Text(ruled(
+                    glyphs(&[span("CURRENT SESSION", LABEL)]),
+                    measure,
+                )));
+                for line in facts.iter() {
+                    blocks.push(Block::text(&[span(line, TEXT)]));
+                }
+                blocks.push(Block::Blank);
+                blocks.push(Block::Text(ruled(
+                    glyphs(&[span("BACKEND TOTALS", LABEL)]),
+                    measure,
+                )));
+            }
             match &self.summary {
                 Some(summary) => {
                     let [spend, tokens, steps, cache] = overview_figures(summary);
@@ -6417,6 +6599,586 @@ mod tests {
     use super::*;
     use crate::testing::{compare, encode, fixture, fixture_names};
 
+    fn published_dashboard(name: &str) -> Value {
+        let bytes = std::fs::read(std::env::var_os(name).expect(name)).unwrap();
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        if value["data"].is_object() {
+            value = value["data"].take();
+        }
+        assert_eq!(value["status"], "ready");
+        assert!(value["summary"].is_object());
+        assert!(wire::field(&value, "revision").is_some());
+        assert_eq!(value["features"]["revision"], value["revision"]);
+        assert_eq!(value["features"]["asOf"], value["asOf"]);
+        value
+    }
+
+    fn check_cache_receipts(required: &str, matches: impl Fn(&Value) -> bool) {
+        let dashboard = published_dashboard("YCODING_TEST_USAGE_DASHBOARD");
+        let now = dashboard["asOf"].as_f64().unwrap();
+        let rows = dashboard["features"]["rows"].as_array().unwrap();
+        let selected = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| matches(row))
+            .collect::<Vec<_>>();
+        assert!(!selected.is_empty(), "publication prerequisite: {required}");
+        let keys = Keymap::default();
+        let (mut usage, mut reads) = Usage::open();
+        usage.enable(&crate::settings::Settings::default());
+        let press = |usage: &mut Usage, key| assert!(usage.key(key, &keys).unwrap().is_empty());
+        press(&mut usage, Key::Enter);
+        let follow = usage.apply(Response {
+            request: reads.pop().unwrap(),
+            result: Ok(dashboard.clone()),
+        });
+        assert!(follow.is_empty() && usage.features.report_available());
+        for (index, row) in selected {
+            press(&mut usage, Key::Home);
+            for _ in 0..index {
+                press(&mut usage, Key::Down);
+            }
+            press(&mut usage, Key::Enter);
+            let frame = usage.frame(crate::atelier::page_body((80, 80), PAGE_SKIP), now, &keys);
+            let shown = crate::testing::grid(&frame).rows().join(" ");
+            let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                shown.contains("Evidence receipt") && shown.contains(row["id"].as_str().unwrap())
+            );
+            let (_, resources) = shown.split_once("RESOURCES").expect("receipt resources");
+            let resources = resources.replace(',', "");
+            let check = |label: &str, expected: &str| {
+                let key = format!("{label}: ");
+                assert_eq!(resources.matches(&key).count(), 1, "{label} in {required}");
+                let (_, value) = resources.split_once(&key).unwrap();
+                assert!(
+                    value
+                        .strip_prefix(expected)
+                        .is_some_and(|end| end.starts_with(' ')),
+                    "{label} should show {expected} in {required}"
+                );
+            };
+            let tokens = &row["tokens"];
+            if tokens.is_object() {
+                check(
+                    "Reported input",
+                    &tokens["input"].as_f64().unwrap().to_string(),
+                );
+                check(
+                    "Reported output",
+                    &tokens["output"].as_f64().unwrap().to_string(),
+                );
+            } else {
+                if row.get("cacheReadTokens").is_none() && row.get("cacheWriteTokens").is_none() {
+                    check("Tokens", "not reported");
+                } else {
+                    assert!(!resources.contains("Tokens: not reported"));
+                }
+                for forbidden in [
+                    "Reported input:",
+                    "Reported output:",
+                    "Total tokens:",
+                    "Cache hit:",
+                ] {
+                    assert!(
+                        !resources.contains(forbidden),
+                        "invented {forbidden} in {required}"
+                    );
+                }
+            }
+            for (label, measured, normalized) in [
+                (
+                    "Cache read",
+                    row.get("cacheReadTokens"),
+                    &tokens["cache"]["read"],
+                ),
+                (
+                    "Cache write",
+                    row.get("cacheWriteTokens"),
+                    &tokens["cache"]["write"],
+                ),
+                ("Reasoning", None, &tokens["reasoning"]),
+            ] {
+                let observed = measured.map(|n| n.as_f64().unwrap());
+                match observed.or_else(|| normalized.as_f64().filter(|n| *n > 0.0)) {
+                    Some(0.0) => check(label, "0 reported"),
+                    Some(n) => check(label, &format!("≥{n}")),
+                    None => check(label, "not reported"),
+                }
+            }
+            press(&mut usage, Key::Escape);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD with real local discovery and Harness² receipts"]
+    fn feature_learning_discovery_keeps_the_published_decision_and_exposure_distinct() {
+        let dashboard = published_dashboard("YCODING_TEST_USAGE_DASHBOARD");
+        let now = dashboard["asOf"].as_f64().unwrap();
+        let rows = dashboard["features"]["rows"].as_array().unwrap();
+        let find = |id: &str| {
+            rows.iter()
+                .position(|row| row["id"] == id)
+                .expect("published feature row")
+        };
+        let discovery = find("learning.discovery");
+        let learning = &rows[discovery];
+        let receipt = learning["receipt"].as_str().unwrap();
+        for evidence in [
+            "Transfer",
+            "validation",
+            "Net",
+            "Whole cycle",
+            "Retained",
+            "next",
+            "No live change",
+        ] {
+            assert!(
+                receipt.contains(evidence),
+                "missing prerequisite {evidence}"
+            );
+        }
+        assert_eq!(learning["status"], "insufficient_evidence");
+        let keys = Keymap::default();
+        let (mut usage, mut reads) = Usage::open();
+        usage.enable(&crate::settings::Settings::default());
+        let press = |usage: &mut Usage, key| assert!(usage.key(key, &keys).unwrap().is_empty());
+        press(&mut usage, Key::Enter);
+        assert!(
+            usage
+                .apply(Response {
+                    request: reads.pop().unwrap(),
+                    result: Ok(dashboard.clone())
+                })
+                .is_empty()
+        );
+        assert!(usage.features.report_available());
+        let open = |usage: &mut Usage, index| {
+            press(usage, Key::Home);
+            for _ in 0..index {
+                press(usage, Key::Down);
+            }
+            press(usage, Key::Enter);
+        };
+        let screen = |usage: &Usage, size| {
+            let body = crate::atelier::page_body(size, PAGE_SKIP);
+            let grid = crate::testing::grid(&usage.frame(body, now, &keys));
+            let panel = usage.dialog_panel(body, &keys).expect("visible receipt");
+            (panel.y..panel.y + panel.lines.len())
+                .map(|row| {
+                    grid.row(row)[panel.x..panel.x + panel.width]
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        open(&mut usage, discovery);
+        let shown = screen(&usage, (168, 80));
+        for required in [
+            "Evidence receipt",
+            "learning.discovery",
+            "insufficient evidence",
+            receipt,
+            learning["uncertainty"].as_str().unwrap(),
+            &format!(
+                "Verified: {} of {}",
+                learning["verified"], learning["observations"]
+            ),
+        ] {
+            assert!(
+                shown.contains(required),
+                "discovery receipt lost {required}"
+            );
+        }
+        let small = screen(&usage, (80, 24));
+        assert!(small.contains("Evidence receipt") && small.contains("PgUp/PgDn"));
+        press(&mut usage, Key::End);
+        assert!(screen(&usage, (80, 24)).contains("PUBLICATION"));
+        press(&mut usage, Key::Home);
+        assert_eq!(small, screen(&usage, (80, 24)));
+        press(&mut usage, Key::Escape);
+        open(&mut usage, find("service.harness"));
+        let guidance = screen(&usage, (168, 80));
+        assert!(
+            guidance.contains("service.harness")
+                && guidance.contains("Learning")
+                && guidance.contains("Compare isolated source checks")
+        );
+        assert!(
+            !guidance.contains(receipt),
+            "guidance exposure must not inherit a discovery outcome"
+        );
+        press(&mut usage, Key::Char('l'));
+        let linked = screen(&usage, (168, 80));
+        assert_eq!(linked, shown);
+        for action in [
+            "ycoding-runtime harness learning",
+            "harness.trials",
+            "revert-learning",
+        ] {
+            assert!(
+                linked.contains(action),
+                "missing operator guidance: {action}"
+            );
+        }
+        press(&mut usage, Key::Escape);
+        assert_eq!(guidance, screen(&usage, (168, 80)));
+        let size = crate::atelier::page_body((168, 80), PAGE_SKIP);
+        let panel = usage.dialog_panel(size, &keys).unwrap();
+        press(
+            &mut usage,
+            Key::Click {
+                row: panel.y + panel.lines.len() - 2,
+                col: panel.x + 3,
+            },
+        );
+        assert_eq!(shown, screen(&usage, (168, 80)));
+        let panel = usage.dialog_panel(size, &keys).unwrap();
+        press(
+            &mut usage,
+            Key::Click {
+                row: panel.y + 1,
+                col: panel.x + panel.width - 7,
+            },
+        );
+        assert_eq!(guidance, screen(&usage, (168, 80)));
+        press(&mut usage, Key::Escape);
+        open(&mut usage, discovery);
+        assert_eq!(shown, screen(&usage, (168, 80)));
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD with independently observed positive reads"]
+    fn feature_cache_read_without_tokens() {
+        check_cache_receipts("positive cache read without tokens", |row| {
+            row.get("tokens").is_none() && row["cacheReadTokens"].as_f64().is_some_and(|n| n > 0.0)
+        });
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD with independently observed positive writes"]
+    fn feature_cache_write_without_tokens() {
+        check_cache_receipts("positive cache write without tokens", |row| {
+            row.get("tokens").is_none() && row["cacheWriteTokens"].as_f64().is_some_and(|n| n > 0.0)
+        });
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD with measured zero and the other counter absent"]
+    fn feature_cache_measured_zero_vs_absent() {
+        check_cache_receipts("measured zero with the other cache counter absent", |row| {
+            [
+                ("cacheReadTokens", "cacheWriteTokens", "write"),
+                ("cacheWriteTokens", "cacheReadTokens", "read"),
+            ]
+            .iter()
+            .any(|&(zero, missing, other)| {
+                row[zero].as_f64() == Some(0.0)
+                    && row.get(missing).is_none()
+                    && row["tokens"]["cache"][other]
+                        .as_f64()
+                        .is_none_or(|n| n == 0.0)
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD with positive normalized cache tokens"]
+    fn feature_cache_positive_ordinary_tokens() {
+        check_cache_receipts("ordinary tokens with positive cache evidence", |row| {
+            ["read", "write"].iter().any(|&key| {
+                row["tokens"]["cache"][key]
+                    .as_f64()
+                    .is_some_and(|n| n > 0.0)
+            })
+        });
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD with a normalized cache zero and no independent counter"]
+    fn feature_cache_unreported_normalized_zero() {
+        check_cache_receipts(
+            "normalized cache zero without an independent field",
+            |row| {
+                [("read", "cacheReadTokens"), ("write", "cacheWriteTokens")]
+                    .iter()
+                    .any(|&(key, independent)| {
+                        row.get(independent).is_none()
+                            && row["tokens"]["cache"][key].as_f64() == Some(0.0)
+                    })
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD with a normalized positive and no independent counter"]
+    fn feature_cache_positive_legacy_fallback() {
+        check_cache_receipts(
+            "positive normalized cache amount without its independent field",
+            |row| {
+                [("read", "cacheReadTokens"), ("write", "cacheWriteTokens")]
+                    .iter()
+                    .any(|&(key, independent)| {
+                        row.get(independent).is_none()
+                            && row["tokens"]["cache"][key]
+                                .as_f64()
+                                .is_some_and(|n| n > 0.0)
+                    })
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD with no tokens or independent cache measurements"]
+    fn feature_cache_missing_tokens_and_cache() {
+        check_cache_receipts("no ordinary or independent token counts", |row| {
+            ["tokens", "cacheReadTokens", "cacheWriteTokens"]
+                .iter()
+                .all(|&key| row.get(key).is_none())
+        });
+    }
+
+    #[test]
+    #[ignore = "requires real YCODING_TEST_USAGE_DASHBOARD and YCODING_TEST_EARLIER_DASHBOARD publications"]
+    fn feature_publication_rejects_same_revision_with_older_as_of_and_recovers() {
+        let fresh = published_dashboard("YCODING_TEST_USAGE_DASHBOARD");
+        let earlier = published_dashboard("YCODING_TEST_EARLIER_DASHBOARD");
+        assert_eq!(earlier["revision"], fresh["revision"]);
+        let now = fresh["asOf"].as_f64().unwrap();
+        assert!(earlier["asOf"].as_f64().unwrap() < now);
+        let mut mixed = fresh.clone();
+        mixed["features"] = earlier["features"].clone();
+
+        let keys = Keymap::default();
+        let size = crate::atelier::page_body((168, 48), PAGE_SKIP);
+        let screen = |usage: &Usage| crate::testing::grid(&usage.frame(size, now, &keys)).rows();
+        let spend = |usage: &Usage| {
+            let rows = screen(usage);
+            let card = rows
+                .iter()
+                .position(|row| row.contains("Total spend"))
+                .unwrap();
+            assert!(rows[card + 2].contains("estimate · not a bill"));
+            rows[card + 1].clone()
+        };
+        let open_receipt = |usage: &mut Usage, dashboard: &Value| {
+            let index = dashboard["features"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|row| row["id"] == "service.harness")
+                .expect("published Harness² guidance");
+            usage.key(Key::Home, &keys);
+            for _ in 0..index {
+                usage.key(Key::Down, &keys);
+            }
+            assert!(usage.key(Key::Enter, &keys).unwrap().is_empty());
+            let shown = screen(usage).join("\n");
+            assert!(shown.contains("Evidence receipt") && shown.contains("service.harness"));
+            assert!(shown.contains(&format!(
+                "Updated {}",
+                utc(dashboard["asOf"].as_f64().unwrap())
+            )));
+        };
+        let update = |usage: &mut Usage, dashboard: &Value| {
+            let mut reads = usage.event("session.usage.updated");
+            assert!(matches!(
+                reads.as_slice(),
+                [Request::Dashboard { refresh: false, .. }]
+            ));
+            assert!(
+                usage
+                    .apply(Response {
+                        request: reads.pop().unwrap(),
+                        result: Ok(dashboard.clone()),
+                    })
+                    .is_empty()
+            );
+        };
+
+        let (mut usage, mut reads) = Usage::open();
+        usage.enable(&crate::settings::Settings::default());
+        usage.key(Key::Enter, &keys);
+        usage.apply(Response {
+            request: reads.pop().unwrap(),
+            result: Ok(earlier.clone()),
+        });
+        open_receipt(&mut usage, &earlier);
+        update(&mut usage, &mixed);
+        let rejected = screen(&usage).join("\n");
+        assert!(
+            rejected.contains("unavailable") && !usage.features.report_available(),
+            "same accounting revision must not admit feature evidence from a different asOf"
+        );
+        for stale in ["service.harness", "Observations:", "Revision:"] {
+            assert!(
+                !rejected.contains(stale),
+                "stale receipt still shows {stale}"
+            );
+        }
+        if usage.dialog.is_some() {
+            usage.key(Key::Escape, &keys);
+        }
+        assert!(
+            screen(&usage)
+                .join("\n")
+                .contains("Feature evidence unavailable")
+        );
+        usage.key(Key::Enter, &keys);
+        assert!(usage.dialog.is_none());
+        usage.key(Key::Escape, &keys);
+        assert!(!usage.failed && usage.summary.as_ref() == Some(&fresh["summary"]));
+        assert_eq!(usage.as_of, Some(now));
+        let independent_spend = spend(&usage);
+
+        usage.key(Key::Enter, &keys);
+        update(&mut usage, &fresh);
+        open_receipt(&mut usage, &fresh);
+        let recovered = screen(&usage);
+        update(&mut usage, &fresh);
+        assert!(
+            screen(&usage) == recovered,
+            "a repeated reply changed the receipt"
+        );
+        usage.key(Key::Escape, &keys);
+        usage.key(Key::Escape, &keys);
+        assert_eq!(spend(&usage), independent_spend);
+    }
+
+    #[test]
+    fn feature_comparison_opens_in_place_without_a_second_read() {
+        let keys = Keymap::default();
+        let (mut usage, reads) = Usage::open();
+        usage.enable(&crate::settings::Settings::default());
+        assert!(matches!(
+            reads.as_slice(),
+            [Request::Dashboard { refresh: false, .. }]
+        ));
+        let now = crate::session::epoch_millis() as f64;
+        let size = crate::atelier::page_body((80, 24), PAGE_SKIP);
+        let overview = crate::testing::grid(&usage.frame(size, now, &keys)).rows();
+        let (row, action) = row_of(&overview, "Features");
+        let col = usize::from(column_of(action, "Features"));
+        for open in [Key::Enter, Key::Click { col, row }] {
+            assert!(usage.key(open, &keys).unwrap().is_empty());
+            for screen in [(48, 24), (80, 24), (110, 40), (168, 48), (80, 24)] {
+                let body = crate::atelier::page_body(screen, PAGE_SKIP);
+                let mut frame = usage.frame(body, now, &keys);
+                let dark = crate::testing::grid(&frame).rows();
+                crate::theme::apply_light(&mut frame, crate::theme::DEFAULT);
+                let light = crate::testing::grid(&frame).rows();
+                assert_eq!(dark, light);
+                let text = dark[PAGE_SKIP..].join("\n");
+                for expected in ["FEATURE COMPARISON", "Loading feature evidence", "esc back"] {
+                    assert!(text.contains(expected), "{screen:?}: {expected}\n{text}");
+                }
+                for absent in [
+                    "$0",
+                    "0 verified",
+                    "0 observations",
+                    "No observations",
+                    "No retained usage",
+                ] {
+                    assert!(!text.contains(absent), "{screen:?}: {absent}\n{text}");
+                }
+            }
+            assert!(usage.key(Key::Enter, &keys).unwrap().is_empty());
+            assert!(usage.dialog.is_none());
+            assert!(usage.key(Key::Escape, &keys).unwrap().is_empty());
+            assert_eq!(
+                crate::testing::grid(&usage.frame(size, now, &keys)).rows(),
+                overview
+            );
+        }
+        assert!(usage.key(Key::Escape, &keys).is_none());
+    }
+
+    #[test]
+    fn feature_comparison_keeps_overview_state_and_tab_order() {
+        let keys = Keymap::default();
+        let (mut usage, _) = Usage::open();
+        usage.enable(&crate::settings::Settings::default());
+        let size = crate::atelier::page_body((80, 24), PAGE_SKIP);
+        let now = crate::session::epoch_millis() as f64;
+        usage.frame(size, now, &keys);
+        usage.key(Key::Char('d'), &keys);
+        let sort = usage.overview_sort;
+        assert_eq!(sort, (Sort::Key, true));
+        for key in [
+            Key::Enter,
+            Key::Char('c'),
+            Key::Char('c'),
+            Key::PageDown,
+            Key::Home,
+        ] {
+            assert!(usage.key(key, &keys).unwrap().is_empty());
+        }
+        assert_eq!(usage.overview_sort, sort);
+        assert!(usage.key(Key::Escape, &keys).unwrap().is_empty());
+        assert_eq!(VIEWS[usage.view], "overview");
+        assert!(
+            usage
+                .key(Key::BackTab, &keys)
+                .unwrap()
+                .iter()
+                .any(|request| matches!(request, Request::Incidents { .. }))
+        );
+        assert_eq!(VIEWS[usage.view], "incidents");
+        usage.key(Key::Tab, &keys);
+        assert_eq!(VIEWS[usage.view], "overview");
+        usage.key(Key::Enter, &keys);
+        usage.key(Key::Right, &keys);
+        assert_eq!(VIEWS[usage.view], "usage");
+        let reads = usage.key(Key::Tab, &keys).unwrap();
+        assert!(
+            matches!(reads.as_slice(), [Request::Report { query, .. }] if query["group"] == "model")
+        );
+        usage.key(Key::Left, &keys);
+        usage.key(Key::Left, &keys);
+        assert_eq!(usage.overview_sort, sort);
+        assert!(usage.key(Key::Escape, &keys).is_none());
+    }
+
+    #[test]
+    fn feature_comparison_preserves_filter_focus_across_reconnect() {
+        let keys = Keymap::default();
+        let (mut usage, _) = Usage::open();
+        usage.enable(&crate::settings::Settings::default());
+        let now = crate::session::epoch_millis() as f64;
+        let size = crate::atelier::page_body((110, 40), PAGE_SKIP);
+        usage.frame(size, now, &keys);
+        for key in [Key::Enter, Key::Char('f'), Key::Paste("provider".into())] {
+            assert!(usage.key(key, &keys).unwrap().is_empty());
+        }
+        assert!(usage.configurable_dialog_open());
+        let before = usage.frame(size, now, &keys);
+        assert!(before.cursor.is_some());
+        let reads = usage.reconnect();
+        assert!(matches!(
+            reads.as_slice(),
+            [Request::Dashboard { refresh: false, .. }]
+        ));
+        assert!(usage.event("session.usage.updated").is_empty());
+        let after = usage.frame(size, now, &keys);
+        assert_eq!(after.cursor, before.cursor);
+        let rows = crate::testing::grid(&after).rows();
+        row_of(&rows, "provider");
+        row_of(&rows, "Provider");
+        assert!(usage.key(Key::Escape, &keys).unwrap().is_empty());
+        assert!(!usage.configurable_dialog_open());
+        row_of(
+            &crate::testing::grid(&usage.frame(size, now, &keys)).rows(),
+            "FEATURE COMPARISON",
+        );
+        assert!(usage.key(Key::Escape, &keys).unwrap().is_empty());
+        assert!(usage.key(Key::Escape, &keys).is_none());
+    }
+
     fn key(name: &str) -> Key {
         match name {
             "left" => Key::Left,
@@ -6551,7 +7313,7 @@ mod tests {
         let (width, height) = size_of(name);
         let (_, frame) = rendered(name);
         let actual = encode(&frame, (0, 0, width, height));
-        let expected = fixture(&format!("{name}.panel"));
+        let expected = crate::testing::selection_fixture(&format!("{name}.panel"));
         compare(name, &expected, &actual)
     }
 
@@ -7403,11 +8165,8 @@ mod tests {
         };
         serve("app", exchanges, &mut used, usage, requests);
         let actual = encode(&crate::view::frame(&app, size), (0, 0, 110, 40));
-        if let Some(failure) = compare(
-            "screen-usage-overview-110x40",
-            &fixture("screen-usage-overview-110x40.panel"),
-            &actual,
-        ) {
+        if let Some(failure) = crate::testing::shell::check("screen-usage-overview-110x40", &actual)
+        {
             panic!("{failure}");
         }
         let requests = app

@@ -33,7 +33,7 @@ YCoding is for developers who want an agent that works in their own checkout wit
 
 ## Quick start
 
-**Apple Silicon:** [0.5.0-alpha.5](./docs/releases/v0.5.0-alpha.5.md) is an opt-in pre-release of the terminal, runtime and Mac app. The stable installer below does not select it.
+**Apple Silicon:** [0.5.0-alpha.6](./docs/releases/v0.5.0-alpha.6.md) is an opt-in pre-release of the terminal, runtime and Mac app. The stable installer below does not select it.
 
 **Apple Silicon:** the stable installer needs `curl`, `tar`, and `shasum` or `sha256sum`.
 
@@ -60,10 +60,10 @@ Type `/connect` in the composer to add a provider profile, then describe your ta
 
 `ycoding --help` lists every option. See [installation](https://ycoding.althenia.app/docs/installation) for version selection and signature checks.
 
-To try the Mac alpha, quit YCoding, run `ycoding service stop` and [back up the closed store](./docs/configuration.md#core-store-downgrade) with your current programs. Versions before alpha.1 cannot read the upgraded store. From a managed alpha.1, alpha.2, alpha.3 or alpha.4 installation, run `ycoding update --version 0.5.0-alpha.5`. For a new installation, use the tagged installer:
+To try the Mac alpha, quit YCoding, run `ycoding service stop` and [back up the closed store](./docs/configuration.md#core-store-downgrade) with your current programs. Versions before alpha.1 cannot read the upgraded store. From a managed alpha.1, alpha.2, alpha.3, alpha.4 or alpha.5 installation, run `ycoding update --version 0.5.0-alpha.6`. For a new installation, use the tagged installer:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.5.0-alpha.5/script/install.sh | YCODING_VERSION=0.5.0-alpha.5 sh
+curl -fsSL https://raw.githubusercontent.com/Althenia/ycoding/v0.5.0-alpha.6/script/install.sh | YCODING_VERSION=0.5.0-alpha.6 sh
 ```
 
 **Linux x64:** use [0.4.3-alpha.3](./docs/releases/v0.4.3-alpha.3.md) and the [Ubuntu guide](./docs/ubuntu.md). Neither the stable installer nor the Mac alpha above provides a Linux download.
@@ -146,7 +146,9 @@ For contributors and operators, in this repository:
 | [Guardrails](./docs/guardrails-and-provider-usage.md) | Permission rules, custom guardrail files, provider quota sources |
 | [Memory](./docs/memory.md) | OKF v0.3 repository memory and shared knowledge |
 | [Cue & Recall](./docs/cue-retrieval.md) | How skills and memories are selected for a request, and recall receipts |
-| [Harness](./docs/harness.md) | Harness² lessons from observed failures |
+| [Harness²](./docs/harness.md) | Lessons, first-pass checks and separately enabled experiments |
+| [Features and Learning](./docs/runtime.md#features-and-learning) | Inspect coverage and distinguish activity from verified results |
+| [Subscription media](./docs/repository-resources.md#subscription-media-tools) | Image generation, video jobs, Session attachments and local export |
 | [Glossary](./docs/glossary.md) | One definition per term |
 | [Documentation index](./docs/README.md) | Every page and its job |
 

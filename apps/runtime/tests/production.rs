@@ -1283,6 +1283,7 @@ async fn production_flow(host: &production_owner::Host) {
         let request = match operation {
             "session.interrupt" => v5::SessionInterruptRequest {
                 params: v5::SessionInterruptRequestParams {
+                    expected_execution_id: None,
                     signal_only: None,
                     session_id: support::text(session),
                 },
@@ -1579,6 +1580,7 @@ async fn production_flow(host: &production_owner::Host) {
         }
         assert!(events(&store, &invalid_id, "session.step.started.1").is_empty());
         assert!(events(&store, &invalid_id, "session.provider.request.recorded.2").is_empty());
+        assert!(events(&store, &invalid_id, "session.provider.request.recorded.3").is_empty());
     }
     core.locations.reload(&info).unwrap();
     assert_eq!(

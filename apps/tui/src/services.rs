@@ -1162,6 +1162,7 @@ fn validated_isolated_browser_url(value: &str) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct Dots {
     list: List,
+    detail_offset: usize,
     status: Option<Value>,
     ready: bool,
     request: Option<u64>,
@@ -3835,6 +3836,40 @@ fn plugins_panel(app: &App, state: &PluginsDialog, size: (usize, usize)) -> Pane
     panel
 }
 
+fn dots_page<'a>(
+    dots: &Dots,
+    items: &'a mut [Item],
+    operations: &[Option<DotsOp>],
+    online: bool,
+    writing: bool,
+    size: (usize, usize),
+) -> (Spec<'a>, usize, usize) {
+    let locked = operations.iter().all(Option::is_none);
+    let hint = if writing || !online {
+        "esc close"
+    } else if locked {
+        "r refresh · esc close"
+    } else {
+        "enter choose · r refresh · esc close"
+    };
+    let mut footer = crate::listing::hint(hint);
+    let (page, limit) =
+        crate::listing::page_details(items, size, dots.detail_offset, !footer.is_empty());
+    if limit > 0 && size.0 >= 70 {
+        footer = crate::listing::hint(&format!("{hint} · PgUp/PgDn details"));
+    }
+    (
+        Spec {
+            filter: false,
+            locked: locked || page == 0,
+            footer,
+            ..spec("Dots", items)
+        },
+        page,
+        limit,
+    )
+}
+
 fn dots_key(
     online: bool,
     state: &mut State,
@@ -3843,7 +3878,7 @@ fn dots_key(
     size: (usize, usize),
 ) -> (bool, Next) {
     let writing = state.dots_write.is_some();
-    let (items, mut operations) = dots_items(dots, online, writing);
+    let (mut items, mut operations) = dots_items(dots, online, writing);
     if let Some((_, confirm)) = &mut dots.confirm {
         let Some(accepted) = confirm.key_at(&key, size) else {
             return (true, Next::None);
@@ -3869,11 +3904,24 @@ fn dots_key(
             Next::Requests(vec![dots.request(state, DotsOp::Read)]),
         );
     }
-    let spec = Spec {
-        filter: false,
-        locked: operations.iter().all(Option::is_none),
-        ..spec("Dots", &items)
-    };
+    let (spec, page, limit) = dots_page(dots, &mut items, &operations, online, writing, size);
+    if matches!(key, Key::PageDown | Key::PageUp | Key::Wheel { .. }) {
+        let step = if matches!(key, Key::Wheel { .. }) {
+            1
+        } else {
+            page.saturating_sub(1).max(1)
+        };
+        let offset = dots.detail_offset.min(limit);
+        dots.detail_offset = if matches!(key, Key::PageUp | Key::Wheel { up: true, .. }) {
+            offset.saturating_sub(step)
+        } else {
+            (offset + step).min(limit)
+        };
+        return (true, Next::None);
+    }
+    if key == Key::Home {
+        dots.detail_offset = 0;
+    }
     match dots.list.key(key, &spec, size) {
         Outcome::Close => (false, Next::None),
         Outcome::Submit(at) => {
@@ -3899,7 +3947,12 @@ pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
         }
         Dialog::Status(list) => {
             let items = status_items(app);
-            crate::listing::panel(&spec("Runtime diagnostics", &items), list, size)
+            crate::listing::panel_with_columns(
+                &spec("Runtime diagnostics", &items),
+                list,
+                size,
+                Some((29, 32)),
+            )
         }
         Dialog::Plugins(plugins_dialog) => plugins_panel(app, plugins_dialog, size),
         Dialog::Debug { list, date, copied } => {
@@ -3919,20 +3972,8 @@ pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
                 return confirm.panel(size).0;
             }
             let writing = app.services.dots_write.is_some();
-            let (items, operations) = dots_items(dots, app.online, writing);
-            let locked = operations.iter().all(Option::is_none);
-            let spec = Spec {
-                filter: false,
-                locked,
-                footer: crate::listing::hint(if writing || !app.online {
-                    "esc close"
-                } else if locked {
-                    "r refresh · esc close"
-                } else {
-                    "enter choose · r refresh · esc close"
-                }),
-                ..spec("Dots", &items)
-            };
+            let (mut items, operations) = dots_items(dots, app.online, writing);
+            let (spec, _, _) = dots_page(dots, &mut items, &operations, app.online, writing, size);
             crate::listing::panel_with_card(&spec, &dots.list, size, |_| dots_card(dots))
         }
         Dialog::Pair(pair) => pair_panel(&app.services.info, pair, size).0,
@@ -4801,7 +4842,7 @@ mod tests {
     };
     use crate::{
         launch::Selection,
-        testing::{compare, encode, fixture},
+        testing::{encode, fixture},
         view,
     };
 
@@ -5719,11 +5760,7 @@ mod tests {
 
     fn check(name: &str, app: &App, size: (usize, usize)) -> Option<String> {
         let name = format!("services-{name}-{}x{}", size.0, size.1);
-        compare(
-            &name,
-            &fixture(&format!("{name}.panel")),
-            &render(app, size),
-        )
+        crate::testing::shell::check(&name, &render(app, size))
     }
 
     fn open_in(mut app: App, command: Command, size: (usize, usize)) -> App {
@@ -5986,6 +6023,45 @@ mod tests {
         assert!(matches!(open(&mut app, Command::KeepAwake), Next::None));
         failures.extend(check("keep-awake-unsupported", &app, SIZE));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn dots_detail_scroll_exposes_the_last_reason_without_consent_on_short_screens() {
+        let size = (80, 24);
+        let mut app = opened(Command::Dots, size);
+        let mut status = ready();
+        status["access"] = json!({"enabled":false,"revision":12});
+        status["connection"]["message"] = json!("One line of detail. ".repeat(44) + "EndOfDetails");
+        report_dots(&mut app, status);
+        let shown = |app: &App| {
+            crate::testing::grid(&view::frame(app, size))
+                .rows()
+                .join("\n")
+        };
+        let before = shown(&app);
+        assert!(before.contains("Allow access") && before.contains("Access: Off"));
+        assert!(!before.contains("EndOfDetails"));
+        for _ in 0..12 {
+            assert_eq!(app.probe(Key::PageDown, size), "none");
+        }
+        let after = shown(&app);
+        assert!(
+            after.contains("EndOfDetails")
+                && after.contains("Revoking access does not interrupt admitted work."),
+            "{after}"
+        );
+        assert!(after.contains("Allow access") && after.contains("Access: Off"));
+        assert!(app.services.dots_write.is_none());
+        assert!(!after.contains("Allow Dots access?"));
+        for _ in 0..12 {
+            assert_eq!(app.probe(Key::PageUp, size), "none");
+        }
+        assert_eq!(shown(&app), before);
+        assert_eq!(app.probe(Key::Enter, size), "none");
+        assert!(shown(&app).contains("Allow Dots access?"));
+        assert_eq!(app.probe(Key::Escape, size), "none");
+        assert_eq!(shown(&app), before);
+        assert!(app.services.dots_write.is_none());
     }
 
     #[test]

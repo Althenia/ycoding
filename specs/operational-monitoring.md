@@ -54,3 +54,44 @@ The optional managed-task section reports one latest recorded durable state per 
 Numeric values are finite and integers fit the JavaScript safe integer range. An unrepresentable prepared report is unavailable without suppressing live state or sibling sections. Aggregate reports never expose raw samples, identifiers, credentials, or request content. The new row fields and task section are additive. Compatible remote decoders can ignore them; native clients with strict typed-bulk validation should be paired with their runtime version.
 
 Client telemetry accepts the `terminal.render` metric under the existing consent and ingestion rules; it does not change telemetry consent.
+
+## Subscription media
+
+In `monitoring.get`, `provider` counts retained requests across routes. `historical.rows` groups sampled `media_*` measurements by metric and cohort. A Flow generation can finish and report a charge even if the download fails. In that case the attempt completed, but there is no verified result.
+
+| Provider request route | Model or capability | Historical cohort prefix | Operation suffixes |
+| --- | --- | --- | --- |
+| `chatgpt-images` | `gpt-image-2` | `gpt_image_` | `generate`, `edit` |
+| `antigravity-acp-images` | `image-generator` (ACP capability, not a model version) | `nano_banana_` | `generate`, `edit` |
+| `flow` | `omni_flash_1_2` | `flow_omni_flash_1_2_` | `generate`, `animate`, `reference`, `edit`, `extend` |
+| `flow` | `veo_3_1_lite` | `flow_veo_3_1_lite_` | `generate`, `animate`, `reference` |
+
+Join the prefix and suffix directly, for example `flow_veo_3_1_lite_reference`. These 12 labels identify the media operation, not the Session's coding model. The [provider request](./provider-usage.md#durable-provider-request-usage) belongs to the `image_gen` or `video_gen` helper (source `prompt`), including when called through `execute`. Provider-internal retries, polling, saves and the enclosing Code Mode call do not add attempts. These media requests remain unpriced. Flow reports no token usage.
+
+### Attempts and originals
+
+An image attempt settles with the tool outcome. A Flow job records `submitting` before the potentially chargeable action. The attempt settles once, when the job enters `downloading` for the matched completed item or reaches an earlier terminal state. An interruption or uncertain submission counts as failed in the provider summary. Reconciliation can supply a missing charge or original without recording a second attempt. Cancellation does not prove remote work stopped.
+
+| Historical metric | Unit | What each retained sample measures |
+| --- | --- | --- |
+| `media_completed`, `media_cancelled`, `media_interrupted`, `media_uncertain` | `count` | 1 for the corresponding attempt outcome. Only completion is OK. |
+| `media_failure_access`, `media_failure_quota`, `media_failure_policy`, `media_failure_provider`, `media_failure_verification`, `media_failure_storage`, `media_failure_timeout` | `count` | 1 for the failure category, not a raw error or a count of failed stages. |
+| `media_results` | `count` | 1 for a verified original on image success or the first completed video import. Export success is not required. |
+| `media_width_pixels`, `media_height_pixels` | `pixels` | Verified original dimensions, not the requested resolution or preview size. |
+| `media_bytes` | `bytes` | Encoded original size, excluding posters and exported copies. |
+| `media_duration_ms` | `milliseconds` | Verified video playback duration, not the requested duration or generation latency. |
+| `media_input_tokens`, `media_output_tokens`, `media_total_tokens` | `tokens` | Independently reported image counters, even if later verification fails. GPT Image input has no cache split. ACP input excludes cache reads and writes; ACP output includes reported thought tokens. Never infer a missing total. |
+
+Request latency requires [machine consent](./web-latency.md#consent-and-local-storage) at settlement, independently of operational sampling. For images, `totalMs` runs from dispatch to adapter return, or to settlement if no response arrives. For Flow, it runs from the `submitting` write to attempt settlement, excluding download and import. Startup recovery omits this timing. These helpers supply neither first-token nor generation-rate samples. The provider summary does not break latency down by media cohort.
+
+### Flow credits and freshness
+
+`media_flow_included_estimate_credits` samples the composer's estimate after checking the subscription, settings and sufficient included balance. This precedes final authorization and need not lead to submission. `media_flow_item_confirmed_credits` samples the first explicit usage or charge on the matched completed item. Both use `credits` (integers from 0 through 2,147,483,647). Never substitute the estimate or a balance change for a missing confirmation. Neither row reports remaining quota, USD cost or Antigravity usage.
+
+For each credit row, `generatedAtMs` of the historical report minus the row's `lastObservedAtMs` gives the age of its latest retained observation at publication. It does not date a provider balance or identify a job. A fresh report can contain an old estimate and no confirmation. Missing measurements are unknown; an explicit zero is a sample.
+
+### Sampling and privacy
+
+The shared 2,048-slot queue is best effort. Each metric admits at most 8 OK and 4 non-OK samples per clock minute **across all cohorts**. Raw history holds at most 500,000 samples across metrics. Each row has its own denominator. For media `count` rows, read `samples` for the retained count, not `mean` (always 1). Do not pair rows by timestamp or infer a success rate or credit total from them.
+
+Media samples contain no prompts, media content, raw payloads, credentials, paths, URLs or identifiers for accounts, profiles, Sessions, jobs or items. Token measurements are nonnegative safe integer counts, never token contents.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::testing::{compare, encode, fixture, localize};
+use crate::testing::{encode, localize};
 
 const DIRECTORY: &str = "/tmp/ycoding/palette-keyboard";
 const SESSION: &str = "ses_palette_keyboard";
@@ -27,24 +27,6 @@ fn screen(app: &App, size: (usize, usize)) -> String {
     let mut frame = view::frame(app, size);
     localize(&mut frame);
     encode(&frame, (0, 0, size.0, size.1))
-}
-
-fn rows(panel: &str, size: (usize, usize), range: std::ops::Range<usize>) -> String {
-    let lines = panel.lines().skip(1).collect::<Vec<_>>();
-    std::iter::once(format!(
-        "panel 0 {} {} {}",
-        range.start,
-        size.0,
-        range.len()
-    ))
-    .chain(
-        lines[range.start * 2..range.end * 2]
-            .iter()
-            .map(|line| (*line).to_owned()),
-    )
-    .collect::<Vec<_>>()
-    .join("\n")
-        + "\n"
 }
 
 fn typed(app: &mut App, text: &str, size: (usize, usize)) {
@@ -120,12 +102,17 @@ fn landing_top_bar_and_footer_hints_frame_the_slash_popup() {
         typed(&mut app, "/", size);
         let frame = view::frame(&app, size);
         let top = &frame.lines[1].text;
-        let title = if size.0 < 119 {
-            "▚▞ / New session"
-        } else {
-            "Workspace / New session"
-        };
-        assert!(top.contains(title), "{size:?}: {top}");
+        assert!(
+            top.trim_start().starts_with("▚▞  YCoding"),
+            "{size:?}: {top}"
+        );
+        assert!(top.contains("Sessions ›"), "{size:?}: {top}");
+        assert!(
+            !frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("WORKSPACE"))
+        );
         let finder = if size.0 < 110 {
             "F2  Menu"
         } else {
@@ -133,11 +120,18 @@ fn landing_top_bar_and_footer_hints_frame_the_slash_popup() {
         };
         assert!(top.trim_end().ends_with(finder), "{size:?}: {top}");
         assert!(!frame.lines[0].text.contains("Connecting"));
-        let footer = &frame.lines[size.1 - 2].text;
+        let footer = &frame.lines[size.1 - 3].text;
         assert!(
-            footer.contains("Send") && footer.contains("Esc  Keep draft"),
+            footer.contains("Approval: Always Ask")
+                && footer.contains("Sandboxed")
+                && footer.trim_end().ends_with("F1 Keys"),
             "{size:?}: {footer}"
         );
+        assert!(frame.lines[size.1 - 2..].iter().all(|line| line.blank()));
+        let (x, y) = frame.cursor.expect("slash input is focused");
+        let input = &frame.lines[usize::from(y)];
+        assert!(input.text.contains("❯  /") && input.text.trim_end().ends_with('↵'));
+        assert_eq!(terminal::cells(input, size.0)[usize::from(x) - 1].1, "/");
         assert!(
             frame
                 .lines
@@ -145,6 +139,9 @@ fn landing_top_bar_and_footer_hints_frame_the_slash_popup() {
                 .any(|line| line.text.contains("COMMANDS")),
             "{size:?}"
         );
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(app.slash.is_none() && app.receipt.is_none());
+        assert_eq!(app.draft.text(), "/");
     }
 }
 
@@ -159,11 +156,7 @@ fn landing_autonomy_footers_match_the_bun_oracle() {
         typed(&mut app, command, size);
         app.edit(Key::Enter, size);
         assert!(matches!(app.modal, Modal::None), "{name}");
-        failures.extend(compare(
-            name,
-            &fixture(&format!("{name}.panel")),
-            &screen(&app, size),
-        ));
+        failures.extend(crate::testing::shell::check(name, &screen(&app, size)));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -178,11 +171,7 @@ fn landing_prompt_without_a_model_warns_and_keeps_the_draft() {
     assert_eq!(app.draft.text(), "hello");
     assert!(app.receipt.is_none());
     let name = "landing-model-warning-110x50";
-    let failure = compare(
-        name,
-        &fixture(&format!("{name}.panel")),
-        &screen(&app, size),
-    );
+    let failure = crate::testing::shell::check(name, &screen(&app, size));
     assert!(failure.is_none(), "{}", failure.unwrap_or_default());
 }
 
@@ -227,9 +216,14 @@ fn session_prompt_with_an_unavailable_model_is_not_sent() {
     let mut app = oracle_app(Selection::Exact(SESSION.into()));
     app.transcript.info =
         json!({"id":SESSION,"agent":"build","model":{"providerID":"gone","id":"retired"}});
+    assert!(matches!(app.edit(Key::Char('i'), size), Action::None));
+    assert!(view::frame(&app, size).cursor.is_some());
     typed(&mut app, "hello", size);
+    assert!(matches!(app.modal, Modal::None));
+    assert_eq!(app.draft.text(), "hello");
     assert!(matches!(app.edit(Key::Enter, size), Action::None));
     assert_eq!(app.draft.text(), "hello");
+    assert!(app.receipt.is_none() && !app.has_unsent_submissions());
     assert!(
         app.actions
             .toast
@@ -466,11 +460,7 @@ fn switch_session_dialog_actions_match_the_bun_oracle() {
         let mut app = opened(listed, size);
         app.edit(Key::Down, size);
         assert!(matches!(app.edit(key, size), Action::None), "{name}");
-        failures.extend(compare(
-            name,
-            &rows(&fixture(&format!("{name}.panel")), size, 3..size.1),
-            &rows(&screen(&app, size), size, 3..size.1),
-        ));
+        failures.extend(crate::testing::shell::check(name, &screen(&app, size)));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -575,9 +565,8 @@ fn switch_session_dialog_groups_match_the_bun_oracle() {
         }),
     );
     let name = "sessions-dialog-groups-110x50";
-    let expected = fixture(&format!("{name}.panel"));
     let actual = screen(&app, size);
-    let failure = compare(name, &expected, &actual);
+    let failure = crate::testing::shell::check(name, &actual);
     assert!(failure.is_none(), "{}", failure.unwrap_or_default());
     assert!(matches!(
         app.edit(Key::Enter, size),
@@ -727,11 +716,7 @@ fn switch_session_dialog_matches_the_bun_oracle() {
         }
         app.edit(Key::Ctrl('x'), size);
         assert!(matches!(app.edit(Key::Char('l'), size), Action::List));
-        failures.extend(compare(
-            name,
-            &fixture(&format!("{name}.panel")),
-            &screen(&app, size),
-        ));
+        failures.extend(crate::testing::shell::check(name, &screen(&app, size)));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -782,19 +767,21 @@ fn landing_header_keeps_failed_operation_notices_visible() {
     app.status("Session creation is uncertain", true);
     let frame = view::frame(&app, (110, 50));
     assert!(
-        frame.lines[0]
+        frame.lines[1]
             .text
-            .trim_end()
             .contains("Session creation is uncertain")
+            && frame.lines[1].text.contains("YCoding")
+            && frame.lines[0].blank()
     );
     app.status("Model selected for next prompt", false);
     let frame = view::frame(&app, (110, 50));
-    assert!(frame.lines[1].text.contains("New session"));
+    assert!(frame.lines[1].text.contains("▚▞  YCoding"));
     assert!(
         !frame
             .lines
             .iter()
             .any(|line| line.text.contains("Session creation is uncertain"))
     );
-    assert_eq!(view::top_status(&app, 0).label, "ready");
+    assert!(view::top_status(&app, 0).label.is_empty());
+    assert!(!frame.lines[1].text.contains("ready"));
 }

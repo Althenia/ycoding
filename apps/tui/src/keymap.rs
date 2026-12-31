@@ -43,6 +43,16 @@ pub(crate) const INTERACTION_CORRECT: char = 'c';
 const DEFAULTS: &[(&str, &str)] = &[
     ("command_list", "f2,ctrl+p"),
     ("command_search", "<leader>/"),
+    ("workspace_index", "b,shift+b"),
+    ("landscape_toggle", "l,shift+l"),
+    ("landscape_motion", "m,shift+m"),
+    ("chat_return", "c,shift+c"),
+    ("chat_new", "n,shift+n"),
+    ("chat_usage", "u,shift+u"),
+    ("chat_history", "h,shift+h"),
+    ("chat_team", "t,shift+t"),
+    ("chat_prompt_next", "down"),
+    ("chat_prompt_previous", "up"),
     ("help_show", "f1,<leader>?"),
     ("sidebar_toggle", "<leader>b"),
     ("sidebar_tab", "f9"),
@@ -110,6 +120,18 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("dialog.image.next", "tab"),
     ("dialog.image.previous", "shift+tab"),
     ("dialog.image.remove", "delete"),
+    ("dialog.image.save", "s"),
+    ("dialog.image.attach", "a"),
+    ("dialog.image.retry", "r"),
+    ("dialog.video.open", "o"),
+    ("dialog.video.save", "s"),
+    ("dialog.video.attach", "a"),
+    ("dialog.video.edit", "e"),
+    ("dialog.video.extend", "x"),
+    ("dialog.video.save_as", "p"),
+    ("dialog.video.cancel", "c"),
+    ("dialog.video.retry", "r"),
+    ("dialog.video.resume", "u"),
     ("messages_explore", "<leader>j"),
     ("dialog.answer.baseline", "b"),
     ("dialog.answer.clear", "c"),
@@ -300,11 +322,12 @@ pub(crate) enum Refusal {
 }
 
 fn scope(name: &str) -> &str {
-    const SCOPES: [&str; 14] = [
+    const SCOPES: [&str; 15] = [
         "dialog.select.",
         "dialog.answer.",
         "dialog.autonomous.",
         "dialog.image.",
+        "dialog.video.",
         "dialog.move_session.",
         "dialog.mcp.",
         "dialog.attachment.",
@@ -430,6 +453,11 @@ fn platform_stroke(stroke: &Stroke, macos: bool) -> String {
 
 const COMMANDS: &[(&str, Command)] = &[
     ("command_search", Command::Commands),
+    ("workspace_index", Command::WorkspaceIndex),
+    ("landscape_toggle", Command::Landscape),
+    ("landscape_motion", Command::LandscapeMotion),
+    ("chat_history", Command::RecordedHistory),
+    ("chat_team", Command::Team),
     ("more_tools", Command::Tool(crate::tool_page::Kind::More)),
     ("help_show", Command::Help),
     ("sidebar_toggle", Command::Sidebar),
@@ -1014,10 +1042,6 @@ impl Keymap {
                     _ => show(&seq.stroke).replace("ctrl+", "⌃"),
                 })
             })
-    }
-
-    pub(crate) fn leader_key(&self) -> Option<Key> {
-        key(self.leader.as_ref()?)
     }
 
     fn sequences(&self, name: &str) -> &[Sequence] {
@@ -1694,6 +1718,8 @@ mod tests {
                 'd' => &["diff_switch_source"],
                 'r' => &[
                     crate::composer::ANSWER,
+                    "dialog.image.retry",
+                    "dialog.video.retry",
                     "dialog.answer.reset",
                     "dialog.autonomous.default_reset",
                 ],

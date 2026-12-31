@@ -47,7 +47,7 @@ const SCREENS: [(&str, &str); 157] = [
     ("goal", "Autonomous goal"),
     ("setgoal", "Set autonomous goal"),
     ("terminal", "Session terminal"),
-    ("team", "Team & processes"),
+    ("team", "Team & shells"),
     ("tasks", "Running tasks"),
     ("swarm", "Swarm"),
     ("office", "Office"),
@@ -312,13 +312,14 @@ struct Screen {
     grid: Grid,
     hits: Vec<Hotspot>,
     cursor: Option<(u16, u16)>,
+    home: bool,
 }
 
 impl Screen {
     fn draw(app: &mut App, size: Size, name: &str) -> Self {
         app.set_terminal_width(size.0);
         let frame = view::frame(app, size);
-        let hits = view::hotspots(app, size);
+        let hits = app.page_spots.borrow().clone();
         let grid = testing::grid(&frame);
         let (width, height) = size;
         assert_eq!((grid.width, grid.height), size, "{name} at {size:?}");
@@ -350,6 +351,7 @@ impl Screen {
             grid,
             hits,
             cursor: frame.cursor,
+            home: app.workbench_id() == "home",
         }
     }
 
@@ -359,7 +361,7 @@ impl Screen {
 
     fn chrome(&self, name: &str) -> Range<usize> {
         let (w, h) = (self.grid.width, self.grid.height);
-        let rail = if w >= 119 && h >= 32 {
+        let rail = if !self.home && w >= 119 && h >= 32 {
             (w / 5).clamp(25, 39)
         } else {
             0
@@ -396,12 +398,25 @@ impl Screen {
             rgb(0x121319),
             "{name} at {w}×{h}: footer"
         );
+        let baseline = label(&self.grid, h - 3, body.clone());
+        for expected in ["Approval:", "Sandboxed", "F1 Keys"] {
+            assert!(
+                baseline.contains(expected),
+                "{name} at {w}×{h}: missing {expected} in {baseline}"
+            );
+        }
+        for y in [0, h - 2, h - 1] {
+            assert!(
+                label(&self.grid, y, body.clone()).trim().is_empty(),
+                "{name}: extra chrome on {y}"
+            );
+        }
         assert!(
             self.hits.iter().all(|h| h.cols.end <= rail
                 || (h.cols.start >= body.start
                     && h.cols.end <= body.end
                     && (h.row == 1
-                        || h.row == self.grid.height - 2
+                        || h.row == self.grid.height - 3
                         || (4..self.grid.height - 4).contains(&h.row)))),
             "{name} at {w}×{h}: target crosses reserved space"
         );
@@ -428,11 +443,11 @@ impl Screen {
                 "{name} at {w}×{h}: index width"
             );
             let mut y = if h >= 44 {
-                16
+                14
             } else if h >= 36 {
                 13
             } else {
-                7
+                11
             };
             for (i, text) in [
                 "Chat",
@@ -468,7 +483,25 @@ impl Screen {
                 y += if h >= 36 { 2 } else { 1 };
             }
         }
+        if self.home {
+            assert!(label(&self.grid, 1, body.clone()).starts_with("▚▞  YCoding"));
+            assert!(!self.grid.rows().iter().any(|r| r.contains("WORKSPACE")));
+            assert!(contains_body(
+                &self.grid,
+                body.clone(),
+                "Start a conversation"
+            ));
+        }
         body
+    }
+
+    fn destination(&self, pane: Range<usize>, title: &str) -> bool {
+        if title == "New session" {
+            return self.home
+                && label(&self.grid, 1, pane.clone()).starts_with("▚▞  YCoding")
+                && contains_body(&self.grid, pane, "Start a conversation");
+        }
+        !self.home && label(&self.grid, 1, pane).contains(&format!("/ {title}  "))
     }
 
     fn selected(&self, title: &str) -> &Hotspot {
@@ -502,12 +535,12 @@ fn click(app: &mut App, size: Size, col: usize, row: usize) -> Action {
 fn landing_reserves_the_measured_pane_at_both_edges_of_the_index_breakpoint() {
     let mut app = home();
     for (size, pane) in [
-        (WIDE, 37..164),
+        (WIDE, 4..164),
         (COMPACT, 2..78),
         ((118, 32), 4..114),
         ((119, 31), 4..115),
-        ((119, 32), 29..115),
-        ((195, 48), 43..191),
+        ((119, 32), 4..115),
+        ((195, 48), 4..191),
     ] {
         let screen = Screen::draw(&mut app, size, "home");
         assert_eq!(screen.chrome("home"), pane);
@@ -565,7 +598,7 @@ fn finder_owns_hit_cells_on_resize_and_pointer_and_keyboard_agree() {
         }
         assert_eq!(pop.grid.row(y)[x].symbol(), "▌");
         assert_eq!(pop.grid.row(y)[x].fg, rgb(0x73e3bd));
-        assert_eq!(pop.grid.row(y)[x].bg, rgb(0x2a2b38));
+        assert_eq!(pop.grid.row(y)[x].bg, rgb(0x262835));
         assert_eq!(pop.grid.row(y)[x + 2].fg, rgb(0x73e3bd));
         assert!(pop.grid.row(y)[x + 2].bold);
     }
@@ -589,7 +622,7 @@ fn finder_owns_hit_cells_on_resize_and_pointer_and_keyboard_agree() {
     Screen::draw(&mut app, COMPACT, "click menu").selected("Focus");
     click(&mut app, COMPACT, 4, 11);
     let page = Screen::draw(&mut app, COMPACT, "New session");
-    assert!(page.grid.rows()[1].contains("New session"));
+    assert!(page.destination(page.chrome("home"), "New session"));
     assert!(!page.grid.rows().join("\n").contains("ALL SCREENS"));
 }
 
@@ -597,7 +630,7 @@ fn finder_owns_hit_cells_on_resize_and_pointer_and_keyboard_agree() {
 fn search_closes_before_the_editor_and_keeps_the_cursor_and_unicode_draft() {
     let mut app = home();
     Screen::draw(&mut app, WIDE, "home");
-    click(&mut app, WIDE, 59, 27);
+    assert!(matches!(click(&mut app, WIDE, 35, 28), Action::None));
     let before = Screen::draw(&mut app, WIDE, "compose")
         .cursor
         .expect("active editor");
@@ -652,10 +685,15 @@ fn choose(app: &mut App, size: Size, index: usize, pointer: bool) {
     } else {
         app.edit(Key::Enter, size)
     };
+    entry_is_safe(id, result);
+}
+
+fn entry_is_safe(id: &str, result: Action) {
     assert!(
         !matches!(
             result,
             Action::Quit
+                | Action::Retire(_)
                 | Action::StartVoice
                 | Action::StartVoiceAudition
                 | Action::Create(_)
@@ -701,7 +739,7 @@ fn record_hit_geometry(index: usize, output: &std::path::Path) {
         let text = label(&page.grid, 1, pane.clone());
         let visible = if index < 3 { "Session library" } else { title };
         assert!(
-            text.contains(&format!("/ {visible}  ")),
+            page.destination(pane.clone(), visible),
             "{id} {size:?}: {text}"
         );
         let hits = page
@@ -784,7 +822,7 @@ fn every_destination_opens_from_the_finder_at_all_11304_initial_sizes() {
                 *title
             };
             assert!(
-                head.contains(&format!("/ {title}  ")),
+                page.destination(pane.clone(), title),
                 "{id} at {size:?}: {head:?}"
             );
             assert!(
@@ -844,7 +882,7 @@ fn session_views_without_a_session_open_the_library_instead_of_sample_history() 
             app.edit(Key::Escape, size);
             let back = Screen::draw(&mut app, size, "dismiss picker");
             assert!(
-                back.grid.rows()[1].contains("New session"),
+                back.destination(back.chrome("home"), "New session"),
                 "{name}: cancel must restore Home"
             );
         }
@@ -966,7 +1004,110 @@ fn aliases_for_the_finder_and_help_reach_the_same_screen() {
             let guide = Screen::draw(&mut app, size, "help");
             assert!(guide.grid.rows()[1].contains("Keyboard guide"));
             app.edit(Key::Escape, size);
-            assert!(Screen::draw(&mut app, size, "back").grid.rows()[1].contains("New session"));
+            let restored = Screen::draw(&mut app, size, "back");
+            assert!(restored.destination(restored.chrome("home"), "New session"));
         }
     }
+}
+
+#[test]
+fn live_session_destinations_keep_the_visible_finder_and_return_to_chat() {
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for (id, title) in SCREENS {
+        if matches!(id, "focus" | "home") {
+            continue;
+        }
+        let mut app = crate::browse::sample();
+        app.online = true;
+        app.fresh = true;
+        let session = app.id.clone();
+        assert!(session.is_some());
+        app.draft.insert("draft stays here");
+        app.sheets.parked = true;
+        let draft = app.draft.text();
+        entry_is_safe(id, app.show_destination(id));
+        for (size, first, last) in [(WIDE, 149, 163), (COMPACT, 70, 77)] {
+            app.set_terminal_width(size.0);
+            let grid = testing::grid(&view::frame(&app, size));
+            checked += 1;
+            if id == "team" {
+                let overlay = grid.rows().join("\n");
+                for label in ["Team & shells", "Esc Close", "Finished", "Running shells"] {
+                    assert!(overlay.contains(label), "{id} {size:?} no {label}");
+                }
+                for col in [first, last] {
+                    assert!(matches!(click(&mut app, size, col, 1), Action::None));
+                    assert!(app.inspecting() && !app.finder_open());
+                }
+                continue;
+            }
+            if !grid.rows()[1].contains(&format!("/ {title}  ")) {
+                failures.push((id, size, "title"));
+                continue;
+            }
+            for col in [first, last] {
+                if !matches!(click(&mut app, size, col, 1), Action::None) || !app.finder_open() {
+                    failures.push((id, size, "finder"));
+                    break;
+                }
+                assert!(
+                    testing::grid(&view::frame(&app, size))
+                        .rows()
+                        .iter()
+                        .any(|s| s.contains("157 / 157"))
+                );
+                assert!(matches!(app.edit(Key::Escape, size), Action::None));
+                assert!(!app.finder_open());
+                assert_eq!(app.workbench_id(), id);
+            }
+        }
+        app.set_terminal_width(WIDE.0);
+        if id == "team" {
+            assert!(matches!(app.edit(Key::Escape, WIDE), Action::None));
+            assert!(!app.inspecting());
+            for col in [149, 163] {
+                assert!(matches!(click(&mut app, WIDE, col, 1), Action::None));
+                assert!(app.finder_open());
+                assert!(matches!(app.edit(Key::Escape, WIDE), Action::None));
+            }
+        }
+        if !matches!(app.edit(Key::Function(3, false), WIDE), Action::None)
+            || app.workbench_id() != "focus"
+        {
+            failures.push((id, WIDE, "F3"));
+        }
+        assert_eq!(app.id, session, "{id}");
+        assert_eq!(app.draft.text(), draft, "{id}");
+    }
+    assert_eq!(checked, 310);
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn archived_and_removed_library_tabs_do_not_show_active_pins_or_open_them() {
+    let mut app = home();
+    app.list = vec![
+        serde_json::json!({"id":"ses_pin","title":"Restored chat","time":{"pinned":12,"updated":10}}),
+    ];
+    choose(&mut app, WIDE, 4, false);
+    for visible in [true, false, false, true] {
+        let screen = Screen::draw(&mut app, WIDE, "library");
+        assert_eq!(
+            screen
+                .grid
+                .rows()
+                .iter()
+                .any(|s| s.contains("Restored chat")),
+            visible
+        );
+        assert_eq!(
+            screen.hits.iter().any(
+                |hit| matches!(&hit.intent,crate::atelier::Intent::Switch(id) if id=="ses_pin")
+            ),
+            visible
+        );
+        entry_is_safe("library", app.edit(Key::Tab, WIDE));
+    }
+    assert_eq!(app.list[0]["time"]["pinned"], 12);
 }

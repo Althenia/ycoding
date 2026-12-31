@@ -548,6 +548,8 @@ Do not create `.ycoding/hooks.json`, `.ycoding/hooks/`, or a top-level `hooks` c
 
 Built-in tools come from the built-in plugins named `ycoding.tool.*`: `patch`, `edit`, `glob`, `grep`, `question`, `read`, `shell`, `skill`, `subagent`, `subagent_control`, `subagent_report`, `todowrite`, `task_complete`, `memory`, `webfetch`, `websearch`, `write`, `goal`, `session_control`, `decision`, `browser`, `interaction`, `computer`, `lsp` and `worktree`. Disabling a plugin ID in `plugins` removes its tool. See [capability toggles](./configuration.md#capability-toggles) for the toggle that hides tools by name.
 
+Only a runtime compiled with `subscription-media` registers [`image_gen` and `video_gen`](#subscription-media-tools). They do not need a repository plugin or separate media server.
+
 YCoding does not auto-load `.ycoding/tool/*` or `.ycoding/tools/*`. Custom tools come from:
 
 1. a process extension with a `tools` grant;
@@ -590,6 +592,92 @@ Use actual returned signatures and relevant matches. Await calls whose completio
 Compaction is runtime-owned rather than a model tool; see [Runtime](./runtime.md).
 
 The built-in `interaction` tool requests native approval for a specific Chrome tab or macOS window and uses fresh observation revisions and element IDs. It requires separate confirmation for irreversible actions. Browser control requires the paired Chrome extension; see [Session Interaction](./runtime.md#session-interaction). The browser and isolated-browser operations are separate from the model tool catalog.
+
+### Subscription media tools
+
+Neither tool is available in a default build. The examples below require `subscription-media` and a bound coding Session. Flow also requires an extension that implements the [Flow adapter](../specs/interaction.md#google-flow-adapter); the bundled extension does not. An eligible child Session can use its own attachments and jobs, not the parent's. In Code Mode, discover the tool with `return search({ query: "image_gen" })` or `return search({ query: "video_gen" })` and use the returned path. Direct and nested calls use the same [permissions](./configuration.md#media-permissions) and [subscription routes](./configuration.md#subscription-media). Starting a generation can consume included credits.
+
+For a new image or video, supply a nonempty `prompt` of at most 16 KiB of UTF-8 after trimming. Pass only selected media. Each input has a `role` and one source: a permitted local `path` or an `attachmentURI` from this Session (`ycoding-attachment://sha256/` followed by 64 lowercase hex digits). A video `source` can instead name a completed `jobID`. Do not pass URLs, encoded bytes or credentials. An optional `savePath` copies the original bytes without converting or replacing a different file.
+
+#### Image generation and editing
+
+Direct `image_gen` arguments for one image:
+
+```json
+{
+  "operation": "generate",
+  "provider": "gpt_image",
+  "prompt": "Create a cobalt paper crane app icon.",
+  "background": "transparent"
+}
+```
+
+`generate` takes zero to five ordered `references`, all with role `reference`. For `edit`, supply one `target` and up to four `reference` entries in the intended order. PNG, JPEG and WebP inputs are limited to 20 MiB each and 40 MiB in total. Core rejects images over 8,192 pixels on either side or 16,777,216 pixels in total. Only GPT Image accepts `background` (`transparent` or `opaque`); it requests opaque by default. Size, aspect ratio and style belong in the brief; they are not enforced fields.
+
+An explicit `provider` wins. Otherwise an edit inherits the target's known provider, even for a local copy whose bytes match a generated image in this Session. With no known target provider, Core prefers the eligible subscription matching the Session (`openai` for GPT Image; `antigravity`, `agy` or `google` for Nano Banana), then the sole eligible route. If both remain possible, a single `question` asks which subscription to use. An unavailable explicit or inherited route fails. Select the provider explicitly to send an earlier image to a different provider.
+
+Code Mode edit of a selected local file:
+
+```js
+return await tools.image_gen({
+  operation: "edit",
+  provider: "nano_banana",
+  prompt: "Change the teapot to blue. Keep its shape and lighting.",
+  references: [{ role: "target", path: "assets/teapot.jpg" }]
+})
+```
+
+The [image result](../apps/core/src/tools/builtin/image_gen.tool.json) contains an `image` object with `uri`, `file`, `provider`, `operation`, `width`, `height` and `transparent`. Use `image.uri` as the next `attachmentURI`. An edit returns a new result without overwriting the target.
+
+If generation succeeds but `export` is `failed`, call `image_gen` with only `operation: "save"`, one `target` in `references` with that `attachmentURI`, and a new `savePath`. Saving returns `export: "saved"` without another provider request. A timeout or disconnect after dispatch is not evidence that generation failed; do not repeat it automatically.
+
+#### Video jobs
+
+Direct `video_gen` arguments for one background job:
+
+```json
+{
+  "operation": "generate",
+  "route": "flow",
+  "prompt": "A red paper sailboat moves across a quiet pond.",
+  "duration": 6,
+  "aspectRatio": "16:9",
+  "savePath": "assets/sailboat.mp4"
+}
+```
+
+| `operation` | Ordered `inputs` |
+| --- | --- |
+| `generate` | None. |
+| `animate` | A `first` image, then an optional `last` image. |
+| `reference` | One to three `reference` images, not boundary frames. |
+| `edit`, `extend` | One `source` video first, then up to three `reference` images. For an earlier Flow clip, put `jobID` in the `source` entry, not at the top level. The original account, project and item must still match. |
+
+`route` defaults to `auto`, which selects Flow. Explicit `acp` is unavailable. The [video schema](../apps/core/src/tools/builtin/video_gen.tool.json) accepts exactly one output (`outputs: 1`), `aspectRatio` of `16:9` (default) or `9:16`, and optional boolean `audio` (omit to keep the observed setting). The table gives local input limits, not a guarantee of account access or available Flow controls.
+
+| `model` | Operations | `resolution` | Time in whole seconds |
+| --- | --- | --- | --- |
+| `omni_flash_1_2` (default) | All five | `720p` (default) or `360p` | `duration` 3–15, default 6. For `extend`, supply `extendBy` 3–10 instead of `duration`. |
+| `veo_3_1_lite` | `generate`, `animate`, `reference` | `720p` | `duration` 4, 6 or 8, default 6. References require and default to 8. |
+
+The first receipt identifies the job, not a playable clip. Keep `video.jobID`. A clip selected by `jobID` stays intact; the new job refers to it by `parentJobID`. In a later Code Mode call, replace this illustrative ID with the one returned in this Session:
+
+```js
+return await tools.video_gen({ operation: "status", jobID: "vid_0123456789abcdef0123456789abcdef" })
+```
+
+`status`, `cancel` and `resume` take only `operation` and `jobID`. `status` reads the saved revision, stage and settings without contacting Flow. `progress`, `estimatedCredits` and `confirmedCredits` appear only when known. `resume` never repeats Generate or reopens a `cancelled` or `completed` job.
+
+| What happened | What to do with the existing job |
+| --- | --- |
+| Work is running | Use `cancel` to stop locally. `remoteMayContinue: true` means Flow may still use credits. Cancelling a finished job returns its receipt. |
+| The browser grant is paused | Follow [Interaction takeover and Resume](./browser-extension.md#google-flow-video-jobs). Do not start another job. |
+| Submission is `uncertain` and no item is known | Check Flow directly. A matching prompt or a recent tile cannot identify the result. YCoding will not click Generate again. |
+| Tracking or downloading a known item was interrupted | Use `resume` to check the same item in the original account and project before downloading. Missing credit data does not rule out a match. |
+| Local verification failed after a recorded transfer | Keep the exact downloaded file. `resume` checks that transfer without uploading or submitting again. |
+| The job is `completed` but `export` is `failed` | Use `save` with the same `jobID` and a new `.mp4` `savePath`. The verified original is still available. |
+
+Only `completed` jobs expose `video.original` and `video.poster`. The original MP4 can be up to 128 MiB; ordinary attachments still have a 20 MiB limit. For an extension, `video.duration` is the requested increase in seconds and `video.original.durationMs` is the verified total duration.
 
 ## Themes
 

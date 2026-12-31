@@ -61,7 +61,7 @@ const SUMMARIES: &str = "
            CASE WHEN count(*) >= 5 THEN quantile_cont(value::DOUBLE, 0.5) END,
            CASE WHEN count(*) >= 20 THEN quantile_cont(value::DOUBLE, 0.95) END,
            CASE WHEN count(*) >= 100 THEN quantile_cont(value::DOUBLE, 0.99) END,
-           max(at_ms), CASE WHEN metric = 'transcript_cold_window' AND workload IN (1, 2, 3) THEN workload WHEN metric IN ('transcript_snapshot_read_micros', 'transcript_snapshot_serialize_micros', 'transcript_snapshot_bytes') AND workload IN (1, 2, 3, 4) THEN workload WHEN metric IN ('transcript_export_work_micros', 'transcript_export_serialize_micros', 'transcript_export_bytes') AND workload IN (1, 2) THEN workload WHEN (starts_with(metric, 'recall_') AND metric != 'recall_micros') OR metric = 'harness_evaluation' OR (starts_with(metric, 'provider_') AND metric != 'provider_quota_refresh') THEN workload ELSE 0 END AS cohort,
+           max(at_ms), CASE WHEN starts_with(metric, 'media_') THEN workload WHEN metric IN ('rpc_read_micros', 'rpc_write_micros') THEN workload WHEN metric = 'cancel_latency_micros' AND workload IN (1, 2) THEN workload WHEN metric = 'transcript_cold_window' AND workload IN (1, 2, 3) THEN workload WHEN metric IN ('transcript_snapshot_read_micros', 'transcript_snapshot_serialize_micros', 'transcript_snapshot_bytes') AND workload IN (1, 2, 3, 4) THEN workload WHEN metric IN ('transcript_export_work_micros', 'transcript_export_serialize_micros', 'transcript_export_bytes') AND workload IN (1, 2) THEN workload WHEN (starts_with(metric, 'recall_') AND metric != 'recall_micros') OR metric = 'harness_evaluation' OR (starts_with(metric, 'provider_') AND metric != 'provider_quota_refresh') THEN workload ELSE 0 END AS cohort,
            CASE WHEN metric IN ('provider_quota_refresh','model_fallback','quota_model_fallback') THEN outcome END AS settlement
       FROM operations_raw WHERE generation = $1 AND at_ms BETWEEN $2 AND $3
       GROUP BY metric, cohort, settlement ORDER BY metric, cohort, settlement
@@ -114,6 +114,64 @@ const REGRESSIONS: &str = "
      WHERE metric IN ($9, $10, $11, $12) AND current_mean >= baseline_mean * 1.20
      ORDER BY change_fraction DESC, metric, workload LIMIT 32
 ";
+
+pub(super) struct Group {
+    pub(super) rpc: Option<super::Rpc>,
+    pub(super) cohort: Option<&'static str>,
+}
+
+pub(super) fn group(
+    metric: Metric,
+    workload: u16,
+    settlement: Option<String>,
+) -> Result<Group, Error> {
+    Ok(Group {
+        rpc: matches!(metric, Metric::RpcReadMicros | Metric::RpcWriteMicros)
+            .then(|| super::Rpc::decode(workload))
+            .flatten(),
+        cohort: match (metric, workload, settlement.as_deref()) {
+            (Metric::TranscriptColdWindow, workload, _) => {
+                super::TranscriptColdReason::label(workload)
+            }
+            (
+                Metric::TranscriptSnapshotReadMicros
+                | Metric::TranscriptSnapshotSerializeMicros
+                | Metric::TranscriptSnapshotBytes,
+                workload,
+                _,
+            ) => super::TranscriptSnapshotCohort::label(workload),
+            (
+                Metric::TranscriptExportWorkMicros
+                | Metric::TranscriptExportSerializeMicros
+                | Metric::TranscriptExportBytes
+                | Metric::CancelLatencyMicros,
+                workload,
+                _,
+            ) => super::TranscriptExportCohort::label(workload),
+            (metric, workload, None) if metric.as_str().starts_with("media_") => {
+                super::MediaCohort::label(workload)
+            }
+            (metric, workload, None) if metric.as_str().starts_with("provider_") => {
+                super::ProviderRoute::label(workload)
+            }
+            (Metric::HarnessEvaluation, 1, _) => Some("native_dry_run"),
+            (Metric::HarnessEvaluation, 2, _) => Some("fixture"),
+            (Metric::HarnessEvaluation, 3, _) => Some("reflection"),
+            (Metric::HarnessEvaluation, 4, _) => Some("skip_capacity"),
+            (Metric::HarnessEvaluation, 5, _) => Some("skip_scope"),
+            (Metric::HarnessEvaluation, 6, _) => Some("skip_evidence"),
+            (Metric::HarnessEvaluation, 7, _) => Some("skip_trial"),
+            (Metric::HarnessEvaluation, 8, _) => Some("abstained"),
+            (Metric::HarnessEvaluation, 9, _) => Some("skip_limit"),
+            (Metric::ModelFallback | Metric::QuotaModelFallback, _, Some("ok")) => {
+                Some("completed")
+            }
+            (_, _, Some(outcome)) => Some(Outcome::parse(outcome)?.as_str()),
+            _ => super::recall::workload_label(metric, workload)
+                .or_else(|| super::ranking::workload_label(metric, workload)),
+        },
+    })
+}
 
 pub(super) struct History {
     pub(super) connection: numeric::Native,
@@ -250,39 +308,11 @@ impl History {
                     settlement,
                 ) = row?;
                 let metric = Metric::parse(&metric)?;
+                let Group { rpc, cohort } = group(metric, workload, settlement)?;
                 Ok(MetricSummary {
                     metric,
-                    cohort: match (metric, workload, settlement.as_deref()) {
-                        (Metric::TranscriptColdWindow, workload, _) => {
-                            super::TranscriptColdReason::label(workload)
-                        }
-                        (
-                            Metric::TranscriptSnapshotReadMicros
-                            | Metric::TranscriptSnapshotSerializeMicros
-                            | Metric::TranscriptSnapshotBytes,
-                            workload,
-                            _,
-                        ) => super::TranscriptSnapshotCohort::label(workload),
-                        (
-                            Metric::TranscriptExportWorkMicros
-                            | Metric::TranscriptExportSerializeMicros
-                            | Metric::TranscriptExportBytes
-                            | Metric::CancelLatencyMicros,
-                            workload,
-                            _,
-                        ) => super::TranscriptExportCohort::label(workload),
-                        (metric, workload, None) if metric.as_str().starts_with("provider_") => {
-                            super::ProviderRoute::label(workload)
-                        }
-                        (Metric::HarnessEvaluation, 1, _) => Some("native_dry_run"),
-                        (Metric::HarnessEvaluation, 2, _) => Some("fixture"),
-                        (Metric::ModelFallback | Metric::QuotaModelFallback, _, Some("ok")) => {
-                            Some("completed")
-                        }
-                        (_, _, Some(outcome)) => Some(Outcome::parse(outcome)?.as_str()),
-                        _ => super::recall::workload_label(metric, workload)
-                            .or_else(|| super::ranking::workload_label(metric, workload)),
-                    },
+                    rpc,
+                    cohort,
                     last_observed_at_ms,
                     samples,
                     failures,
@@ -419,5 +449,25 @@ impl History {
             (Metric::AnalyticsMemoryBytes, memory),
             (Metric::AnalyticsSpillBytes, spill),
         ])
+    }
+}
+
+#[cfg(test)]
+mod projection_contract {
+    #[test]
+    fn rpc_phase_and_route_survive_the_prepared_projection() {
+        let rule = super::SUMMARIES.split_once("END AS cohort").unwrap().0;
+        for metric in [
+            super::Metric::RpcReadMicros,
+            super::Metric::RpcWriteMicros,
+            super::Metric::CancelLatencyMicros,
+            super::Metric::TranscriptColdWindow,
+        ] {
+            assert!(
+                rule.contains(&format!("'{}'", metric.as_str())),
+                "{} loses the producer workload",
+                metric.as_str()
+            );
+        }
     }
 }

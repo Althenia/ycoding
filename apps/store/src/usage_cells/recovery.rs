@@ -431,6 +431,7 @@ mod tests {
                 task_path: vec![],
             },
             counts: vec![0; COUNTS.len()],
+            partial_cost_requests: 0,
             amounts: vec![Decimal::default(); AMOUNTS.len()],
             generation_rate: 0.0,
         };

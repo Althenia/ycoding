@@ -34,6 +34,10 @@ use ycoding_core::{
 
 pub(super) struct Handles<'a> {
     pub interaction: &'a Arc<ycoding_core::platform::interaction::Authority>,
+    #[cfg(feature = "subscription-media")]
+    pub attachments: Arc<ycoding_core::resources::attachment_store::Store>,
+    #[cfg(feature = "subscription-media")]
+    pub models: Arc<ycoding_core::resources::model::Resolver>,
     pub skills: Arc<maitake_sync::Mutex<skill::Service>>,
     pub mcp: &'a Arc<mcp::Service>,
 }
@@ -118,6 +122,40 @@ pub(super) fn compose(
         reported: Default::default(),
     });
     let mut entries: Vec<(String, Arc<dyn Tool>)> = vec![
+        #[cfg(feature = "subscription-media")]
+        (
+            "video_gen".into(),
+            Arc::new(ycoding_core::tools::builtin::video_gen::VideoGen {
+                paths: paths.clone(),
+                files: files.clone(),
+                attachments: handles.attachments.clone(),
+                sessions: ycoding_core::session::store::Service::new(factory.client.clone()),
+                policy: policy.clone(),
+                authority: handles.interaction.clone(),
+                jobs: ycoding_core::session::execution::Execution::global()
+                    .map(|e| e.jobs().clone())
+                    .unwrap_or_default(),
+                notices: factory.orchestration.get().cloned(),
+                downloads: factory.options.roots.os_home.join("Downloads"),
+            }),
+        ),
+        #[cfg(feature = "subscription-media")]
+        (
+            "image_gen".into(),
+            Arc::new(ycoding_core::tools::builtin::image_gen::ImageGen {
+                credentials: factory.credentials.clone(),
+                auth: factory.globals.preparation.clone(),
+                antigravity: factory.antigravity.clone(),
+                models: handles.models,
+                executor: factory.executor.clone(),
+                forms: services.forms.clone(),
+                paths: paths.clone(),
+                files: files.clone(),
+                policy: policy.clone(),
+                sessions: ycoding_core::session::store::Service::new(factory.client.clone()),
+                attachments: handles.attachments,
+            }),
+        ),
         (
             "interaction".into(),
             Arc::new(ycoding_core::tools::builtin::interaction::Interaction {
@@ -389,6 +427,49 @@ pub(super) fn guardrails(configuration: &config::Configuration) -> CustomLayers 
 }
 #[cfg(test)]
 mod interaction_tests {
+    #[cfg(feature = "subscription-media")]
+    #[compio::test]
+    async fn video_gen_shares_the_coding_registry_without_claiming_a_native_acp_tool() {
+        let fixture = super::super::tests::fixture("{}", "{}");
+        let locations = fixture.locations();
+        let services = fixture.services(&locations);
+        let tools = &services.production.as_ref().unwrap().tools;
+        let available = tools.available(&[]);
+        assert!(available.contains("image_gen"));
+        assert!(available.contains("interaction"));
+        assert!(!available.contains("generate_video"));
+        assert!(
+            available.contains("video_gen"),
+            "missing video_gen in normal Session registry"
+        );
+        let denied = [ycoding_core::ycoding_schema::permission::Rule {
+            action: "video_gen".into(),
+            resource: "*".into(),
+            effect: ycoding_core::ycoding_schema::permission::Effect("deny".into()),
+        }];
+        let restricted = tools.available(&denied);
+        assert!(!restricted.contains("video_gen"));
+        assert!(restricted.contains("image_gen"));
+        locations.close().unwrap();
+    }
+
+    #[cfg(feature = "subscription-media")]
+    #[compio::test]
+    async fn subscription_images_are_in_the_normal_catalog_without_a_coding_model() {
+        let fixture = super::super::tests::fixture("{}", "{}");
+        let locations = fixture.locations();
+        let services = fixture.services(&locations);
+        let tools = &services.production.as_ref().unwrap().tools;
+        let available = tools.available(&[]);
+        assert!(available.contains("interaction"));
+        assert!(
+            available.contains("image_gen"),
+            "missing image_gen in normal Session registry"
+        );
+        assert!(!available.contains("generate_image"));
+        locations.close().unwrap();
+    }
+
     #[compio::test]
     async fn production_registers_the_interaction_tool_only_for_ui_control() {
         let fixture = super::super::tests::fixture("{}", "{}");

@@ -457,6 +457,10 @@ impl Reader {
                 );
                 column.item(form == Form::Provider, &format!("Provider · {provider}"));
                 column.item(form == Form::Device, "Device ID · runtime computer");
+                column.add(
+                    "For screen evidence, Import an authorized YMinutes package.",
+                    SUBDUED,
+                );
             }
             Form::Question | Form::Sources => {
                 column.add(

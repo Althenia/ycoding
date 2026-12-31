@@ -19,7 +19,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -436,6 +436,7 @@ const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::JobTable::NAME,
     crate::resources::KvTable::NAME,
     crate::resources::ShellTable::NAME,
+    crate::resources::ExternalInvocationTable::NAME,
     crate::resources::RequestTable::NAME,
     crate::resources::DiagnosticRequestTable::NAME,
     crate::resources::UsageTable::NAME,
@@ -1401,6 +1402,7 @@ impl Client {
                         deleting: None,
                         read: Arc::new(read),
                         usage_validated,
+                        usage_coverage: OnceLock::new(),
                         _permit: permit,
                         _database: Arc::clone(database),
                         projection: None,
@@ -2034,6 +2036,7 @@ impl Client {
             deleting,
             read,
             usage_validated,
+            usage_coverage: OnceLock::new(),
             _permit: permit,
             _database: Arc::clone(database),
             projection: None,
@@ -3319,6 +3322,14 @@ pub struct Versions {
 
 impl Versions {
     pub(crate) fn same_usage_inputs(&self, next: &Self) -> bool {
+        self.same_usage_sources(next, true)
+    }
+
+    pub(crate) fn same_accounting_inputs(&self, next: &Self) -> bool {
+        self.same_usage_sources(next, false)
+    }
+
+    fn same_usage_sources(&self, next: &Self, reuse_aggregates: bool) -> bool {
         if self.view.usage_structure != next.view.usage_structure
             || self.tables != next.tables
             || !self.tables.contains(crate::session::SessionTable::NAME)
@@ -3326,8 +3337,12 @@ impl Versions {
             return false;
         }
         let mut inputs = self.tables.clone();
-        inputs.remove(crate::session::SessionTable::NAME);
         inputs.remove(crate::analytics::facts::CursorTable::NAME);
+        if reuse_aggregates {
+            inputs.remove(crate::session::SessionTable::NAME);
+        } else {
+            inputs.remove(crate::session::PendingTable::NAME);
+        }
         inputs.insert(crate::session::MessageTable::NAME);
         self.view.same_reads(&next.view, &inputs)
     }
@@ -3347,6 +3362,7 @@ impl Versions {
 pub struct Snapshot {
     deleting: Option<Arc<Deleting>>,
     pub(crate) usage_validated: bool,
+    usage_coverage: OnceLock<bool>,
     pub(crate) read: Arc<ReadTransaction>,
     _permit: SnapshotPermit,
     _database: Arc<Database>,
@@ -3390,6 +3406,19 @@ impl Snapshot {
         budget: Option<&ReadBudget>,
     ) -> Result<T::Record, Error> {
         coverage::restore::<T>(&mut record, |key| {
+            if self.usage_coverage.get().is_none() {
+                if let Some(budget) = budget {
+                    budget.reserve()?;
+                }
+                let present = coverage::has_entries(&self.read)?;
+                if present && let Some(budget) = budget {
+                    budget.observe("storage_metadata");
+                }
+                let _ = self.usage_coverage.set(present);
+            }
+            if self.usage_coverage.get() == Some(&false) {
+                return Ok(None);
+            }
             if let Some(budget) = budget {
                 budget.reserve()?;
             }

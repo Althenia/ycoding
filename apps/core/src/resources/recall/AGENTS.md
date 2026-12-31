@@ -1,52 +1,51 @@
 # Recall engine guide
 
-The retrieval engine behind Cue & Recall: Markdown chunking, a Tantivy BM25 index, exact matching, local BGE-small embeddings and reciprocal rank fusion. It must never decide authority, read a Session, or write knowledge; it ranks documents it is handed and returns scored candidates.
+Cue & Recall ranks the documents its callers supply. It does not grant authority, read Sessions, write knowledge or decide which references reach a model.
 
 ## Owns
 
-- Turning a `Document` (concept, skill or experience) into indexed fields and chunks.
-- The persisted lexical index, the vector cache and the pinned embedding model.
-- Calibration defaults, relevance gates, fusion and the `Retrieval` result with per-method scores and reasons.
+- Derive searchable fields and heading-aware passages from concepts, skills and experiences.
+- Maintain the lexical index, scoped vector journals, local embedding worker and verified model recipes.
+- Return deterministic candidates with evidence for each contribution, the requested route and the semantic work actually performed.
 
-Not here: eligibility, permissions, budgets, injection and receipts (`apps/core/src/session/recall.rs`, `apps/core/src/session/activation.rs`), the memory store that supplies concepts (`../memory/`), and skill catalogs (`../skill/`).
+The memory service owns collection eligibility and reconciliation (`../memory/`), and the skill resolver owns its catalog (`../skill/`). Session code owns assembly, token budgets, receipts and replay. The decision service owns ranking policy. Profile administration goes through `apps/core/src/tools/builtin/memory/profiles.rs` and the authenticated local runtime handler.
 
 ## Layout
 
 | Path | Responsibility |
 | --- | --- |
-| `document.rs` | `Document`, `Kind`, `Scope`, `Fields`, `Lifecycle` (the engine's only input type) |
-| `candidate.rs` | `Query`, `Candidate`, `Method`, `Reason`, `Retrieval`, `Signals`, `Budget` |
-| `event.rs` | Tool events, the one error normalizer, lesson matching and the `Lessons` interface that Harness² implements |
-| `analysis.rs` | The `cue` analyzer, its `REVISION`, the stop-word list |
-| `markdown.rs` | Heading-aware chunking and chunk hashes |
-| `index.rs` | Tantivy schema, field boosts, `sync`, exact-match tiers, corruption handling |
-| `semantic.rs`, `vectors.rs` | Embedding queue and model load; the `CUEVEC01` vector cache |
-| `provision.rs` | The model pin, SHA-256 verification, the explicit download |
-| `hybrid.rs` | `Retriever`, `Calibration`, gates, `rrf_score` |
+| `document.rs`, `candidate.rs` | Source identity and lifecycle; queries, filters, budgets, method ranks, decisions and signals |
 | `event.rs` | Tool events, error normalization and the Harness² `Lessons` contract |
-| `evidence.rs` | The strong-evidence rule, short-prompt names and long-prompt pieces |
+| `analysis.rs`, `markdown.rs` | Versioned Unicode and Thai analysis, fields, chunk hashes and original section spans |
+| `index.rs` | Tantivy schema, postings, boosts, eligibility, writer fences and live metadata repair |
+| `evidence.rs`, `router.rs` | Strong evidence, long-prompt pieces, intent routes and bounded local ordering |
+| `hybrid.rs` | Owner publication, calibration, best-passage scoring, fusion and abstention |
+| `semantic.rs`, `semantic/{worker,schedule,query}.rs` | Profile identity, scope and owner generations, offline ONNX, bounded queues, retries, query coalescing and health |
+| `semantic/search.rs`, `semantic/search/hnsw.rs` | Packed exact scoring, HNSW and quantized shortlists with full-precision rescoring |
+| `vectors.rs`, `vectors/journal.rs` | Byte-accounted snapshots, eviction, checksummed `CUEVEC02` deltas, checkpoints and recovery |
+| `provision.rs`, `semantic/{readiness,staging}.rs` | Pinned downloads, verified local bytes, hybrid evidence binding and staged vector generations |
 | `error.rs` | Engine errors |
 
 ## Rules
 
-- The engine is a pure ranker. It takes no permission, Session or configuration input beyond a `Query`; filters (kinds, scopes, tags, types, `now`) are applied before the limit.
-- The index is derived and disposable. It is keyed by scope, source, content hash and `analysis::REVISION`. Changing tokenization, a field boost or the stored schema means bumping `REVISION` (or the key built in `index.rs`) so old generations are not reused. Corrupt files are left in place and results come from a volatile in-memory index; never delete user bytes to repair.
-- Calibration defaults are tuned against the labelled fixtures. Changing a constant in `Calibration`, the chunk sizes in `markdown.rs` or the query instruction in `semantic.rs` requires rerunning the quality tests and, for a claim in the docs, the benchmark ([Cue & Recall § Benchmark](../../../../../docs/cue-retrieval.md#benchmark)).
-- The model is `BAAI/bge-small-en-v1.5` at the revision pinned in `provision.rs`, 384 dimensions, loaded offline. Only the explicit install path downloads it, and every file is checked against its pinned size and SHA-256 before the `.verified` marker is written. Never add a code path that fetches a model during recall.
-- Missing or unloaded embeddings degrade to lexical results and report `Semantic::Unavailable`; they are never an error for the caller.
-- Results are deterministic: ties break by canonical ID, and an inactive document ranks after active ones.
+- Apply scope, kind, raw tag, type, visibility, lifecycle and seen-content constraints before filling a limited pool. Preserve strict identifiers, exact tiers, deterministic ID ties and separate source ranks. Only a contributing BM25 rank **and** a contributing semantic rank earn RRF. A missing cosine is not zero or a semantic vote.
+- Keep derived data outside Markdown. Invalidate stamps and incompatible schemas when analysis, boosts or fields change. Preserve unverified or busy indexes. Repair only a proven live, in-place metadata interruption under both locks, preserving the original bytes. Never sweep a directory to recover it.
+- Bind cache entries to the full recipe, artifacts, analyzer, chunk revision, generation and authorized scope. Use the actual passage keys. Reject late jobs outside live membership. Reconcile transient backlog on producer wake; never poll a collection or infer completion from an empty queue.
+- Only explicit, authorized installation downloads files. Keep `BAAI/bge-small-en-v1.5` as the default and `intfloat/multilingual-e5-small` separate. Validate pins, sizes and digests on load; a marker is not inference. Keep lexical fallback and the previous selection recoverable. Do not promote a model, route or accelerator from a fixture or an isolated score.
+- Run scans, Tantivy, ONNX, file operations and blocking waits off Compio cores. Keep publication locks short. Record fixed-category diagnostics at the caller, not raw queries, IDs or vectors in the ranker.
 - Dependencies: `tantivy`, `fastembed`, `icu_*`, `ring`, `cyper` (provisioning only). No import of `crate::session`, `crate::tools` or `ycoding-store`.
 - On macOS, `apps/core/build.rs` links `clang_rt.osx` so the ONNX runtime links; do not remove it ([Cue & Recall § Build requirement](../../../../../docs/cue-retrieval.md#build-requirement-on-macos)).
 
 ## Changing it
 
-1. Write the failing test first. Engine behavior goes in `apps/core/tests/cue_recall_retrieval.rs` (exact tiers, lexical order, filters, rebuild, corruption, busy writer); held-out quality in `cue_recall_fixture_quality.rs`; Markdown chunking in `precision_markdown_retrieval.rs`. Unit tests for the pin, vectors and fusion sit in the `#[cfg(test)]` modules of `provision.rs`, `vectors.rs`, `semantic.rs`, `hybrid.rs` and `index.rs`.
-2. A caller-visible type change also updates `../memory/retrieval.rs` and `apps/core/src/session/skill.rs` (`ranked_implicit`), which build documents.
-3. Update [`docs/cue-retrieval.md`](../../../../../docs/cue-retrieval.md) and, when the contract changes, `specs/cue-recall-engine.md`.
+1. Prove the failing boundary first. Use `cue_recall_retrieval` for ranking, filters and contention, `precision_markdown_retrieval` for chunks, `memory_main_parity` for recovery and `recall_reconciliation` for source changes and revocation. Check assembly and replay with `session_recall_boundary` and `prompt_prefix_stability`.
+2. Trace caller changes through `../memory/{retrieval,search,recall}.rs`, `apps/core/src/session/{skill,activation,recall}.rs` and their consumers. Match public changes to Schema, Protocol, generated bindings and client receipt views. Update [Cue & Recall](../../../../../docs/cue-retrieval.md) and its [contract](../../../../../specs/cue-recall-engine.md).
+3. For changes to pins, chunking, gates or ordering, run the affected quality controls. Only on request, follow the [real benchmark procedure](../../../../../docs/cue-retrieval.md#benchmark) with verified local assets and independent observations. `cue_recall_bench` compiles the same module; a passing test is not a performance or relevance comparison.
 
 ## Checks
 
-- `cargo test --locked -p ycoding-core --test cue_recall_retrieval --test cue_recall_fixture_quality --test precision_markdown_retrieval --test okf_conformance`
 - `cargo test --locked -p ycoding-core --lib resources::recall::`
-- Benchmarks are manual: `cargo bench -p ycoding-core --bench cue_recall -- --variant <bm25|bge|hybrid|precision|scale|prefix> --scratch <dir> [--models <dir>]`. The test target `cue_recall_bench` compiles the same benchmark module.
+- `cargo test --locked -p ycoding-core --test cue_recall_retrieval --test cue_recall_fixture_quality --test precision_markdown_retrieval --test cue_recall_bench --test okf_conformance`
+- `cargo test --locked -p ycoding-core --test recall_reconciliation --test recall_event --test memory_main_parity --test session_recall_boundary --test prompt_prefix_stability --test tool_memory`
+- For native profile actions, run `cargo test --locked -p ycoding-runtime --test session_local_operations cue_profile::` and `cargo test --locked -p ycoding-tui --test terminal_workbench cue_profile::`.
 - `cargo fmt --all -- --check` and `cargo clippy --locked -p ycoding-core --all-targets -- -D warnings`.

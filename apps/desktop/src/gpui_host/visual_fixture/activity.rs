@@ -80,8 +80,8 @@ fn center(id: &str, window: &Window) -> Result<(f32, f32), String> {
     Ok((x + w / 2., y + h / 2.))
 }
 
-fn keyboard_target(window: &mut Window, cx: &mut App) -> Result<(), String> {
-    let (x, y) = center("footer-subagents", window)?;
+fn keyboard_target(id: &str, window: &mut Window, cx: &mut App) -> Result<(), String> {
+    let (x, y) = center(id, window)?;
     defer_input(
         window,
         cx,
@@ -130,12 +130,16 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
     }
     let mut phase = 0;
     let mut event_bounds = None;
+    let mut shortcut_bounds = None;
+    let mut inspected = 0;
+    let mut scrolling = None;
     run_click_journey(
         viewport.or(Some("2000x1256")),
         state,
         "activity: scoped counts and native entry points",
         |desktop| desktop.atelier_view = crate::atelier::View::Canvas,
         move |desktop, window, cx| {
+            JOURNEY_PHASE.set(phase);
             if phase == 0 {
                 desktop.application = source.clone();
                 desktop.composer.set_text(DRAFT);
@@ -158,6 +162,7 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                     "Activity phase {phase} changed Chat scope, read Team, lost the draft or sent a command"
                 )));
             }
+            let mut advance = true;
             let mut tick = || -> Result<bool, String> {
                 if phase == 20 {
                     if source.selected.borrow().as_slice() != ["ses_child_build"] {
@@ -166,6 +171,12 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                     return Ok(true);
                 }
                 let opened = matches!(phase, 1 | 2 | 5 | 6 | 8..=16 | 18..=19);
+                let compact = window.viewport_size().width <= px(1100.);
+                let activity = if compact {
+                    "composer-destination-5"
+                } else {
+                    "footer-subagents"
+                };
                 if state.project_panel != (phase == 0)
                     || probe("reading-project").is_some() != (phase == 0)
                     || opened != desktop.companion.state.open
@@ -181,9 +192,13 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                     if desktop.companion.state.tab != model::Tab::Activity {
                         return Err("Expected Activity, not another companion tab".into());
                     }
-                    center("companion-activity-heading", window)?;
+                    if inspected == 0 && phase != 19 {
+                        center("companion-activity-heading", window)?;
+                    } else {
+                        probe("companion-activity-heading").ok_or("Missing Activity heading")?;
+                    }
                 }
-                if phase == 1 || (13..=15).contains(&phase) {
+                if inspected == 0 && (phase == 1 || (13..=15).contains(&phase)) {
                     let header = probe("workbench-inspector-bar").ok_or("Missing title bar")?;
                     let tabs = probe("companion-tabs").ok_or("Missing panel navigation")?;
                     let chats = probe("activity-side-chats").ok_or("Missing Side chats")?;
@@ -212,6 +227,49 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                         }
                         bottom = top + height;
                     }
+                    let width = f32::from(window.viewport_size().width);
+                    if width >= 950. && (13..=15).contains(&phase) {
+                        let [tabs, _, w, h] = probe("atelier-views").ok_or("Missing view tabs")?;
+                        if [w, h] != [339., 42.] || (2. * tabs + w - width).abs() > 1. {
+                            return Err(format!(
+                                "Uncentered view tabs at {width}: {tabs}, {w}×{h}"
+                            ));
+                        }
+                        let [right, _, limit, _] =
+                            probe("main-header-right").ok_or("Missing header controls")?;
+                        let mut edge = right.max(tabs + w);
+                        for id in [
+                            "atelier-bell",
+                            "top-meetings",
+                            "top-live-control",
+                            "top-voice",
+                            "top-settings",
+                            "top-commands",
+                        ] {
+                            let [x, _, size, _] =
+                                probe(id).ok_or_else(|| format!("Missing {id}"))?;
+                            if size <= 0. || x < edge - 0.5 || x + size > right + limit + 0.5 {
+                                return Err(format!(
+                                    "{id} clipped or overlapping: {x} + {size} outside {edge}..{}",
+                                    right + limit
+                                ));
+                            }
+                            edge = x + size;
+                        }
+                        let shortcuts = [
+                            probe("top-meetings"),
+                            probe("top-commands"),
+                            probe("reading-panels"),
+                        ];
+                        if shortcut_bounds
+                            .replace(shortcuts)
+                            .is_some_and(|prior| prior != shortcuts)
+                        {
+                            return Err(format!(
+                                "Header actions moved during reconnect: {shortcuts:?}"
+                            ));
+                        }
+                    }
                     let bounds = [probe(SUITE), probe(DELEGATION)];
                     if phase == 13 {
                         event_bounds = Some(bounds);
@@ -227,44 +285,105 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                         return Err("Unsettled output or wrong reconnect state in Activity".into());
                     }
                 }
-                let (visible, absent): (&[&str], &[&str]) = match phase {
-                    0 => (
-                        &["project-current", "footer-subagents-2", "footer-shells-1"],
-                        &[],
+                let counts = match phase {
+                    0 | 1 => Some((Some("2"), Some("1"))),
+                    3..=8 => Some((Some("7"), Some("1+"))),
+                    9 => Some((Some("7"), None)),
+                    10 => Some((Some("0"), None)),
+                    11 => Some((Some("0"), Some("0"))),
+                    12 | 13 => Some((None, None)),
+                    _ => None,
+                };
+                if let Some((subagents, shells)) = counts {
+                    for (name, value) in [("subagents", subagents), ("shells", shells)] {
+                        let footer = format!("footer-{name}");
+                        let badge = format!("ops-nav-{name}-");
+                        if (compact || value.is_none()) && probe(&footer).is_some() {
+                            return Err(format!("Unexpected {footer}"));
+                        }
+                        if let Some(value) = value {
+                            center(&format!("{badge}{value}"), window)?;
+                            if !compact {
+                                center(&format!("{footer}-{value}"), window)?;
+                            }
+                        } else if GEOMETRY.with(|g| {
+                            g.borrow().as_ref().is_some_and(|probes| {
+                                probes.keys().any(|key| key.starts_with(&badge))
+                            })
+                        }) {
+                            return Err(format!(
+                                "Unexpected {name} badge without a reported count"
+                            ));
+                        }
+                    }
+                    if subagents.is_none() && shells.is_none() {
+                        center("footer-activity", window)?;
+                    } else if probe("footer-activity").is_some() {
+                        return Err("Plain Activity replaced reported counts".into());
+                    }
+                }
+                if phase == 0 {
+                    center("project-current", window)?;
+                }
+                if phase == 16 && inspected == 0 {
+                    let mut bottom = 0.;
+                    for id in [
+                        SUITE,
+                        DELEGATION,
+                        "activity-event-shell:msg_atelier_reply_2:part_read",
+                        "activity-event-msg_atelier_prompt_2",
+                        "activity-event-msg_atelier_reply_1",
+                        AUDIT,
+                        "activity-event-msg_atelier_prompt_1",
+                    ] {
+                        let [_, top, _, height] =
+                            probe(id).ok_or_else(|| format!("Missing {id}"))?;
+                        if top < bottom || (bottom > 0. && top - bottom > 13.) {
+                            return Err(format!("Duplicate or out-of-order Activity row at {id}"));
+                        }
+                        bottom = top + height;
+                    }
+                }
+                let (rows, absent): (&[&str], &[&str]) = match phase {
+                    1 => (
+                        &[BUILD, DOCS, RUNNING, FINISHED, "activity-side-chats"],
+                        &[MORE],
                     ),
-                    1 => (&[BUILD, DOCS, RUNNING, FINISHED], &[MORE]),
-                    3 | 4 | 7 => (&["footer-subagents-7", "footer-shells-1+"], &[]),
                     5 | 8 => (
-                        &[
-                            BUILD,
-                            RUNNING,
-                            FINISHED,
-                            MORE,
-                            "footer-subagents-7",
-                            "footer-shells-1+",
-                        ],
+                        &[BUILD, RUNNING, FINISHED, MORE, "activity-side-chats"],
                         &[DOCS],
                     ),
-                    9 => (
-                        &[BUILD, MORE, "footer-subagents-7"],
-                        &[RUNNING, FINISHED, "footer-shells"],
-                    ),
-                    10 => (&["footer-subagents-0"], &[BUILD, MORE, "footer-shells"]),
-                    11 => (
-                        &["footer-subagents-0", "footer-shells-0"],
-                        &[BUILD, MORE, RUNNING, "footer-activity"],
-                    ),
-                    12 | 13 => (
-                        &["footer-activity"],
-                        &["footer-subagents", "footer-shells", BUILD, RUNNING],
-                    ),
+                    9 => (&[BUILD, MORE, "activity-side-chats"], &[RUNNING, FINISHED]),
+                    10 => (&[], &[BUILD, MORE]),
+                    11 => (&[], &[BUILD, MORE, RUNNING]),
+                    12 | 13 => (&[], &[BUILD, RUNNING]),
+                    16 => (&[SUITE, AUDIT], &[]),
+                    18 => (&[BUILD], &[]),
+                    19 => (&["open-companion-child-ses_child_build"], &[]),
                     _ => (&[], &[]),
                 };
-                for id in visible {
-                    center(id, window)?;
-                }
                 if let Some(id) = absent.iter().find(|id| probe(id).is_some()) {
                     return Err(format!("Unexpected {id}"));
+                }
+                while let Some(id) = rows.get(inspected) {
+                    let body = probe("companion-tab-content").ok_or("Missing Activity list")?;
+                    let before = probe(id).ok_or_else(|| format!("Missing {id}"))?;
+                    if scrolling.take() == Some(before) {
+                        return Err(format!("Wheel did not reveal {id}: {before:?} in {body:?}"));
+                    }
+                    if !paging::reveal(id, body, window, cx)? {
+                        scrolling = Some(before);
+                        advance = false;
+                        return Ok(false);
+                    }
+                    center(id, window)?;
+                    inspected += 1;
+                }
+                if compact && matches!(phase, 3 | 7 | 17) && desktop.composer_menu.is_none() {
+                    let (x, y) = center("composer-more", window)?;
+                    click_at(window, cx, x, y);
+                    advance = false;
+                    return Ok(false);
                 }
                 if let Some(dir) = &output
                     && let Some(name) = match phase {
@@ -290,7 +409,7 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                     0 => "project-panel-activity",
                     1 | 5 => "companion-tab-Context",
                     3 => {
-                        keyboard_target(window, cx)?;
+                        keyboard_target(activity, window, cx)?;
                         return Ok(false);
                     }
                     4 => {
@@ -298,6 +417,7 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                         return Ok(false);
                     }
                     6 => "companion-close",
+                    7 if compact => activity,
                     7 => "footer-shells",
                     11 => {
                         let mut next = source.state.borrow_mut();
@@ -338,28 +458,7 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                         return Ok(false);
                     }
                     15 => "activity-more-events",
-                    16 => {
-                        let mut bottom = 0.;
-                        for id in [
-                            SUITE,
-                            DELEGATION,
-                            "activity-event-shell:msg_atelier_reply_2:part_read",
-                            "activity-event-msg_atelier_prompt_2",
-                            "activity-event-msg_atelier_reply_1",
-                            AUDIT,
-                            "activity-event-msg_atelier_prompt_1",
-                        ] {
-                            let [_, top, _, height] =
-                                probe(id).ok_or_else(|| format!("Missing {id}"))?;
-                            if top < bottom || (bottom > 0. && top - bottom > 13.) {
-                                return Err(format!(
-                                    "Duplicate or out-of-order Activity row at {id}"
-                                ));
-                            }
-                            bottom = top + height;
-                        }
-                        AUDIT
-                    }
+                    16 => AUDIT,
                     17 => {
                         if desktop.atelier_view != crate::atelier::View::Focus {
                             return Err("The selected action did not open Focus".into());
@@ -370,7 +469,7 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                         if !(top..top + height).contains(&y) {
                             return Err("Activity opened the wrong prompt".into());
                         }
-                        "footer-subagents"
+                        activity
                     }
                     18 => BUILD,
                     19 => "open-companion-child-ses_child_build",
@@ -413,7 +512,10 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
             };
             match tick() {
                 Ok(false) => {
-                    phase += 1;
+                    if advance {
+                        inspected = 0;
+                        phase += 1;
+                    }
                     None
                 }
                 Ok(true) => Some(Ok(())),

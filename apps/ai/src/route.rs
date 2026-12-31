@@ -28,6 +28,10 @@ use std::{
 use url::Url;
 use ycoding_schema::{JsonValue, LosslessString, parse_json, provider, stringify_json};
 
+mod handoff;
+pub use handoff::{
+    Check as HandoffCheck, ContextWindow, Handoff, HandoffState, Inclusion, LanguageHandoff,
+};
 mod textual_tools;
 use textual_tools::TextualReply;
 
@@ -116,6 +120,13 @@ pub type AttemptFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<JsonValue>, Error>> + Send + 'a>>;
 pub trait ProcessAttempt: Send + Sync {
     fn attempt(&self, input: ProcessInput) -> AttemptFuture<'_>;
+    fn attempt_observed(
+        &self,
+        input: ProcessInput,
+        _on_enqueue: Option<Box<dyn FnOnce() + Send>>,
+    ) -> AttemptFuture<'_> {
+        self.attempt(input)
+    }
 }
 pub struct LanguageParts {
     rx: async_channel::Receiver<Result<JsonValue, Error>>,
@@ -151,6 +162,16 @@ pub type LanguageFuture<'a> =
     Pin<Box<dyn Future<Output = Result<LanguageParts, Error>> + Send + 'a>>;
 pub trait LanguageAttempt: Send + Sync {
     fn attempt(&self, input: ProcessInput) -> LanguageFuture<'_>;
+    fn attempt_observed(
+        &self,
+        input: ProcessInput,
+        handoff: LanguageHandoff,
+    ) -> LanguageFuture<'_> {
+        Box::pin(async move {
+            handoff.validate().await?;
+            self.attempt(input).await
+        })
+    }
 }
 #[derive(Clone)]
 pub struct Route {
@@ -359,6 +380,7 @@ impl Route {
             headers,
             encoded_body,
             request,
+            handoff: Handoff::default(),
         })
     }
 }
@@ -441,6 +463,7 @@ pub struct Prepared {
     pub headers: HeaderMap,
     pub encoded_body: String,
     pub(crate) request: Request,
+    pub(crate) handoff: Handoff,
 }
 impl fmt::Debug for Prepared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -675,6 +698,9 @@ impl Executor {
             "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => method.as_str(),
             _ => "REDACTED",
         };
+        if let Some(prepared) = prepared {
+            prepared.handoff.send(prepared, None).await?;
+        }
         let send = Box::pin(client.execute(request));
         let response = match self.request_timeout.or(self.read_timeout) {
             Some(limit) => match timeout_send(limit, send).await {
@@ -713,6 +739,11 @@ impl Executor {
             }
             return Ok(response);
         }
+        if let Some(prepared) = prepared
+            && response.status().is_client_error()
+        {
+            prepared.handoff.rejected();
+        }
         let status = response.status().as_u16();
         let response_headers = response.headers().clone();
         let text = Box::pin(response.text());
@@ -735,7 +766,15 @@ impl Executor {
         ))
     }
     pub async fn stream(&self, request: &Request) -> Result<EventStream, Error> {
+        self.stream_observed(request, Handoff::default()).await
+    }
+    pub async fn stream_observed(
+        &self,
+        request: &Request,
+        handoff: Handoff,
+    ) -> Result<EventStream, Error> {
         let mut prepared = request.model.route.prepare(request)?;
+        prepared.handoff = handoff;
         let parser = prepared
             .request
             .model
@@ -771,10 +810,15 @@ impl Executor {
                     caller: prepared.request.caller.clone(),
                     current_user_inputs,
                 };
-                let parts = attempt.attempt(input).await.map_err(|mut error| {
-                    error.message = redact(&error.message, &prepared);
-                    error
-                })?;
+                let handoff = prepared.handoff.language(&prepared.request);
+                let parts =
+                    attempt
+                        .attempt_observed(input, handoff)
+                        .await
+                        .map_err(|mut error| {
+                            error.message = redact(&error.message, &prepared);
+                            error
+                        })?;
                 Ok(EventStream {
                     transport: StreamTransport::Language(parts),
                     parser,
@@ -795,10 +839,14 @@ impl Executor {
                     caller: prepared.request.caller.clone(),
                     current_user_inputs: Vec::new(),
                 };
-                let frames = attempt.attempt(input).await.map_err(|mut error| {
-                    error.message = redact(&error.message, &prepared);
-                    error
-                })?;
+                prepared.handoff.validate().await?;
+                let frames = attempt
+                    .attempt_observed(input, prepared.handoff.on_enqueue())
+                    .await
+                    .map_err(|mut error| {
+                        error.message = redact(&error.message, &prepared);
+                        error
+                    })?;
                 Ok(EventStream {
                     transport: StreamTransport::Buffered,
                     parser,
@@ -936,6 +984,9 @@ impl EventStream {
 
     pub async fn next(&mut self) -> Result<Option<Event>, Error> {
         let mut result = self.next_inner().await;
+        if let Ok(Some(event)) = &result {
+            self.redaction.handoff.received(event);
+        }
         if let Err(error) = &mut result {
             if let StreamTransport::Http {
                 response, tracker, ..

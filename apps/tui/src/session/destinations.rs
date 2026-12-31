@@ -39,7 +39,7 @@ pub(crate) const SCREENS: &[(&str, &str, &str)] = &[
     ("goal", "Autonomous goal", "Conversation"),
     ("setgoal", "Set autonomous goal", "Conversation"),
     ("terminal", "Session terminal", "Conversation"),
-    ("team", "Team & processes", "Team & work"),
+    ("team", "Team & shells", "Team & work"),
     ("tasks", "Running tasks", "Team & work"),
     ("swarm", "Swarm", "Team & work"),
     ("office", "Office", "Team & work"),
@@ -242,6 +242,7 @@ fn scoped(id: &str) -> bool {
             | "retry"
             | "goal"
             | "terminal"
+            | "team"
             | "subagents"
             | "agent"
             | "shellarchive"
@@ -350,6 +351,7 @@ enum Do {
     Account(crate::account::Start),
     Preferences(PageId),
     Advanced,
+    Shortcut(atelier::Intent),
     Finder,
     Back,
     Choose,
@@ -758,7 +760,7 @@ impl App {
             "spaces" => self.run(Command::Workspaces),
             "pending" => self.run(Command::Pending),
             "terminal" => self.run(Command::Terminals),
-            "team" => self.run(Command::Processes),
+            "team" => self.run(Command::Team),
             "tasks" if self.online => self.run(Command::Running),
             "subagents" => {
                 let mut page = crate::operations::Page::open(crate::operations::View::Tasks);
@@ -891,6 +893,11 @@ impl App {
 
     fn invoke_detail(&mut self, intent: Do, size: (usize, usize)) -> Action {
         match intent {
+            Do::Shortcut(intent) => {
+                self.modal = Modal::None;
+                self.back_page();
+                self.perform_intent(intent, size)
+            }
             Do::Command(Command::Commands) => self.open_command_search(),
             Do::Command(command) => {
                 if (command == Command::Update

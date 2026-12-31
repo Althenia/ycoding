@@ -41,6 +41,7 @@ const LOG_PAGE: usize = 64;
 
 struct Inflight {
     cancelled: Arc<AtomicBool>,
+    profile_abort: Option<futures_util::future::AbortHandle>,
     abort: Option<TaskHandle<()>>,
     trace: Option<Trace>,
     mutation: bool,
@@ -982,6 +983,7 @@ impl Driver {
             return self.fail(ProtocolError::Malformed);
         };
         let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
+        let profile = descriptor.diagnostic_name == "cue.profile";
         let serialized = mutation
             && !matches!(
                 descriptor.diagnostic_name.as_str(),
@@ -1049,7 +1051,12 @@ impl Driver {
                 let request_id = request.request_id.clone();
                 let result = shared
                     .dispatcher
-                    .invoke(environment, connection_id.clone(), request)
+                    .invoke_local(
+                        environment,
+                        connection_id.clone(),
+                        request,
+                        profile.then_some(cancelled),
+                    )
                     .await;
                 if closed.load(Ordering::Acquire) {
                     shared.environment.uploads.clear_connection(&connection_id);
@@ -1058,7 +1065,13 @@ impl Driver {
                 let _ = completions.send((request_id, result)).await;
             }
         };
-        let abort = if serialized {
+        let mut profile_abort = None;
+        let abort = if profile {
+            let (job, handle) = futures_util::future::abortable(job);
+            profile_abort = Some(handle);
+            self.lanes.submit(lane, job.map(drop), unsettled);
+            None
+        } else if serialized {
             self.lanes.submit(lane, job, unsettled);
             None
         } else if mutation {
@@ -1073,6 +1086,7 @@ impl Driver {
             request_id,
             Inflight {
                 cancelled,
+                profile_abort,
                 abort,
                 trace,
                 mutation,
@@ -1115,6 +1129,9 @@ impl Driver {
             trace.abandoned("local", &self.epoch, request_id, "cancelled");
         }
         inflight.cancelled.store(true, Ordering::Release);
+        if let Some(handle) = inflight.profile_abort {
+            handle.abort();
+        }
         if let Some(mut abort) = inflight.abort {
             abort.abort();
         } else {
@@ -1830,6 +1847,9 @@ impl Driver {
                 trace.abandoned("local", &self.epoch, &request_id, "connection_closed");
             }
             inflight.cancelled.store(true, Ordering::Release);
+            if let Some(handle) = inflight.profile_abort {
+                handle.abort();
+            }
             if let Some(mut abort) = inflight.abort {
                 abort.abort();
             }
@@ -3088,6 +3108,7 @@ mod tests {
             session_scope("ses_missing"),
             v5::SessionInterruptRequest {
                 params: v5::SessionInterruptRequestParams {
+                    expected_execution_id: None,
                     signal_only: None,
                     session_id: convert::text("ses_missing"),
                 },

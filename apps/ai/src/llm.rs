@@ -245,6 +245,7 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: Option<LosslessString>,
+    pub context_slot: Option<usize>,
     pub role: Role,
     pub content: Vec<Part>,
     pub context_only: bool,
@@ -256,6 +257,7 @@ impl Message {
     pub fn new(role: Role, content: Vec<Part>) -> Self {
         Self {
             id: None,
+            context_slot: None,
             role,
             content,
             context_only: false,

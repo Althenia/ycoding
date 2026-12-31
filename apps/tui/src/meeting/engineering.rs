@@ -61,7 +61,7 @@ enum Form {
 }
 
 const PROVIDERS: [&str; 3] = ["", "google", "openai"];
-const TRACKS: [&str; 4] = ["", "mic", "remote", "screen"];
+const TRACKS: [&str; 3] = ["", "mic", "remote"];
 
 #[derive(Default)]
 pub(super) struct Reader {
@@ -538,8 +538,8 @@ impl Reader {
                     return Err("Use a local Session on the runtime computer");
                 }
                 let input = self.input.text();
-                if safe(&input) != input {
-                    return Err("Enter a single runtime device ID");
+                if input.trim() != input || safe(&input) != input {
+                    return Err("Enter the exact YMinutes device ID");
                 }
                 passive(
                     session,

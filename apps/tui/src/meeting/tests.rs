@@ -171,6 +171,232 @@ fn start_requests_local_consent_once_without_a_link_and_preserves_draft() {
     assert_eq!(app.draft.text(), "private code review");
 }
 
+fn pending_room() -> App {
+    let mut app = idle();
+    press(&mut app, Item::Start);
+    let start = take(&mut app, "meeting.start");
+    reply(&mut app, start, offer("ready", "pending", 2));
+    app
+}
+
+fn pending_in_chat() -> App {
+    let mut app = pending_room();
+    app.press(Key::Escape, SIZE);
+    assert!(matches!(app.modal, Modal::None));
+    app
+}
+
+fn consent_read(app: &mut App) -> Job {
+    let at = refresh_at(app).unwrap();
+    assert!(due(app, at - Duration::from_millis(1)).is_none());
+    let poll = due(app, at).unwrap();
+    assert_eq!(poll.call.scope, Scope::Location(app.location.clone()));
+    assert_eq!(poll.call.operation, "meeting.snapshot");
+    assert_eq!(
+        poll.call.request,
+        json!({"meeting_id":"meet_1", "include_transcript_channels":true, "query":{}})
+    );
+    assert!(due(app, at + Duration::from_secs(10)).is_none());
+    poll
+}
+
+#[test]
+fn consent_in_chat_survives_resize_without_covering_navigation_or_reoffering() {
+    use crate::{atelier::Intent, rail::Panel};
+
+    let mut app = pending_in_chat();
+    let refresh = refresh_at(&app).unwrap();
+    for size in [
+        (79, 24),
+        SIZE,
+        (81, 24),
+        (119, 32),
+        (120, 32),
+        (168, 48),
+        SIZE,
+    ] {
+        app.set_terminal_width(size.0);
+        let rows = testing::grid(&view::frame(&app, size)).rows();
+        let header = &rows[1];
+        let text = rows.join("\n");
+        assert_eq!(
+            text.matches("Waiting for local consent").count(),
+            1,
+            "{size:?}: {text}"
+        );
+        assert!(header.contains("Private"), "{size:?}: {header}");
+        if size == SIZE {
+            assert!(header.contains("Waiting for local consent"), "{header}");
+        }
+        if size == (168, 48) {
+            assert!(
+                header.contains("Private · /meetings · Waiting for local consent"),
+                "{header}"
+            );
+        }
+        assert!(!text.contains("Meeting: live"));
+        let hits = view::hotspots(&app, size);
+        let check = |label: &str, intent| {
+            let (prefix, _) = header
+                .split_once(label)
+                .unwrap_or_else(|| panic!("{size:?}: {label} in {header}"));
+            let col = terminal::cell_width(prefix);
+            let span = col..col + terminal::cell_width(label);
+            assert!(
+                hits.iter()
+                    .any(|hit| hit.row == 1 && hit.cols == span && hit.intent == intent),
+                "{size:?}: {label} in {header}"
+            );
+        };
+        check(
+            if size.0 < 110 {
+                "F2  Menu"
+            } else {
+                "F2  All screens"
+            },
+            Intent::Finder,
+        );
+        if size.0 < 120 {
+            check("Panels ▾", Intent::Panel(Panel::Menu));
+        } else {
+            check("Sessions ›", Intent::Panel(Panel::Sessions));
+            check("Changes ‹", Intent::Panel(Panel::Evidence));
+        }
+    }
+    assert_eq!(app.draft.text(), "private code review");
+    assert_eq!(refresh_at(&app), Some(refresh));
+    let poll = consent_read(&mut app);
+    reply(&mut app, poll, offer("ready", "denied", 3));
+    assert!(!frame(&app).contains("Waiting for local consent"));
+    assert!(!frame(&app).contains("Meeting: live"));
+    assert_eq!(app.meeting.capture_status(), Some("Permission denied"));
+    let poll = consent_read(&mut app);
+    reply(&mut app, poll, room("denied", 4));
+    assert_eq!(app.meeting.phase(), "denied");
+    assert!(refresh_at(&app).is_none());
+    assert!(due(&mut app, Instant::now() + Duration::from_secs(10)).is_none());
+    assert_eq!(app.draft.text(), "private code review");
+}
+
+#[test]
+fn consent_in_chat_pause_feedback_cannot_outlive_a_snapshot_or_disconnect() {
+    for stale in ["fresh", "read failed", "disconnected"] {
+        let mut app = pending_room();
+        app.transcript.info = json!({"title":"Interview"});
+        press(&mut app, Item::Transcript);
+        let notes = take(&mut app, "meeting.intelligence");
+        reply(
+            &mut app,
+            notes,
+            json!({"meeting_id":"meet_1", "segments":[]}),
+        );
+        app.press(Key::Char('p'), SIZE);
+        assert!(frame(&app).contains("Waiting for local consent"));
+        app.press(Key::Escape, SIZE);
+        app.press(Key::Escape, SIZE);
+        assert!(matches!(app.modal, Modal::None));
+        let wide = |app: &App| {
+            testing::grid(&view::frame(app, (168, 48)))
+                .rows()
+                .join("\n")
+        };
+        assert!(wide(&app).contains("Waiting for local consent"));
+        if stale == "disconnected" {
+            app.meeting.disconnected();
+        } else if stale == "read failed" {
+            let poll = consent_read(&mut app);
+            apply(
+                &mut app,
+                Outcome {
+                    serial: poll.serial,
+                    result: Err("Snapshot failed".into()),
+                },
+            );
+        }
+        if stale != "fresh" {
+            let text = wide(&app);
+            assert!(
+                !text.contains("Waiting for local consent") && !text.contains("Meeting: live"),
+                "{stale}: {text}"
+            );
+        }
+        let poll = consent_read(&mut app);
+        reply(&mut app, poll, offer("listening", "flowing", 3));
+        let text = wide(&app);
+        assert!(
+            text.contains("Audio flowing")
+                && text.contains("Meeting: live")
+                && !text.contains("Waiting for local consent"),
+            "{stale}: {text}"
+        );
+        assert_eq!(app.draft.text(), "private code review");
+    }
+}
+
+#[test]
+fn consent_in_chat_keeps_safety_review_and_model_status_and_is_session_scoped() {
+    use crate::{atelier::Intent, decision};
+
+    let mut app = pending_in_chat();
+    app.transcript.info = json!({"title":"Review"});
+    app.autonomy["effective"]["execution"] = json!("full_access");
+    app.repair_notice = Some("Repair Session, not kept".into());
+    app.decisions.push(
+        decision::Pending::parse(
+            decision::Kind::Review,
+            "ses_room",
+            &json!({"sessionID":"ses_room", "itemID":"review_1", "payload":{"type":"permission"}}),
+        )
+        .unwrap(),
+    );
+    app.preferred_models
+        .insert(app.id.clone(), json!({"providerID":"local", "id":"next"}));
+    for error in [None, Some("Read failed")] {
+        app.session_sync_error = error.map(str::to_owned);
+        let rows = testing::grid(&view::frame(&app, SIZE)).rows();
+        let header = &rows[1];
+        let footer = &rows[SIZE.1 - 3];
+        let status = if error.is_some() {
+            "Read failed · Ctrl+R"
+        } else {
+            "Model pending"
+        };
+        assert!(
+            header.contains(status) && header.contains("Review 1"),
+            "{header}"
+        );
+        assert!(
+            footer.contains("Full Access") && footer.contains("Repair Session, not kept"),
+            "{footer}"
+        );
+        let text = rows.join("\n");
+        assert!(
+            text.contains("Private") && !text.contains("Meeting: live"),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("Waiting for local consent").count(),
+            1,
+            "{text}"
+        );
+        let start = terminal::cell_width(header.split_once("Review 1").unwrap().0);
+        assert!(view::hotspots(&app, SIZE).iter().any(|spot| spot.row == 1
+            && spot.cols == (start..start + 8)
+            && spot.intent == Intent::Review));
+    }
+    assert_eq!(app.decisions.len(), 1);
+    assert_eq!(app.draft.text(), "private code review");
+    app.id = Some("ses_elsewhere".into());
+    let foreign = frame(&app);
+    assert!(
+        !foreign.contains("Waiting for local consent") && !foreign.contains("Private"),
+        "{foreign}"
+    );
+    app.id = Some("ses_room".into());
+    app.meeting.disconnected();
+    assert!(!frame(&app).contains("Waiting for local consent"));
+}
+
 #[test]
 fn linkless_start_sends_the_selected_source_and_mic_and_never_replaces_a_ready_room() {
     let mut app = idle();
@@ -2852,37 +3078,62 @@ fn engineering_no_remote_or_anonymous_passive_start_and_no_provider_substitution
         (false, None),
         (false, Some("ses_room")),
     ] {
+        for (provider, choice) in [("google", Key::Right), ("openai", Key::Left)] {
+            let mut app = idle();
+            app.remote_runtime = remote;
+            app.id = session.map(str::to_owned);
+            app.press(Key::Char('p'), SIZE);
+            for key in [
+                Key::Paste("audio-id".into()),
+                Key::Tab,
+                Key::Right,
+                Key::Right,
+                Key::Right,
+                Key::Tab,
+                choice,
+                Key::Enter,
+            ] {
+                app.press(key, SIZE);
+            }
+            assert!(due(&mut app, Instant::now()).is_none());
+            let body = frame(&app);
+            for required in ["Choose a source", provider, "Import", "screen evidence"] {
+                assert!(body.contains(required), "{body}");
+            }
+            assert!(!body.contains("Source · screen"));
+            for key in [Key::BackTab, Key::Left, Key::Enter] {
+                app.press(key, SIZE);
+            }
+            if !remote && session.is_some() {
+                let start = take(&mut app, "meeting.revise");
+                assert_eq!(
+                    start.call.request,
+                    json!({"request_id":start.call.request["request_id"],"query":{},"action":"passive-start","session_id":"ses_room","device":"audio-id","provider":provider,"track":"remote"})
+                );
+            } else {
+                assert!(due(&mut app, Instant::now()).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn engineering_passive_device_must_be_exact() {
+    for device in [" my-device", "my-device ", "my\ndevice"] {
         let mut app = idle();
-        app.remote_runtime = remote;
-        app.id = session.map(str::to_owned);
-        app.press(Key::Char('p'), SIZE);
         for key in [
-            Key::Paste("audio-id".into()),
+            Key::Char('p'),
+            Key::Paste(device.into()),
             Key::Tab,
             Key::Right,
-            Key::Right,
-            Key::Right,
             Key::Tab,
-            Key::Right,
             Key::Right,
             Key::Enter,
         ] {
             app.press(key, SIZE);
         }
         assert!(due(&mut app, Instant::now()).is_none());
-        if !remote && session.is_some() {
-            let body = frame(&app);
-            assert!(
-                body.contains("Google Live") && body.contains("openai") && body.contains("screen"),
-                "{body}"
-            );
-            app.press(Key::Left, SIZE);
-            app.press(Key::Enter, SIZE);
-            let start = take(&mut app, "meeting.revise");
-            assert_eq!(start.call.request["provider"], "google");
-            assert_eq!(start.call.request["track"], "screen");
-            assert_eq!(start.call.request["device"], "audio-id");
-        }
+        assert!(frame(&app).contains("device ID"));
     }
 }
 

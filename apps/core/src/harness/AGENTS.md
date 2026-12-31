@@ -26,11 +26,12 @@ Not here: the Session hook that starts learning (`apps/core/src/session/runner/h
 
 ## Rules
 
-- No model request before or during a run. A run without a contrast makes no request and no event.
+- Require explicit opt-in. Repeating a save or matching a cue cannot promote a candidate or revive a retired lesson. Only previously active lessons qualify for delivery.
+- Reflection runs only after an authorized contrast. A clean run may contribute consented check evidence; it makes no reflection request. Keep lifecycle events separate from evidence of delivery or benefit.
 - A lesson is text that Cue & Recall may show after a tool result. Never read one to decide permission, guardrail, tool exposure or configuration.
 - Error keys come only from `NormalizedError::of` and `Event::from_tool`.
 - A reflection request never carries the value of an environment assignment.
-- Every store change goes through `Ledger::update`, which holds the file lock, rereads and replaces the file atomically. Capacity never refuses a save: it archives the lowest ranked lesson.
+- Serialize lesson and evaluation changes under the shared file lock. `Ledger::update` atomically replaces the book; assignment, transport and follow-up use the revision-bound trial ledger. Capacity archives the lowest ranked lesson before saving.
 - Nothing deletes a lesson or an earlier lesson file.
 - The approvals file is read-only here. `resources.rs` and `approvals.rs` must keep the ownership and mode checks (`operator_owned`).
 - Dependencies: `crate::resources`, `crate::process::guardrails` (redaction) and `crate::platform`. No dependency on `crate::session`; the session layer implements the traits in `engine.rs`.

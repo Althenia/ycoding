@@ -349,14 +349,29 @@ pub enum SuggestionKind {
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum MentionPick {
-    File { display: String, uri: String },
-    Agent { display: String, name: String },
+    File {
+        display: String,
+        uri: String,
+    },
+    Agent {
+        display: String,
+        name: String,
+    },
+    Image {
+        display: String,
+        session: String,
+        message: String,
+        digest: String,
+        extension: String,
+    },
 }
 
 impl MentionPick {
     pub fn display(&self) -> &str {
         match self {
-            Self::File { display, .. } | Self::Agent { display, .. } => display,
+            Self::File { display, .. }
+            | Self::Agent { display, .. }
+            | Self::Image { display, .. } => display,
         }
     }
 }
@@ -594,6 +609,7 @@ pub fn mention_payload(
             text: display.to_owned(),
         };
         match pick {
+            MentionPick::Image { .. } => continue,
             MentionPick::File { uri, .. } => {
                 let name = url::Url::parse(uri)
                     .ok()

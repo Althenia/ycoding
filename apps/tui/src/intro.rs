@@ -1,156 +1,737 @@
 use crate::{
-    chrome::{INFO, LABEL, NOTE, PEAK, RIDGE, SUN, TEXT, WARNING},
+    atelier::{Hotspot, Intent},
+    chrome::{self, INFO, LABEL, NOTE, PEAK, RIDGE, SUN, TEXT, WARNING},
+    palette::Command,
     projects::Canvas,
+    session::{App, Modal},
     style::Color,
 };
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    f64::consts::{PI, TAU},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-struct Landscape {
+const PERIOD: u64 = 12_000;
+pub(crate) const STEP: u64 = 100;
+const FOLD: u64 = 200;
+
+#[derive(Clone, Copy)]
+struct Transition {
+    from: f64,
+    to: f64,
+    started: u64,
+}
+fn ease(x: f64) -> f64 {
+    0.5 - 0.5 * (PI * x.clamp(0., 1.)).cos()
+}
+impl Transition {
+    fn value(self, now: u64) -> f64 {
+        self.from
+            + (self.to - self.from) * ease(now.saturating_sub(self.started) as f64 / FOLD as f64)
+    }
+    fn remaining(self, now: u64) -> u64 {
+        FOLD.saturating_sub(now.saturating_sub(self.started))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fold {
+    Home,
+    Sidebar,
+    Index,
+}
+impl Fold {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Sidebar => "sidebar",
+            Self::Index => "index",
+        }
+    }
+    fn target(self, app: &App) -> f64 {
+        if app.settings.landscape(self.name()) {
+            1.
+        } else {
+            0.
+        }
+    }
+    pub(crate) fn value(self, app: &App) -> f64 {
+        if animate(app)
+            && let Some(fold) = app.landscape.folds[self as usize]
+            && fold.to == self.target(app)
+        {
+            return fold.value(app.landscape.time(app));
+        }
+        self.target(app)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Motion {
+    clock: Option<Instant>,
+    phase: Cell<u64>,
+    sample: Cell<Option<u64>>,
+    playing: Cell<Option<u64>>,
+    folds: [Option<Transition>; 3],
+    field: RefCell<Option<Arc<Field>>>,
+    shown: Cell<Option<Area>>,
+}
+fn animate(app: &App) -> bool {
+    app.settings.animations()
+        && app.settings.landscape("motion")
+        && app.online
+        && !app.terminal_hidden()
+        && !app.transcript.still
+}
+fn exposed(app: &App) -> bool {
+    matches!(app.modal, Modal::None)
+        && !app.finder_open()
+        && !app.inspecting()
+        && app.message_menu.is_none()
+        && app.more_tools.is_none()
+        && app.dot_thread.is_none()
+        && app.frontend_route().is_none()
+        && app.rail.sessions.is_none()
+        && app.rail.menu.is_none()
+        && app.text_selection.is_none()
+        && app.slash.is_none()
+        && app.completion.is_none()
+        && app
+            .actions
+            .toast
+            .as_ref()
+            .is_none_or(|notice| notice.until <= Instant::now())
+        && app.quit_hint(Instant::now()).is_none()
+        && !crate::view::modal_overlay_open(app)
+        && !crate::find::engaged(app)
+        && crate::composer::visible(app).is_none()
+}
+impl Motion {
+    pub(crate) fn start(&mut self) {
+        self.clock = Some(Instant::now());
+    }
+    fn time(&self, app: &App) -> u64 {
+        self.sample
+            .get()
+            .unwrap_or_else(|| app.presentation_time.unwrap_or_default())
+    }
+    pub(crate) fn sample(&self) {
+        if let Some(clock) = self.clock {
+            self.sample.set(Some(clock.elapsed().as_millis() as u64));
+        }
+    }
+    fn phase(&self, now: u64) -> u64 {
+        (self.phase.get()
+            + self
+                .playing
+                .get()
+                .map_or(0, |start| now.saturating_sub(start)))
+            % PERIOD
+    }
+    fn play(&self, now: u64, running: bool) {
+        if running {
+            self.playing.set(self.playing.get().or(Some(now)));
+        } else {
+            self.phase.set(self.phase(now));
+            self.playing.set(None);
+        }
+    }
+    pub(crate) fn pause(&self, app: &App) {
+        self.sample();
+        self.play(self.time(app), false);
+    }
+    pub(crate) fn begin(&self, app: &App) {
+        self.sample();
+        self.shown.set(None);
+        if !animate(app) || !exposed(app) {
+            self.play(self.time(app), false);
+        }
+    }
+}
+impl App {
+    pub(crate) fn landscape_home(&self) -> bool {
+        self.id.is_none() && !self.has_local_submissions() && self.visible_destination().is_none()
+    }
+    pub(crate) fn change_landscape(&mut self, command: Command) -> bool {
+        let before = [Fold::Home, Fold::Sidebar, Fold::Index].map(|fold| fold.value(self));
+        let from_home = self.landscape_home();
+        let expanded = self.settings.landscape("index");
+        let edits: &[(&str, bool)] = match command {
+            Command::WorkspaceIndex => &[("index", from_home || !expanded)],
+            Command::Landscape if !from_home && !expanded => &[("index", true), ("sidebar", true)],
+            Command::Landscape if from_home => &[("home", !self.settings.landscape("home"))],
+            Command::Landscape => &[("sidebar", !self.settings.landscape("sidebar"))],
+            Command::LandscapeMotion => &[("motion", !self.settings.landscape("motion"))],
+            _ => return false,
+        };
+        if let Err(error) = self.settings.update_landscape(edits) {
+            self.status(format!("Could not save landscape: {error}"), true);
+            return false;
+        }
+        let now = self.landscape.time(self);
+        let moving = animate(self);
+        if command == Command::LandscapeMotion {
+            self.landscape.play(now, moving);
+            self.landscape.folds = [None; 3];
+        }
+        for fold in [Fold::Home, Fold::Sidebar, Fold::Index] {
+            let index = fold as usize;
+            let to = fold.target(self);
+            let from = before[index];
+            if edits.iter().any(|(name, _)| *name == fold.name()) {
+                self.landscape.folds[index] = (moving
+                    && from != to
+                    && (!from_home || fold == Fold::Home))
+                    .then_some(Transition {
+                        from,
+                        to,
+                        started: now,
+                    });
+            }
+        }
+        true
+    }
+    pub(crate) fn fold_deadline(&self, size: (usize, usize), now: Instant) -> Option<Instant> {
+        if !animate(self) || !exposed(self) {
+            return None;
+        }
+        let time = self.landscape.time(self);
+        let home = self.landscape_home();
+        if !home && crate::atelier::index_width(size) == 0 {
+            return None;
+        }
+        self.landscape
+            .folds
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (*i == 0) == home)
+            .filter_map(|(_, fold)| fold.map(|fold| fold.remaining(time)))
+            .filter(|&ms| ms > 0)
+            .min()
+            .map(|ms| now + Duration::from_millis(ms.min(25)))
+    }
+    pub(crate) fn landscape_visible(&self, size: (usize, usize)) -> bool {
+        animate(self)
+            && self.settings.braille_wires()
+            && exposed(self)
+            && self.landscape.shown.get().is_some_and(|area| {
+                area.screen == size
+                    && if area.small {
+                        self.settings.landscape("sidebar") && self.settings.landscape("index")
+                    } else {
+                        self.settings.landscape("home")
+                    }
+            })
+    }
+    pub(crate) fn sync_landscape(&self, size: (usize, usize)) -> Option<Animation> {
+        let enabled = self.landscape_visible(size);
+        let time = self.landscape.time(self);
+        self.landscape.play(time, enabled);
+        if !enabled {
+            if self.landscape.shown.get().is_none() {
+                self.landscape.field.borrow_mut().take();
+            }
+            return None;
+        }
+        let area = self.landscape.shown.get()?;
+        let field = self.landscape.field.borrow().clone()?;
+        let now = Instant::now();
+        let phase = self.landscape.phase(time);
+        Some(Animation {
+            area,
+            field,
+            phase,
+            origin: now,
+            next: now + Duration::from_millis(STEP - phase % STEP),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Area {
+    x: usize,
+    y: usize,
+    width: usize,
+    rows: usize,
+    small: bool,
+    screen: (usize, usize),
+}
+#[derive(Debug, PartialEq)]
+pub(crate) struct Patch {
+    area: Area,
+    dots: Vec<(char, Color)>,
+}
+impl Patch {
+    pub(crate) fn screen(&self) -> (usize, usize) {
+        self.area.screen
+    }
+    pub(crate) fn cells(&self) -> impl Iterator<Item = (usize, usize, char, Color)> + '_ {
+        let area = self.area;
+        self.dots
+            .iter()
+            .enumerate()
+            .filter_map(move |(at, &(glyph, ink))| {
+                let x = at % area.width;
+                let y = at / area.width;
+                (y != 0 || x + 7 < area.width).then_some((area.x + x, area.y + y, glyph, ink))
+            })
+    }
+}
+pub(crate) struct Animation {
+    area: Area,
+    field: Arc<Field>,
+    phase: u64,
+    origin: Instant,
+    pub next: Instant,
+}
+impl Animation {
+    pub(crate) fn tick(&mut self, now: Instant) -> Patch {
+        let elapsed = now.saturating_duration_since(self.origin).as_millis() as u64;
+        let time = (self.phase + elapsed) % PERIOD;
+        self.next = now + Duration::from_millis(STEP - time % STEP);
+        self.field.paint(self.area, time - time % STEP, true)
+    }
+}
+
+struct Field {
     width: usize,
     height: usize,
-    cells: Vec<(usize, usize, char, Color)>,
+    small: bool,
+    aspect: f64,
+    theme: String,
+    light: bool,
+    seeds: Vec<f64>,
+    colors: [Color; 18],
+    resolved: [Color; 18],
 }
 
-thread_local! {
-    static LANDSCAPES: RefCell<VecDeque<Rc<Landscape>>> = const { RefCell::new(VecDeque::new()) };
+fn noise(x: usize, y: usize) -> f64 {
+    let a = (23591 + x as u32).wrapping_mul(374761393);
+    let b = (917 + y as u32).wrapping_mul(668265263);
+    let n = a.wrapping_add(b);
+    let n = (n ^ (n >> 13)).wrapping_mul(1274126177);
+    f64::from(n ^ (n >> 16)) / 4294967296.
 }
 
-fn sky(u: f64, v: f64, x: usize, y: usize, aspect: f64) -> Option<Color> {
-    let sample = (x as f64 * 135.1 + y as f64 * 293.9).sin() * 43758.545;
-    let n = sample - sample.floor();
-    let front = 0.78 + 0.12 * (7. * u - 3.5).sin() + 0.03 * (27. * u).sin();
-    if v > front {
-        return (v < front + 0.025 || n > 0.92 + (v - front) * 0.4).then_some(PEAK);
+fn ridge(points: &[(f64, f64)], u: f64) -> f64 {
+    let i = points
+        .partition_point(|&(x, _)| x < u)
+        .clamp(1, points.len() - 1);
+    let (x, y) = points[i - 1];
+    let (end, to) = points[i];
+    let t = ((u - x) / (end - x)).clamp(0., 1.);
+    y + (to - y) * (t * 0.64 + ease(t) * 0.36)
+}
+
+const FAR: &[(f64, f64)] = &[
+    (-0.2, 0.52),
+    (0.02, 0.52),
+    (0.074, 0.57),
+    (0.118, 0.516),
+    (0.181, 0.555),
+    (0.222, 0.5),
+    (0.286, 0.586),
+    (0.34, 0.545),
+    (0.391, 0.49),
+    (0.438, 0.514),
+    (0.50, 0.457),
+    (0.548, 0.392),
+    (0.577, 0.418),
+    (0.61, 0.468),
+    (0.674, 0.5),
+    (0.73, 0.434),
+    (0.79, 0.468),
+    (0.848, 0.54),
+    (0.9, 0.496),
+    (0.966, 0.545),
+    (1.1, 0.47),
+];
+const MID: &[(f64, f64)] = &[
+    (-0.2, 0.81),
+    (-0.03, 0.565),
+    (0.076, 0.61),
+    (0.12, 0.66),
+    (0.206, 0.597),
+    (0.283, 0.67),
+    (0.327, 0.649),
+    (0.411, 0.558),
+    (0.454, 0.582),
+    (0.50, 0.54),
+    (0.595, 0.622),
+    (0.647, 0.6),
+    (0.724, 0.522),
+    (0.776, 0.548),
+    (0.81, 0.592),
+    (0.894, 0.56),
+    (0.96, 0.628),
+    (1.2, 0.55),
+];
+const NEAR: &[(f64, f64)] = &[
+    (-0.3, 0.88),
+    (0., 0.69),
+    (0.073, 0.74),
+    (0.149, 0.697),
+    (0.223, 0.743),
+    (0.294, 0.818),
+    (0.38, 0.743),
+    (0.445, 0.674),
+    (0.497, 0.696),
+    (0.554, 0.74),
+    (0.606, 0.755),
+    (0.722, 0.69),
+    (0.767, 0.645),
+    (0.82, 0.693),
+    (0.89, 0.705),
+    (0.924, 0.751),
+    (1.15, 0.668),
+];
+
+const PALETTE: [u32; 18] = [
+    0xf8f4ed, 0xadccf0, 0xffc568, 0xff9d8a, 0x8d82bb, 0xc4b0f2, 0x605989, 0x494774, 0xe4d5ff,
+    0xa498db, 0x8d87c4, 0x8278b6, 0x9a8bc8, 0xffe4aa, 0xe4dfd7, 0xa8b8d7, 0xc8bcf7, 0xbebfea,
+];
+
+#[derive(Clone, Copy)]
+struct Dot {
+    ink: usize,
+    alpha: f64,
+}
+impl Dot {
+    fn new(ink: usize, alpha: f64) -> Self {
+        Self {
+            ink,
+            alpha: alpha.clamp(0., 1.),
+        }
     }
-    let middle = 0.59 + 0.115 * (9. * u - 1.6).sin() + 0.025 * (33. * u).sin() + 0.04 * (n - 0.5);
-    if v > middle {
-        return if v < middle + 0.02 {
-            Some(NOTE)
-        } else if n > 0.38 + (v - middle) * 1.8 {
-            Some(RIDGE)
+}
+
+impl Field {
+    fn prepare(app: &App, area: Area, height: usize) -> Arc<Self> {
+        let width = area.width;
+        let small = area.small;
+        let (x, y) = app.pictures.cell_px;
+        let aspect = if x == 0 || y == 0 {
+            1.
         } else {
-            (n > 0.34).then_some(PEAK)
+            (2. * f64::from(x) / f64::from(y)).clamp(0.5, 2.)
         };
-    }
-    let back = 0.43 + 0.11 * (7. * u + 0.3).sin() + 0.025 * (32. * u).sin() + 0.028 * (n - 0.5);
-    if v > back {
-        return Some(if v < back + 0.025 {
-            INFO
-        } else if n > (v - back) * 2. + 0.13 {
-            NOTE
+        let mut slot = app.landscape.field.borrow_mut();
+        let theme = crate::history::theme(app);
+        let light = crate::ink::light(app);
+        if let Some(field) = slot.as_ref().filter(|f| {
+            (
+                f.width,
+                f.height,
+                f.small,
+                f.aspect,
+                f.theme.as_str(),
+                f.light,
+            ) == (width, height, small, aspect, theme, light)
+        }) {
+            return field.clone();
+        }
+        let colors = if theme == crate::theme::DEFAULT && !light {
+            PALETTE.map(|hex| Color::Rgb {
+                r: (hex >> 16) as u8,
+                g: (hex >> 8) as u8,
+                b: hex as u8,
+            })
         } else {
-            RIDGE
+            [
+                TEXT, INFO, WARNING, SUN, RIDGE, NOTE, PEAK, PEAK, NOTE, RIDGE, RIDGE, RIDGE, NOTE,
+                WARNING, TEXT, LABEL, NOTE, INFO,
+            ]
+        };
+        let field = Arc::new(Self {
+            width,
+            height,
+            small,
+            aspect,
+            theme: theme.into(),
+            light,
+            seeds: (0..width * 2 * height * 4)
+                .map(|index| noise(index % (width * 2), index / (width * 2)))
+                .collect(),
+            colors,
+            resolved: colors.map(|ink| crate::theme::resolve(app, ink)),
         });
+        *slot = Some(field.clone());
+        field
     }
-    if ((u - 0.64) * aspect).powi(2) + (v - 0.37).powi(2) < 0.226_f64.powi(2) {
-        return if v > 0.37 && y.is_multiple_of(4) {
-            None
-        } else if v < 0.29 {
-            Some(TEXT)
-        } else if v < 0.38 {
-            Some(WARNING)
-        } else {
-            Some(SUN)
-        };
-    }
-    if v > 0.32 && y.is_multiple_of(3) && n > 0.47 + (u - 0.64).abs() * 0.65 {
-        return Some(if v > 0.49 { SUN } else { PEAK });
-    }
-    (n > 0.992 && v < 0.3).then_some(LABEL)
-}
-
-impl Landscape {
-    fn new(width: usize, height: usize) -> Self {
-        const MASKS: [u32; 8] = [1, 2, 4, 64, 8, 16, 32, 128];
-        let aspect = width as f64 / (2 * height) as f64;
-        let mut cells = Vec::with_capacity(width * height);
-        for row in 0..height {
-            for col in 0..width {
-                let mut dots = 0;
-                let mut colors = [(LABEL, 0u8); 8];
-                let mut count = 0;
-                for (bit, mask) in MASKS.into_iter().enumerate() {
-                    let x = col * 2 + bit / 4;
-                    let y = row * 4 + bit % 4;
-                    let Some(ink) = sky(
-                        x as f64 / (2 * width) as f64,
-                        y as f64 / (4 * height) as f64,
-                        x,
-                        y,
-                        aspect,
-                    ) else {
-                        continue;
-                    };
-                    dots |= mask;
-                    if let Some((_, weight)) =
-                        colors[..count].iter_mut().find(|(tone, _)| *tone == ink)
-                    {
-                        *weight += 1;
+    fn paint(&self, area: Area, time: u64, resolved: bool) -> Patch {
+        let (n, m) = (self.width * 2, self.height * 4);
+        let t = (time % PERIOD) as f64 / PERIOD as f64;
+        let angle = t * TAU;
+        let sky_height = m as f64 * if self.small { 1.08 } else { 1. };
+        let columns = n as f64;
+        let sun = (
+            0.643 * columns + sky_height * 0.025 * angle.sin(),
+            (0.369 + 0.043 * angle.cos()) * sky_height,
+        );
+        let radius = if self.small { 0.225 } else { 0.209 } * sky_height;
+        let mut pixels = vec![None; n * m];
+        for i in 0..n {
+            let u = i as f64 / columns;
+            let a = u + 0.018 * (angle - 0.5).sin();
+            let b = u + 0.033 * (angle - 1.05).sin();
+            let c = u + 0.05 * (angle - 1.4).sin();
+            let far = ridge(FAR, a) + 0.012 * (96. * a).sin() + 0.007 * (190. * a).cos();
+            let mid = ridge(MID, b) + 0.014 * (74. * b).sin() + 0.009 * (168. * b).sin();
+            let front = ridge(NEAR, c) + 0.018 * (49. * c).sin() + 0.008 * (133. * c).cos();
+            let floor = 0.864
+                + 0.052 * (11. * u + 1.3 + 0.3 * angle.cos()).sin()
+                + 0.03 * (27. * u + 1.4).sin();
+            let dx = (i as f64 - sun.0) * self.aspect;
+            for j in 0..m {
+                let index = j * n + i;
+                let y = j as f64;
+                let v = y / sky_height;
+                let r = self.seeds[index];
+                let dy = y - sun.1;
+                let mut alpha = 1.;
+                let ink = if v > front {
+                    let q = (v - front) / (floor - front);
+                    alpha = (1.08 - q * 0.5).clamp(0.26, 1.);
+                    if v < front + 1. / sky_height {
+                        10
+                    } else if v < floor + 0.02 && r < 0.72 - q.clamp(0., 1.) * 0.55 {
+                        if r < 0.1 { 6 } else { 7 }
+                    } else if v < floor + 0.048 && r < 0.1 {
+                        7
                     } else {
-                        colors[count] = (ink, 1);
-                        count += 1;
+                        continue;
                     }
-                }
-                if let Some(&(ink, _)) = colors[..count]
-                    .iter()
-                    .rev()
-                    .max_by_key(|(_, weight)| *weight)
-                    && let Some(symbol) = char::from_u32(0x2800 + dots)
-                {
-                    cells.push((col, row, symbol, ink));
+                } else if v >= mid {
+                    let q = v - mid;
+                    if q <= 0.9 / sky_height {
+                        5
+                    } else if r > q * 2.75 + 0.03 {
+                        if r > 0.54 + q { 9 } else { 11 }
+                    } else if r < 0.2 {
+                        6
+                    } else {
+                        continue;
+                    }
+                } else if v >= far {
+                    let q = v - far;
+                    if q < 1. / sky_height {
+                        if u > 0.48 && u < 0.74 { 8 } else { 1 }
+                    } else if r > q * 1.6 - 0.05 {
+                        if r < 0.42 || q > 0.095 { 12 } else { 5 }
+                    } else {
+                        4
+                    }
+                } else if dx * dx + dy * dy <= radius * radius {
+                    let q = dy / radius;
+                    if q >= 0.035 && j.is_multiple_of(3) {
+                        continue;
+                    }
+                    if q < -0.26 {
+                        0
+                    } else if q < 0.05 {
+                        13
+                    } else if q < 0.36 {
+                        2
+                    } else {
+                        3
+                    }
+                } else if v > 0.331 && v < 0.594 && (j.is_multiple_of(4) || j.is_multiple_of(6)) {
+                    let glow = (56. * u + y * 8. - angle * 2.).cos() + (29. * u + angle - y).sin();
+                    if glow <= 0.29 || r >= 0.75 {
+                        continue;
+                    }
+                    alpha = 0.55 + 0.25 * glow;
+                    if v < 0.42 { 6 } else { 4 }
+                } else if v < 0.39 && r > if self.small { 0.988 } else { 0.994 } {
+                    alpha = 0.53 + 0.37 * (2. * angle + 78. * r + i as f64).sin();
+                    if r > 0.9987 { 14 } else { 15 }
+                } else {
+                    continue;
+                };
+                pixels[index] = Some(Dot::new(ink, alpha));
+            }
+        }
+        let mut put = |x: isize, y: isize, ink, alpha| {
+            if (0..n as isize).contains(&x) && (0..m as isize).contains(&y) {
+                pixels[y as usize * n + x as usize] = Some(Dot::new(ink, alpha));
+            }
+        };
+        for (u, v, ink, p) in [
+            (0.142, 0.175, 2, 0.),
+            (0.837, 0.245, 1, 2.1),
+            (0.379, 0.116, 16, 4.8),
+        ] {
+            let (x, y) = ((u * columns) as isize, (v * sky_height) as isize);
+            let a = 0.5 + 0.5 * (2. * angle + p).cos();
+            put(x, y, ink, 1.);
+            for (dx, dy) in [(0, 1), (1, 0), (-1, 0), (0, -1)] {
+                put(x + dx, y + dy, ink, 0.16 + 0.83 * a);
+            }
+            if !self.small {
+                for dy in [-2, 2] {
+                    put(x, y + dy, ink, 0.52 * a);
                 }
             }
         }
-        Self {
-            width,
-            height,
-            cells,
+        for (start, x, len, duration) in [
+            (0.018, 0.48, 0.158, 0.12),
+            (0.53, 0.91, 0.163, 0.117),
+            (0.81, 0.35, 0.115, 0.1),
+        ] {
+            let q = (t - start) / duration;
+            if q <= 0. || q >= 1. {
+                continue;
+            }
+            let count = if self.small { 6 } else { 14 };
+            for k in 0..count {
+                let x = ((x - len * q) * columns + k as f64).floor() as isize;
+                let y = ((0.04 + 0.26 * q) * sky_height
+                    - k as f64 / if self.small { 1.45 } else { 1.65 })
+                .floor() as isize;
+                put(
+                    x,
+                    y,
+                    if k == 0 { 0 } else { 17 },
+                    (q * PI).sin() * (1. - k as f64 / count as f64),
+                );
+            }
         }
+        let colors = if resolved {
+            &self.resolved
+        } else {
+            &self.colors
+        };
+        let mut dots = Vec::with_capacity(area.rows * area.width);
+        for row in 0..area.rows {
+            for col in 0..area.width {
+                let mut bits = 0;
+                let mut weights = [0u8; 18];
+                let mut dominant = 0;
+                for (k, bit) in [1u32, 2, 4, 64, 8, 16, 32, 128].into_iter().enumerate() {
+                    let ix = (row * 4 + k % 4) * n + col * 2 + k / 4;
+                    if let Some(dot) = pixels[ix]
+                        && dot.alpha > self.seeds[(ix + 97) % pixels.len()]
+                    {
+                        bits |= bit;
+                        weights[dot.ink] += 1;
+                        if weights[dot.ink] > weights[dominant] {
+                            dominant = dot.ink;
+                        }
+                    }
+                }
+                let symbol = if bits == 0 {
+                    ' '
+                } else {
+                    char::from_u32(0x2800 + bits).unwrap_or(' ')
+                };
+                dots.push((
+                    symbol,
+                    if bits == 0 {
+                        if resolved { self.resolved[0] } else { TEXT }
+                    } else {
+                        colors[dominant]
+                    },
+                ));
+            }
+        }
+        Patch { area, dots }
     }
 }
 
-pub(crate) fn draw(canvas: &mut Canvas, left: usize, top: usize, width: usize, height: usize) {
-    if width == 0 || height == 0 {
-        return;
-    }
-    let image = LANDSCAPES.with_borrow_mut(|cache| {
-        if let Some(image) = cache
-            .iter()
-            .find(|item| item.width == width && item.height == height)
-        {
-            return Rc::clone(image);
+pub(crate) struct Landscape {
+    pub left: usize,
+    pub top: usize,
+    pub width: usize,
+    pub height: usize,
+    pub rows: usize,
+    pub small: bool,
+}
+impl Landscape {
+    pub(crate) fn draw(
+        &self,
+        app: &App,
+        paper: &mut Canvas,
+        hits: &mut Vec<Hotspot>,
+        screen: (usize, usize),
+        origin: (usize, usize),
+    ) {
+        let Self {
+            left,
+            top,
+            width,
+            height,
+            rows,
+            small,
+        } = *self;
+        if width < 18 || height == 0 {
+            return;
         }
-        let image = Rc::new(Landscape::new(width, height));
-        cache.truncate(3);
-        cache.push_front(Rc::clone(&image));
-        image
-    });
-    for &(x, y, symbol, ink) in &image.cells {
-        canvas.text(
-            left + x,
-            top + y,
-            left + width,
-            symbol.encode_utf8(&mut [0; 4]),
-            ink,
-            false,
-        );
-    }
-    if width > 25 && height >= 3 {
-        canvas.text(
-            left + width * 18 / 100,
-            top + 1,
-            left + width,
-            "✦",
-            WARNING,
-            false,
-        );
-        canvas.text(
-            left + width * 85 / 100,
-            top + 2,
-            left + width,
-            "✧",
-            INFO,
-            false,
-        );
+        if rows == 0 {
+            let label = "Show landscape ▾";
+            let start = left + (width - 16) / 2;
+            let end = paper.text(start, top, left + width, label, chrome::SUBDUED, false);
+            if end > start {
+                hits.push(Hotspot {
+                    row: top,
+                    cols: start..end,
+                    intent: Intent::Run(Command::Landscape),
+                });
+            }
+            return;
+        }
+        let area = Area {
+            x: left + origin.0,
+            y: top + origin.1,
+            width,
+            rows,
+            small,
+            screen,
+        };
+        app.landscape.shown.set(Some(area));
+        app.landscape
+            .play(app.landscape.time(app), app.landscape_visible(screen));
+        let field = Field::prepare(app, area, height);
+        let tick = app.landscape.phase(app.landscape.time(app));
+        let patch = field.paint(area, tick - tick % STEP, false);
+        for (index, &(symbol, ink)) in patch.dots.iter().enumerate() {
+            let x = index % width;
+            let y = index / width;
+            if symbol != ' ' && (y > 0 || x + 7 < width) {
+                paper.text(
+                    left + x,
+                    top + y,
+                    left + width,
+                    symbol.encode_utf8(&mut [0; 4]),
+                    ink,
+                    false,
+                );
+            }
+        }
+        let playing =
+            app.settings.animations() && app.settings.landscape("motion") && !app.transcript.still;
+        let end = left + width;
+        if app.settings.animations() && !app.transcript.still {
+            paper.text(
+                end - 6,
+                top,
+                end - 3,
+                if playing { "Ⅱ" } else { "▶" },
+                LABEL,
+                true,
+            );
+            hits.push(Hotspot {
+                row: top,
+                cols: end - 7..end - 4,
+                intent: Intent::Run(Command::LandscapeMotion),
+            });
+        }
+        paper.text(end - 3, top, end, "⌃", LABEL, true);
+        hits.push(Hotspot {
+            row: top,
+            cols: end - 4..end - 1,
+            intent: Intent::Run(Command::Landscape),
+        });
     }
 }

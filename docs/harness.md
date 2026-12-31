@@ -2,47 +2,32 @@
 
 ## Overview
 
-Harness² in YCoding keeps short lessons from failures that the runtime saw in one repository, shows a matching lesson when the same situation comes up again, and measures whether that helped. It lives in `apps/core/src/harness`. It makes no model call before or during a run. After a run that contains a contrast, one helper request drafts at most one lesson.
+Harness² has three separate sources of evidence. A recovered failure can teach a repository lesson. A completed local check can show how much work a successful route took. An operator can compare alternatives on a fixed Git snapshot. Only the last path tests a change against a baseline. None of these records grants permission.
 
-The name comes from Google Research's Harness² ([repository](https://github.com/google-research/harness2), [paper](https://arxiv.org/abs/2610.14224)). YCoding does not vendor, call or depend on that code, and it does not run that project's propose, probe and compose loop. The research compares candidates with real executions; YCoding instead withholds some matches and compares how often the failure comes back. YCoding makes no claim of benefit before both groups hold 30 matches.
+The [Harness² research](https://github.com/google-research/harness2/tree/6868817518876de8fd170c6a8354daca273b6191/harness2/core) uses parallel or sequential proposals, selection and a reusable library. YCoding implements its own bounded comparisons in `apps/core/src/session/refinement/`. It does not load research code or let a proposed change modify the verifier, model weights or installed resources.
 
 ## Flow
 
-1. A tool fails, or a file is read or edited. [Cue & Recall](./cue-retrieval.md) builds the event and asks Harness² for lessons. Harness² counts a returning failure and offers its active lessons, each marked as shown or withheld. Cue & Recall matches them and adds what it shows to the request.
-2. The run settles. The runner reads the records written since the run began and looks for a contrast (`harness::signal::detect`).
-3. Without a contrast nothing else happens: no request and no event.
-4. With a contrast the engine sends one reflection request in the background. The Session is already released, so a slow or hung helper never delays the next message. The request has 60 seconds.
-5. The reply is one lesson or none. A lesson is saved in the repository's lesson store and `session.harness.reflected` records its ID.
+1. With Harness² enabled, Core opens a run checkpoint. [Cue & Recall](./cue-retrieval.md) can offer an active lesson after a relevant tool event. No reflection request runs on the prompt path.
+2. At settlement the runner examines the bounded interval since that checkpoint. A gap, missing owner or failed authorization is not usable evidence. Interrupted runs and runs ending in a failed Step can carry a checkpoint for up to 30 minutes in the same process. Restart discards it.
+3. For an eligible contrast, the engine schedules at most one background reflection. With no contrast it makes no reflection request. Lifecycle events and consented observations of completed checks are separate from reflection.
+4. The engine checks the repository, Session family and agent before and after the call. A saved lesson gets a `session.harness.reflected` receipt. A busy reflector can skip a request rather than queue behind foreground work.
 
 ## Contrasts
 
-The first matching row is used, so a run teaches at most one lesson.
+`signal::Detector` prefers a failed tool call followed by success with different input, the same tool, the same path when present and the same program when present. A nonzero exit or a timeout is not success. It can also use reopened rework with a usable path. A new user input clears pending failure matches. Denials, interruptions, a user message by itself and provider errors alone do not teach lessons. The detector handles at most 512 calls and remembers up to eight pending failures. The runner rejects an interval spanning more than 512 records.
 
-| Contrast | What the runtime saw |
-| --- | --- |
-| Tool failure later fixed | A tool call failed and a later call of the same tool with another input succeeded. When both inputs name a path, the file names match; when both name a command, the programs match. The program is the first word after any leading `cd … &&`, `NAME=value`, `env` and `export` parts, and a command made only of assignments matches nothing. |
-| Denial | A permission or guardrail refused a call. |
-| User correction | A user message followed the agent's work, either during the run or after an interrupted or failed run. |
-| Reopened rework | A `goal` call opened rework. |
-| Failed step later fixed | A Step ended with a provider error or an unusable reply without a tool call, and a later Step succeeded. |
-
-A run that is interrupted or fails is not reflected on by itself. Its records join the next run, so the interrupt and the user's next message are read together. A run whose last Step failed also joins the next run and is never reported as completed. This carried window is held by the running process; a restart drops it.
-
-The reflection request carries the agent name, the kind of contrast, the tool, the error text, the failed input, the later input and the user's or rework's note. Each value is at most 500 characters, and secrets are redacted with the same rules that protect guardrail records. An environment assignment in a command is sent as `NAME=<hidden>`, never with its value, and the failed call's own values are removed from its error text. The helper keeps a lesson only when the error text does not reveal the fix and the fix is a stable flag, file, order or setting of the repository or its tools; a YCoding refusal never teaches a way around it. The helper runs under the Session's agent with every permission denied, on the `decision` helper model, and its usage is recorded under the request source `harness-reflect`. The reply is `{"lesson":null}` or `{"lesson":{"cue":"…","lesson":"…"}}`.
+The reflection helper uses the `decision` role with all permissions denied and request source `harness-reflect`. The engine allows one reflection per engine and at most four in the process, bounds the input at 16 KiB and the timeout at 60 seconds. Excerpts are limited to 500 characters. Assignment values in commands are hidden and removed from matching error text. The reply is one lesson or none. A failure is never a reason to bypass a refusal.
 
 ## Lessons
 
-A lesson holds a cue, a text and, when the contrast had them, the tool, the normalized error and the path. Error keys come from the one normalizer that Cue & Recall uses (`resources::recall::event::NormalizedError`), which removes paths, numbers, IDs and times.
+Lessons are shared by worktrees of the same repository. A lesson carries a cue and guidance, with a normalized error and tool or a usable repository-relative path. Error matching uses the same `NormalizedError` as Recall. A repeated write from the same source family is not another observation. The ledger records at most 64 source families per entry. Families assigned to an evaluation cannot supply the teaching example.
 
 | State | Meaning |
 | --- | --- |
-| `candidate` | Saved once. It is never offered. |
-| `active` | The same failure was seen again. It is offered to Cue & Recall. |
-| `retired` | Unused for 30 days, or its failure came back in more than half of at least 10 deliveries. A lesson retired for disuse returns when its failure is seen again. |
-
-A lesson that describes an error matches on that error and its tool. A lesson without an error key, from a correction or reopened rework, matches on its path. Because only a seen-again failure activates a lesson, a lesson without an error key stays a candidate until it is saved again with the same cue.
-
-A repeat is counted, not dropped: saving or seeing the same failure again raises the lesson's count. Lessons are shared by every agent and every worktree of one repository.
+| `candidate` | Stored, not offered. Independent saves add observations, not authority to deliver the lesson. |
+| `active` | A previously active lesson remains eligible only while learning is enabled and its key, revision and scope still match. |
+| `retired` | Unused for more than 30 days. Neither a lookup nor an independent save reactivates it. |
 
 ## Delivery
 
@@ -54,7 +39,26 @@ Inspect the analysis Session’s [Recall receipts](./cue-retrieval.md#receipts-a
 
 ## Proof from use
 
-One match in five is withheld. The draw is made once per Session and lesson. Harness² records delivered and withheld matches separately, and marks a match when the same tool and error fail again in that Session. Only matches that carry a failure are counted. `harness status` reports both groups and states no result before each holds 30 matches.
+The control decision comes **after** authority, matching, deduplication, item limits and token fit. Roughly one Session family in five receives the withheld arm. The same family keeps its arm across children and retries. A slot binds a lesson revision and its triggering event. Assignment is not a delivery. A confirmed control opportunity sends no lesson text.
+
+The 24-hour observation window counts distinct assigned families, including non-delivery. `harness status` separates assignments and overlapping lessons from confirmed transport, exposure, rejection, abortion, supersession, ambiguity, retries, timeouts and eviction. Missing follow-up is unknown. A later failure on a path and the return of the same tool error are different outcomes. Neither measures verified task success. Legacy counters stay separate. Counts alone never establish benefit.
+
+### Successful checks
+
+With machine telemetry consent and current repository access, a direct check request in a bound root Session can contribute a `learning.verified` observation. Core matches the named Cargo or Bun commands against completed local tool calls and their runner summaries. A partial report, a skipped or failed test, a repeated check or a different command cannot supply a first-pass win. `task_complete` alone is insufficient. A matching completion receipt must commit with the final assistant response. Missing verification is not a win.
+
+The private window holds at most 64 latest observations, one per root, for at most 30 days. It stores scoped digests and counts, not commands, outputs or prompts. It separates History attempts, scans, receipt reuse and missing ranges. A missing History observation is not zero activity. Rework, downvotes, reverts, removal and consent withdrawal invalidate evidence. The Usage view reports these observations separately from paired experiments.
+
+At promotion of a single eligible prompt, **Receipt-first v1** looks for an earlier verified result from a different root and a different set of named checks. It matches the repository, agent, model selection, test runner, check count, platform and package version. The earlier task must have reused a nonempty History result backed by a scan. Repeating a miss and then finding an unrelated fact does not count. An omitted receipt, a change of source or a mismatch between calls and settled results makes reuse unknown. A stored record without this evidence cannot support a prediction. The reader and writer drop unsupported references but keep independently verified checks. The plan records a prediction, not a new instruction: it adds no model input, starts no lookup and skips no test. The later task must independently meet the same reuse rule to count as following the prediction. Only a paired comparison could establish benefit.
+
+### Bounded experiments
+
+Both experiment kinds reserve from the same machine and repository budget. A preview checks the task and policy only; it does not prove an available model, price, quota, store lease or spare capacity. Execution requires an existing idle local store outside the checkout. A busy store is a refusal, not a reason to stop a running service.
+
+- **Rebuild planning.** `start` reads the committed package manifest and `Cargo.lock`. It asks for rebuild waves over a numbered dependency graph. An independent schedule checks coverage, order and earliest execution. The baseline and general or domain proposals use the same task. Parallel exploration compares independent changes; sequential exploration carries supported changes forward. Adaptive exploration can stop early or restrict depth. A composed variant is run separately. The held-out baseline and composition use a different package. No candidate gets tools or permission to run code. This command can spend provider quota.
+- **Source discovery.** `discover` reads three separate committed concepts under `docs/okf/`, each with at least two eligible local sources. It compares individual Git reads with batched reads, checks object identities and sizes against a separate Git query and measures transfer and evaluation on the two unused source groups. Reusing a group is not fresh evidence. After successful transfer a subsequent cycle can compare grouping by directory with a single batch and verify citation bindings too. The learning record separates discovery, verification, later calls and net time. This is local Git work with no inference. A shorter isolated run does not promote a policy to ordinary Sessions.
+
+Rebuild planning records evidence without automatic promotion. Eight independent qualifying pairs with matching graph, snapshot, model, tools and guidance corroborate a comparison but keep the incumbent. A qualifying result must preserve verification, improve on the control, use at least 5% fewer tokens and cost no more. Missing usage, incomplete dispatch and reused holdouts cannot qualify. A later explicit trial may use evidence to order proposals. A historical canary stays visible for audit and manual rollback, but cannot supply guidance or trigger another experiment. Rebuild guidance and source discovery have separate revision chains; neither command edits user configuration. Recovery reconciles dispatched slots against existing receipts. It does not repeat uncertain provider calls.
 
 ## Storage
 
@@ -62,7 +66,8 @@ The store is `<YCoding data directory>/repositories/<repo_id>/harness/`, where t
 
 | Path | Contents |
 | --- | --- |
-| `lessons.json` | Lessons, open matches and counters. Writers hold `lessons.lock` and replace the file atomically, so parallel runs all save. |
+| `lessons.json` | Lessons and reflection counters. Writers use `lessons.lock` and atomic replacement. |
+| `trials-v2.json` | Revision-bound assignment, transport and follow-up for lesson comparisons. |
 | `archived.jsonl` | Lessons moved out to make room. |
 | `experience-archive/` | Lesson files written by earlier versions, unchanged. |
 | `comparisons/` | Paired reports written by earlier versions, removed after seven days. |
@@ -79,7 +84,15 @@ A lesson is text that Cue & Recall may add after a tool result. It grants no too
 
 | Command | Result |
 | --- | --- |
-| `ycoding-runtime harness status` | For every repository store: lessons by state, delivered and withheld matches with returned failures, reflection requests and estimated tokens sent, last save and last error. |
+| `ycoding-runtime harness status` | Inspect repository lessons, comparison arms, effective trial policy, retained trials, Learning and rollback state. |
+| `ycoding-runtime harness preview <manifest>` | Check policy and task limits for a repository-relative package `Cargo.toml`. No trial starts. |
+| `ycoding-runtime harness start <manifest>` | Run a permitted, metered rebuild-planning experiment. |
+| `ycoding-runtime harness results [<trial-id>]` | Read summaries and stop reasons, with unreported usage left unknown. |
+| `ycoding-runtime harness cancel <trial-id>` | Request cancellation of the matching unfinished trial. Confirm settlement in `results`. |
+| `ycoding-runtime harness revert <current-revision> <previous-revision>` | Restore the exact preceding rebuild-guidance revision. Stale pairs fail. |
+| `ycoding-runtime harness discover <manifest> <study.md> <transfer.md> <evaluation.md>` | Compare committed source checks with disjoint study, transfer and evaluation inputs. |
+| `ycoding-runtime harness learning` | Inspect isolated cycles, outcomes, next choice and current policy revision. |
+| `ycoding-runtime harness revert-learning <current-revision> <previous-revision>` | Restore the unexpired parent from the same source snapshot. Trial guidance is unchanged. |
 | `ycoding-runtime harness restore` | Copies the archived lesson files back to `experience/`, creating each one only where nothing is and never through a link. It counts the lesson files it copied and lists the paths already there (a file, a folder or a link, also a broken one), which it leaves as they are. Each file is first written into a private folder and linked into place, so no partial file takes a lesson's name. A file counts only when the path resolves to it after linking; otherwise it is listed as not restored with its reason, and what is there is left alone. The archive is not changed. |
 | `ycoding-runtime harness report <paired-json-file>` | Compares locally recorded or synthetic task pairs. |
 | `ycoding-runtime harness validate\|adopt\|rollback` | Reviewed canonical-resource changes, on Linux. |
@@ -125,17 +138,24 @@ The report command refuses receipts with a missing or expired recording time or 
 
 ## Configuration
 
-The `harness` runtime object turns Harness² on for a Location in a Git repository. It is off when the object is absent, when `enabled` is `false`, or when `mode` is `disabled`. Off means off: no lesson is read or offered, no record is scanned, no provider request is made and no `session.harness.*` event is written. Stored lessons stay on disk. A configuration change applies when the Location is recomposed.
+The `harness` object applies to a Git Location when composed. Learning and delivery require `enabled: true` and a mode other than `disabled`. A strategy, an empty object or a limit alone does not opt in. Existing records remain available for inspection. **Trials are separately off by default.** A legacy `adaptive` setting is not trial consent. Only the trusted global `ycoding.json` or `ycoding.jsonc` may enable `trials: true`. The file must be regular, not a link. On Unix, both file and parent must be operator-owned and not writable by group or others; the file must have a single link. Repository and inline settings may narrow limits or disable trials, not turn them on. Invalid settings fail closed.
 
-| Field | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `harness.enabled` | boolean | `true` when the object is present | Turns Harness² on or off. |
-| `harness.mode` | `adaptive` \| `parallel` \| `sequential` \| `disabled` | on | Only `disabled` has an effect: it turns Harness² off. |
+| Field under `harness` | Default | Effect on trials |
+| --- | --- | --- |
+| `enabled`, `trials` | Both off by default | `enabled: true` opts into repository learning. Trusted `trials: true` opts into experiments independently. Explicit `enabled: false` disables both. |
+| `mode` | `sequential` for authorized trials | `sequential`, `parallel` or explicit `adaptive`. `disabled` stops learning and new trials. |
+| `steps`, `max_depth` | 2 each | Limit rounds and dependency depth, capped at 4 each. |
+| `max_concurrency` | 2 | At most 2 simultaneous probes in parallel mode and 1 otherwise. |
+| `max_attempts` | 8 | At most 12 slots. Source discovery needs 7, then 11 for a two-policy comparison. |
+| `max_tokens`, `max_cost_microusd` | 32,768 and 1,000,000 | At most 65,536 tokens and 2,000,000 micro-USD per trial. |
+| `max_latency_ms` | 120,000 | Wall deadline, capped at 300,000 ms. |
+| `min_signals`, `recall_limit` | 1 and 2 | Minimum evidence and maximum reused guidance items (at most 2). Zero recall disables prior guidance. |
+| `ceiling.max_items`, `ceiling.max_item_bytes` | 2 and 256 | At most 2 guidance items, each at most 512 bytes. Agent, skill, script and plugin ceiling lists are review-only. |
 
-`steps`, `max_concurrency`, `max_depth`, `max_tokens`, `max_latency_ms`, `min_signals`, `recall_limit` and `ceiling` from earlier versions are still accepted so that existing configuration files load. They have no effect.
+The rolling 24-hour repository ceilings are 64 attempts, 262,144 tokens and 4,000,000 micro-USD. Machine ceilings are twice those values. Reservations include in-flight work and retain estimates when usage is unavailable. See [request accounting](./provider-efficiency.md#harness-request-accounting) for the distinction between a reservation and actual usage. To interrupt existing work use `cancel`, not a settings change. Check `results` before deciding whether a new task is safe.
 
 ## Events
 
 With Harness² on, the runner commits `session.harness.before.1` when a run starts and `session.harness.after.1` when it settles, with `outcome` `succeeded`, `failed` or `interrupted`. These lifecycle records are durable and excluded from public Session logs and event streams.
 
-`session.harness.reflected.1` is public and durable and lists the IDs of the lessons saved. The `evaluated`, `proposed`, `probed`, `composed`, `adopted` and `rolled-back` events, and the `preparation-failed` outcome, are no longer written. Their schemas remain so that stored history still loads.
+`session.harness.reflected.1` is public and durable and lists saved lesson IDs. Trial reports and policy decisions live in the private `refinement-v1` journal, not in a public Session transcript.

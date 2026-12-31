@@ -1251,6 +1251,17 @@ impl Dispatcher {
         connection_id: String,
         request: v5::Request,
     ) -> Option<Settled> {
+        self.invoke_local(environment, connection_id, request, None)
+            .await
+    }
+
+    pub(crate) async fn invoke_local(
+        &self,
+        environment: Arc<Environment>,
+        connection_id: String,
+        request: v5::Request,
+        cancellation: Option<Arc<AtomicBool>>,
+    ) -> Option<Settled> {
         let entry = self.entries.get(&request.operation_id)?;
         if !entry
             .descriptor
@@ -1277,7 +1288,7 @@ impl Dispatcher {
             false,
             None,
             None,
-            Arc::new(AtomicBool::new(false)),
+            cancellation.unwrap_or_default(),
             older_peer,
         )
         .await;
@@ -1379,6 +1390,7 @@ impl Dispatcher {
                         &environment,
                         &entry.descriptor,
                         &request,
+                        mcp.is_some(),
                     )
                     .await
                 }
@@ -1719,6 +1731,7 @@ async fn session_exists(
                         | "session.unarchive"
                         | "session.team.shell.control"
                         | "session.remove"
+                        | "session.subagent.removeFinished"
                         | "session.interrupt"
                         | "session.turn.interrupt"
                         | "session.autonomy.set"

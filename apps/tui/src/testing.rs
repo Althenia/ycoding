@@ -1,3 +1,5 @@
+pub(crate) mod shell;
+
 use crate::style::Color;
 use crate::terminal::{self, Frame};
 
@@ -176,6 +178,22 @@ pub(crate) fn compare(name: &str, expected: &str, actual: &str) -> Option<String
 pub(crate) fn fixture(name: &str) -> String {
     let path = format!("{FIXTURES}/{name}");
     std::fs::read_to_string(&path).unwrap_or_else(|error| missing(&path, error))
+}
+
+pub(crate) fn selection_fixture(name: &str) -> String {
+    let mut expected = String::new();
+    for line in fixture(name).split_inclusive('\n') {
+        if line.starts_with('~') {
+            expected.push_str(
+                &line
+                    .replace("/2a2b38", "/262835")
+                    .replace("/111217", "/101016"),
+            );
+        } else {
+            expected.push_str(line);
+        }
+    }
+    expected
 }
 
 pub(crate) fn fixture_names(prefix: &str, suffix: &str) -> Vec<String> {

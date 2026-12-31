@@ -72,6 +72,33 @@ If the target is selected at dispatch, control pauses with `user_takeover`. Swit
 
 **Capture** sends one frame to the Session that owns that control, and only on your click. Before the screenshot leaves the browser, the extension paints opaque boxes over password, one-time-code, payment, email, phone and address fields, elements marked `data-sensitive` or `data-private`, and visible text that matches the redaction patterns. The page title and URL are redacted before sending, and YCoding applies the same text redaction again before the Session receives the capture. Capture is refused on pages with child frames or more elements than it can inspect.
 
+### Google Flow video jobs
+
+The bundled extension does not implement [the Flow protocol](../specs/interaction.md#google-flow-adapter). A paired browser alone cannot enable video generation. The requirements below apply only to a Flow-capable extension and a runtime built with `subscription-media`.
+
+Pair the Chrome profile signed in to the Google account you want to use. **Connected** means the profile can reach YCoding. It does not establish Flow access or identify the account used by Antigravity. The extension must advertise [Flow transfer support](../specs/interaction.md#google-flow-adapter). Before starting, check the [subscription and local verification requirements](./configuration.md#subscription-media), including `ffmpeg` and `ffprobe` on the Mac running YCoding.
+
+In a bound coding Session, ask: “Use Google Flow to create one 6-second landscape clip of a red paper sailboat moving across a quiet pond. Save it as assets/sailboat.mp4.” The `video_gen` tool uses Flow for `auto` and `flow`. Explicit `acp` is unavailable and does not open Chrome. The job runs in the background without changing the Session's coding model or profile.
+
+YCoding opens a dedicated inactive tab at `https://labs.google/fx/tools/flow`. It cannot reuse your open Flow tab or take over another Interaction in the same Session. It can create a project before submission and checks that the new project is private and empty. For a previous clip selected by `jobID`, it must find the recorded account, private project and source item. It cannot follow a redirect or substitute another project.
+
+**Before Generate.** The extension recognizes specific English and Thai labels. It needs an unambiguous Google account label, a Google AI Plus, Pro or Ultra subscription and enough **included** credits for the displayed estimate. In the standard video composer it checks the available controls for the operation, model, duration, resolution, aspect ratio, one output and audio. Omit `audio` to keep the observed setting. Agent mode, a paid upsell, an unexpected model or ambiguous controls can block submission.
+
+The [Session permission check](./configuration.md#media-permissions) includes the effective settings and estimate before the extension uploads any media or fills the prompt. Confirmed credits appear separately only if the item reports them. No refusal, quota error or uncertain submission triggers a switch to another provider.
+
+**Selected media.** YCoding sends only the brief and selected assets to the composer and checks the position and order of the previews. First and last frames set the boundaries of an animation; references guide its appearance. Each PNG, JPEG or WebP image is limited to 20 MiB. A local source MP4 can be up to 128 MiB. The ordinary attachment limit stays at 20 MiB. See [Omni Flash 1.2 and Veo 3.1 Lite limits and input roles](./repository-resources.md#video-jobs).
+
+**Original download.** Keep `video.jobID`. A matching prompt or the newest tile alone cannot identify the result. The extension uses Chrome's `downloads` permission only for the identified item's **Original MP4** at the requested resolution. It checks that download by ID, not by scanning history. Import requires the exact file at `~/Downloads/YCoding/<transferID>.mp4`. A different download folder, a renamed file, a redirect, an upscale or an incomplete transfer can prevent import. The job exposes the original and its JPEG poster only after local verification.
+
+**Resume control or resume a job?** The extension's **Resume** applies to a paused browser grant. Reconnecting the profile does not restore that grant. Use `video_gen` with `status` and the saved job ID in the same Session to check the job without contacting Flow.
+
+| In Chrome | What to do |
+| --- | --- |
+| **Paused** | Handle any sign-in, human check, sensitive field, file chooser or dialog yourself. Switch to another tab in the same window and choose **Resume**. YCoding needs a fresh observation. It does not replay an upload or submission, so the job may still end as `interrupted` or `uncertain`. |
+| **Stop control** | This ends the browser grant. To stop a running job, use `cancel` while the grant is active so YCoding can request cancellation of the identified item when permitted. Without confirmation, Flow may continue and use credits. |
+| The tab closed or the extension reconnected | For an interrupted job, `resume` can check the recorded item in the original private project under a new grant. It must recheck that item before downloading, even if Flow did not report the charge. If submission is `uncertain` and no item was identified, check Flow yourself. YCoding does not repeat **Generate**. |
+| Chrome reports a completed download | This does not prove that YCoding verified the file. With a recorded complete transfer, `resume` retries local verification without opening Chrome. Once the job is `completed`, use `save` to copy the original again. |
+
 ## Legacy browser bridge
 
 The released model uses the Interaction tool for browser and desktop control. The `browser.*` and `isolatedBrowser.*` v5 operations are separate from the Interaction tool.

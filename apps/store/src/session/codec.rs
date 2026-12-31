@@ -5,7 +5,18 @@ use ycoding_schema::{JsonValue, LosslessString};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document<T> {
     value: JsonValue,
+    measurement: Option<std::sync::Arc<crate::resources::RequestMeasurement>>,
     domain: PhantomData<T>,
+}
+
+impl Document<ycoding_schema::token_usage::Info> {
+    pub(crate) fn measurement(&self) -> Option<&crate::resources::RequestMeasurement> {
+        self.measurement.as_deref()
+    }
+
+    pub(crate) fn set_measurement(&mut self, measurement: crate::resources::RequestMeasurement) {
+        self.measurement = Some(measurement.into());
+    }
 }
 
 impl<T: ycoding_schema::DomainDecode + ycoding_schema::DomainEncode> Document<T> {
@@ -13,6 +24,7 @@ impl<T: ycoding_schema::DomainDecode + ycoding_schema::DomainEncode> Document<T>
         T::decode(&value).map_err(|error| Error::Record(Box::new(error)))?;
         Ok(Self {
             value,
+            measurement: None,
             domain: PhantomData,
         })
     }

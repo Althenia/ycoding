@@ -793,6 +793,659 @@ async fn scoped_shared_reads_follow_backend_movement_and_reject_unknown_or_delet
     assert_eq!(missing.type_name, v5::SessionNotFoundError::full_name());
 }
 
+#[compio::test]
+async fn video_status_is_a_revision_pinned_private_session_artifact_not_a_path() {
+    use ycoding_core::{
+        ycoding_schema::{JsonValue, parse_json},
+        ycoding_store::{resources, session},
+    };
+    const OWNER: &str = "ses_video_artifact";
+    const OTHER: &str = "ses_video_other";
+    const ID: &str = "vid_11111111111111111111111111111111";
+    const HANDLE: &str = "video:vid_11111111111111111111111111111111:status";
+    let root = std::env::temp_dir().join("video-status-test");
+    std::fs::create_dir_all(&root).unwrap();
+    let directory = root.to_str().unwrap();
+    support::insert_project("prj_video_artifact", directory).await;
+    for id in [OWNER, OTHER] {
+        support::insert_session_of("prj_video_artifact", id, directory, None).await;
+    }
+    let set = |revision: u64| async move {
+        world().store.submit(move |tx| {
+            let record=format!(r#"{{"owner":"{OWNER}","id":"{ID}","revision":{revision},"stage":"generating","submitted":true,"remote_done":false,"started":1234,"updated":1337,"source_ms":0,"inputs":[],"account":"{}","project":"{}","item":"{}","estimate":13,"settings":{{"operation":"generate","model":"omni_flash_1_2","resolution":"720p","duration":6,"aspectRatio":"16:9","outputs":1}}}}"#,"a".repeat(64),"b".repeat(64),"c".repeat(64));
+            resources::set_kv(tx,&format!("{}{ID}",session::video_job_prefix(&OWNER.into())).into(),&session::Document::new(parse_json(&record).unwrap())?,1337)
+        }).unwrap().await.unwrap();
+    };
+    set(7).await;
+    let dispatcher = standard().unwrap();
+    let device = peer();
+    let resolve = |scope: &str, owner: &str, id: &str| {
+        let req = request(
+            "session.artifact.resolve",
+            session_scope(scope),
+            v5::SessionArtifactResolveRequest {
+                params: v5::SessionArtifactResolveRequestParams {
+                    session_id: text(owner),
+                    artifact_id: Some(text(id)),
+                    path: None,
+                    subpath: None,
+                },
+            }
+            .encode_to_vec(),
+        );
+        dispatcher.invoke_remote(environment(None), "remote-artifact".into(), &device, req)
+    };
+    let read = |owner: &str, path: &str, revision: Option<&str>, offset, length| {
+        let req = request(
+            "session.artifact.read",
+            session_scope(owner),
+            v5::SessionArtifactReadRequest {
+                params: v5::SessionArtifactReadRequestParams {
+                    session_id: text(owner),
+                    artifact_id: Some(text(HANDLE)),
+                    path: text(path),
+                    resource: None,
+                    expected_revision: revision.map(text),
+                    offset,
+                    length,
+                },
+            }
+            .encode_to_vec(),
+        );
+        dispatcher.invoke_remote(environment(None), "remote-artifact".into(), &device, req)
+    };
+    let found: v5::SessionArtifactResolveResult = result(resolve(OWNER, OWNER, HANDLE).await);
+    assert_eq!(units(&found.owner_session_id), OWNER);
+    assert_eq!(units(&found.artifact_id), HANDLE);
+    assert_eq!(units(&found.resolved_path), HANDLE);
+    assert_eq!(units(&found.mime), "application/json");
+    assert!(found.size > 0 && found.size <= 8192);
+    let revision = units(&found.revision);
+    let pinned = Some(revision.as_str());
+    let body: v5::SessionArtifactReadResult = result(read(OWNER, HANDLE, pinned, 0, 8192).await);
+    assert_eq!(body.data.len() as u64, found.size);
+    let JsonValue::Object(status) = parse_json(std::str::from_utf8(&body.data).unwrap()).unwrap()
+    else {
+        panic!("expected status")
+    };
+    let field = |name: &str| status.get(&name.into());
+    assert_eq!(field("revision"), Some(&JsonValue::Number(7.0)));
+    assert_eq!(field("jobID"), Some(&JsonValue::String(ID.into())));
+    assert_eq!(field("estimatedCredits"), Some(&JsonValue::Number(13.0)));
+    assert_eq!(
+        field("stage"),
+        Some(&JsonValue::String("generating".into()))
+    );
+    for private in [
+        "account",
+        "project",
+        "item",
+        "inputs",
+        "submitted",
+        "generation",
+        "transfer",
+    ] {
+        assert!(field(private).is_none());
+    }
+    let slice: v5::SessionArtifactReadResult = result(read(OWNER, HANDLE, pinned, 2, 7).await);
+    assert_eq!(slice.data, body.data[2..9]);
+    failure(resolve(OTHER, OWNER, HANDLE).await);
+    failure(resolve(OTHER, OTHER, HANDLE).await);
+    failure(resolve(OWNER, OWNER, &format!("video:{ID}:original")).await);
+    failure(read(OTHER, HANDLE, pinned, 0, 3).await);
+    failure(read(OWNER, "other.mp4", pinned, 0, 3).await);
+    failure(read(OWNER, HANDLE, None, 0, 3).await);
+    failure(read(OWNER, HANDLE, pinned, 0, 524289).await);
+    set(8).await;
+    failure(read(OWNER, HANDLE, pinned, 0, 3).await);
+    let changed: v5::SessionArtifactResolveResult = result(resolve(OWNER, OWNER, HANDLE).await);
+    assert_ne!(found.revision, changed.revision);
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[cfg(unix)]
+mod video_artifacts {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, symlink},
+        path::PathBuf,
+    };
+    use ycoding_core::{
+        resources::config::Roots,
+        ycoding_schema::parse_json,
+        ycoding_store::{resources, session},
+    };
+
+    const JOB: &str = "vid_22222222222222222222222222222222";
+    const POSTER: &[u8] = include_bytes!("../../core/src/resources/image/noise.jpg");
+    const PUBLIC: &str = "public/generated-video/poster.jpg";
+    const SIZE: u64 = 20 * 1024 * 1024 + 3;
+
+    struct Fixture {
+        owner: &'static str,
+        root: PathBuf,
+        media: PathBuf,
+        environment: Arc<Environment>,
+        dispatcher: Dispatcher,
+        device: Peer,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    impl Fixture {
+        async fn new(owner: &'static str) -> Self {
+            let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "{owner}-{}-{}",
+                std::process::id(),
+                now()
+            ));
+            fs::create_dir(&root).unwrap();
+            let roots = Roots::development(&root).unwrap();
+            let media = roots.data.join("generated-video").join(JOB);
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&media)
+                .unwrap();
+            private_file(&media.join("poster.jpg"))
+                .write_all_at(POSTER, 0)
+                .unwrap();
+            symlink(media.join("poster.jpg"), root.join("alias.jpg")).unwrap();
+            fs::create_dir_all(roots.data.join("public/generated-video")).unwrap();
+            fs::write(roots.data.join(PUBLIC), b"public").unwrap();
+            let project = format!("prj_{owner}");
+            let directory = roots.data.to_str().unwrap();
+            support::insert_project(&project, directory).await;
+            support::insert_session_of(&project, owner, directory, None).await;
+            let mut environment = environment(None);
+            Arc::get_mut(&mut environment)
+                .unwrap()
+                .services
+                .core
+                .as_mut()
+                .unwrap()
+                .roots = Some(roots);
+            Self {
+                owner,
+                root,
+                media,
+                environment,
+                dispatcher: standard().unwrap(),
+                device: peer(),
+            }
+        }
+
+        async fn call(
+            &self,
+            remote: bool,
+            owner: &str,
+            name: &str,
+            params: impl Message,
+        ) -> Option<Settled> {
+            let request = request(name, session_scope(owner), params.encode_to_vec());
+            let env = self.environment.clone();
+            ycoding_core::exec::timeout(connector_support::WAIT, async {
+                if remote {
+                    self.dispatcher
+                        .invoke_remote(env, "remote-video".into(), &self.device, request)
+                        .await
+                } else {
+                    self.dispatcher
+                        .invoke(env, "local-video".into(), request)
+                        .await
+                }
+            })
+            .await
+            .expect("a private read must not wait for an external directory decision")
+        }
+
+        fn private_paths(&self) -> [String; 3] {
+            [
+                format!("generated-video/{JOB}/poster.jpg"),
+                self.media.join("poster.jpg").display().to_string(),
+                self.root.join("alias.jpg").display().to_string(),
+            ]
+        }
+
+        async fn resolve(
+            &self,
+            remote: bool,
+            id: Option<&str>,
+            path: Option<&str>,
+            subpath: Option<&str>,
+        ) -> Option<Settled> {
+            self.call(
+                remote,
+                self.owner,
+                "session.artifact.resolve",
+                v5::SessionArtifactResolveRequest {
+                    params: v5::SessionArtifactResolveRequestParams {
+                        session_id: text(self.owner),
+                        artifact_id: id.map(text),
+                        path: path.map(text),
+                        subpath: subpath.map(text),
+                    },
+                },
+            )
+            .await
+        }
+
+        async fn read(
+            &self,
+            remote: bool,
+            params: v5::SessionArtifactReadRequestParams,
+        ) -> Option<Settled> {
+            self.call(
+                remote,
+                &units(&params.session_id),
+                "session.artifact.read",
+                v5::SessionArtifactReadRequest { params },
+            )
+            .await
+        }
+
+        async fn list(
+            &self,
+            remote: bool,
+            id: Option<&str>,
+            path: Option<&str>,
+        ) -> Option<Settled> {
+            self.call(
+                remote,
+                self.owner,
+                "session.artifact.list",
+                v5::SessionArtifactListRequest {
+                    params: v5::SessionArtifactListRequestParams {
+                        session_id: text(self.owner),
+                        artifact_id: id.map(text),
+                        path: path.map(text),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+        }
+
+        async fn seed_completed(&self) {
+            let file = private_file(&self.media.join("original.mp4"));
+            file.write_all_at(b"\0\0\0\x14ftypisom", 0).unwrap();
+            file.write_all_at(b"end", SIZE - 3).unwrap();
+            let media = format!(
+                r#"{{
+                "original":{{"artifactID":"video:{JOB}:original","mime":"video/mp4","bytes":{SIZE},"digest":"2c5c4e9e5e21d5a6e6538ec4b8641f6b50cc155eea0daa3d31b6800e7405828f","width":1280,"height":720,"durationMs":6000,"audio":false}},
+                "poster":{{"artifactID":"video:{JOB}:poster","mime":"image/jpeg","bytes":{},"digest":"aebd7dc1c1c5034dcb011af213a7556a76afb6c62d7f25ee7e600fd485671215"}}
+            }}"#,
+                POSTER.len()
+            );
+            self.record_completed(&media, "720p", 6, false).await;
+        }
+
+        async fn record_completed(
+            &self,
+            media: &str,
+            resolution: &str,
+            duration: u64,
+            audio: bool,
+        ) {
+            let marker = format!(
+                r#"{{"transfer":"{}","createdMs":1337,"media":{media}}}"#,
+                "d".repeat(32)
+            );
+            private_file(&self.media.join(".verified.json"))
+                .write_all_at(marker.as_bytes(), 0)
+                .unwrap();
+            let owner = self.owner;
+            let record = format!(
+                r#"{{"owner":"{owner}","id":"{JOB}","revision":9,"stage":"completed","submitted":true,"remote_done":true,"started":1234,"updated":1337,"source_ms":0,"inputs":[],"account":"{}","project":"{}","item":"{}","estimate":13,"credits":5,"media":{media},"settings":{{"operation":"generate","model":"omni_flash_1_2","resolution":"{resolution}","duration":{duration},"aspectRatio":"16:9","outputs":1,"audio":{audio}}}}}"#,
+                "a".repeat(64),
+                "b".repeat(64),
+                "c".repeat(64)
+            );
+            world()
+                .store
+                .submit(move |tx| {
+                    resources::set_kv(
+                        tx,
+                        &format!("{}{JOB}", session::video_job_prefix(&owner.into())).into(),
+                        &session::Document::new(parse_json(&record).unwrap())?,
+                        1337,
+                    )
+                })
+                .unwrap()
+                .await
+                .unwrap();
+        }
+    }
+
+    fn private_file(path: &std::path::Path) -> fs::File {
+        fs::File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+    }
+
+    fn rejected(reply: Option<Settled>) -> v5::ConnectorError {
+        let payload = failure(reply);
+        assert_eq!(payload.type_name, v5::ConnectorError::full_name());
+        let error: v5::ConnectorError = decode_strict(&payload.payload).unwrap();
+        let message = units(&error.message);
+        for secret in [
+            JOB,
+            "generated-video",
+            "alias.jpg",
+            "poster.jpg",
+            "original.mp4",
+            "video:",
+        ] {
+            assert!(!message.contains(secret));
+        }
+        error
+    }
+
+    #[compio::test]
+    #[ignore = "local client journey: set YCODING_TEST_VIDEO_CLIP, YCODING_TEST_VIDEO_POSTER and YCODING_TEST_VIDEO_TUI"]
+    async fn generated_video_reopens_in_the_terminal_and_saves_the_original() {
+        use ycoding_core::resources::memory::format::sha256;
+        let fixture = Fixture::new("ses_video_journey").await;
+        let media_dir = fixture.media.clone();
+        let (clip, expected, media) = ycoding_core::exec::spawn_blocking(move || {
+            let clip = PathBuf::from(std::env::var_os("YCODING_TEST_VIDEO_CLIP").unwrap());
+            let poster = PathBuf::from(std::env::var_os("YCODING_TEST_VIDEO_POSTER").unwrap());
+            assert!(clip.is_absolute() && poster.is_absolute());
+            let expected = match clip.metadata().unwrap().len() {
+                213_341 => "6ea4f107f6bb75e9060004325fee1724a4cfd19f371e00101674558fc13a006c",
+                214_659 => "a4df4e64ed736b6a02404ee2f7401e59a8283237a9c6b229f9ae5d982b6e996d",
+                size => panic!("unrecognized video fixture size: {size}"),
+            };
+            assert!((1..=524_288).contains(&poster.metadata().unwrap().len()));
+            let original = fs::read(&clip).unwrap();
+            let jpeg = fs::read(poster).unwrap();
+            assert_eq!(sha256(&original), expected);
+            if original.len() == 214_659 {
+                assert_eq!(sha256(&jpeg), "71e501043464b7cd73eb4ba4a6f35431df2e984e325f894eb7bec683ad20814f");
+            }
+            private_file(&media_dir.join("original.mp4")).write_all_at(&original, 0).unwrap();
+            fs::remove_file(media_dir.join("poster.jpg")).unwrap();
+            private_file(&media_dir.join("poster.jpg")).write_all_at(&jpeg, 0).unwrap();
+            let media = format!(r#"{{
+                "original":{{"artifactID":"video:{JOB}:original","mime":"video/mp4","bytes":{},"digest":"{}","width":640,"height":360,"durationMs":3000,"audio":true}},
+                "poster":{{"artifactID":"video:{JOB}:poster","mime":"image/jpeg","bytes":{},"digest":"{}"}}
+            }}"#,original.len(),sha256(&original),jpeg.len(),sha256(&jpeg));
+            (clip, expected, media)
+        }).await.unwrap();
+        fixture.record_completed(&media, "360p", 3, true).await;
+        let owner = fixture.owner;
+        support::insert_message(
+            owner,
+            "msg_user",
+            "user",
+            1,
+            r#"{"text":"Make a short clip","time":{"created":1,"consumed":2}}"#,
+        )
+        .await;
+        support::insert_message(owner,"msg_result","assistant",2, &format!(r#"{{
+            "agent":"build","model":{{"providerID":"fixture","id":"model"}},"content":[{{
+                "type":"tool","id":"call_video","name":"video_gen","executed":false,"time":{{"created":3,"ran":4,"completed":5}},
+                "state":{{"status":"completed","input":{{"operation":"generate"}},"content":[],"structured":{{"video":{{
+                    "jobID":"{JOB}","revision":1,"route":"flow","operation":"generate","stage":"generating","model":"omni_flash_1_2",
+                    "duration":3,"resolution":"360p","aspectRatio":"16:9","audio":true
+                }}}}}}
+            }}],"cost":0,"tokens":{{"input":0,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}},"time":{{"created":3,"completed":5}}
+        }}"#)).await;
+        world()
+            .store
+            .submit(move |tx| session::reserve_sequence(tx, &owner.into(), 5))
+            .unwrap()
+            .await
+            .unwrap();
+        let server =
+            support::start(fixture.environment.services.clone(), standard().unwrap()).await;
+        let address = server.address();
+        let client_root = fixture.root.join("tui");
+        let result = ycoding_core::exec::spawn_blocking(move || {
+            let binary = PathBuf::from(std::env::var_os("YCODING_TEST_VIDEO_TUI").unwrap());
+            assert!(binary.is_absolute() && binary.is_file());
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&client_root)
+                .unwrap();
+            std::process::Command::new(binary)
+                .args([
+                    "--exact",
+                    "--ignored",
+                    "session::tests::generated_video_event_to_player_and_saved_original",
+                ])
+                .env_clear()
+                .env("YCODING_TEST_VIDEO_ORIGIN", format!("http://{address}"))
+                .env("YCODING_TEST_VIDEO_CLIP", clip)
+                .env("YCODING_TEST_VIDEO_SHA256", expected)
+                .env("TMPDIR", &client_root)
+                .env("HOME", &client_root)
+                .env("PATH", client_root.join("player"))
+                .current_dir(&client_root)
+                .output()
+        })
+        .await;
+        server.shutdown().await.unwrap();
+        let output = result.unwrap().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[compio::test]
+    async fn video_private_storage_is_not_a_session_file() {
+        let f = Fixture::new("ses_video_files").await;
+        for remote in [false, true] {
+            let read = |path: &str| {
+                f.call(
+                    remote,
+                    f.owner,
+                    "session.file.read",
+                    v5::SessionFileReadRequest {
+                        params: v5::SessionFileReadRequestParams {
+                            session_id: text(f.owner),
+                            path: text(path),
+                        },
+                    },
+                )
+            };
+            let public: v5::SessionFileReadResult = result(read(PUBLIC).await);
+            assert_eq!(public.data, b"public");
+            for path in f.private_paths() {
+                assert_eq!(
+                    rejected(read(&path).await).code,
+                    v5::ConnectorErrorCode::Forbidden as i32
+                );
+            }
+        }
+    }
+
+    #[compio::test]
+    async fn video_private_storage_is_not_a_path_artifact() {
+        let f = Fixture::new("ses_video_paths").await;
+        let read = |path: &str| v5::SessionArtifactReadRequestParams {
+            session_id: text(f.owner),
+            path: text(path),
+            length: 6,
+            ..Default::default()
+        };
+        for remote in [false, true] {
+            let public: v5::SessionArtifactReadResult = result(f.read(remote, read(PUBLIC)).await);
+            assert_eq!(public.data, b"public");
+            for path in f.private_paths() {
+                assert_eq!(
+                    rejected(f.read(remote, read(&path)).await).code,
+                    v5::ConnectorErrorCode::Forbidden as i32
+                );
+                rejected(f.resolve(remote, None, Some(&path), None).await);
+            }
+            let id = format!("session:{}:generated-video/{JOB}/poster.jpg", f.owner);
+            rejected(f.resolve(remote, Some(&id), None, None).await);
+            let id = format!("outside:{}", f.media.join("poster.jpg").display());
+            rejected(f.resolve(remote, Some(&id), None, None).await);
+            rejected(f.list(remote, None, Some("generated-video")).await);
+            rejected(
+                f.list(remote, None, Some(&format!("generated-video/{JOB}")))
+                    .await,
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn video_media_ranges_are_pinned_to_the_recorded_session() {
+        let f = Fixture::new("ses_video_ranges").await;
+        f.seed_completed().await;
+        let original = format!("video:{JOB}:original");
+        let poster = format!("video:{JOB}:poster");
+        let status = format!("video:{JOB}:status");
+        let other = "ses_video_ranges_other";
+        support::insert_session_of(
+            "prj_ses_video_ranges",
+            other,
+            f.media
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            None,
+        )
+        .await;
+        let mut last = None;
+        for remote in [false, true] {
+            let clip: v5::SessionArtifactResolveResult =
+                result(f.resolve(remote, Some(&original), None, None).await);
+            let jpeg: v5::SessionArtifactResolveResult =
+                result(f.resolve(remote, Some(&poster), None, None).await);
+            let json: v5::SessionArtifactResolveResult =
+                result(f.resolve(remote, Some(&status), None, None).await);
+            assert_eq!(clip.size, SIZE);
+            assert_eq!(jpeg.size, POSTER.len() as u64);
+            assert!((1..=8192).contains(&json.size));
+            for (asset, handle, mime, kind) in [
+                (&clip, &original, "video/mp4", "video"),
+                (&jpeg, &poster, "image/jpeg", "image"),
+                (&json, &status, "application/json", "json"),
+            ] {
+                assert_eq!(units(&asset.owner_session_id), f.owner);
+                assert_eq!(&units(&asset.artifact_id), handle);
+                assert_eq!(asset.resolved_path, asset.artifact_id);
+                assert_eq!(units(&asset.status), "ready");
+                assert_eq!(units(&asset.kind), kind);
+                assert_eq!(units(&asset.mime), mime);
+                assert!(!units(&asset.revision).is_empty());
+                assert_eq!(asset.modified_ms, 1337);
+                assert!(asset.report_entry.is_none() && asset.entry_count.is_none());
+            }
+            let range = |asset: &v5::SessionArtifactResolveResult, offset, length| {
+                v5::SessionArtifactReadRequestParams {
+                    session_id: text(f.owner),
+                    artifact_id: Some(asset.artifact_id.clone()),
+                    path: asset.resolved_path.clone(),
+                    resource: None,
+                    expected_revision: Some(asset.revision.clone()),
+                    offset,
+                    length,
+                }
+            };
+            let jpeg_read: v5::SessionArtifactReadResult =
+                result(f.read(remote, range(&jpeg, 0, 524_288)).await);
+            assert_eq!(jpeg_read.data, POSTER);
+            assert_eq!(jpeg_read.mime.as_ref(), Some(&jpeg.mime));
+            assert_eq!(jpeg_read.revision.as_ref(), Some(&jpeg.revision));
+            let Some(Settled::Bulk(bulk)) = f.read(remote, range(&clip, 0, 524_288)).await else {
+                panic!("expected a typed bulk range")
+            };
+            assert_eq!(bulk.type_name, v5::SessionArtifactReadResult::full_name());
+            assert_eq!(bulk.content_kind, v5::ContentKind::TypedMessage);
+            let first: v5::SessionArtifactReadResult = decode_strict(&bulk.body).unwrap();
+            assert_eq!(first.size, SIZE);
+            assert_eq!(first.data.len(), 524_288);
+            assert_eq!(&first.data[..12], b"\0\0\0\x14ftypisom");
+            assert!(first.data[12..].iter().all(|b| *b == 0));
+            assert_eq!(first.mime.as_ref(), Some(&clip.mime));
+            assert_eq!(first.revision.as_ref(), Some(&clip.revision));
+            for (offset, length, want) in [(SIZE - 3, 17, "end"), (SIZE, 1, ""), (0, 0, "")] {
+                let slice: v5::SessionArtifactReadResult =
+                    result(f.read(remote, range(&clip, offset, length)).await);
+                assert_eq!(slice.size, SIZE);
+                assert_eq!(slice.data, want.as_bytes());
+                assert_eq!(slice.revision.as_ref(), Some(&clip.revision));
+            }
+            let valid = range(&clip, 0, 4);
+            for invalid in [
+                v5::SessionArtifactReadRequestParams {
+                    session_id: text(other),
+                    ..valid.clone()
+                },
+                v5::SessionArtifactReadRequestParams {
+                    expected_revision: Some(jpeg.revision.clone()),
+                    ..valid.clone()
+                },
+                v5::SessionArtifactReadRequestParams {
+                    artifact_id: None,
+                    ..valid.clone()
+                },
+                v5::SessionArtifactReadRequestParams {
+                    path: jpeg.resolved_path.clone(),
+                    ..valid.clone()
+                },
+                v5::SessionArtifactReadRequestParams {
+                    resource: Some(text("poster.jpg")),
+                    ..valid.clone()
+                },
+                range(&clip, SIZE + 1, 1),
+                range(&clip, 0, 524_289),
+            ] {
+                rejected(f.read(remote, invalid).await);
+            }
+            rejected(
+                f.resolve(remote, Some(&original), Some(&original), None)
+                    .await,
+            );
+            rejected(
+                f.resolve(remote, Some(&original), None, Some("poster.jpg"))
+                    .await,
+            );
+            rejected(
+                f.resolve(
+                    remote,
+                    Some(&format!("video:{JOB}:original/..")),
+                    None,
+                    None,
+                )
+                .await,
+            );
+            rejected(f.list(remote, Some(&original), None).await);
+            last = Some(valid);
+        }
+        let range = last.unwrap();
+        fs::File::options()
+            .write(true)
+            .open(f.media.join("original.mp4"))
+            .unwrap()
+            .write_all_at(b"bad", SIZE - 3)
+            .unwrap();
+        rejected(f.read(true, range).await);
+        rejected(f.resolve(false, Some(&original), None, None).await);
+        fs::remove_dir_all(&f.media).unwrap();
+        rejected(f.resolve(true, Some(&poster), None, None).await);
+    }
+}
+
 #[cfg(unix)]
 #[compio::test]
 async fn artifact_ranges_and_html_companions_are_confined_to_the_recorded_session() {

@@ -171,6 +171,7 @@ crate::schema::record_type!(Ready {
 } {
     daily: provider_request::Report => "daily", monthly: provider_request::Report => "monthly",
     breakdown: provider_request::Report => "breakdown", backfilling: bool => "backfilling",
+    features: crate::feature_value::Report => "features",
 });
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,7 +198,29 @@ impl DomainDecode for Info {
                 message: object.field("message")?,
                 quota: object.optional("quota")?,
             }),
-            Some("ready") => Ready::decode_at(value, path).map(Box::new).map(Self::Ready),
+            Some("ready") => {
+                let ready = Ready::decode_at(value, path)?;
+                if ready
+                    .features
+                    .as_ref()
+                    .is_some_and(|report| report.revision != ready.revision)
+                {
+                    return Err(path
+                        .key("features")
+                        .key("revision")
+                        .error(crate::DecodeErrorKind::Expected("dashboard revision")));
+                }
+                if ready
+                    .features
+                    .as_ref()
+                    .is_some_and(|report| report.as_of != ready.as_of)
+                {
+                    return Err(path.key("features").key("asOf").error(
+                        crate::DecodeErrorKind::Expected("dashboard publication time"),
+                    ));
+                }
+                Ok(Self::Ready(Box::new(ready)))
+            }
             _ => Err(path
                 .key("status")
                 .error(crate::DecodeErrorKind::Expected("dashboard status"))),

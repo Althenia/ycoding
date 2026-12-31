@@ -28,7 +28,10 @@ use std::{
 use ycoding_client::{Client, Error, Location, Scope, transcript::Place};
 
 pub(crate) mod destinations;
+mod inspection;
 mod member_execution;
+pub(crate) mod recorded_history;
+mod retirement;
 mod tool_pages;
 pub(crate) mod workbench;
 
@@ -159,6 +162,7 @@ pub(crate) struct App {
     pub(crate) session_preview: Option<Value>,
     pub(crate) transcript_layout: std::cell::RefCell<view::TranscriptCache>,
     pub(crate) presentation_time: Option<u64>,
+    pub(crate) landscape: crate::intro::Motion,
     quit_confirmation: Option<Instant>,
     pub recall: crate::recall::Recall,
     pub(crate) recall_places: std::cell::RefCell<std::rc::Rc<crate::recall::Places>>,
@@ -259,6 +263,7 @@ pub(crate) struct App {
     link_issued: u64,
     link_settled: u64,
     pub(crate) pictures: crate::pictures::Pictures,
+    pub(crate) videos: crate::video::State,
     scroll_remainder: f64,
     terminal_focused: bool,
     terminal_hidden: bool,
@@ -353,6 +358,9 @@ pub(crate) struct App {
     pub(crate) scenarios_read: Option<String>,
     pub(crate) scrap: Option<crate::dialog::scrap::State>,
     workbench: workbench::Workbench,
+    inspection: Option<inspection::Inspection>,
+    retirement: Option<retirement::State>,
+    retirement_unsupported: bool,
     landing_draft: Option<(Location, Editor, bool)>,
 }
 
@@ -611,7 +619,7 @@ impl Prompt {
                     .any(|command| wire::field(command, "name") == Some(*name))
             })
             .map(|(name, args)| (name.to_owned(), args.trim_start().to_owned()));
-        let skill = if command.is_none() && !draft.pasted && files.is_empty() {
+        let skill = if command.is_none() && !draft.pasted && !draft.has_attachments() {
             text.strip_prefix('/')
                 .and_then(|rest| rest.split_whitespace().next())
                 .filter(|name| {
@@ -779,6 +787,9 @@ impl Submission {
     }
 
     fn matches_files(&self, data: &Value) -> bool {
+        if !self.matches_references(data) {
+            return false;
+        }
         if self.prompt.command.is_some() {
             if let Some(admitted) = &self.admitted
                 && admitted["data"].is_object()
@@ -817,6 +828,34 @@ impl Submission {
                             && actual["content"]["bytes"].as_u64().is_some()
                     })
         })
+    }
+
+    fn matches_references(&self, data: &Value) -> bool {
+        let managed = |file: &Value| {
+            wire::field(file, "uri").is_some_and(|uri| uri.starts_with(crate::attachment::MANAGED))
+        };
+        if !self.prompt.uploaded.iter().any(managed) {
+            return true;
+        }
+        let Some(actual) = data["files"].as_array() else {
+            return false;
+        };
+        let expected = if self.prompt.command.is_some() {
+            self.command_files()
+        } else {
+            self.prompt.uploaded.iter().collect()
+        };
+        expected.len() == actual.len()
+            && expected.into_iter().zip(actual).all(|(expected, actual)| {
+                !managed(expected)
+                    || (actual["content"]["type"] == "managed"
+                        && wire::field(&actual["content"], "digest").is_some_and(|digest| {
+                            expected["uri"] == format!("{}{digest}", crate::attachment::MANAGED)
+                        })
+                        && actual["name"] == expected["name"]
+                        && (self.prompt.command.is_some()
+                            || actual["mention"] == expected["mention"]))
+            })
     }
 
     fn command_files(&self) -> Vec<&Value> {
@@ -896,6 +935,7 @@ impl Submission {
             || item["delivery"].as_str() != Some(self.prompt.delivery.as_str())
             || !item["admittedSeq"].is_number()
             || !item["timeCreated"].is_number()
+            || (item["data"].is_object() && !self.matches_references(&item["data"]))
             || self.admitted.as_ref().is_some_and(|admitted| {
                 admitted["admittedSeq"].is_number()
                     && (admitted["admittedSeq"] != item["admittedSeq"]
@@ -944,7 +984,7 @@ impl Submission {
             return None;
         }
         let canonical = &self.admitted.as_ref()?["data"];
-        if !canonical["text"].is_string() {
+        if !canonical["text"].is_string() || !self.matches_references(canonical) {
             return None;
         }
         let mut payload = canonical.clone();
@@ -1013,6 +1053,7 @@ enum Reply {
     MeetingExport(String, io::Result<String>),
     RepairTold(Option<String>),
     Operations(crate::operations::Response),
+    Retired(retirement::Reply),
     ScenarioSaved(Box<crate::answer::ScenarioSave>, Result<(), String>),
     Scenarios(String, Result<Value, String>),
     ContextSource(String, Result<Box<crate::context_page::Child>, String>),
@@ -1117,7 +1158,8 @@ enum Reply {
     Interaction(crate::interaction::Outcome),
     Integrations(u64, io::Result<Value>),
     Attachment(String, String, u64, io::Result<Vec<u8>>),
-    Picture(String, String, io::Result<Vec<u8>>),
+    Picture(u64, String, String, io::Result<Vec<u8>>),
+    Video(Box<crate::video::Reply>),
     Clipboard(
         u64,
         String,
@@ -1759,6 +1801,7 @@ enum Action {
     Control(Identity, Call, &'static str),
     Projects,
     Operations(crate::operations::Request),
+    Retire(retirement::Request),
     MemberExecution(Arc<str>, &'static str),
     ProjectWrite(crate::projects::Write),
     InlineProjectWrite(crate::projects::Write),
@@ -3018,6 +3061,7 @@ impl App {
             session_preview: None,
             transcript_layout: std::cell::RefCell::default(),
             presentation_time: None,
+            landscape: crate::intro::Motion::default(),
             quit_confirmation: None,
             recall: crate::recall::Recall::default(),
             recall_places: std::cell::RefCell::default(),
@@ -3118,6 +3162,7 @@ impl App {
             link_issued: 0,
             link_settled: 0,
             pictures: crate::pictures::Pictures::default(),
+            videos: crate::video::State::default(),
             scroll_remainder: 0.0,
             terminal_focused: false,
             terminal_hidden: false,
@@ -3212,6 +3257,9 @@ impl App {
             scenarios_read: None,
             scrap: None,
             workbench: workbench::Workbench::default(),
+            inspection: None,
+            retirement: None,
+            retirement_unsupported: false,
             landing_draft: None,
         }
     }
@@ -4162,6 +4210,7 @@ impl App {
 
     fn reset(&mut self) {
         crate::interaction::voice::cancel(self);
+        self.pictures.scope(self.id.as_deref());
         self.meeting.leave_reader(self.id.as_deref());
         crate::actions::creation_failed(self);
         crate::actions::paged(self, false);
@@ -4372,6 +4421,7 @@ impl App {
 
     fn resubscribed(&mut self) {
         crate::interaction::voice::cancel(self);
+        crate::video::disconnect(self);
         self.fresh = false;
         self.shell_sync.invalidate();
         self.receipt_refreshed = false;
@@ -4383,7 +4433,17 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        self.landscape.pause(self);
+        retirement::disconnect(self);
+        self.inspection = None;
         self.shell_sync.invalidate();
+        self.pictures.disconnected();
+        crate::video::disconnect(self);
+        if let Modal::Image(preview) = &mut self.modal
+            && matches!(preview.save, Some(crate::pictures::Save::Pending(_)))
+        {
+            preview.save = Some(crate::pictures::Save::Unconfirmed);
+        }
         if let Modal::Operations(page) = &mut self.modal {
             page.disconnected();
         }
@@ -4501,6 +4561,20 @@ impl App {
     pub(crate) fn session_directory(&self) -> &str {
         wire::field(&self.transcript.info["location"], "directory")
             .unwrap_or(&self.location.directory)
+    }
+
+    pub(crate) fn image_session(&self) -> Option<&str> {
+        let id = self.id.as_deref()?;
+        let info = &self.transcript.info;
+        (self.online
+            && self.fresh
+            && self.transcript.belongs_to(id, &self.epoch)
+            && wire::field(info, "id") == Some(id)
+            && matches_location(info, &self.location)
+            && !info["time"]["archived"].is_number()
+            && !crate::switcher::is_removed(info)
+            && !crate::switcher::suppressed(self, id))
+        .then_some(id)
     }
 
     pub(crate) fn can_write(&self) -> bool {
@@ -4698,7 +4772,22 @@ impl App {
         self.online
             && self.fresh
             && self.transcript.running
+            && self.sheets.view == crate::sheet::View::Focus
+            && matches!(self.modal, Modal::None)
+            && self.visible_destination().is_none()
+            && self.activity_focus.is_none()
+            && self.rail.menu.is_none()
+            && self.rail.sessions.is_none()
+            && self.completion.is_none()
+            && self.slash.is_none()
+            && !crate::find::engaged(self)
+            && crate::composer::visible(self).is_none()
             && !self.editing_draft()
+            && self.selected_prompt().is_none()
+            && self.action_focus().is_none()
+            && self.text_selection.is_none()
+            && !self.inspecting()
+            && !self.finder_open()
             && self
                 .id
                 .as_ref()
@@ -4751,7 +4840,10 @@ impl App {
     }
 
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
+        self.landscape.sample();
+        let _layout = crate::atelier::layout_scope(self, dimensions);
         let previous = !self.finder_open()
+            && !self.inspecting()
             && self.more_tools.is_none()
             && (self.visible_destination().is_some() || matches!(self.modal, Modal::Commands(_)));
         let generation = self.layer_generation();
@@ -4778,6 +4870,7 @@ impl App {
                     Modal::Keys(_)
                         | Modal::Voice
                         | Modal::Interaction
+                        | Modal::Image(_)
                         | Modal::Shortcuts(_)
                         | Modal::Files(_)
                         | Modal::Undo(_)
@@ -4807,6 +4900,32 @@ impl App {
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
+        if crate::files::video(self).is_some()
+            && !matches!(
+                key,
+                Key::Focus(_)
+                    | Key::ThemeMode(_)
+                    | Key::Reply(_)
+                    | Key::CtrlCPress
+                    | Key::Ctrl('c')
+            )
+        {
+            let prefixed = self
+                .leader
+                .take()
+                .is_some_and(|time| time.elapsed() <= self.settings.leader_timeout());
+            if !prefixed && self.keymap.leader(&key) {
+                self.leader = Some(now);
+            } else if let Some(key) = crate::atelier::page_key(key, dimensions, 0) {
+                crate::video::edit(
+                    self,
+                    key,
+                    prefixed,
+                    crate::atelier::page_body(dimensions, 0),
+                );
+            }
+            return Action::None;
+        }
         if key == Key::Char('y')
             && let Some(text) = crate::files::shown_text(self)
         {
@@ -4841,6 +4960,15 @@ impl App {
             return Action::None;
         }
         let key = match key {
+            Key::Repeat(key)
+                if matches!(self.modal, Modal::Image(_))
+                    && crate::image_view::is_action(
+                        &self.keymap.commands(self.leader.is_some(), &key),
+                    ) =>
+            {
+                self.leader = None;
+                return Action::None;
+            }
             Key::Repeat(_) if matches!(self.modal, Modal::Voice | Modal::Interaction) => {
                 return Action::None;
             }
@@ -5304,8 +5432,14 @@ impl App {
                     });
             }
             Item::Preview(index) => {
-                if let Some((picture, name)) = context.pictures.get(index) {
-                    crate::image_view::open_picture(self, picture.clone(), name);
+                if let Some(source) = context.pictures.get(index) {
+                    crate::image_view::open(self, source.clone());
+                }
+                return Action::None;
+            }
+            Item::Video(index) => {
+                if let Some(id) = context.videos.get(index) {
+                    crate::files::open_video(self, id);
                 }
                 return Action::None;
             }
@@ -5795,6 +5929,7 @@ impl App {
                 self.terminal_focused = focused;
                 self.terminal_hidden = !focused;
                 if !focused {
+                    self.landscape.pause(self);
                     self.pointer = None;
                     self.hover = None;
                     self.attention.available();
@@ -5848,6 +5983,7 @@ impl App {
                         return Action::None;
                     }
                     if matches!(press.target, PointerTarget::Transcript { multi: true }) {
+                        self.select_prompt(None);
                         return Action::None;
                     }
                 }
@@ -6212,7 +6348,7 @@ impl App {
             Key::Click { .. }
                 if matches!(
                     self.modal,
-                    Modal::Swarm(_) | Modal::Update(_) | Modal::Answer(_)
+                    Modal::Swarm(_) | Modal::Update(_) | Modal::Answer(_) | Modal::Image(_)
                 ) =>
             {
                 key
@@ -6261,10 +6397,6 @@ impl App {
                     }
                     let frame = view::frame(self, dimensions);
                     self.activity_focus = None;
-                    if view::review_cue_at(self, &frame, dimensions, row, col) {
-                        let next = crate::composer::open_reviews(self);
-                        return self.compose(next);
-                    }
                     if view::collapsed_decision_at(self, dimensions, row)
                         && let Some(request) = self.collapsed_request().cloned()
                     {
@@ -6272,12 +6404,22 @@ impl App {
                         self.open_decision(request);
                         return Action::None;
                     }
-                    if let Some((picture, name)) = frame
+                    if view::track(self, dimensions).contains(&col)
+                        && let Some(id) = frame
+                            .lines
+                            .get(row)
+                            .and_then(|line| line.hit.as_ref())
+                            .and_then(crate::video::hit_id)
+                    {
+                        crate::files::open_video(self, id);
+                        return Action::None;
+                    }
+                    if let Some(source) = frame
                         .lines
                         .get(row)
                         .and_then(|line| crate::image_view::picture_at(line, col))
                     {
-                        crate::image_view::open_picture(self, picture, &name);
+                        crate::image_view::open(self, source);
                         return Action::None;
                     }
                     if let Some(url) = frame.lines.get(row).and_then(|line| line.link_at(col)) {
@@ -6288,6 +6430,17 @@ impl App {
                         && let Some(hit) = line.hit.clone()
                     {
                         match hit {
+                            Hit::Toggle {
+                                message,
+                                part,
+                                target,
+                            } if target.starts_with("history:") => {
+                                return self.inspect_history(Some((
+                                    message,
+                                    part,
+                                    target[8..].parse().ok(),
+                                )));
+                            }
                             Hit::Toggle { target, .. } if target == "project-member-actions" => {
                                 if crate::composer::project_confirmation(self).is_none()
                                     && let Some(key) = crate::project_members::inline_action_key(
@@ -6398,6 +6551,13 @@ impl App {
                                 view::toggle_disclosure(self, dimensions, hit);
                             }
                         }
+                    } else if !self.pointer_overlays()
+                        && let Some(point) =
+                            view::transcript_point(self, dimensions, (row, col), false)
+                    {
+                        let pick = self.prompt_text(&point.id).is_some()
+                            && self.selected_prompt() != Some(point.id.as_str());
+                        self.select_prompt(pick.then_some(point.id));
                     }
                     return Action::None;
                 }
@@ -6618,6 +6778,10 @@ impl App {
                 );
             }
             let commands = self.keymap.commands(true, &key);
+            if matches!(self.modal, Modal::Image(_)) && crate::image_view::is_action(&commands) {
+                return crate::image_view::edit(self, &key, true, dimensions)
+                    .map_or(Action::None, Action::Files);
+            }
             if matches!(self.modal, Modal::None) && self.dot_thread.is_some() {
                 if commands.contains(&"command_list") {
                     return self.show_finder();
@@ -7274,8 +7438,8 @@ impl App {
                 return Action::None;
             }
             Modal::Image(_) => {
-                crate::image_view::key(self, &key);
-                return Action::None;
+                return crate::image_view::edit(self, &key, false, dimensions)
+                    .map_or(Action::None, Action::Files);
             }
             Modal::Answer(_) => {
                 return match crate::answer::key(self, &key) {
@@ -7683,7 +7847,7 @@ impl App {
                 self.compose(next)
             }
             Key::Ctrl('r') => Action::Refresh,
-            _ if commands.contains(&"session_interrupt") && self.transcript.running => {
+            _ if commands.contains(&"session_interrupt") && self.live_interrupt() => {
                 self.interrupt_session()
             }
             _ if commands.contains(&"session_interrupt") && self.stop_just_sent() => {
@@ -7831,7 +7995,7 @@ impl App {
                     self.side_reads()
                 }
                 "session_child_first" if leader && idle => self.run(Command::Subagents),
-                "session_interrupt" if leader && idle && self.transcript.running => {
+                "session_interrupt" if leader && idle && self.live_interrupt() => {
                     self.interrupt_session()
                 }
                 "session_skill_conflict_resolve" if session && idle && self.fresh => {
@@ -7898,6 +8062,8 @@ impl App {
                         None => continue,
                     }
                 }
+                "workspace_index" | "landscape_toggle" | "landscape_motion" | "chat_history"
+                | "chat_team" => continue,
                 "messages_first"
                 | "messages_last"
                 | "messages_last_user"
@@ -8378,7 +8544,7 @@ impl App {
         }
         let selected = self.slash.filter(|_| matches!(self.modal, Modal::None))?;
         if commands.contains(&"prompt.autocomplete.hide") {
-            self.hide_slash();
+            self.slash = None;
             return Some(Action::None);
         }
         let command = commands.iter().find(|name| {
@@ -8413,7 +8579,8 @@ impl App {
             return Some(Action::None);
         }
         let entry = &entries[shown[selected.min(shown.len() - 1)]];
-        self.hide_slash();
+        self.slash = None;
+        self.draft.clear();
         Some(match entry.command {
             Some(command)
                 if !crate::drafting::arguments(command) && !crate::history::arguments(command) =>
@@ -8424,18 +8591,10 @@ impl App {
                 self.run_typed(command)
             }
             _ => {
-                self.draft.clear();
                 self.draft.insert(&format!("/{} ", entry.name));
                 Action::None
             }
         })
-    }
-
-    fn hide_slash(&mut self) {
-        if self.draft.text().starts_with('/') && !self.draft.text().ends_with(' ') {
-            self.draft.clear();
-        }
-        self.slash = None;
     }
 
     fn sync_slash(&mut self, changed: bool) {
@@ -8605,6 +8764,8 @@ impl App {
                 self.modal = Modal::Mcp(Box::default());
                 Action::Mcp
             }
+            Command::Team => self.inspect_team(),
+            Command::RecordedHistory => self.inspect_history(None),
             Command::Subagents => {
                 let next = crate::composer::toggle(self);
                 self.compose(next)
@@ -8667,6 +8828,13 @@ impl App {
                 Action::None
             }
             Command::Refresh => Action::Refresh,
+            Command::WorkspaceIndex | Command::Landscape | Command::LandscapeMotion => {
+                let home = command == Command::WorkspaceIndex && self.landscape_home();
+                if self.change_landscape(command) && home {
+                    return self.return_to_chat();
+                }
+                Action::None
+            }
             Command::Sidebar => {
                 crate::rail::toggle(self);
                 Action::None
@@ -9730,6 +9898,16 @@ impl App {
         use crate::atelier::Intent;
         use crate::sheet::Key as Sheet;
         match intent {
+            Intent::CopyPrompt(id, digest) => {
+                if self.selected_prompt() == Some(&id)
+                    && self.prompt_text(&id).is_some_and(|source| {
+                        destinations::fingerprint(source.as_bytes()) == digest
+                    })
+                {
+                    return self.copy_prompt();
+                }
+                Action::None
+            }
             Intent::Destination(id) => self.show_destination(id),
             Intent::Finder => self.show_finder(),
             Intent::Workspace(generation, project, directory) => {
@@ -9827,9 +10005,11 @@ impl App {
                 }
                 Action::None
             }
-            Intent::KeysPane => {
-                self.modal = Modal::Keys(crate::dialog::keys::State::default());
-                Action::None
+            Intent::KeysPane => self.show_destination("help"),
+            Intent::ReturnChat => self.return_to_chat(),
+            Intent::Review => {
+                let next = crate::composer::open_reviews(self);
+                self.compose(next)
             }
             Intent::ToggleGraphics => {
                 self.toggle_graphics_mode();
@@ -11448,6 +11628,7 @@ impl App {
             self.rail_swarm = None;
         }
         if self.location != location || self.epoch != epoch {
+            self.pictures.scope(None);
             self.review_drafts.clear();
             self.decisions.clear();
             self.decision_order.clear();
@@ -11777,6 +11958,7 @@ pub(crate) async fn run(
 ) -> io::Result<Option<String>> {
     let mut terminal = Terminal::open()?;
     let mut app = App::new(location, selection);
+    app.landscape.start();
     app.apply_settings(crate::settings::Settings::load());
     app.updates = crate::updates::Updates::start();
     app.frontend_package_cache = target.frontend_package_cache();
@@ -11874,6 +12056,7 @@ pub(crate) async fn run(
         };
         let ready_at = Instant::now();
         app.bind_connection(location, client.source_epoch());
+        app.retirement_unsupported = !client.has_matching_contract();
         if app.selection == Selection::Latest {
             if let Some(id) = id {
                 app.switch(id)
@@ -12003,6 +12186,9 @@ async fn while_waiting<F: Future>(
 
 fn copy_selection(terminal: &mut Terminal, app: &mut App, text: &str) {
     let result = terminal.copy(text);
+    if app.copied_prompt(text, result.is_ok()) {
+        return;
+    }
     if result.is_ok()
         && let Modal::Mcp(state) = &mut app.modal
     {
@@ -12033,10 +12219,29 @@ fn read_autonomy(
     });
 }
 
+fn read_due_sessions(
+    state: &mut LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    app: &mut App,
+    now: Instant,
+) {
+    state.switcher_due |= app.list_retry.take_due(now);
+    if !state.switcher_due || state.listing || !state.pace.take(Paced::Sessions as usize, now) {
+        return;
+    }
+    if app.id.is_none() && !matches!(app.modal, Modal::Sessions(_)) {
+        read_session_list(state, jobs, client, app);
+    } else {
+        refresh_switcher(state, jobs, client, app, true);
+    }
+}
+
 fn read_session_list(state: &mut LiveState, jobs: &mut JoinSet<Reply>, client: &Client, app: &App) {
     if state.listing {
         return;
     }
+    state.switcher_due = false;
     state.listing = true;
     let location_gen = state.location_gen;
     let client = client.clone();
@@ -12114,8 +12319,7 @@ fn read_switcher(
     }
 }
 
-fn fetch_pictures(app: &mut App, jobs: &mut JoinSet<Reply>, client: &Client) {
-    app.pictures.scope(app.id.as_deref());
+fn fetch_pictures(app: &mut App, jobs: &mut JoinSet<Reply>, client: &Client, session_gen: u64) {
     let Some(session) = app.id.clone() else {
         return;
     };
@@ -12124,7 +12328,7 @@ fn fetch_pictures(app: &mut App, jobs: &mut JoinSet<Reply>, client: &Client) {
         let session = session.clone();
         jobs.spawn(async move {
             let result = crate::attachment::read(&client, &session, &digest).await;
-            Reply::Picture(session, digest, result)
+            Reply::Picture(session_gen, session, digest, result)
         });
     }
 }
@@ -12164,12 +12368,22 @@ impl RenderTelemetry {
 const LINK_FAILURE_TITLE: &str = "Could not open link";
 
 fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant> {
+    content_deadline(app, size, now)
+        .into_iter()
+        .chain(
+            app.landscape_visible(size)
+                .then_some(now + Duration::from_millis(crate::intro::STEP)),
+        )
+        .min()
+}
+
+fn content_deadline(app: &App, size: (usize, usize), now: Instant) -> Option<Instant> {
     let time = app.presentation_time();
     let mut next = [
+        app.fold_deadline(size, now),
         app.actions.toast.as_ref().map(|toast| toast.until),
         app.quit_confirmation,
         app.meeting_clip_end(),
-        app.leader.map(|at| at + Duration::from_secs(2)),
         app.leader.map(|at| at + app.settings.leader_timeout()),
         app.reconnect_overlay_at.filter(|_| !app.online),
         app.receipt
@@ -12298,15 +12512,24 @@ fn present(
     app.presentation_time.get_or_insert_with(epoch_millis);
     app.set_terminal_width(size.0);
     let geometry = terminal.geometry();
+    app.pictures.scope(app.id.as_deref());
     app.pictures.cell_px = (geometry.cell_width, geometry.cell_height);
     terminal.mouse(app.settings.mouse())?;
     terminal.set_text_fallback(app.settings.graphics_mode() == "text")?;
     terminal.title(crate::system::terminal_title(app).as_deref())?;
     let started = measure.then(Instant::now);
-    terminal.draw(view::frame(app, size))?;
-    if let Some(at) = next_visual(app, size, now) {
+    let frame = view::frame(app, size);
+    crate::video::observe(app, &frame);
+    terminal.draw(frame)?;
+    let animation = app.sync_landscape(size);
+    if let Some(at) = if animation.is_none() {
+        next_visual(app, size, now)
+    } else {
+        content_deadline(app, size, now)
+    } {
         terminal.request_paint(at);
     }
+    terminal.landscape(animation);
     app.presentation_time = None;
     Ok(started.map(|started| started.elapsed()))
 }
@@ -13750,6 +13973,8 @@ fn on_session_switched(
     client: &Client,
 ) {
     state.session_gen = state.session_gen.wrapping_add(1);
+    app.pictures.disconnected();
+    crate::video::disconnect(app);
     app.retire_autonomy_write();
     app.busy = None;
     state.sync = None;
@@ -13765,6 +13990,7 @@ fn on_session_switched(
     state.needs_baseline = true;
     state.needs_sync = app.id.is_some();
     app.fresh = app.id.is_none();
+    state.switcher_due |= app.id.is_none() && !state.listing;
     app.status("Connected", false);
     if let Some(snapshot) = state.project_snapshot.as_mut() {
         snapshot.exclude_deleted(app);
@@ -13972,6 +14198,8 @@ async fn apply_transition(
                 }
             }
             state.session_gen = state.session_gen.wrapping_add(1);
+            app.pictures.disconnected();
+            crate::video::disconnect(app);
             app.retire_autonomy_write();
             app.paging = false;
             app.transcript.reset_execution_observation();
@@ -14044,7 +14272,7 @@ impl LiveState {
             project_read_due: true,
             project_snapshot: None,
             pace: Pace::default(),
-            switcher_due: false,
+            switcher_due: app.id.is_none(),
             usage_due: None,
         }
     }
@@ -14577,10 +14805,7 @@ async fn connected(
         if let Some(search) = crate::switcher::take_search(app, now) {
             read_switcher(&state, &mut jobs, client, app, search);
         }
-        if state.switcher_due && !state.listing && state.pace.take(Paced::Sessions as usize, now) {
-            state.switcher_due = false;
-            refresh_switcher(&mut state, &mut jobs, client, app, true);
-        }
+        read_due_sessions(&mut state, &mut jobs, client, app, now);
         if state.usage_due.is_some()
             && state.pace.take(Paced::Usage as usize, now)
             && let Some(kind) = state.usage_due.take()
@@ -14838,9 +15063,6 @@ async fn connected(
             }
         }
         state.needs_chrome |= app.catalog_retry.take_due(Instant::now());
-        if app.list_retry.take_due(Instant::now()) {
-            refresh_switcher(&mut state, &mut jobs, client, app, true);
-        }
         if app.autonomy_retry.take_due(Instant::now())
             && let Some(owner) = app.id.clone()
         {
@@ -15332,7 +15554,16 @@ async fn connected(
             if let Some(duration) = present(terminal, app, dimensions, measure)? {
                 render_telemetry.send(&mut jobs, client, duration, now);
             }
-            fetch_pictures(app, &mut jobs, client);
+            fetch_pictures(app, &mut jobs, client, state.session_gen);
+            for request in crate::video::requests(app, now) {
+                let client = client.clone();
+                jobs.spawn_read(
+                    async move { Reply::Video(Box::new(request.perform(&client).await)) },
+                );
+            }
+            if let Some(at) = app.videos.refresh_at() {
+                terminal.request_paint(at);
+            }
             if app.pointer.as_ref().is_some_and(|press| {
                 press.moved
                     && press.size == dimensions
@@ -15436,6 +15667,8 @@ async fn connected(
                                 crate::switcher::disconnected(app);
                                 if matches!(app.modal, Modal::Sessions(_)) {
                                     refresh_switcher(&mut state, &mut jobs, client, app, true);
+                                } else if app.id.is_none() {
+                                    state.switcher_due = true;
                                 }
                                 app.forms_fresh = false;
                                 state.needs_forms = true;
@@ -15915,6 +16148,10 @@ async fn connected(
                                 }
                                 write(&mut jobs,client,state.session_gen,mutation,call);
                             }
+                            Action::Retire(request)=>{
+                                let client=client.clone();
+                                jobs.spawn(async move {Reply::Retired(retirement::perform(&client,request).await)});
+                            }
                             Action::Composer(op)=>{
                                 let client=client.clone();
                                 let session_gen=state.session_gen;
@@ -15999,6 +16236,7 @@ async fn connected(
                             Action::Suspend=>{
                                 crate::interaction::voice::cancel(app);
                                 app.voice.stop();
+                                app.landscape.pause(app);
                                 terminal.background()?;
                             }
                             Action::WorkspaceWrite(write,project,directory)=>{
@@ -16077,9 +16315,12 @@ async fn connected(
                     Reply::Clipboard(serial,epoch,id,result)=>{
                         if app.clipboard_pending && app.clipboard_serial == serial {app.clipboard_settled(&epoch,&id,result);}
                     }
-                    Reply::Picture(session,digest,result)=>{
-                        app.pictures.loaded_for(&session,digest,result);
+                    Reply::Picture(generation,session,digest,result)=>{
+                        if generation == state.session_gen && app.id.as_ref() == Some(&session) {
+                            app.pictures.loaded_for(&session,digest,result);
+                        }
                     }
+                    Reply::Video(reply)=>crate::video::settle(app,*reply,Instant::now()),
                     Reply::Files(serial,result)=>{
                         if let Some(op)=crate::files::settle(app,serial,result) { files_jobs(&mut jobs, client, op); }
                     }
@@ -16593,6 +16834,9 @@ async fn connected(
                     }
                     Reply::Integrations(location_gen,result)=>if location_gen==state.location_gen && let Some(requests)=app.integrations(result) {
                         service_jobs(&mut jobs,client,&app.location,requests);
+                    },
+                    Reply::Retired(reply)=>{
+                        if retirement::settle(app,reply){refresh_switcher(&mut state,&mut jobs,client,app,true);}
                     },
                     Reply::Composer(session_gen,outcome)=>if session_gen==state.session_gen {crate::composer::apply(app,outcome);},
                     Reply::Drafting(crate::drafting::Outcome::RemovedCopy(target, force, result))=>{
@@ -17279,7 +17523,13 @@ fn home_autonomy_changes(home: &Value) -> VecDeque<Value> {
 pub(crate) mod examples;
 
 #[cfg(test)]
+mod approval_tests;
+#[cfg(test)]
 mod oracle;
+#[cfg(test)]
+mod recorded_history_tests;
+#[cfg(test)]
+mod retirement_tests;
 #[cfg(test)]
 mod review_dialog_tests;
 
@@ -18224,6 +18474,1494 @@ mod tests {
     }
 
     const IMAGE: &[u8] = include_bytes!("../../core/src/resources/image/small.png");
+
+    const CRANE: &str = "84a1ea36e81d6c26922bfd24f98067b497d352b059c2ce42a7fd638d9329175f";
+
+    fn crane_result() -> Value {
+        json!({"type":"tool","name":"image_gen","executed":false,"id":"private-call",
+            "time":{"created":1,"ran":2,"completed":1002},"state":{"status":"completed",
+            "input":{"operation":"generate","provider":"gpt_image","prompt":"private-brief","savePath":"private-folder/icon.png"},
+            "content":[{"type":"text","text":"private-output"}],
+            "structured":{"image":{"provider":"gpt_image","operation":"generate","width":8,"height":6,
+                "transparent":true,"uri":format!("ycoding-attachment://sha256/{CRANE}"),
+                "file":{"name":"crane.png","mime":"image/png","content":{"type":"managed","bytes":IMAGE.len(),
+                "digest":CRANE,"path":format!("attachments/sha256/84/{CRANE}")}}}}}})
+    }
+
+    fn crane_app(parts: Value) -> App {
+        let mut app = transcript_app("ses_image", Vec::new());
+        app.epoch = "epoch_image".into();
+        app.pictures.scope(Some("ses_image"));
+        app.transcript.latest("ses_image", "epoch_image", json!({
+            "sourceEpoch":"epoch_image","session":{"id":"ses_image","location":{"directory":"/synthetic"}},
+            "watermark":{"aggregateID":"ses_image","seq":10},"messages":[
+                {"id":"msg_start","type":"user","text":"Make an icon","time":{"created":1}},
+                {"id":"msg_result","type":"assistant","sessionID":"ses_image","time":{"created":2},"content":parts}
+            ]
+        })).unwrap();
+        app
+    }
+
+    fn crane_grid(app: &App, size: (usize, usize)) -> String {
+        let screen = crate::testing::grid(&view::frame(app, size))
+            .rows()
+            .join("\n");
+        for hidden in [
+            "private-",
+            "ycoding-attachment:",
+            "attachments/sha256",
+            "data:image/",
+            CRANE,
+            "[object Object]",
+        ] {
+            assert!(!screen.contains(hidden), "exposed {hidden}");
+        }
+        screen
+    }
+
+    const BOAT: &str = "vid_0123456789abcdef0123456789abcdef";
+    const NEXT_BOAT: &str = "vid_fedcba9876543210fedcba9876543210";
+
+    fn boat_job(id: &str, stage: &str) -> Value {
+        let mut job = json!({"jobID":id,"revision":1,"route":"flow","operation":"generate",
+            "model":"omni_flash_1_2","duration":6,"aspectRatio":"16:9","resolution":"720p",
+            "audio":true,"stage":stage,"estimatedCredits":12});
+        if stage == "completed" {
+            job["confirmedCredits"] = json!(10);
+            job["original"] = json!({"artifactID":format!("video:{id}:original"),"mime":"video/mp4",
+                "bytes":23_000_000,"digest":"a".repeat(64),"width":1280,"height":720,
+                "durationMs":6000,"audio":true});
+            job["poster"] = json!({"artifactID":format!("video:{id}:poster"),"mime":"image/jpeg",
+                "bytes":896,"digest":"923b927dccd439b2e5749960c36c44d6523633a12c022e8033c479140c153cf4"});
+        }
+        job
+    }
+
+    fn boat_result(job: &Value) -> Value {
+        json!({"type":"tool","name":"video_gen","executed":false,"id":"private-video-call",
+            "time":{"created":1,"ran":2,"completed":3},"state":{"status":"completed",
+            "input":{"operation":"generate","prompt":"private-brief","savePath":"private-name.mp4"},
+            "structured":{"video":job},"content":[{"type":"text","text":"private-output"}]}})
+    }
+
+    fn boat_requests(app: &mut App, now: Instant) -> Vec<crate::video::Request> {
+        let frame = view::frame(app, (110, 50));
+        crate::video::observe(app, &frame);
+        crate::video::requests(app, now)
+    }
+
+    async fn boat_read(
+        app: &mut App,
+        request: crate::video::Request,
+        role: &str,
+        bytes: &[u8],
+        now: Instant,
+    ) {
+        use crate::wire;
+        use ycoding_client::{Domain, Scope};
+        let id = format!("video:{BOAT}:{role}");
+        let (kind, mime, actions) = match role {
+            "status" => ("json", "application/json", json!(["preview"])),
+            "poster" => ("image", "image/jpeg", json!(["preview", "download"])),
+            "original" => ("video", "video/mp4", json!(["preview", "download"])),
+            _ => unreachable!(),
+        };
+        let mut calls = 0;
+        let reply = request.run("epoch_image", |op, scope, params| {
+            assert_eq!(scope, Scope::Session("ses_image".into()));
+            calls += 1;
+            let result = if calls == 1 {
+                assert_eq!(op, "session.artifact.resolve");
+                assert_eq!(params, json!({"params":{"sessionID":"ses_image","artifactID":id}}));
+                wire::encode(json!({"ownerSessionID":"ses_image","artifactID":id,"resolvedPath":id,"size":bytes.len(),"status":"ready","mime":mime,"revision":"pinned","kind":kind,"actions":actions,"displayName":"private-result","modifiedMs":7}))
+            } else {
+                assert_eq!(op, "session.artifact.read");
+                let start = (calls - 2) * 524_288;
+                let end = bytes.len().min(start + 524_288);
+                assert_eq!(params, json!({"params":{"sessionID":"ses_image","artifactID":id,"path":id,"offset":start,"length":end-start,"expectedRevision":"pinned"}}));
+                let Domain::Object(mut fields) = wire::encode(json!({"mime":mime,"revision":"pinned","size":bytes.len()})) else { unreachable!() };
+                fields.push(("data".encode_utf16().collect(),Domain::Bytes(bytes[start..end].to_vec())));
+                Domain::Object(fields)
+            };
+            std::future::ready(Ok(result))
+        }).await;
+        assert_eq!(calls, 1 + bytes.len().div_ceil(524_288));
+        crate::video::settle(app, reply, now);
+    }
+
+    #[compio::test]
+    async fn generated_video_original_requires_download_authority() {
+        let size = (110, 50);
+        let at = Instant::now();
+        let job = boat_job(BOAT, "completed");
+        let id = format!("video:{BOAT}:original");
+        for (key, kind, actions) in [
+            ('o', "video", json!(["preview"])),
+            ('s', "video", json!(["preview"])),
+            ('o', "video", json!(["download"])),
+            ('s', "video", json!([])),
+            ('o', "image", json!(["preview", "download"])),
+        ] {
+            let mut app = crane_app(json!([boat_result(&job)]));
+            let point = locate(&app, size, "Video details");
+            assert!(matches!(click_at(&mut app, size, point), Action::None));
+            let Modal::Files(state) = &mut app.modal else {
+                panic!("expected video viewer")
+            };
+            state.save_dir = std::env::temp_dir();
+            assert!(matches!(app.edit(Key::Char(key), size), Action::None));
+            let [request] = boat_requests(&mut app, at)
+                .try_into()
+                .unwrap_or_else(|_| panic!("expected one original request"));
+            let mut calls = 0;
+            let reply = request
+                .run("epoch_image", |op, scope, args| {
+                    calls += 1;
+                    assert_eq!(
+                        op, "session.artifact.resolve",
+                        "{key} must not fetch bytes without authorization"
+                    );
+                    assert_eq!(scope, Scope::Session("ses_image".into()));
+                    assert_eq!(
+                        args,
+                        json!({"params":{"sessionID":"ses_image","artifactID":id}})
+                    );
+                    std::future::ready(Ok(wire::encode(json!({
+                        "artifactID":id, "ownerSessionID":"ses_image", "resolvedPath":id,
+                        "displayName":"private-result", "kind":kind, "mime":"video/mp4",
+                        "size":job["original"]["bytes"], "modifiedMs":7, "revision":"pinned",
+                        "status":"ready", "actions":actions
+                    }))))
+                })
+                .await;
+            assert_eq!(calls, 1);
+            crate::video::settle(&mut app, reply, at);
+            let screen = crane_grid(&app, size);
+            assert!(
+                !screen.contains("Reading original")
+                    && !screen.contains("Saved original")
+                    && !screen.contains("Opening in your player"),
+                "{screen}"
+            );
+            assert!(
+                screen.contains("Video access denied")
+                    || screen.contains("Video artifact changed or invalid"),
+                "{screen}"
+            );
+            assert!(app.draft.text().is_empty() && !app.has_local_submissions());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess-only journey driven by the runtime connector video_artifacts fixture"]
+    fn generated_video_event_to_player_and_saved_original() {
+        use crate::graphics::{Picture, decode, store};
+        use std::{
+            env, fs,
+            io::Write as _,
+            os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+            path::PathBuf,
+        };
+        use ycoding_client::Endpoint;
+        use ycoding_protocol::{domain_json, limits};
+
+        const OWNER: &str = "ses_video_journey";
+        const JOB: &str = "vid_22222222222222222222222222222222";
+        const SIZE: (usize, usize) = (110, 50);
+        const DRAFT: &str = "Keep the unsent draft 🌊";
+
+        fn poster(app: &App) -> store::Key {
+            let frame = view::frame(app, SIZE);
+            let mut slices = frame
+                .lines
+                .iter()
+                .flat_map(|line| &line.images)
+                .filter(|s| &*s.label == "Video poster");
+            let first = slices.next().expect("missing video poster");
+            let Picture::Ready(image) = &first.picture else {
+                panic!("poster did not load")
+            };
+            let decoded = decode::decode(image.bytes(), &decode::Limits::DEFAULT).unwrap();
+            assert_eq!(decoded.format, decode::Format::Jpeg);
+            assert!(decoded.width > decoded.height && decoded.width <= 480);
+            assert!(slices.all(|s| s.picture == first.picture));
+            image.key()
+        }
+
+        async fn read(app: &mut App, client: &Client, role: &str, expected: Option<u64>) {
+            let at = Instant::now();
+            let [request] = boat_requests(app, at)
+                .try_into()
+                .unwrap_or_else(|_| panic!("expected one {role} request"));
+            assert!(
+                boat_requests(app, at).is_empty(),
+                "duplicate {role} request"
+            );
+            let id = format!("video:{JOB}:{role}");
+            let mut calls = 0;
+            let reply = request
+                .run(client.source_epoch(), |op, scope, args| {
+                    calls += 1;
+                    assert_eq!(scope, Scope::Session(OWNER.into()));
+                    if calls == 1 {
+                        assert_eq!(op, "session.artifact.resolve");
+                        assert_eq!(args, json!({"params":{"sessionID":OWNER,"artifactID":id}}));
+                    } else {
+                        assert_eq!(op, "session.artifact.read");
+                        let params = &args["params"];
+                        let revision = wire::field(params, "expectedRevision").unwrap();
+                        let length = params["length"].as_u64().unwrap();
+                        assert!((1..=524_288).contains(&length));
+                        if let Some(bytes) = expected {
+                            assert_eq!(length, bytes);
+                        }
+                        assert_eq!(
+                            args,
+                            json!({"params":{"sessionID":OWNER,"artifactID":id,"path":id,
+                        "expectedRevision":revision,"offset":0,"length":length}})
+                        );
+                    }
+                    wire::read_domain(client, op, scope, wire::encode(args))
+                })
+                .await;
+            assert_eq!(calls, 2, "one resolve and one pinned range for {role}");
+            crate::video::settle(app, reply, at);
+        }
+
+        fn press(app: &mut App, key: Key) {
+            assert!(matches!(app.edit(key, SIZE), Action::None));
+            assert!(!app.has_local_submissions());
+        }
+
+        fn details(app: &mut App) {
+            let point = locate(app, SIZE, "Video details");
+            assert!(matches!(click_at(app, SIZE, point), Action::None));
+            let screen = crane_grid(app, SIZE);
+            assert!(screen.contains("o open in player") && screen.contains("s save"));
+            assert!(
+                boat_requests(app, Instant::now()).is_empty(),
+                "opening details must not read the original"
+            );
+        }
+
+        let root = env::temp_dir();
+        let player = root.join("player");
+        let saved = root.join("Downloads");
+        assert!(root.is_absolute() && env::current_dir().unwrap() == root.canonicalize().unwrap());
+        assert!(env::var_os("HOME").as_deref() == Some(root.as_os_str()));
+        assert!(env::var_os("PATH").as_deref() == Some(player.as_os_str()));
+        assert_eq!(env::split_paths(player.as_os_str()).count(), 1);
+        assert!(env::var_os("YCODING_PASSWORD").is_none());
+        let origin = env::var("YCODING_TEST_VIDEO_ORIGIN").unwrap();
+        let port: u16 = origin
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(port, 0);
+        let clip = PathBuf::from(env::var_os("YCODING_TEST_VIDEO_CLIP").unwrap());
+        assert!(clip.is_absolute());
+        let bytes = fs::metadata(&clip).unwrap().len();
+        assert!(matches!(bytes, 213_341 | 214_659));
+        let original = fs::read(&clip).unwrap();
+        let digest = store::digest(&original)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(original.len() as u64, bytes);
+        assert_eq!(digest, env::var("YCODING_TEST_VIDEO_SHA256").unwrap());
+        fs::create_dir(&player).unwrap();
+        fs::create_dir(&saved).unwrap();
+        let opener = player.join(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        });
+        let receipt = player.join("opened");
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&opener).unwrap()
+            .write_all(br#"#!/bin/sh
+[ "$#" = 1 ] && [ -f "$1" ] && [ -s "$1" ] || exit 1
+case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/opened" ;; *) exit 2 ;; esac
+"#).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let connect = || {
+            runtime
+                .block_on(Client::connect(Endpoint::explicit(&origin, None).unwrap()))
+                .unwrap()
+        };
+        let client = connect();
+        let (location, session) = runtime
+            .block_on(resolve_session_location(&client, OWNER))
+            .unwrap();
+        let mut app = App::new(location.clone(), Selection::Exact(OWNER.into()));
+        let epoch = client.source_epoch();
+        app.bind_connection(location.clone(), epoch);
+        app.online = true;
+        app.establish_snapshot(json!({"sourceEpoch":epoch,"session":session,
+            "watermark":{"aggregateID":OWNER,"seq":2},"messages":[
+                {"id":"msg_user","type":"user","text":"Make a short clip","time":{"created":1,"consumed":2}},
+                {"id":"msg_result","type":"assistant","sessionID":OWNER,"time":{"created":3},"content":[]}
+            ]}), epoch, OWNER).unwrap();
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: true,
+        });
+        let video = json!({"jobID":JOB,"revision":1,"route":"flow","operation":"generate","stage":"generating",
+            "model":"omni_flash_1_2","duration":3,"resolution":"360p","aspectRatio":"16:9","audio":true});
+        for (seq, kind, mut data) in [
+            (3, "session.tool.input.started", json!({"name":"video_gen"})),
+            (
+                4,
+                "session.tool.called",
+                json!({"executed":false,"input":{"operation":"generate","prompt":"private-brief"}}),
+            ),
+            (
+                5,
+                "session.tool.success",
+                json!({"executed":false,"structured":{"video":video},"content":[]}),
+            ),
+        ] {
+            data["sessionID"] = json!(OWNER);
+            data["assistantMessageID"] = json!("msg_result");
+            data["callID"] = json!("call_video");
+            let event = json!({"id":format!("evt_{seq}"),"created":seq,"sourceEpoch":epoch,"type":kind,
+                "durable":{"aggregateID":OWNER,"seq":seq,"version":1},"data":data});
+            let name = "ycoding.v5.PublicEvent";
+            let bytes = domain_json::encode(
+                name,
+                &wire::encode(event),
+                limits::INLINE_BODY_BYTES as usize,
+            )
+            .unwrap();
+            let event = wire::decode(domain_json::decode(name, &bytes).unwrap()).unwrap();
+            let mut resync = false;
+            assert!(apply_event(&mut app, &event, &mut resync) && !resync);
+            if seq < 5 {
+                assert!(!crane_grid(&app, SIZE).contains("Video details"));
+                assert!(boat_requests(&mut app, Instant::now()).is_empty());
+            }
+        }
+        assert!(crane_grid(&app, SIZE).contains("generating"));
+        runtime.block_on(read(&mut app, &client, "status", None));
+        let screen = crane_grid(&app, SIZE);
+        assert_eq!(screen.matches("Video details").count(), 1);
+        for label in ["completed", "640×360", "3000 ms", "audio on", "360p"] {
+            assert!(screen.contains(label), "missing {label}");
+        }
+        runtime.block_on(read(&mut app, &client, "poster", None));
+        let thumbnail = poster(&app);
+        let anchor = app.transcript.anchor.clone();
+        app.draft.insert(DRAFT);
+        app.draft.select_all();
+        details(&mut app);
+        assert_eq!(poster(&app), thumbnail);
+        assert!(!receipt.exists() && fs::read_dir(&saved).unwrap().next().is_none());
+        press(&mut app, Key::Char('o'));
+        press(&mut app, Key::Char('o'));
+        assert!(crane_grid(&app, SIZE).contains("Reading original"));
+        runtime.block_on(read(&mut app, &client, "original", Some(bytes)));
+        assert!(crane_grid(&app, SIZE).contains("Opening in your player"));
+        let mut status = 0;
+        assert!(unsafe { libc::waitpid(-1, &mut status, 0) } > 0);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        let name = fs::read_to_string(&receipt).unwrap();
+        let name = name.strip_suffix('\n').unwrap();
+        assert!(
+            name.starts_with("video-") && name.ends_with(".mp4") && !name.contains(['/', '\n'])
+        );
+        let playing = root.join(name);
+        assert!(fs::read(&playing).unwrap() == original);
+        assert_eq!(
+            fs::metadata(&playing).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        press(&mut app, Key::Char('s'));
+        press(&mut app, Key::Char('s'));
+        runtime.block_on(read(&mut app, &client, "original", Some(bytes)));
+        assert!(crane_grid(&app, SIZE).contains("Saved original"));
+        press(&mut app, Key::Char('s'));
+        assert!(boat_requests(&mut app, Instant::now()).is_empty());
+        let mut outputs = fs::read_dir(&saved).unwrap();
+        let copy = outputs.next().unwrap().unwrap().path();
+        assert!(outputs.next().is_none());
+        assert!(copy.extension().is_some_and(|s| s == "mp4"));
+        assert!(fs::read(&copy).unwrap() == original && playing.exists());
+        press(&mut app, Key::Escape);
+        assert!(matches!(app.modal, Modal::None) && !playing.exists());
+        assert_eq!(app.transcript.anchor, anchor);
+        assert_eq!(app.draft.take_selected_text().as_deref(), Some(DRAFT));
+        assert!(!app.has_local_submissions());
+        app.disconnected("Connection lost");
+        runtime.block_on(client.shutdown()).unwrap();
+        let client = connect();
+        app.bind_connection(location, client.source_epoch());
+        app.online = true;
+        let (snapshot, _) = runtime
+            .block_on(read_snapshot(
+                &client,
+                &app.snapshot_cache,
+                OWNER,
+                Place::Newest,
+                None,
+            ))
+            .unwrap();
+        app.establish_snapshot(snapshot, client.source_epoch(), OWNER)
+            .unwrap();
+        let controls = || {
+            runtime
+                .block_on(session_controls(&client, OWNER, &wire::Recovery::default()))
+                .unwrap()
+        };
+        app.establish_controls(controls());
+        assert_eq!(app.draft.text(), DRAFT);
+        assert!(crane_grid(&app, SIZE).contains("generating"));
+        runtime.block_on(read(&mut app, &client, "status", None));
+        runtime.block_on(read(&mut app, &client, "poster", None));
+        assert_eq!(poster(&app), thumbnail);
+        let history = app.transcript.messages.clone();
+        for (key, instruction) in [('e', "Edit video job"), ('x', "Extend video job")] {
+            let before = app.draft.text();
+            app.draft.select_all();
+            details(&mut app);
+            press(&mut app, Key::Char(key));
+            assert!(matches!(app.modal, Modal::None) && app.editing_draft());
+            assert_eq!(app.draft.take_selected_text(), Some(before.clone()));
+            assert!(
+                app.draft
+                    .text()
+                    .starts_with(&format!("{before}\n{instruction} {JOB} with video_gen"))
+            );
+            assert!(
+                app.transcript.messages == history,
+                "drafting altered the transcript"
+            );
+            assert!(boat_requests(&mut app, Instant::now()).is_empty());
+        }
+        let controls = controls();
+        assert!(!controls.running && controls.pending.is_empty());
+        runtime.block_on(client.shutdown()).unwrap();
+        assert!(fs::read(&copy).unwrap() == original && fs::read(&clip).unwrap() == original);
+        assert_eq!(unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) }, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        fs::remove_file(copy).unwrap();
+        fs::remove_dir(saved).unwrap();
+        fs::remove_file(receipt).unwrap();
+        fs::remove_file(opener).unwrap();
+        fs::remove_dir(player).unwrap();
+    }
+
+    #[compio::test]
+    async fn generated_video_prepared_status_mounts_one_real_poster_only_while_current() {
+        let size = (110, 50);
+        let at = Instant::now();
+        let mut app = crane_app(json!([boat_result(&boat_job(BOAT, "queued"))]));
+        let [status] = boat_requests(&mut app, at)
+            .try_into()
+            .unwrap_or_else(|_| panic!("expected only status"));
+        assert!(boat_requests(&mut app, at).is_empty());
+        let mut job = boat_job(BOAT, "generating");
+        job["revision"] = json!(2);
+        job["progress"] = json!(30);
+        boat_read(&mut app, status, "status", job.to_string().as_bytes(), at).await;
+        let screen = crane_grid(&app, size);
+        assert!(
+            screen.contains("generating 30%") && !screen.contains("queued"),
+            "{screen}"
+        );
+        assert!(boat_requests(&mut app, at).is_empty());
+        let later = at + Duration::from_secs(10);
+        let [status] = boat_requests(&mut app, later)
+            .try_into()
+            .unwrap_or_else(|_| panic!("expected refresh"));
+        let mut ready = boat_job(BOAT, "completed");
+        ready["revision"] = json!(3);
+        boat_read(
+            &mut app,
+            status,
+            "status",
+            ready.to_string().as_bytes(),
+            later,
+        )
+        .await;
+        let [poster] = boat_requests(&mut app, later)
+            .try_into()
+            .unwrap_or_else(|_| panic!("expected poster"));
+        let jpeg = include_bytes!("../../ai/tests/fixtures/images/edit-source.jpg");
+        boat_read(&mut app, poster, "poster", jpeg, later).await;
+        let has_image = |app: &App| {
+            view::frame(app, size).lines.iter().flat_map(|line| &line.images).any(|slice| matches!(&slice.picture, crate::graphics::Picture::Ready(image) if image.bytes() == jpeg))
+        };
+        assert!(has_image(&app));
+        assert!(boat_requests(&mut app, later + Duration::from_secs(120)).is_empty());
+        let point = locate(&app, size, "Video details");
+        assert!(matches!(click_at(&mut app, size, point), Action::None));
+        assert!(has_image(&app));
+        assert!(
+            boat_requests(&mut app, later).is_empty(),
+            "opening must not autoplay"
+        );
+        app.transcript.info["permissionCeiling"] = json!([{"effect":"deny"}]);
+        assert!(!has_image(&app));
+        assert!(matches!(app.edit(Key::Char('o'), size), Action::None));
+        assert!(boat_requests(&mut app, later).is_empty());
+        assert!(app.draft.text().is_empty() && !app.has_local_submissions());
+    }
+
+    #[compio::test]
+    async fn generated_video_does_not_fetch_after_hide_revocation_or_stale_epoch() {
+        let size = (110, 50);
+        let at = Instant::now();
+        for case in 0..4 {
+            let mut app = crane_app(json!([boat_result(&boat_job(BOAT, "generating"))]));
+            let [pending] = boat_requests(&mut app, at)
+                .try_into()
+                .unwrap_or_else(|_| panic!("expected one request"));
+            match case {
+                0 => {
+                    app.edit(Key::Focus(false), size);
+                }
+                1 => app.id = Some("ses_other".into()),
+                2 => app.epoch = "new".into(),
+                _ => app.transcript.info["time"]["archived"] = json!(1),
+            }
+            assert!(boat_requests(&mut app, at).is_empty());
+            let reply = pending
+                .run("epoch_image", |_, _, _| async {
+                    panic!("stale read reached the peer")
+                })
+                .await;
+            crate::video::settle(&mut app, reply, at);
+            assert!(boat_requests(&mut app, at).is_empty());
+        }
+    }
+
+    #[test]
+    fn generated_video_preflight_only_trusts_structured_settings_even_in_code_mode() {
+        let job = boat_job(BOAT, "preparing");
+        let mut direct = boat_result(&job);
+        direct["state"]["status"] = json!("running");
+        let nested = json!({"type":"tool","name":"execute","executed":false,"id":"outer","state":{"status":"running",
+            "input":{"code":"tools.video_gen(private-script)"},"content":[{"type":"text","text":"private-spoof 800 credits"}],
+            "structured":{"toolCalls":[{"name":"video_gen","tool":"video_gen","index":0,"id":"inner","status":"running","structured":{"video":job}}]}}});
+        for part in [direct, nested] {
+            let mut app = crane_app(json!([part]));
+            let screen = crane_grid(&app, (80, 24));
+            for label in [
+                "Google Flow",
+                "Omni Flash 1.2",
+                "720p",
+                "16:9",
+                "audio on",
+                "1 video",
+                "12 estimated",
+            ] {
+                assert!(screen.contains(label), "missing {label}: {screen}");
+            }
+            assert!(!screen.contains("800 credits") && !screen.contains("Video details"));
+            assert!(boat_requests(&mut app, Instant::now()).is_empty());
+        }
+    }
+
+    #[test]
+    fn generated_video_progress_and_cancel_use_one_selected_job_without_sending() {
+        for size in [(80, 24), (110, 50)] {
+            let mut job = boat_job(BOAT, "generating");
+            job["progress"] = json!(43);
+            let mut app = crane_app(json!([boat_result(&job)]));
+            let original = app.transcript.messages.clone();
+            let screen = crane_grid(&app, size);
+            for label in [
+                "Google Flow",
+                "Omni Flash 1.2",
+                "generating",
+                "43%",
+                "16:9",
+                "6s",
+                "720p",
+                "audio on",
+                "12 estimated",
+            ] {
+                assert!(screen.contains(label), "missing {label}: {screen}");
+            }
+            assert!(!screen.contains("0 confirmed"));
+            assert!(matches!(
+                app.edit(Key::Function(10, true), size),
+                Action::None
+            ));
+            assert!(crane_grid(&app, size).contains("Video details"));
+            assert!(matches!(app.edit(Key::Enter, size), Action::None));
+            let screen = crane_grid(&app, size);
+            assert!(
+                screen.contains("c cancel") && !screen.contains("open in player"),
+                "{screen}"
+            );
+            assert!(matches!(app.edit(Key::Char('c'), size), Action::None));
+            assert_eq!(
+                app.draft.text(),
+                format!("Cancel video job {BOAT} with video_gen")
+            );
+            assert!(matches!(app.modal, Modal::None));
+            assert_eq!(app.transcript.messages, original);
+            assert!(app.pictures.take_wanted().is_empty() && !app.has_local_submissions());
+        }
+    }
+
+    #[test]
+    fn generated_video_open_preserves_selection_and_reuses_the_exact_original_job() {
+        for (key, word) in [
+            ('e', "Edit"),
+            ('x', "Extend"),
+            ('a', "Video"),
+            ('p', "Save"),
+        ] {
+            let size = (80, 24);
+            let mut job = boat_job(BOAT, "completed");
+            job["export"] = json!("failed");
+            let mut app = crane_app(json!([boat_result(&job)]));
+            app.draft.insert("My unsent 🌊 brief");
+            let anchor = app.transcript.anchor.clone();
+            let screen = crane_grid(&app, size);
+            for label in [
+                "completed",
+                "1280×720",
+                "10 confirmed",
+                "export failed",
+                "Video details",
+            ] {
+                assert!(screen.contains(label), "missing {label}: {screen}");
+            }
+            let at = locate(&app, size, "Video details");
+            assert!(matches!(click_at(&mut app, size, at), Action::None));
+            let screen = crane_grid(&app, size);
+            for action in [
+                "o open in player",
+                "s save",
+                "a attach",
+                "e edit",
+                "x extend",
+                "p save as",
+                "Esc back",
+            ] {
+                assert!(screen.contains(action), "missing {action}: {screen}");
+            }
+            assert!(!screen.contains("c cancel"));
+            assert!(matches!(app.edit(Key::Escape, size), Action::None));
+            assert_eq!(app.transcript.anchor, anchor);
+            assert!(matches!(app.modal, Modal::None));
+            assert_eq!(app.draft.text(), "My unsent 🌊 brief");
+            assert!(matches!(click_at(&mut app, size, at), Action::None));
+            app.draft.select_all();
+            assert!(matches!(app.edit(Key::Char(key), size), Action::None));
+            assert!(matches!(app.modal, Modal::None));
+            let draft = app.draft.text();
+            assert!(
+                draft.starts_with("My unsent 🌊 brief\n") && draft.contains(word),
+                "{draft}"
+            );
+            assert_eq!(draft.matches(BOAT).count(), 1);
+            assert_eq!(
+                app.draft.take_selected_text().as_deref(),
+                Some("My unsent 🌊 brief")
+            );
+            assert!(!draft.contains(".mp4") && !draft.contains("private-"));
+            assert!(app.pictures.take_wanted().is_empty() && !app.has_local_submissions());
+        }
+    }
+
+    #[test]
+    fn generated_video_mixed_code_mode_cards_deduplicate_receipts_without_losing_images() {
+        let size = (110, 50);
+        let first = boat_job(BOAT, "queued");
+        let mut last = boat_job(BOAT, "completed");
+        last["revision"] = json!(3);
+        let mut other = boat_job(NEXT_BOAT, "generating");
+        other["model"] = json!("veo_3_1_lite");
+        let wrapper = json!({"type":"tool","name":"execute","id":"private-run","executed":false,
+        "state":{"status":"error","input":{"code":"tools.video_gen(private-script)"},
+        "error":{"message":"private-error"},"structured":{"toolCalls":[
+            {"index":0,"tool":"video_gen","name":"video_gen","id":"one","status":"completed","structured":{"video":last}},
+            {"index":1,"tool":"image_gen","name":"image_gen","id":"image","status":"completed","structured":crane_result()["state"]["structured"]},
+            {"index":2,"tool":"video_gen","name":"video_gen","id":"two","status":"completed","structured":{"video":other}}
+        ]}}});
+        let mut app = crane_app(json!([boat_result(&first), wrapper]));
+        let screen = crane_grid(&app, size);
+        assert_eq!(screen.matches("Video details").count(), 2, "{screen}");
+        for label in ["Omni Flash 1.2", "Veo 3.1 Lite", "crane.png", "GPT Image"] {
+            assert!(screen.contains(label), "missing {label}: {screen}");
+        }
+        assert!(!screen.contains("queued"));
+        assert_eq!(app.pictures.take_wanted(), [CRANE]);
+        assert!(matches!(app.open_destination("tool"), Action::None));
+        let page = crane_grid(&app, size);
+        assert!(
+            page.contains("Veo 3.1 Lite") && page.contains("crane.png"),
+            "{page}"
+        );
+    }
+
+    #[test]
+    fn generated_video_does_not_offer_foreign_unsettled_or_malformed_media() {
+        let size = (110, 50);
+        for (path, bad) in [
+            ("/executed", json!(true)),
+            ("/state/status", json!("running")),
+            (
+                "/state/structured/video/jobID",
+                json!("vid_../private-path"),
+            ),
+            ("/state/structured/video/route", json!("acp")),
+            ("/state/structured/video/revision", json!(0)),
+            ("/state/structured/video/duration", json!(16)),
+            ("/state/structured/video/stage", json!("generating")),
+            (
+                "/state/structured/video/original/artifactID",
+                json!(format!("video:{NEXT_BOAT}:original")),
+            ),
+            ("/state/structured/video/original/bytes", json!(134217729)),
+            (
+                "/state/structured/video/original/digest",
+                json!("A".repeat(64)),
+            ),
+            (
+                "/state/structured/video/poster/mime",
+                json!("image/svg+xml"),
+            ),
+            ("/state/structured/video/poster/bytes", json!(1048577)),
+        ] {
+            let mut result = boat_result(&boat_job(BOAT, "completed"));
+            *result.pointer_mut(path).unwrap() = bad;
+            let mut app = crane_app(json!([result]));
+            let screen = crane_grid(&app, size);
+            assert!(!screen.contains("Video details"), "{path} {screen}");
+            assert!(app.pictures.take_wanted().is_empty() && !app.has_local_submissions());
+        }
+        let mut app = crane_app(json!([boat_result(&boat_job(BOAT, "completed"))]));
+        app.transcript.messages[1]["sessionID"] = json!("ses_other");
+        assert!(!crane_grid(&app, size).contains("Video details"));
+    }
+
+    #[test]
+    fn generated_video_ambiguous_submission_never_claims_provider_cancellation() {
+        let size = (80, 24);
+        for stage in ["uncertain", "interrupted", "cancelled", "failed"] {
+            let mut job = boat_job(BOAT, stage);
+            job["remoteMayContinue"] = json!(true);
+            job["code"] = json!("private-payload");
+            let mut app = crane_app(json!([boat_result(&job)]));
+            let screen = crane_grid(&app, size);
+            for label in [stage, "may continue", "credits", "No automatic replay"] {
+                assert!(screen.contains(label), "missing {label}: {screen}");
+            }
+            let at = locate(&app, size, "Video details");
+            assert!(matches!(click_at(&mut app, size, at), Action::None));
+            let screen = crane_grid(&app, size);
+            assert!(!screen.contains("open in player") && !screen.contains("0 confirmed"));
+            for key in ['o', 's', 'e', 'x', 'a'] {
+                assert!(matches!(app.edit(Key::Char(key), size), Action::None));
+            }
+            assert!(app.draft.text().is_empty() && !app.has_local_submissions());
+        }
+    }
+
+    fn open_crane(app: &mut App, size: (usize, usize)) {
+        let (row, col) = view::frame(app, size)
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.images
+                    .iter()
+                    .find(|slice| &*slice.label == "crane.png")
+                    .map(|slice| (row, usize::from(slice.col)))
+            })
+            .expect("the result has a clickable thumbnail");
+        assert!(matches!(click_at(app, size, (row, col)), Action::None));
+        assert!(matches!(app.modal, Modal::Image(_)));
+    }
+
+    #[test]
+    fn generated_image_reopens_the_original_and_attaches_only_on_request() {
+        for size in [(80, 24), (110, 50)] {
+            let mut result = crane_result();
+            result["state"]["structured"]["export"] = json!("failed");
+            let mut app = crane_app(json!([result]));
+            let original = app.transcript.messages.clone();
+            let prefix = "Edit 🖼 ";
+            app.draft.insert(prefix);
+            let screen = crane_grid(&app, size);
+            for label in ["GPT Image", "crane.png", "8×6", "export failed"] {
+                assert!(
+                    screen.contains(label),
+                    "missing {label} at {size:?}: {screen}"
+                );
+            }
+            assert_eq!(app.pictures.take_wanted(), [CRANE]);
+            assert!(
+                !app.pictures
+                    .loaded_for("ses_other", CRANE.into(), Ok(IMAGE.to_vec()))
+            );
+            let anchor = app.transcript.anchor.clone();
+            open_crane(&mut app, size);
+            assert!(crane_grid(&app, size).contains("Loading image"));
+            assert!(matches!(app.edit(Key::Char('a'), size), Action::None));
+            assert_eq!(app.draft.text(), prefix);
+            assert!(
+                app.pictures
+                    .loaded_for("ses_image", CRANE.into(), Ok(IMAGE.to_vec()))
+            );
+            assert!(matches!(app.edit(Key::Char('1'), size), Action::None));
+            let screen = crane_grid(&app, size);
+            for label in ["original", "8×6", "s save", "a attach"] {
+                assert!(screen.contains(label), "missing {label}: {screen}");
+            }
+            assert!(view::frame(&app, size).lines.iter().flat_map(|line| &line.images).any(|slice| {
+                matches!(&slice.picture, crate::graphics::Picture::Ready(image) if image.bytes() == IMAGE)
+            }));
+            assert!(matches!(app.edit(Key::Escape, size), Action::None));
+            assert_eq!(app.transcript.anchor, anchor);
+            assert_eq!(app.draft.text(), prefix);
+            assert!(matches!(
+                app.edit(Key::Function(10, true), size),
+                Action::None
+            ));
+            assert!(crane_grid(&app, size).contains("Preview image"));
+            assert!(matches!(app.edit(Key::Enter, size), Action::None));
+            assert!(matches!(app.modal, Modal::Image(_)));
+            assert!(matches!(app.edit(Key::Char('a'), size), Action::None));
+            assert!(matches!(app.modal, Modal::None));
+            assert_eq!(app.draft.text(), format!("{prefix}@crane.png "));
+            assert!(!app.has_local_submissions());
+            assert_eq!(app.transcript.messages, original);
+            assert!(app.pictures.take_wanted().is_empty());
+            let prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+            assert!(!prompt.stage_files && prompt.files.is_empty());
+            let mut submission = Submission {
+                id: "msg_edit".into(),
+                prompt,
+                state: SendState::Admitting,
+                epoch: app.epoch.clone(),
+                admitted: None,
+            };
+            let request = image_wire(submission.admission("ses_image"));
+            let mention = json!({"start":prefix.encode_utf16().count(),"end":prefix.encode_utf16().count()+10,"text":"@crane.png"});
+            assert_eq!(
+                request["files"],
+                json!([{"name":"crane.png","uri":format!("ycoding-attachment://sha256/{CRANE}"),"mention":mention}])
+            );
+            let mut file = result["state"]["structured"]["image"]["file"].clone();
+            file["mention"] = mention;
+            let mut pending = json!({"id":"msg_edit","sessionID":"ses_image","type":"user","delivery":"steer","data":{"text":request["text"],"files":[file]}});
+            pending["data"]["files"][0]["content"]["digest"] = json!("b".repeat(64));
+            assert!(!submission.accept_pending("ses_image", &pending));
+            assert!(submission.wake("ses_image", &app.epoch).is_none());
+            pending["data"]["files"][0]["content"]["digest"] = json!(CRANE);
+            assert!(submission.accept_pending("ses_image", &pending));
+            assert_eq!(
+                image_wire(submission.wake("ses_image", &app.epoch).unwrap())["files"],
+                request["files"]
+            );
+        }
+    }
+
+    #[test]
+    fn generated_image_live_settlement_keeps_the_running_and_reopened_routes_equal() {
+        let mut app = crane_app(json!([]));
+        let size = (110, 50);
+        app.transcript.running = true;
+        let result = crane_result();
+        let event = |seq, kind: &str, mut data: Value| {
+            data["sessionID"] = json!("ses_image");
+            data["assistantMessageID"] = json!("msg_result");
+            data["callID"] = json!("private-call");
+            json!({"type":kind,"created":seq,"sourceEpoch":"epoch_image","durable":{"aggregateID":"ses_image","seq":seq},"data":data})
+        };
+        for change in [
+            event(
+                11,
+                "session.tool.input.started",
+                json!({"name":"image_gen"}),
+            ),
+            event(
+                12,
+                "session.tool.called",
+                json!({"executed":false,"input":result["state"]["input"]}),
+            ),
+        ] {
+            assert_eq!(
+                app.transcript.event("ses_image", "epoch_image", &change),
+                Event::Applied
+            );
+        }
+        let screen = crane_grid(&app, size);
+        assert!(
+            screen
+                .lines()
+                .any(|row| row.contains("GPT Image") && row.contains("running")),
+            "{screen}"
+        );
+        let mut work = screen.lines().filter(|row| row.contains("● Working"));
+        assert!(
+            work.next()
+                .is_some_and(|row| row.trim_end().ends_with("Esc  Interrupt")),
+            "{screen}"
+        );
+        assert!(work.next().is_none(), "{screen}");
+        assert!(app.pictures.take_wanted().is_empty());
+        assert!(
+            matches!(app.edit(Key::Escape, size), Action::Control(Identity::Interrupt(id), call, _) if id == "ses_image" && call.operation == "session.interrupt" && call.request["params"]["signalOnly"] == true)
+        );
+        let change = event(
+            13,
+            "session.tool.success",
+            json!({"executed":false,"structured":result["state"]["structured"],"content":result["state"]["content"]}),
+        );
+        let mut not_durable = change.clone();
+        not_durable.as_object_mut().unwrap().remove("durable");
+        let mut foreign = change.clone();
+        foreign["data"]["sessionID"] = json!("ses_different");
+        for rejected in [not_durable, foreign] {
+            assert_eq!(
+                app.transcript.event("ses_image", "epoch_image", &rejected),
+                Event::Ignored
+            );
+            assert!(!crane_grid(&app, size).contains("crane.png"));
+            assert!(app.pictures.take_wanted().is_empty());
+            assert!(crate::files::documents(&app).is_empty());
+        }
+        assert_eq!(
+            app.transcript.event("ses_image", "epoch_image", &change),
+            Event::Applied
+        );
+        let mut reopened = crane_app(json!([result]));
+        for app in [&mut app, &mut reopened] {
+            let screen = crane_grid(app, size);
+            assert!(
+                screen.contains("crane.png") && screen.contains("GPT Image"),
+                "{screen}"
+            );
+            assert_eq!(app.pictures.take_wanted(), [CRANE]);
+            assert_eq!(crate::files::documents(app).len(), 1);
+        }
+    }
+
+    #[test]
+    fn generated_image_code_mode_keeps_each_completed_child_despite_a_failed_wrapper() {
+        let mut image = crane_result()["state"]["structured"].clone();
+        image["image"]["provider"] = json!("nano_banana");
+        image["image"]["operation"] = json!("edit");
+        let mut other = image.clone();
+        let digest = "b".repeat(64);
+        other["image"]["uri"] = json!(format!("ycoding-attachment://sha256/{digest}"));
+        other["image"]["file"]["name"] = json!("orange.png");
+        other["image"]["file"]["content"]["digest"] = json!(digest);
+        other["image"]["file"]["content"]["path"] =
+            json!(format!("attachments/sha256/bb/{digest}"));
+        let nested = |index, status: &str, structured: &Value| json!({"id":format!("private-child-{index}"),"index":index,"tool":"image_gen","name":"image_gen","input":{"prompt":"private-brief"},"status":status,"structured":structured});
+        for status in ["running", "completed", "error"] {
+            let mut app = crane_app(
+                json!([{"type":"tool","id":"private-run","name":"execute","executed":false,"state":{
+                    "status":status,"input":{"code":"private-code"},"content":[{"type":"text","text":"private-output"}],
+                    "structured":{"toolCalls":[nested(0,"completed",&image),nested(1,"error",&image),nested(2,"completed",&other)]}
+                }}]),
+            );
+            let screen = crane_grid(&app, (110, 50));
+            for label in ["Nano Banana", "crane.png", "orange.png", "failed"] {
+                assert!(screen.contains(label), "missing {label}: {screen}");
+            }
+            assert_eq!(app.pictures.take_wanted(), [CRANE, digest.as_str()]);
+            assert_eq!(
+                crate::files::documents(&app)
+                    .iter()
+                    .map(|file| (file.name.as_str(), file.digest.as_deref()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("crane.png", Some(CRANE)),
+                    ("orange.png", Some(digest.as_str()))
+                ]
+            );
+            assert!(matches!(app.open_destination("tool"), Action::None));
+            let page = crane_grid(&app, (110, 50));
+            assert!(page.contains("Nano Banana"), "{page}");
+        }
+    }
+
+    #[test]
+    fn generated_image_code_mode_live_receipt_survives_progress_and_outer_settlement() {
+        let mut app = crane_app(
+            json!([{"type":"tool", "id":"execute", "name":"execute", "executed":false,
+            "state":{"status":"running", "input":{"code":"tools.image_gen(private)"}}}]),
+        );
+        let event = |kind: &str, seq: Option<u64>, mut data: Value| {
+            data["assistantMessageID"] = json!("msg_result");
+            data["callID"] = json!("execute");
+            data["sessionID"] = json!("ses_image");
+            let mut value = json!({"type":kind, "sourceEpoch":"epoch_image", "data":data});
+            if let Some(seq) = seq {
+                value["durable"] = json!({"aggregateID":"ses_image", "seq":seq});
+            }
+            value
+        };
+        let child = json!({"name":"image_gen", "tool":"image_gen", "id":"private-child", "index":0,
+            "status":"completed", "structured":crane_result()["state"]["structured"]});
+        let progress = |status: &str| {
+            event(
+                "session.tool.progress",
+                None,
+                json!({"content":[],
+            "structured":{"toolCalls":[{"name":"image_gen","tool":"image_gen","status":status,
+                "id":"private-child","index":0,"structured":child["structured"]}]}}),
+            )
+        };
+        app.transcript
+            .event("ses_image", "epoch_image", &progress("completed"));
+        let _ = crane_grid(&app, (80, 24));
+        assert!(app.pictures.take_wanted().is_empty());
+        for change in [
+            event(
+                "session.tool.invocation-settled",
+                Some(11),
+                json!({"invocation":child}),
+            ),
+            progress("running"),
+            event(
+                "session.tool.success",
+                Some(12),
+                json!({"executed":false,"structured":{"toolCalls":[]},"content":[]}),
+            ),
+        ] {
+            assert_eq!(
+                app.transcript.event("ses_image", "epoch_image", &change),
+                Event::Applied
+            );
+            let screen = crane_grid(&app, (80, 24));
+            assert!(screen.contains("crane.png"), "{screen}");
+            assert_eq!(crate::files::documents(&app).len(), 1);
+        }
+        assert_eq!(app.pictures.take_wanted(), [CRANE]);
+    }
+
+    #[test]
+    fn generated_image_failed_read_retries_only_that_attachment_and_rejects_stale_actions() {
+        let size = (80, 24);
+        let mut app = crane_app(json!([crane_result()]));
+        app.draft.insert("keep me");
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"terminal":{"graphics":"text"}}),
+        ));
+        open_crane(&mut app, size);
+        assert_eq!(app.pictures.take_wanted(), [CRANE]);
+        assert!(app.pictures.loaded_for(
+            "ses_image",
+            CRANE.into(),
+            Err(io::Error::other("Attachment read timed out"))
+        ));
+        let screen = crane_grid(&app, size);
+        assert!(
+            screen.contains("timed out") && screen.contains("r retry"),
+            "{screen}"
+        );
+        for key in ['s', 'a'] {
+            assert!(matches!(app.edit(Key::Char(key), size), Action::None));
+        }
+        assert!(app.pictures.take_wanted().is_empty());
+        assert!(matches!(app.edit(Key::Char('r'), size), Action::None));
+        assert!(crane_grid(&app, size).contains("Loading image"));
+        assert_eq!(app.pictures.take_wanted(), [CRANE]);
+        assert!(
+            app.pictures
+                .loaded_for("ses_image", CRANE.into(), Ok(IMAGE.to_vec()))
+        );
+        assert!(crane_grid(&app, size).contains("Text fallback mode"));
+        assert!(matches!(
+            app.edit(Key::Repeat(Box::new(Key::Char('s'))), size),
+            Action::None
+        ));
+        assert!(matches!(app.edit(Key::Char('s'), size), Action::Files(_)));
+        assert!(matches!(app.edit(Key::Char('s'), size), Action::None));
+        app.transcript.messages.pop();
+        assert!(matches!(app.edit(Key::Char('a'), size), Action::None));
+        assert_eq!(app.draft.text(), "keep me");
+        assert!(app.draft.references().is_empty() && !app.has_local_submissions());
+        assert!(app.pictures.take_wanted().is_empty());
+    }
+
+    #[test]
+    fn generated_image_files_hide_stale_bytes_and_private_read_errors() {
+        let size = (110, 50);
+        let mut app = crane_app(json!([crane_result()]));
+        app.run(Command::Files);
+        app.edit(Key::Down, size);
+        app.edit(Key::Enter, size);
+        let Action::Files(crate::files::Op::Attachment { serial, .. }) = app.edit(Key::Enter, size)
+        else {
+            panic!("selecting the generated image must request the original");
+        };
+        let failed = Err(io::Error::other("private-path"));
+        assert!(crate::files::settle(&mut app, serial, failed).is_none());
+        assert!(crane_grid(&app, size).contains("Could not read"));
+        let Action::Files(crate::files::Op::Attachment { serial, .. }) =
+            app.edit(Key::Char('r'), size)
+        else {
+            panic!("retry must read the original in this Session");
+        };
+        let original = Ok(ycoding_client::Domain::Bytes(IMAGE.to_vec()));
+        assert!(crate::files::settle(&mut app, serial, original).is_none());
+        let shown = |app: &App| {
+            view::frame(app, size).lines.iter().flat_map(|line| &line.images).any(|slice| {
+                matches!(&slice.picture, crate::graphics::Picture::Ready(image) if image.bytes() == IMAGE)
+            })
+        };
+        assert!(shown(&app));
+        assert!(crane_grid(&app, size).contains("image/png"));
+        app.transcript.messages.pop();
+        assert!(!shown(&app));
+        assert!(crane_grid(&app, size).contains("no longer available"));
+        assert!(matches!(app.edit(Key::Char('s'), size), Action::None));
+        assert!(matches!(app.edit(Key::Char('o'), size), Action::None));
+        assert!(app.pictures.take_wanted().is_empty());
+    }
+
+    #[test]
+    fn generated_image_files_save_preserves_bytes_and_existing_names() {
+        let mut app = crane_app(json!([crane_result()]));
+        let size = (110, 50);
+        app.draft.insert("unsent");
+        assert!(matches!(app.run(Command::Files), Action::None));
+        app.edit(Key::Down, size);
+        app.edit(Key::Enter, size);
+        assert!(crane_grid(&app, size).contains("crane.png"));
+        let directory = std::env::temp_dir().join(new_id("image-copy").unwrap());
+        std::fs::create_dir(&directory).unwrap();
+        let Modal::Files(state) = &mut app.modal else {
+            panic!("Files must stay open");
+        };
+        state.save_dir = directory.clone();
+        std::fs::write(directory.join("crane.png"), b"existing").unwrap();
+        let Action::Files(crate::files::Op::Attachment {
+            serial,
+            session,
+            digest,
+        }) = app.edit(Key::Char('s'), size)
+        else {
+            panic!("expected an original attachment read")
+        };
+        assert_eq!((session.as_str(), digest.as_str()), ("ses_image", CRANE));
+        assert!(
+            crate::files::settle(
+                &mut app,
+                serial,
+                Ok(ycoding_client::Domain::Bytes(IMAGE.to_vec()))
+            )
+            .is_none()
+        );
+        assert_eq!(
+            std::fs::read(directory.join("crane.png")).unwrap(),
+            b"existing"
+        );
+        assert_eq!(
+            std::fs::read(directory.join("crane (1).png")).unwrap(),
+            IMAGE
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(app.draft.text(), "unsent");
+        assert!(!app.has_local_submissions());
+    }
+
+    #[test]
+    fn generated_image_respects_disabled_and_leader_bound_actions() {
+        let mut app = crane_app(json!([crane_result()]));
+        let size = (80, 24);
+        app.keymap = crate::keymap::Keymap::new(&json!({
+            "dialog.image.save": "none", "dialog.image.attach": "<leader>e"
+        }));
+        open_crane(&mut app, size);
+        assert_eq!(app.pictures.take_wanted(), [CRANE]);
+        assert!(
+            app.pictures
+                .loaded_for("ses_image", CRANE.into(), Ok(IMAGE.to_vec()))
+        );
+        let screen = crane_grid(&app, size);
+        assert!(!screen.contains("s save"));
+        let label = app.keymap.label("dialog.image.attach", false).unwrap();
+        assert!(screen.contains(&format!("{label} attach")), "{screen}");
+        for key in ['a', 's', 'e'] {
+            assert!(matches!(app.edit(Key::Char(key), size), Action::None));
+            assert!(matches!(app.modal, Modal::Image(_)) && app.draft.text().is_empty());
+        }
+        assert!(matches!(app.edit(Key::Ctrl('x'), size), Action::None));
+        assert!(matches!(app.edit(Key::Char('e'), size), Action::None));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.draft.text(), "@crane.png ");
+        assert!(!app.has_local_submissions());
+    }
+
+    #[test]
+    fn generated_image_preview_clicks_save_once_and_attach_the_validated_original() {
+        let size = (80, 24);
+        let mut app = crane_app(json!([crane_result()]));
+        app.draft.insert("Use ");
+        open_crane(&mut app, size);
+        assert_eq!(app.pictures.take_wanted(), [CRANE]);
+        assert!(
+            app.pictures
+                .loaded_for("ses_image", CRANE.into(), Ok(IMAGE.to_vec()))
+        );
+        let point = locate(&app, size, "s save");
+        let Action::Files(crate::files::Op::SaveImage {
+            serial,
+            name,
+            image,
+        }) = click_at(&mut app, size, point)
+        else {
+            panic!("clicking Save must use the cached original");
+        };
+        assert_eq!(image.bytes(), IMAGE);
+        assert_eq!(name, "crane.png");
+        assert!(crane_grid(&app, size).contains("Saving original"));
+        assert!(matches!(app.edit(Key::Char('s'), size), Action::None));
+        let late = Ok(wire::encode(json!("private-late")));
+        assert!(crate::files::settle(&mut app, serial + 1, late).is_none());
+        assert!(crane_grid(&app, size).contains("Saving original"));
+        let failed = Err(io::Error::other("private-path"));
+        assert!(crate::files::settle(&mut app, serial, failed).is_none());
+        let screen = crane_grid(&app, size);
+        assert!(
+            screen.contains("Could not save") && screen.contains("s save"),
+            "{screen}"
+        );
+        let Action::Files(crate::files::Op::SaveImage {
+            serial: next,
+            image,
+            ..
+        }) = app.edit(Key::Char('s'), size)
+        else {
+            panic!("save a new copy without another transfer");
+        };
+        assert_ne!(serial, next);
+        assert_eq!(image.bytes(), IMAGE);
+        let saved = Ok(wire::encode(json!("crane (1).png")));
+        assert!(crate::files::settle(&mut app, next, saved).is_none());
+        let screen = crane_grid(&app, size);
+        assert!(
+            screen.contains("Saved crane (1).png") && !screen.contains("s save"),
+            "{screen}"
+        );
+        let point = locate(&app, size, "a attach");
+        assert!(matches!(click_at(&mut app, size, point), Action::None));
+        assert_eq!(app.draft.text(), "Use @crane.png ");
+        assert!(app.pictures.take_wanted().is_empty() && !app.has_local_submissions());
+    }
+
+    #[test]
+    fn generated_image_never_dispatches_from_an_invalid_origin_or_corrupt_read() {
+        let size = (80, 24);
+        for cause in [
+            "stale", "offline", "location", "epoch", "archived", "removed", "corrupt",
+        ] {
+            let mut app = crane_app(json!([crane_result()]));
+            open_crane(&mut app, size);
+            assert_eq!(app.pictures.take_wanted(), [CRANE]);
+            let bytes = if cause == "corrupt" {
+                vec![0; IMAGE.len()]
+            } else {
+                IMAGE.to_vec()
+            };
+            assert!(
+                app.pictures
+                    .loaded_for("ses_image", CRANE.into(), Ok(bytes))
+            );
+            match cause {
+                "stale" => app.fresh = false,
+                "offline" => app.online = false,
+                "location" => app.location.directory = "/other".into(),
+                "epoch" => app.epoch = "new_epoch".into(),
+                "archived" => app.transcript.info["time"]["archived"] = json!(1),
+                "removed" => app.transcript.info["time"]["removed"] = json!(1),
+                _ => {}
+            }
+            let screen = crane_grid(&app, size);
+            assert!(
+                !screen.contains("s save") && !screen.contains("a attach"),
+                "{cause} {screen}"
+            );
+            for key in ['s', 'a', 'r'] {
+                assert!(matches!(app.edit(Key::Char(key), size), Action::None));
+            }
+            assert!(app.draft.references().is_empty() && !app.has_local_submissions());
+            assert!(app.pictures.take_wanted().is_empty());
+        }
+    }
+
+    #[test]
+    fn generated_image_save_only_and_selected_route_never_invent_a_new_asset() {
+        let size = (110, 50);
+        let save = json!({"type":"tool", "name":"image_gen", "executed":false,"id":"private-save",
+            "state":{"input":{"operation":"save","savePath":"private-destination/icon.png",
+            "references":[{"role":"target", "attachmentURI":format!("ycoding-attachment://sha256/{CRANE}")}]},
+            "status":"completed", "structured":{"export":"saved"}, "content":[{"type":"text","text":"private-output"}]}});
+        let mut app = crane_app(json!([save]));
+        let screen = crane_grid(&app, size);
+        assert!(
+            screen.contains("Saved original")
+                && !screen.contains("unavailable")
+                && !screen.contains("failed"),
+            "{screen}"
+        );
+        assert!(crate::files::documents(&app).is_empty());
+        assert!(app.pictures.take_wanted().is_empty());
+        let content = json!([{"type":"text","text":"Generating with Nano Banana · Antigravity CLI subscription"}]);
+        let input = json!({"operation":"edit","prompt":"private-brief"});
+        for tool in [
+            json!({"type":"tool","name":"image_gen","id":"private-call","executed":false,
+                "state":{"status":"running","input":input,"content":content}}),
+            json!({"type":"tool","name":"execute","id":"private-outer","executed":false,
+                "state":{"status":"running","input":{"code":"tools.image_gen(private-script)"},
+                    "content":content,"structured":{"toolCalls":[{"tool":"image_gen","name":"image_gen",
+                        "id":"private-child","index":0,"status":"running","input":input}]}}}),
+        ] {
+            let mut app = crane_app(json!([tool]));
+            let screen = crane_grid(&app, size);
+            assert!(
+                screen.contains("Nano Banana")
+                    && screen.contains("Antigravity CLI")
+                    && screen.contains("running"),
+                "{screen}"
+            );
+            assert!(app.pictures.take_wanted().is_empty());
+        }
+    }
+
+    #[test]
+    fn generated_image_failed_or_cancelled_does_not_revive_on_late_success() {
+        let mut part = crane_result();
+        part["state"]["status"] = json!("error");
+        part["state"]["error"] = json!({"type":"aborted","message":"Step interrupted"});
+        let mut app = crane_app(json!([part]));
+        let late = json!({"type":"session.tool.success", "sourceEpoch":"epoch_image",
+            "durable":{"aggregateID":"ses_image","seq":11},
+            "data":{"sessionID":"ses_image","assistantMessageID":"msg_result","callID":"private-call",
+                "executed":false, "structured":crane_result()["state"]["structured"],"content":[]}});
+        app.transcript.event("ses_image", "epoch_image", &late);
+        let screen = crane_grid(&app, (80, 24));
+        assert!(
+            screen.contains("cancelled") && !screen.contains("crane.png"),
+            "{screen}"
+        );
+        assert!(app.pictures.take_wanted().is_empty());
+        assert!(crate::files::documents(&app).is_empty());
+    }
+
+    #[test]
+    fn generated_image_only_trusted_current_local_receipts_can_request_bytes() {
+        for (path, invalid) in [
+            ("/executed", json!(true)),
+            ("/executed", Value::Null),
+            ("/state/status", json!("running")),
+            ("/state/status", json!("error")),
+            ("/state/structured/image/operation", json!("edit")),
+            ("/state/structured/image/provider", json!("nano_banana")),
+            (
+                "/state/structured/image/uri",
+                json!("https://example.invalid/private-url"),
+            ),
+            (
+                "/state/structured/image/provider",
+                json!("private-provider"),
+            ),
+            (
+                "/state/structured/image/file/name",
+                json!("../private-dir/bad.png"),
+            ),
+            ("/state/structured/image/file/mime", json!("image/svg+xml")),
+            (
+                "/state/structured/image/file/content/path",
+                json!("private-folder/other.png"),
+            ),
+            (
+                "/state/structured/image/file/content/bytes",
+                json!(20 * 1024 * 1024 + 1),
+            ),
+            ("/state/structured/image/height", json!(0)),
+            (
+                "/state/structured/image/file/name",
+                json!("unsafe?token=private-name.png"),
+            ),
+            ("/state/structured/image/width", json!(8193)),
+            ("/state/structured/image/transparent", json!("yes")),
+        ] {
+            let mut result = crane_result();
+            *result.pointer_mut(path).unwrap() = invalid;
+            let mut app = crane_app(json!([result]));
+            let _ = crane_grid(&app, (110, 50));
+            assert!(app.pictures.take_wanted().is_empty(), "{path}");
+            assert!(crate::files::documents(&app).is_empty(), "{path}");
+        }
+        let mut app = crane_app(json!([crane_result()]));
+        app.transcript.messages[1]["sessionID"] = json!("ses_other");
+        let _ = crane_grid(&app, (110, 50));
+        assert!(app.pictures.take_wanted().is_empty());
+        assert!(crate::files::documents(&app).is_empty());
+    }
+
+    #[test]
+    fn generated_image_failure_messages_are_safe_and_distinct() {
+        for (code, label) in [
+            ("rate_limit", "rate limit"),
+            ("native_permission", "native permission"),
+            ("native_execution", "native execution"),
+            ("refusal", "refusal"),
+            ("authentication", "authentication"),
+            ("subscription", "subscription"),
+            ("malformed_response", "malformed"),
+            ("interrupted", "check the Session"),
+            ("timeout", "check the Session"),
+        ] {
+            let mut part = crane_result();
+            part["state"]["status"] = json!("error");
+            part["state"]["error"] =
+                json!({"type":"tool.execution", "message":format!("{code}: private-payload")});
+            let mut app = crane_app(json!([part]));
+            let screen = crane_grid(&app, (110, 50));
+            assert!(
+                screen.contains(label) && !screen.contains("crane.png"),
+                "{screen}"
+            );
+            assert!(app.pictures.take_wanted().is_empty());
+        }
+    }
+
+    #[test]
+    fn generated_image_failure_and_cancel_never_offer_a_progress_result() {
+        for (error, expected) in [
+            (
+                json!({"type":"aborted","message":"Step interrupted"}),
+                "cancelled",
+            ),
+            (
+                json!({"type":"tool","message":"Image quota reached"}),
+                "quota",
+            ),
+        ] {
+            let mut result = crane_result();
+            result["state"]["status"] = json!("error");
+            result["state"]["error"] = error;
+            let mut app = crane_app(json!([result]));
+            let screen = crane_grid(&app, (80, 24));
+            assert!(
+                screen.contains(expected) && !screen.contains("crane.png"),
+                "{screen}"
+            );
+            assert!(app.pictures.take_wanted().is_empty());
+            assert!(crate::files::documents(&app).is_empty());
+            crate::find::open(&mut app);
+            crate::find::key(&mut app, &Key::Paste("private-brief".into()));
+            assert!(crate::find::active(&app).is_none());
+        }
+    }
 
     fn image_app(prefix: &str) -> App {
         let mut app = App::new(
@@ -28070,6 +29808,13 @@ mod tests {
         );
         assert_eq!(app.draft.text(), "untouched");
         assert!(app.receipt.is_none());
+        let staged = view::frame(&app, size);
+        assert!(
+            staged.lines[18].text.contains("work · fast ▾"),
+            "{}",
+            staged.lines[18].text
+        );
+        assert!(!staged.lines[21].text.contains("work"));
     }
 
     #[test]
@@ -28085,13 +29830,14 @@ mod tests {
             let frame = view::frame(&app, (width, height));
             let rows = &frame.lines;
             assert_eq!(rows.len(), height, "{width}x{height}");
+            let header = rows[1].text.trim_start();
             assert!(
-                rows[1].text.contains(if width >= 119 && height >= 32 {
-                    "Workspace / New session"
-                } else {
-                    "▚▞ / New session"
-                }),
-                "{width}x{height}"
+                header.starts_with("▚▞  YCoding"),
+                "{width}x{height}: {header}"
+            );
+            assert!(
+                !header.contains(" / New session"),
+                "{width}x{height}: {header}"
             );
             let index = |needle: &str| rows.iter().position(|line| line.text.contains(needle));
             let hero = index("Start a conversation").expect("hero");
@@ -28258,7 +30004,12 @@ mod tests {
         assert_eq!(app.slash, Some(0));
         app.edit(Key::Ctrl('g'), size);
         assert_eq!(app.slash, None);
-
+        assert_eq!(app.draft.text(), "/mo");
+        assert_eq!(app.draft.cursor(), 3);
+        for _ in 0..3 {
+            assert!(matches!(app.edit(Key::Backspace, size), Action::None));
+        }
+        assert_eq!(app.draft.text(), "");
         open(&mut app, "/mo");
         assert!(matches!(app.edit(Key::Ctrl('s'), size), Action::Models));
         assert_eq!(app.slash, None);
@@ -28307,8 +30058,15 @@ mod tests {
         assert_eq!(app.slash, Some(0));
         app.edit(Key::Down, size);
         assert_eq!(app.slash, Some(1));
-        app.edit(Key::Escape, size);
+        let before = view::frame(&app, size).cursor.expect("focused command");
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
         assert_eq!(app.slash, None);
+        assert_eq!(app.draft.text(), "/mo");
+        assert_eq!(view::frame(&app, size).cursor, Some(before));
+        assert!(!app.has_unsent_submissions());
+        for _ in 0..3 {
+            assert!(matches!(app.edit(Key::Backspace, size), Action::None));
+        }
         assert_eq!(app.draft.text(), "");
         for c in "/mo".chars() {
             app.edit(Key::Char(c), size);
@@ -30780,17 +32538,25 @@ mod tests {
         };
         let event = |kind: &str| json!({"type": kind, "sourceEpoch": "epoch_a", "data": {"id": "sh_1", "status": "exited"}});
         let chip = |app: &App, width: usize| {
-            crate::view::frame(app, (width, 30))
-                .lines
-                .iter()
-                .find_map(|line| {
-                    let words = line.text.split_whitespace().collect::<Vec<_>>();
-                    words.windows(2).find_map(|pair| {
-                        (pair[0] == "shells")
-                            .then(|| pair[1].parse::<usize>().ok())
-                            .flatten()
-                    })
-                })
+            let frame = crate::view::frame(app, (width, 30));
+            let line = &frame.lines[19].text;
+            assert!(!frame.lines[27].text.contains("shell"));
+            let words = line.split_whitespace().collect::<Vec<_>>();
+            let value = words.windows(2).find_map(|pair| {
+                matches!(pair[1], "shell" | "shells").then(|| pair[0].parse::<usize>().unwrap())
+            });
+            if value.is_some() {
+                assert_eq!(line.trim(), "● Background · 1 shell");
+                let col = crate::terminal::cell_width(line.split_once("Background").unwrap().0);
+                assert_eq!(
+                    crate::atelier::at(&app.page_spots.borrow(), 19, col),
+                    Some(&crate::atelier::Intent::Destination("team"))
+                );
+                assert!(!line.contains("Interrupt"));
+            } else {
+                assert!(line.trim().is_empty(), "stale work: {line}");
+            }
+            value
         };
         let shows = |app: &App, count: usize| {
             let expected = (count > 0).then_some(count);

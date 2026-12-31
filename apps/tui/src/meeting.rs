@@ -25,6 +25,7 @@ const MODES: [(&str, &str); 4] = [
     ("private", "Private"),
 ];
 
+pub(crate) const CONSENT_PENDING: &str = "Waiting for local consent";
 const TRANSLATE: &str = "gemini-4-live-translate";
 const PRIVATE_ONLY: &str = "Live Translate is private. Choose Copilot or a speech profile.";
 
@@ -722,7 +723,7 @@ impl State {
         let state = self.capture_state()?;
         Some(match (self.phase(), state) {
             _ if !self.fresh => "Checking audio",
-            ("ready", "pending") => "Waiting for local consent",
+            ("ready", "pending") => CONSENT_PENDING,
             ("ready", "denied") => "Permission denied",
             ("ready", "unavailable") => "Source unavailable",
             ("listening", "silent") => "No audio detected",
@@ -1818,9 +1819,12 @@ fn toggle_pause(app: &mut App) {
     let state = &mut app.meeting;
     if !app.online || !state.fresh {
         state.feedback = Some("Refresh Meetings before using this control".into());
-    } else if !state.capture() && state.capture_state() == Some("pending") {
-        state.feedback = Some("Waiting for local consent".into());
-    } else if state.retry_capture() && !state.capture() && !app.capabilities.meeting_ready() {
+        return;
+    }
+    if !state.capture() && state.capture_state() == Some("pending") {
+        return;
+    }
+    if state.retry_capture() && !state.capture() && !app.capabilities.meeting_ready() {
         state.feedback = Some(app.capabilities.meeting_issue());
     } else if state.polling() && state.phase() != "leaving" {
         let action = if state.retry_capture() {

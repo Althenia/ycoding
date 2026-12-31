@@ -68,6 +68,58 @@ fn right(rect: Rect) -> f32 {
 }
 
 #[test]
+fn generated_video_focus_keeps_one_card_with_original_actions_inside_the_track() {
+    for (scene, viewport) in [
+        ("atelier-video", (1440, 1000)),
+        ("atelier-video-daylight-large", (760, 960)),
+    ] {
+        let shot = capture(scene, viewport);
+        let track = shot.rect("atelier-focus-page");
+        let card = shot.rect("generated-video-msg_art-clip-0");
+        assert_eq!(shot.rect("composer-input")[3], 44., "{scene}");
+        assert_inside(card, track, "completed clip");
+        assert!(!shot.has("generated-video-msg_art-again-0"));
+        for action in ["play", "save", "edit", "extend", "export"] {
+            let button = shot.rect(&format!("generated-video-msg_art-clip-0-{action}"));
+            assert_inside(button, card, action);
+            assert!(button[2] >= 32. && button[3] >= 32., "{action}: {button:?}");
+        }
+        assert!(!shot.has("generated-video-msg_art-clip-0-cancel"));
+        assert!(bottom(card) <= top(shot.rect("composer-dock")) + 1.);
+    }
+}
+
+#[test]
+fn generated_image_direct_and_nested_originals_render_as_distinct_inline_actions() {
+    for (name, viewport) in [
+        ("atelier-images", (1440, 1000)),
+        ("atelier-images-daylight-large", (1000, 1000)),
+    ] {
+        let scene = capture(name, viewport);
+        assert_eq!(scene.view.as_deref(), Some("Focus"));
+        let track = scene.rect("focus-manuscript");
+        let dock = scene.rect("composer-dock");
+        let mut end = bottom(scene.rect("main-header"));
+        for call in ["draw", "code"] {
+            let key = format!("generated-image-msg_art-{call}-0");
+            let thumbnail = scene.rect(&key);
+            assert_eq!([thumbnail[2], thumbnail[3]], [160., 120.]);
+            assert_inside(thumbnail, track, &key);
+            assert!(top(thumbnail) >= end, "{name} clips or overlaps {key}");
+            for action in ["save", "reuse"] {
+                let button = scene.rect(&format!("{key}-{action}"));
+                assert_inside(button, track, action);
+                assert!(button[2] >= 32. && button[3] >= 32.);
+                assert!(top(button) >= bottom(thumbnail) && bottom(button) <= top(dock));
+                end = end.max(bottom(button));
+            }
+            assert!(!scene.has(&format!("{key}-load")));
+        }
+        assert!(!scene.has("generated-original"));
+    }
+}
+
+#[test]
 fn a_short_window_folds_the_composer_to_one_row_with_the_same_controls() {
     let scene = capture("atelier-focus", (1000, 600));
     let dock = scene.rect("composer-dock");
@@ -584,6 +636,79 @@ const CANDIDATE_EVENTS: [&str; 4] = [
     "diff:msg_reverse",
 ];
 
+fn check_reference_journey(journey: &str, receipt: &str) {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut failures = Vec::new();
+    for viewport in ["1363x936", "950x816"] {
+        let output = Command::new(fixture())
+            .arg("--offscreen")
+            .args([journey, viewport])
+            .output()
+            .expect("drive the native journey");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || !stdout.contains(receipt) {
+            failures.push(format!(
+                "{journey} {viewport}: {} {stdout} {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn revamp_controls_open_activity_and_keep_the_scoped_counts() {
+    check_reference_journey(
+        "--activity-journey",
+        "activity: scoped counts and native entry points",
+    );
+}
+
+#[test]
+fn revamp_controls_recover_plugins_and_resolve_one_skill_pair() {
+    check_reference_journey(
+        "--plugins-recovery",
+        "Plugins failure, empty recovery and loaded rows used the same Session",
+    );
+}
+
+#[test]
+fn revamp_controls_open_incident_details_and_confirm_one_clear() {
+    check_reference_journey(
+        "--usage-journey",
+        "confirmed exactly one model-guidance clear",
+    );
+}
+
+#[test]
+fn revamp_controls_compare_and_revisit_both_recorded_attempts() {
+    check_reference_journey("--evidence-journey", "one explicit edited question sent");
+}
+
+#[test]
+fn revamp_controls_keep_enlarged_evidence_lines_inside_the_panel() {
+    for size in [(950, 816), (1363, 936)] {
+        let scene = capture("atelier-evidence-compare-daylight-large", size);
+        let body = scene.rect("evidence-body");
+        assert!(scene.rect("subject-call_after")[3] >= 30.);
+        for key in [
+            "output-call_after",
+            "output-call_before",
+            "evidence-output-shell:msg_candidate:call_after-lines",
+            "evidence-output-shell:msg_control:call_before-lines",
+        ] {
+            assert_inside(scene.rect(key), body, key);
+        }
+        assert!(right(scene.rect("output-call_after")) <= left(scene.rect("output-call_before")));
+        assert!(bottom(scene.rect("evidence-panel")) <= top(scene.rect("evidence-tray")));
+        assert!(bottom(scene.rect("evidence-tray")) <= top(scene.rect("composer-dock")));
+        assert!(bottom(scene.rect("composer-dock")) < top(scene.rect("status-footer")));
+    }
+}
+
 #[test]
 fn evidence_workspace_reflows_with_both_references_outside_the_composer() {
     for (name, size) in [
@@ -725,6 +850,39 @@ fn native_composition_has_inline_controls_and_a_readable_fallback() {
     assert_inside(scene.rect("result-batch-18"), batch, "result");
     assert!(bottom(batch) <= top(scene.rect("model-ui-times")));
     assert!(scene.has("model-ui-source") && !scene.has("model-ui-issue"));
+}
+
+#[test]
+fn revamp_click_journey_uses_the_exact_reference_viewport() {
+    let scene = scene_manifest("atelier-default", (1363, 936));
+    assert_eq!(scene["viewport"], serde_json::json!([1363.0, 936.0]));
+    let scale = scene["backingScale"].as_f64().expect("backing scale");
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::env::temp_dir().join(format!("ycoding-click-size-{}", std::process::id()));
+    fs::create_dir(&path).expect("fresh capture directory");
+    let result = Command::new(fixture())
+        .arg("--offscreen")
+        .args(["--history-journey", "1363x936"])
+        .arg(&path)
+        .output()
+        .expect("drive history in the click window");
+    let image = fs::read(path.join("board-recovered.png"));
+    fs::remove_dir_all(path).expect("remove the journey's temporary captures");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = image.expect("captured Board after reconnect");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    assert_eq!(
+        (width, height),
+        ((1363. * scale) as u32, (936. * scale) as u32)
+    );
 }
 
 #[test]
@@ -2615,6 +2773,11 @@ fn reading_room_panels_leave_a_centered_conversation_and_real_evidence() {
     assert!(inspector.has("reading-patch-1"));
     assert!(!inspector.has("reading-patch-0"));
     assert!(inspector.has("reading-diff-added"));
+    let added = inspector.rect("reading-diff-added");
+    let patch = inspector.rect("reading-patch-1");
+    assert!(added[2] > 0. && added[3] > 0. && added[3] < patch[3]);
+    assert_inside(added, patch, "added line in the selected patch");
+    assert!(!inspector.has("reading-diff-removed"));
     assert!(inspector.has("reading-panel-indicator"));
     assert_inside(
         inspector.rect("reading-open-focus"),
@@ -3314,6 +3477,339 @@ fn screen_probes_at(scene: &str, viewport: (u32, u32)) -> BTreeMap<String, [f32;
         serde_json::from_slice(&fs::read(manifest).expect("read manifest")).expect("manifest");
     let _ = fs::remove_dir_all(&output);
     serde_json::from_value(manifest["geometry"].take()).expect("drawn probes")
+}
+
+#[test]
+fn revamp_numbered_selected_rail_row_stays_whole_above_screen_index() {
+    for size in [(1363, 936), (950, 816)] {
+        for id in [99, 134, 100, 135, 95, 111, 129] {
+            let page = screen_probes_at(&format!("screen-{id}"), size);
+            let row = page[&format!("session-library-rail-page-{id}")];
+            let index = page["session-library-screen-index"];
+            let search = page["app-field-session-library-rail-search"];
+            assert_inside(row, page["session-library-rail"], "selected page");
+            assert_eq!(row[3], 36., "{id} at {size:?}: {row:?}");
+            assert!(
+                top(row) >= bottom(search) + 12. && bottom(row) + 8. <= top(index),
+                "{id} at {size:?}: {row:?} clipped between {search:?} and {index:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn revamp_numbered_more_menu_has_ten_contiguous_targets() {
+    for size in [(1363, 936), (950, 816)] {
+        let page = screen_probes_at("screen-38", size);
+        let menu = page["composer-menu"];
+        let order = [4, 7, 5, 13, 22, 21, 14, 16, 6, 20];
+        let mut y = top(menu) + 6.;
+        for id in order {
+            let row = page[&format!("composer-destination-{id}")];
+            assert_inside(row, menu, "More menu entry");
+            assert_eq!(row[3], 41., "{id} at {size:?}: {row:?}");
+            assert_eq!(top(row), y, "{id} at {size:?}: gap before {row:?}");
+            y = bottom(row);
+        }
+        assert_eq!(bottom(menu), y + 6.);
+        assert_eq!(menu[3] + 2., 424., "{size:?}: menu including border");
+    }
+}
+
+#[test]
+fn revamp_more_menu_anchors_to_its_button_without_moving_the_editor_or_hiding_stop() {
+    for size in [(1363, 936), (950, 816), (1000, 600), (480, 360)] {
+        let manifest = scene_manifest("screen-38", size);
+        let page = geometry(&manifest);
+        let button = page["composer-more"];
+        let expected = if size.0 <= 590 { 26. } else { 36. };
+        assert_eq!([button[2], button[3]], [expected, expected]);
+        let menu = page["composer-menu"];
+        let width = menu[2] + 2.;
+        let x = (left(button) + (button[2] - width) / 2.).clamp(9., size.0 as f32 - width - 9.);
+        assert!(
+            (left(menu) - 1. - x).abs() <= 0.5 && (top(button) - bottom(menu) - 8.).abs() <= 0.5,
+            "{size:?}: outer More menu must align to {button:?} at x={x}, 7pt above; interior {menu:?}"
+        );
+        assert!(top(menu) >= 9., "{size:?}: {menu:?} outside safe area");
+        assert!(bottom(menu) + 1. <= top(page["compose"]));
+        let closed: BTreeMap<String, Rect> =
+            serde_json::from_value(manifest["closedGeometry"].clone())
+                .expect("same Session before opening More");
+        assert!(!closed.contains_key("composer-menu"));
+        for name in [
+            "composer-input",
+            "composer-dock",
+            "composer-model-menu",
+            "composer-more",
+            "compose",
+            "status-footer",
+        ] {
+            assert_eq!(page[name], closed[name], "{size:?}: {name} moved");
+        }
+    }
+}
+
+#[test]
+fn revamp_workspace_idle_running_opens_its_own_empty_dock_only_on_request() {
+    for (scene, size) in [
+        ("screen-38-idle", (1363, 936)),
+        ("screen-38-idle-daylight", (950, 816)),
+    ] {
+        let result = scene_manifest(scene, size);
+        let menu: BTreeMap<String, Rect> =
+            serde_json::from_value(result["runningGeometry"].clone())
+                .expect("More reopened over an idle Running dock");
+        assert!(menu.contains_key("companion-running-projects"));
+        assert!(!menu.contains_key("activity-recent"));
+        let checked = menu
+            .keys()
+            .map(String::as_str)
+            .filter(|id| id.starts_with("menu-check-composer-destination-"))
+            .collect::<Vec<_>>();
+        assert_eq!(checked, ["menu-check-composer-destination-13"]);
+        assert_inside(
+            menu[checked[0]],
+            menu["composer-destination-13"],
+            "Running mark",
+        );
+    }
+}
+
+#[test]
+fn revamp_workspace_more_routes_keep_the_origin_and_native_draft() {
+    for (scene, size) in [
+        ("screen-38-journey", (1363, 936)),
+        ("screen-38-journey-daylight", (950, 816)),
+    ] {
+        let result = scene_manifest(scene, size);
+        let routes = result["routes"].as_array().expect("More action results");
+        assert_eq!(routes.len(), 30);
+        for (view, group) in ["Board", "Focus", "Timeline"]
+            .into_iter()
+            .zip(routes.as_chunks::<10>().0)
+        {
+            for (id, route) in [4, 7, 5, 13, 22, 21, 14, 16, 6, 20].into_iter().zip(group) {
+                assert_eq!(route["from"], view);
+                assert_eq!(route["screen"], id);
+                assert_eq!(
+                    route["opened"], view,
+                    "{size:?}: {view} → {id} replaced the workspace"
+                );
+                assert_eq!(
+                    route["back"], view,
+                    "{size:?}: {view} → {id} changed the return view"
+                );
+                let page = geometry(route);
+                if id == 7 {
+                    assert!(page.contains_key("projects-new"));
+                    assert!(route["menuGeometry"].is_null());
+                    continue;
+                }
+                let menu: BTreeMap<String, Rect> =
+                    serde_json::from_value(route["menuGeometry"].clone()).expect("reopened menu");
+                let marks = menu
+                    .keys()
+                    .filter(|k| k.starts_with("menu-check-composer-destination-"))
+                    .collect::<Vec<_>>();
+                let expected = format!("menu-check-composer-destination-{id}");
+                assert_eq!(marks, [&expected], "{size:?}: {view} → {id}: checked row");
+                let row = menu[&format!("composer-destination-{id}")];
+                let mark = menu[&expected];
+                assert!(
+                    left(mark) >= left(row)
+                        && right(mark) <= right(row)
+                        && top(mark) >= top(row)
+                        && bottom(mark) <= bottom(row)
+                        && mark[2] > 0.
+                        && mark[3] > 0.,
+                    "{size:?}: {view} → {id}: {mark:?} outside {row:?}"
+                );
+                for name in [
+                    "composer-dock",
+                    "composer-input",
+                    "composer-more",
+                    "compose",
+                    "status-footer",
+                    "workbench-inspector",
+                ] {
+                    assert_eq!(
+                        page[name], menu[name],
+                        "{size:?}: {view} → {id}: {name} moved"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn revamp_numbered_voice_destinations_survive_the_first_connected_read() {
+    for viewport in [(1363, 936), (950, 816)] {
+        let frame = [0., 0., viewport.0 as f32, viewport.1 as f32];
+        for (scene, heading) in [
+            ("screen-28", "voice-lab-now=Kore · Direct"),
+            ("screen-29", "voice-lab-now=vesper · Direct"),
+            ("screen-30", "voice-lab-persona-guide"),
+            ("screen-112", "voice-conversation-status"),
+        ] {
+            let probes = screen_probes_at(scene, viewport);
+            assert!(
+                probes.contains_key("voice-lab"),
+                "{scene} closed before display"
+            );
+            assert_inside(probes[heading], probes["voice-lab"], heading);
+            assert_inside(probes[heading], frame, heading);
+            assert!(
+                !probes.contains_key("voice-strip"),
+                "{scene} started voice chat"
+            );
+            if scene == "screen-30" {
+                assert_inside(probes["voice-lab-cue-felt"], frame, scene);
+            }
+        }
+    }
+    let narrow = screen_probes_at("screen-30", (899, 816));
+    assert!(narrow.contains_key("voice-lab-sounds-summary"));
+    assert!(!narrow.contains_key("voice-lab-voices"));
+}
+
+#[test]
+fn revamp_project_review_steps_keep_the_empty_detail_after_the_page_update() {
+    for (scene, size) in [
+        ("screen-83-review", (1363, 936)),
+        ("screen-83-review-daylight", (950, 816)),
+    ] {
+        let page = screen_probes_at(scene, size);
+        assert!(page.contains_key("review-end"));
+        assert!(page.contains_key("projects-empty-back"));
+        assert!(page.contains_key("session-library-rail-page-86"));
+        assert!(!page.contains_key("projects-new"));
+    }
+}
+
+#[test]
+fn revamp_composer_review_keeps_the_requested_menu_when_account_identity_arrives() {
+    for (id, target) in [
+        (34, "choose-files"),
+        (35, "model-menu-custom"),
+        (36, "composer-destination-56"),
+        (37, "composer-destination-28"),
+        (38, "composer-destination-13"),
+        (44, "catalog-retry"),
+    ] {
+        let page = screen_probes_at(&format!("screen-{id}-review"), (1363, 936));
+        assert!(page.contains_key("review-end"));
+        assert!(page.contains_key("composer-menu"), "#{id} lost its menu");
+        assert_inside(page[target], page["composer-menu"], target);
+    }
+}
+
+#[test]
+fn revamp_skill_conflict_offers_both_exact_winners_and_recovery_links() {
+    for (scene, size) in [
+        ("screen-95", (1363, 936)),
+        ("screen-95-daylight", (950, 816)),
+    ] {
+        let page = screen_probes_at(scene, size);
+        let panel = page["system-panel"];
+        for key in [
+            "Keep skill-a over skill-b",
+            "Keep skill-b over skill-a",
+            "management-conflict-requests",
+            "management-conflict-history",
+        ] {
+            assert_inside(page[key], panel, key);
+        }
+        assert!(right(page["Keep skill-a over skill-b"]) < left(page["Keep skill-b over skill-a"]));
+    }
+}
+
+#[test]
+fn revamp_index_from_projects_opens_the_requested_composer_menu() {
+    let page = screen_probes_at("screen-34-from-projects", (1363, 936));
+    assert!(page.contains_key("review-end"));
+    assert!(page.contains_key("composer-dock"));
+    assert!(page.contains_key("composer-menu"));
+    assert_inside(page["choose-files"], page["composer-menu"], "Attach");
+}
+
+#[test]
+fn revamp_index_from_projects_opens_the_requested_session_tool() {
+    let page = screen_probes_at("screen-80-from-projects-daylight", (950, 816));
+    assert!(page.contains_key("review-end"));
+    assert!(page.contains_key("session-tools"));
+    assert!(page.contains_key("recall-memory-settings"));
+    assert!(page.contains_key("recall-view-context"));
+}
+
+#[test]
+fn revamp_recall_page_offers_one_view_context_action_beside_memory_settings() {
+    for (scene, size) in [
+        ("screen-80", (1363, 936)),
+        ("screen-80-daylight", (950, 816)),
+    ] {
+        let page = screen_probes_at(scene, size);
+        let settings = page["recall-memory-settings"];
+        let context = page["recall-view-context"];
+        assert!(page.contains_key("recall-source-rec_sample_1#1"));
+        assert!(
+            !page.contains_key("recall-view-context#2"),
+            "duplicate View context action on {scene}"
+        );
+        assert_eq!(top(settings), top(context));
+        assert!(right(settings) < left(context));
+    }
+}
+
+#[test]
+fn revamp_numbered_busy_preview_uses_one_retry_and_no_second_alert() {
+    for viewport in [(1363, 936), (950, 816), (899, 816)] {
+        let scene = screen_probes_at("screen-46", viewport);
+        assert!(
+            scene.contains_key("voice-lab-recovery"),
+            "missing recovery at {viewport:?}"
+        );
+        assert_inside(
+            scene["voice-lab-retry"],
+            scene["voice-lab-recovery"],
+            "Retry",
+        );
+        assert_inside(
+            scene["voice-lab-retry"],
+            [0., 0., viewport.0 as f32, viewport.1 as f32],
+            "Retry",
+        );
+        assert!(
+            !scene.contains_key("voice-lab-error"),
+            "duplicate alert and Retry"
+        );
+        assert!(!scene.contains_key("voice-lab-retry#2"));
+        assert!(!scene.contains_key("voice-lab-disclosure"));
+        assert!(!scene.contains_key("voice-strip"));
+    }
+}
+
+#[test]
+fn revamp_numbered_context_selects_the_recorded_compaction_not_the_latest_turn() {
+    for viewport in [(1363, 936), (950, 816)] {
+        let overview = screen_probes_at("screen-14", viewport);
+        let compaction = screen_probes_at("screen-41", viewport);
+        for scene in [&overview, &compaction] {
+            assert!(
+                scene.contains_key("companion-compaction-jump"),
+                "the chart must include a completed compaction"
+            );
+            assert!(scene.contains_key("companion-context-turn-prev"));
+            assert!(scene.contains_key("companion-context-turn-next"));
+        }
+        assert!(!overview.contains_key("companion-compaction-detail"));
+        assert_inside(
+            compaction["companion-compaction-detail"],
+            [0., 0., viewport.0 as f32, viewport.1 as f32],
+            "selected compaction",
+        );
+    }
 }
 
 #[test]

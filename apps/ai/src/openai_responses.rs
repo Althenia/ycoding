@@ -312,9 +312,9 @@ fn compaction(value: &JsonValue) -> bool {
 fn configuration_update(value: &JsonValue) -> bool {
     get(value, "type").and_then(json::text) == Some("configuration_update")
 }
-pub fn prune_messages(request: &Request) -> Vec<Message> {
+fn input_boundary(request: &Request) -> Option<(usize, usize)> {
     if openai_options::store(request) != Some(false) {
-        return request.messages.clone();
+        return None;
     }
     let boundaries = request
         .messages
@@ -353,20 +353,46 @@ pub fn prune_messages(request: &Request) -> Vec<Message> {
                 })
         })
         .collect::<Vec<_>>();
-    let Some((message, part, remote)) = boundaries.last().copied() else {
-        return request.messages.clone();
-    };
+    let (message, part, remote) = boundaries.last().copied()?;
     if remote {
-        return request.messages[boundaries
-            .iter()
-            .rev()
-            .nth(1)
-            .map(|(message, _, _)| message + 1)
-            .unwrap_or(0)..]
-            .to_vec();
+        return Some((
+            boundaries
+                .iter()
+                .rev()
+                .nth(1)
+                .map(|(message, _, _)| message + 1)
+                .unwrap_or(0),
+            0,
+        ));
     }
+    Some((message, part))
+}
+
+fn continuation_start(request: &Request) -> Option<usize> {
+    (openai_options::store(request) == Some(true)
+        && openai_options::previous_response_id(request).is_some())
+    .then(|| {
+        openai_options::safe_integer(openai_options::value(request, "continuationInputStart"))
+            .unwrap_or(0)
+            .min(request.messages.len())
+    })
+}
+
+pub(crate) fn message_window(request: &Request) -> (usize, Option<usize>, bool) {
+    let boundary = input_boundary(request);
+    (
+        boundary.map_or(0, |(message, _)| message),
+        continuation_start(request),
+        boundary.is_some(),
+    )
+}
+
+pub fn prune_messages(request: &Request) -> Vec<Message> {
+    let (message, part) = input_boundary(request).unwrap_or((0, 0));
     let mut messages = request.messages[message..].to_vec();
-    messages[0].content = messages[0].content[part..].to_vec();
+    if part > 0 {
+        messages[0].content = messages[0].content[part..].to_vec();
+    }
     messages
 }
 fn assistant_phase(part: &crate::llm::TextPart) -> Option<&LosslessString> {
@@ -404,10 +430,9 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     let marked = openai_options::breakpoints(request);
     let listed = openai_options::listed_content(request);
     let store = openai_options::store(request);
-    let continuation =
-        store == Some(true) && openai_options::previous_response_id(request).is_some();
+    let continuation = continuation_start(request);
     let mut input = Vec::new();
-    if !continuation && !request.system.is_empty() {
+    if continuation.is_none() && !request.system.is_empty() {
         let text = join(request.system.iter().map(|part| part.text.clone()), "\n");
         let content = if marked && request.system.iter().any(|part| part.cache.is_some()) {
             JsonValue::Array(vec![text_block(text, true)])
@@ -416,13 +441,7 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
         };
         input.push(json::object([("role", s("system")), ("content", content)]));
     }
-    let start = if continuation {
-        openai_options::safe_integer(openai_options::value(request, "continuationInputStart"))
-            .unwrap_or(0)
-            .min(request.messages.len())
-    } else {
-        0
-    };
+    let start = continuation.unwrap_or(0);
     for message in prune_messages(request).iter().skip(start) {
         let provider =
             if crate::effort::update(message, crate::effort::Provider::OpenRouter).is_some() {

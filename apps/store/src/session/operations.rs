@@ -364,6 +364,7 @@ fn purge_history(tx: &mut Write<'_>, session: &LosslessString) -> Result<bool, E
             remove_row::<InstructionEntryTable>,
         )?
         && crate::resources::purge_session_rows(tx, &prefix)?
+        && purge_videos(tx, session)?
         && crate::resources::purge_kv_prefix(tx, &voice_wake_prefix(session).into())?
         && super::captured::purge(tx, session)?
         && purge_rows::<MessageTable>(tx, MESSAGE_SEQUENCE_INDEX, &prefix, |row| Some(&row.data))?
@@ -377,6 +378,34 @@ fn purge_history(tx: &mut Write<'_>, session: &LosslessString) -> Result<bool, E
                 &prefix,
                 remove_row::<super::TranscriptBodyTable>,
             )?)))
+}
+
+fn purge_videos(tx: &mut Write<'_>, session: &LosslessString) -> Result<bool, Error> {
+    let prefix = video_job_prefix(session);
+    let key = prefix.as_str().into();
+    while tx.has_room() {
+        let Some(row) = crate::resources::first_kv(tx, &key)? else {
+            return Ok(true);
+        };
+        if let Some(id) = row.key.as_str().and_then(|k| k.strip_prefix(&prefix))
+            && id.strip_prefix("vid_").is_some_and(|suffix| {
+                suffix.len() == 32
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        {
+            crate::resources::remove_kv(tx, &format!("video-active:{id}").into())?;
+            crate::resources::set_kv(
+                tx,
+                &format!("video-retired:{id}").into(),
+                &Document::new(JsonValue::String(id.into()))?,
+                row.time_updated,
+            )?;
+        }
+        crate::resources::remove_kv(tx, &row.key)?;
+    }
+    Ok(false)
 }
 
 fn purge_jobs(tx: &mut Write<'_>, session: &LosslessString) -> Result<bool, Error> {
@@ -850,6 +879,13 @@ pub fn delete_task(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Erro
 fn voice_wake_prefix(session: &LosslessString) -> String {
     format!(
         "voice-wake:{}:",
+        ycoding_schema::stringify_json(&JsonValue::String(session.clone()))
+    )
+}
+
+pub fn video_job_prefix(session: &LosslessString) -> String {
+    format!(
+        "video-job:{}:",
         ycoding_schema::stringify_json(&JsonValue::String(session.clone()))
     )
 }

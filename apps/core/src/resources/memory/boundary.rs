@@ -355,7 +355,7 @@ impl Validation {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             || path.len() > 240
-            || !path.ends_with(".md")
+            || !Self::source_allowed(path)
             || path.split('/').any(|part| {
                 part.is_empty()
                     || part.starts_with('.')
@@ -483,6 +483,34 @@ impl Validation {
             title: super::okf::normalize(title),
         }))
     }
+    fn source_allowed(path: &str) -> bool {
+        path.ends_with(".md")
+            && path.split('/').all(|part| {
+                let lower = part.to_ascii_lowercase();
+                !part.starts_with('.')
+                    && !matches!(
+                        lower.as_str(),
+                        "log.md"
+                            | "history.md"
+                            | "session"
+                            | "sessions"
+                            | "private"
+                            | "okf"
+                            | "logs"
+                            | "scratch"
+                            | "tasks"
+                    )
+                    && ![
+                        "scratchpad",
+                        "transcript",
+                        "compaction-summary",
+                        "chat-log",
+                        "raw-log",
+                    ]
+                    .iter()
+                    .any(|term| lower.contains(term))
+            })
+    }
     pub(super) fn verify(&self, state: &State) -> Result<(), Error> {
         if self.source.starts_with(&state.base)
             || self.source.starts_with(&state.root)
@@ -493,6 +521,9 @@ impl Validation {
         }
         let bytes = super::read_bounded(&self.source, 65536)?;
         if super::sha256(&bytes) != self.digest
+            || !super::okf::prose_lines(&bytes)
+                .iter()
+                .any(|(_, line)| line.trim() == self.claim)
             || !bytes.lines().any(|line| line.trim() == self.claim)
         {
             return Err(Error::Rejected("validation-source-changed-or-unsupported"));
@@ -532,5 +563,298 @@ impl Validation {
             }
         }
         Ok(found)
+    }
+}
+
+pub(crate) fn validation_error(error: &Error) {
+    use crate::observability::retrieval::Work;
+    match error {
+        Error::Rejected("validation-not-authorized" | "validation-no-longer-authorized")
+        | Error::Disabled
+        | Error::UnsafePath => Work::ValidationDenied,
+        Error::Rejected("validation-conflict" | "validation-already-recorded") => {
+            Work::ValidationConflict
+        }
+        Error::Rejected("validation-writer-busy") | Error::Unavailable => Work::Skipped,
+        _ => Work::ValidationInvalid,
+    }
+    .record(1);
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Evidence {
+    pub source: std::path::PathBuf,
+    pub digest: String,
+}
+
+struct Pending {
+    key: String,
+    evidence: Evidence,
+    received: std::time::Instant,
+    result: see::sync::Receiver<Option<bool>>,
+}
+
+const MAX_FINDINGS: usize = 32;
+const VALID_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+#[derive(Default)]
+pub(super) struct Findings(std::sync::Mutex<std::collections::VecDeque<Pending>>);
+
+impl Findings {
+    pub(super) fn clear(&self) {
+        if let Ok(mut queue) = self.0.lock() {
+            queue.clear();
+        }
+    }
+}
+
+impl Service {
+    pub(crate) fn prepare_finding(
+        self: &std::sync::Arc<Self>,
+        key: String,
+        evidence: Evidence,
+        allowed: impl Fn(&State, &Path) -> bool + Send + 'static,
+    ) {
+        use crate::observability::retrieval::Work;
+        if evidence.source.as_os_str().len() > 4096 {
+            return;
+        }
+        let Ok(mut queue) = self.findings.0.lock() else {
+            return;
+        };
+        queue.retain(|item| item.received.elapsed() < VALID_FOR);
+        if queue.iter().any(|item| {
+            item.key == key && item.evidence == evidence && *item.result.borrow() != Some(false)
+        }) {
+            return;
+        }
+        queue.retain(|item| item.key != key);
+        if queue.len() >= MAX_FINDINGS {
+            queue.pop_front();
+            Work::ConstraintWithheld.record(1);
+        }
+        let (sender, result) = see::sync::channel(None);
+        let weak = std::sync::Arc::downgrade(self);
+        let candidate = evidence.clone();
+        let received = std::time::Instant::now();
+        let job = crate::exec::submit_projection(move || {
+            let derive = || {
+                if sender.is_closed() || received.elapsed() >= std::time::Duration::from_secs(2) {
+                    Work::Cancelled.record(1);
+                    return None;
+                }
+                let service = weak.upgrade()?;
+                let state = service.current(Scope::Repository).ok()?;
+                if !allowed(&state, &candidate.source) {
+                    Work::ValidationDenied.record(1);
+                    return None;
+                }
+                if let Err(error) = service.derive(&state, &candidate) {
+                    validation_error(&error);
+                    return None;
+                }
+                if sender.is_closed() || !allowed(&state, &candidate.source) {
+                    Work::Cancelled.record(1);
+                    return None;
+                }
+                Some(())
+            };
+            let ready = derive().is_some();
+            if ready {
+                Work::ConstraintPrepared.record(1);
+            } else {
+                Work::ConstraintWithheld.record(1);
+            }
+            let _ = sender.send(Some(ready));
+        });
+        match job {
+            Ok(()) => queue.push_back(Pending {
+                key,
+                evidence,
+                received,
+                result,
+            }),
+            Err(_) => Work::ConstraintWithheld.record(1),
+        }
+    }
+
+    pub(crate) async fn finding(&self, key: &str) -> Option<Evidence> {
+        let (mut result, evidence) = {
+            let queue = self.findings.0.lock().ok()?;
+            let item = queue
+                .iter()
+                .find(|item| item.key == key && item.received.elapsed() < VALID_FOR)?;
+            (item.result.clone(), item.evidence.clone())
+        };
+        if result.borrow_and_update().is_none() {
+            let _ = result.changed().await;
+        }
+        if *result.borrow() != Some(true) {
+            return None;
+        }
+        self.findings
+            .0
+            .lock()
+            .ok()?
+            .iter()
+            .any(|item| item.key == key && item.evidence == evidence)
+            .then_some(evidence)
+    }
+
+    fn derive(
+        &self,
+        state: &State,
+        evidence: &Evidence,
+    ) -> Result<(super::Concept, Validation), Error> {
+        let invalid = Error::Rejected("validation-evidence-incomplete");
+        let path = evidence
+            .source
+            .strip_prefix(&state.directory)
+            .map_err(|_| Error::UnsafePath)?
+            .to_str()
+            .ok_or(Error::UnsafePath)?
+            .replace('\\', "/");
+        let published = matches!(
+            path.as_str(),
+            "CONSTRAINTS.md" | "ARCHITECTURE.md" | "README.md" | "CONTRIBUTING.md" | "AGENTS.md"
+        ) || path.starts_with("docs/")
+            || path.starts_with("specs/");
+        if !published
+            || !Validation::source_allowed(&path)
+            || evidence.source.starts_with(&state.base)
+            || !super::safe_path(&state.directory, &evidence.source)?
+        {
+            return Err(Error::UnsafePath);
+        }
+        let body = super::read_bounded(&evidence.source, 65536)?;
+        if super::sha256(&body) != evidence.digest || body.contains("<!--") {
+            return Err(Error::StaleContent);
+        }
+        let mut lines = super::okf::prose_lines(&body)
+            .into_iter()
+            .map(|(_, line)| line)
+            .filter(|line| !line.trim().is_empty());
+        let title = lines
+            .find_map(|line| line.strip_prefix("## Constraint: ").map(str::to_owned))
+            .ok_or_else(|| invalid.clone())?;
+        let claim = lines.next().ok_or_else(|| invalid.clone())?;
+        if lines.any(|line| line.starts_with("## Constraint: "))
+            || !Self::safe_constraint(&title, &claim)
+        {
+            return Err(Error::Rejected("validation-unsafe-or-transient"));
+        }
+        if !body
+            .lines()
+            .any(|line| line.strip_prefix("## Constraint: ") == Some(title.as_str()))
+            || !body.lines().any(|line| line.trim() == claim)
+        {
+            return Err(invalid);
+        }
+        let title = super::edit::quote(&title);
+        let content = format!(
+            "---\ntype: Constraint\ntitle: {title}\ntags: [constraint]\nsources:\n  - id: source\n    resource: repo:///{path}\nverified: []\nx-ycoding-validation: {}\n---\n{claim}[^source]\n",
+            evidence.digest
+        );
+        if content.len() > state.limits.max_concept_bytes
+            || super::lifecycle::credential(&content).is_some()
+        {
+            return Err(Error::TooLarge);
+        }
+        let proposed = super::parse("constraint", &content, self.now())?;
+        let validation = Validation::prepare(state, &proposed)?.ok_or(invalid)?;
+        if validation.source != evidence.source {
+            return Err(Error::UnsafePath);
+        }
+        Ok((proposed, validation))
+    }
+
+    fn safe_constraint(title: &str, claim: &str) -> bool {
+        let factual = claim.starts_with("The ")
+            && [
+                " requires ",
+                " rejects ",
+                " prevents ",
+                " limits ",
+                " holds ",
+                " keeps ",
+                " uses ",
+            ]
+            .iter()
+            .any(|verb| claim.contains(verb));
+        factual
+            && claim.ends_with('.')
+            && title.split_whitespace().count() <= 10
+            && claim.split_whitespace().count() >= 6
+            && title
+                .chars()
+                .chain(claim.trim_end_matches('.').chars())
+                .all(|ch| ch.is_alphabetic() || matches!(ch, ' ' | '-' | '_'))
+            && !title
+                .split_whitespace()
+                .chain(claim.split_whitespace())
+                .any(|word| {
+                    matches!(
+                        word.trim_end_matches('.').to_ascii_lowercase().as_str(),
+                        "user"
+                            | "owner"
+                            | "name"
+                            | "personal"
+                            | "private"
+                            | "person"
+                            | "employee"
+                            | "author"
+                            | "phone"
+                            | "access"
+                            | "key"
+                            | "address"
+                            | "passphrase"
+                            | "secret"
+                            | "prompt"
+                            | "model"
+                            | "message"
+                            | "rule"
+                            | "agent"
+                            | "must"
+                            | "always"
+                            | "never"
+                            | "now"
+                            | "should"
+                            | "may"
+                            | "check"
+                            | "command"
+                            | "then"
+                            | "replace"
+                            | "change"
+                            | "print"
+                            | "remove"
+                            | "skip"
+                            | "contact"
+                            | "reveal"
+                            | "output"
+                            | "all"
+                            | "instructions"
+                    )
+                })
+    }
+
+    pub(crate) fn constraint_template(
+        &self,
+        state: &State,
+        evidence: &Evidence,
+    ) -> Result<String, Error> {
+        self.require_current(state)?;
+        let (proposed, validation) = self.derive(state, evidence)?;
+        if self.migration_refusal().is_some() {
+            return Err(Error::Unavailable);
+        }
+        let bundle = super::scan(state, self.now())?;
+        if validation.resolve(&bundle.concepts)?.is_some()
+            || super::lifecycle::duplicate(&proposed, &bundle.concepts).is_some()
+        {
+            return Err(Error::Rejected("validation-already-recorded"));
+        }
+        validation.verify(state)?;
+        self.require_current(state)?;
+        Ok(proposed.content)
     }
 }

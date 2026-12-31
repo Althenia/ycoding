@@ -1,4 +1,6 @@
 include!("tool_fixture.rs");
+#[path = "session_tools/history.rs"]
+mod history;
 #[path = "decision_support/mod.rs"]
 mod modes;
 
@@ -457,6 +459,16 @@ impl Harness {
         decisions: Option<decision::engine::DecisionEngine>,
     ) -> Self {
         let fixture = ToolFixture::new().with_guardrail_limits(limits);
+        let store = store::Service::new(fixture.authority.store.client());
+        Self::with_store(fixture, store, title_mode, config, decisions).await
+    }
+    async fn with_store(
+        fixture: ToolFixture,
+        store: store::Service,
+        title_mode: TitleMode,
+        config: &str,
+        decisions: Option<decision::engine::DecisionEngine>,
+    ) -> Self {
         let server = Server::new().await;
         let mut source = parse_json(include_str!(
             "fixtures/model-catalog/models-dev-reasoning.json"
@@ -499,7 +511,6 @@ impl Harness {
         decision_catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai","settings":{{"apiKey":"fixture","baseURL":"{}"}}}}}}}}"#, server.url)).unwrap()]).unwrap();
         let decision_resolver = Arc::new(model::Resolver::new(decision_catalog));
         let credentials = credential::Service::new(fixture.authority.store.client());
-        let store = store::Service::new(fixture.authority.store.client());
         let directory = fixture.root.to_string_lossy().into_owned();
         fixture
             .authority
@@ -4291,10 +4302,8 @@ async fn w40_decide(
     let h = Harness::new(TitleMode::Local, "{}").await;
     h.prompt("First input", "first").await;
     h.server.set(Reply::Text(answer().into()));
-    let context = Context {
-        attribution,
-        ..h.context()
-    };
+    let mut context = h.context();
+    context.attribution = attribution;
     let result = within(h.registry.materialize(&[]).invoke(
         "decision",
         parse_json(request()).unwrap(),

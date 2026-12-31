@@ -537,3 +537,66 @@ fn stale_embeddings_are_evicted_on_modify_and_delete_without_affecting_other_ret
     );
     let _ = HashMap::<String, usize>::new();
 }
+
+#[test]
+fn late_embeddings_do_not_outlive_their_last_document_or_retriever() {
+    use std::sync::mpsc;
+    struct Paused {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl Embedder for Paused {
+        fn embed(
+            &mut self,
+            texts: &[String],
+        ) -> Result<Vec<Vec<f32>>, ycoding_core::resources::recall::error::Error> {
+            self.entered.send(()).unwrap();
+            self.release.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(vec![basis_vec(&[(0, 1.0)]); texts.len()])
+        }
+    }
+    let (entered, started) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let semantic = Semantic::with_embedder(
+        Config::new(std::path::PathBuf::new(), None),
+        Box::new(Paused { entered, release }),
+    );
+    let open = || Retriever::open(None, Some(semantic.clone()), Calibration::default());
+    let document = doc(Kind::Concept, "lease", "Lease", "", "One active writer.");
+    let begin = |retriever: &Retriever| {
+        sync(retriever, std::slice::from_ref(&document));
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+    };
+    let settle = || {
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while semantic.pending() != 0 {
+            assert!(Instant::now() < deadline, "the embedding did not settle");
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+    };
+    let first = open();
+    begin(&first);
+    sync(&first, &[]);
+    settle();
+    assert!(
+        semantic.cache().is_empty(),
+        "deleted chunk was restored by late inference"
+    );
+    begin(&first);
+    let other = open();
+    sync(&other, std::slice::from_ref(&document));
+    drop(first);
+    settle();
+    assert_eq!(semantic.cache().len(), 1);
+    drop(other);
+    assert!(semantic.cache().is_empty());
+    let last = open();
+    begin(&last);
+    drop(last);
+    settle();
+    assert!(
+        semantic.cache().is_empty(),
+        "closed retriever repopulated its cache"
+    );
+}

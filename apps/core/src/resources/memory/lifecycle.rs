@@ -441,7 +441,7 @@ fn set_generated(content: &str, by: &str, now: DateTime<Utc>) -> Result<String, 
         .ok_or(Error::Rejected("extension-preservation-ambiguous"))
 }
 
-fn duplicate(proposed: &Concept, others: &[Concept]) -> Option<String> {
+pub(super) fn duplicate(proposed: &Concept, others: &[Concept]) -> Option<String> {
     let meta = &proposed.summary.meta;
     let title = meta.title.as_deref().map(okf::normalize);
     let tokens = format::words(&proposed.body).ok()?;
@@ -506,7 +506,7 @@ pub fn supersession_chain(start: &str, concepts: &[Concept]) -> BTreeSet<String>
     seen
 }
 
-fn credential(content: &str) -> Option<&'static str> {
+pub(super) fn credential(content: &str) -> Option<&'static str> {
     let boundary = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
     let run = |prefix: &str, minimum: usize, accepts: fn(char) -> bool| {
         content.match_indices(prefix).any(|(at, _)| {

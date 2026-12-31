@@ -1,3 +1,4 @@
+mod cue_profile;
 mod support;
 
 use prost::{Message, Name};

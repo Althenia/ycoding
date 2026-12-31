@@ -21,6 +21,280 @@
         "knowledgeRoot": {
           "type": "string"
         },
+        "retrieval": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "loadedRevision": {
+              "type": "string"
+            },
+            "dimensions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "state": {
+              "enum": [
+                "unknown",
+                "missing",
+                "installed",
+                "verifying",
+                "loading",
+                "ready",
+                "degraded",
+                "failed"
+              ]
+            },
+            "fallback": {
+              "enum": [
+                "not_installed",
+                "integrity",
+                "configuration",
+                "initialization",
+                "worker",
+                "not_ready",
+                "unprepared",
+                "incomplete_coverage"
+              ]
+            },
+            "lexicalOnly": {
+              "type": "boolean"
+            },
+            "paused": {
+              "type": "boolean"
+            },
+            "profileDigest": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "restartRequired": {
+              "type": "boolean"
+            },
+            "stagedProfile": {
+              "enum": ["BAAI/bge-small-en-v1.5", "intfloat/multilingual-e5-small"]
+            },
+            "rollbackProfile": {
+              "enum": ["BAAI/bge-small-en-v1.5", "intfloat/multilingual-e5-small"]
+            },
+            "profileFallback": {
+              "enum": ["activation_failed", "selection_unavailable"]
+            },
+            "coverage": {
+              "type": "object",
+              "properties": {
+                "generation": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "documents": {
+                  "type": "object",
+                  "properties": {
+                    "eligible": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "complete": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "partial": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "queued": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "dropped": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "failed": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "missing": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "eligible",
+                    "complete",
+                    "partial",
+                    "queued",
+                    "dropped",
+                    "failed",
+                    "missing"
+                  ],
+                  "additionalProperties": false
+                },
+                "chunks": {
+                  "type": "object",
+                  "properties": {
+                    "eligible": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "complete": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "partial": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "queued": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "dropped": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "failed": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "missing": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "eligible",
+                    "complete",
+                    "partial",
+                    "queued",
+                    "dropped",
+                    "failed",
+                    "missing"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "generation",
+                "documents",
+                "chunks"
+              ],
+              "additionalProperties": false
+            },
+            "queue": {
+              "type": "object",
+              "properties": {
+                "pending": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "retries": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "stale": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "failures": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "dropped": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "oldestMicros": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "pending",
+                "bytes",
+                "retries",
+                "stale",
+                "failures",
+                "dropped"
+              ],
+              "additionalProperties": false
+            },
+            "cache": {
+              "type": "object",
+              "properties": {
+                "entries": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "budget": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "evictions": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "queryHits": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "queryMisses": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "coalesced": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "writeErrors": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "compactions": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "lockWaitMicros": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "entries",
+                "bytes",
+                "budget",
+                "evictions",
+                "queryHits",
+                "queryMisses",
+                "coalesced",
+                "writeErrors",
+                "compactions",
+                "lockWaitMicros"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "model",
+            "revision",
+            "dimensions",
+            "state",
+            "lexicalOnly",
+            "paused"
+          ],
+          "additionalProperties": false
+        },
         "embedding": {
           "type": "string"
         },

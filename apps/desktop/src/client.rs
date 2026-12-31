@@ -1627,6 +1627,9 @@ impl Client for NativeClient {
 }
 
 pub(crate) fn transcript_event_kind(kind: &str) -> bool {
+    if kind == "session.recall.recorded.2" {
+        return true;
+    }
     let kind = kind.strip_suffix(".1").unwrap_or(kind);
     matches!(kind, "session.cue.detected" | "session.recall.recorded")
         || ycoding_client::lifecycle::is_event(kind)

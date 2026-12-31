@@ -235,3 +235,38 @@ fn anchors_are_not_part_of_any_other_launch_field() {
         assert_eq!(field(&with, key), field(&without, key), "{key}");
     }
 }
+
+#[test]
+fn request_measurement_accepts_unsubmitted_only_in_the_new_version() {
+    let kind = "session.provider.request.recorded";
+    let old = recorded(None);
+    let empty = old
+        .replace(r#""attempts":1"#, r#""attempts":0"#)
+        .replace(r#""input":1"#, r#""input":0"#);
+    assert!(decode(kind, 1, &empty).is_err());
+    let v2 = empty.replace(
+        r#""time":1"#,
+        r#""time":1,"usageReported":false,"outcome":"cancelled""#,
+    );
+    assert!(decode(kind, 2, &v2).is_err());
+    let v3 = v2.replace(
+        r#""time":1"#,
+        r#""time":1,"measurementVersion":2,"exposures":[],"pricedAttempts":0,"reportedAttempts":0"#,
+    );
+    let data = decode(kind, 3, &v3).expect("a cancelled, unsent request has no physical attempts");
+    assert_eq!(field(&data, "attempts"), Some(&JsonValue::Number(0.0)));
+    assert_eq!(
+        field(&data, "pricedAttempts"),
+        Some(&JsonValue::Number(0.0))
+    );
+    for invalid in [
+        v3.replace("cancelled", "completed"),
+        v3.replace(r#""attempts":0"#, r#""attempts":-1"#),
+        v3.replace(r#""request":1"#, r#""request":0"#),
+        v3.replace(r#""pricedAttempts":0"#, r#""pricedAttempts":1"#),
+        v3.replace(r#""measurementVersion":2"#, r#""measurementVersion":42"#),
+        v3.replace(r#""exposures":[]"#, r#""exposures":[{}]"#),
+    ] {
+        assert!(decode(kind, 3, &invalid).is_err());
+    }
+}

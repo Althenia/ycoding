@@ -1,4 +1,5 @@
 use super::{Future, history, macos::NativeClient, types::*};
+use crate::session::orchestration::retirement::{ResourceHold, ResourceOwners};
 use futures_channel::oneshot;
 use see::sync as watch;
 use serde_json::{Value, json};
@@ -49,12 +50,14 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 struct Claim {
+    _ownership: ResourceHold,
     location: u64,
     session: String,
     revision: String,
     elements: Vec<Value>,
 }
 struct Active {
+    _ownership: ResourceHold,
     location: u64,
     session: String,
     call: String,
@@ -68,6 +71,7 @@ struct Display {
 }
 #[derive(Clone)]
 struct Staged {
+    _ownership: ResourceHold,
     session: String,
     target: Target,
     frame: super::electron::Rect,
@@ -82,6 +86,7 @@ struct State {
 }
 
 pub struct Coordinator {
+    resources: ResourceOwners,
     invoke: Arc<dyn Invoke>,
     platform: String,
     state: Mutex<State>,
@@ -100,6 +105,7 @@ pub struct Service {
 impl Coordinator {
     pub fn new(invoke: Arc<dyn Invoke>, platform: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
+            resources: ResourceOwners::default(),
             invoke,
             platform: platform.into(),
             state: Mutex::new(State::default()),
@@ -187,6 +193,7 @@ impl Coordinator {
             }
         }
         let active = Arc::new(Active {
+            _ownership: self.resources.hold(request.owner.session_id.clone().into()),
             location,
             session: request.owner.session_id.clone(),
             call: request.owner.call_id.clone(),
@@ -210,6 +217,10 @@ impl Coordinator {
         }
         Ok(())
     }
+    pub fn owns_resources(&self, session: &str) -> bool {
+        self.resources.held(&session.into())
+    }
+
     pub async fn release_session(self: &Arc<Self>, session: &str) -> Result<(), Error> {
         let locations = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,7 +464,7 @@ impl Service {
             if request.operation==Operation::DesktopStage {
                 let frame=frame(output.detail.get("originalFrame")).ok_or_else(||NativeError::new(Code::InvalidResponse,"The native stage response omitted the original window frame",Outcome::Unknown))?;
                 let target=request.target.clone().ok_or_else(||NativeError::new(Code::InvalidRequest,"Stage requires an explicit target",Outcome::NotStarted))?;
-                self.coordinator.state.lock().unwrap_or_else(|e|e.into_inner()).staged.insert((self.location,target.key()),Staged {session:request.owner.session_id.clone(),target,frame});
+                self.coordinator.state.lock().unwrap_or_else(|e|e.into_inner()).staged.insert((self.location,target.key()),Staged {_ownership:self.coordinator.resources.hold(request.owner.session_id.clone().into()), session:request.owner.session_id.clone(),target,frame});
             }
             if *call.active.cancellation.borrow() {
                 return Err(if request.operation.mutating() {
@@ -464,7 +475,7 @@ impl Service {
             if let Some(target)=&request.target {
                 let mut state=self.coordinator.state.lock().unwrap_or_else(|e|e.into_inner());
                 if request.operation==Operation::FinderMove {state.claims.remove(&target.key());}
-                if request.operation!=Operation::FinderMove {state.claims.insert(target.key(),Claim {location:self.location,session:request.owner.session_id.clone(),revision:output.revision.clone(),elements:output.detail.get("elements").and_then(Value::as_array).cloned().unwrap_or_default()});}
+                if request.operation!=Operation::FinderMove {state.claims.insert(target.key(),Claim {_ownership:self.coordinator.resources.hold(request.owner.session_id.clone().into()),location:self.location,session:request.owner.session_id.clone(),revision:output.revision.clone(),elements:output.detail.get("elements").and_then(Value::as_array).cloned().unwrap_or_default()});}
             }
             if request.operation==Operation::DesktopUnstage {self.remove_staged(&call.active.target)?;}
             Ok(output)
@@ -603,6 +614,10 @@ impl Service {
             state.claims.insert(
                 key,
                 Claim {
+                    _ownership: self
+                        .coordinator
+                        .resources
+                        .hold(request.owner.session_id.clone().into()),
                     location: self.location,
                     session: request.owner.session_id.clone(),
                     revision,

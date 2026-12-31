@@ -296,7 +296,9 @@ impl Reset {
         let event = value.downcast_ref::<super::Event>()?;
         let kind = match event.type_.as_str()? {
             "session.provider.request.recorded.1" => EVENT_V1,
-            "session.provider.request.recorded.2" => EVENT_V2,
+            "session.provider.request.recorded.2" | "session.provider.request.recorded.3" => {
+                EVENT_V2
+            }
             _ => return None,
         };
         let JsonValue::Object(fields) = &event.data else {

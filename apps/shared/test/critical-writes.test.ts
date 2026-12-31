@@ -332,6 +332,41 @@ test("a queued edit occupies an intent slot once and a lost acknowledgement neve
   } finally { f.transport.close() }
 })
 
+test("a guarded interruption carries the exact run once and never downgrades to an ordinary interrupt", async () => {
+  const input = { signalOnly: true, expectedExecutionID: "source:123" }
+  const older = () => createRelayConnection(
+    PeerRole.REMOTE_CLIENT, crypto.randomUUID(), fixtureSourceEpoch, 0, new ReservationBudget(32 * 1024 * 1024),
+    () => "b".repeat(64),
+  )
+  for (const mismatch of [false, true]) {
+    const f = transportFixture(mismatch ? { peerConnection: older } : {})
+    const socket = f.sockets[0]!
+    try {
+      for (const invalid of [{ expectedExecutionID: "source:123" }, { ...input, signalOnly: false }, { ...input, expectedExecutionID: "" }, { ...input, expectedExecutionID: "x".repeat(129) }, { ...input, expectedExecutionID: 123 }]) {
+        const denied = f.transport.request("session.interrupt", { sessionID, input: invalid })
+        expect(socket.dispatches).toHaveLength(0)
+        expect(await denied).toMatchObject({ status: "failed", error: { code: "invalid_message" } })
+      }
+      const request = f.transport.request("session.interrupt", { sessionID, input })
+      if (mismatch) {
+        expect(await request).toMatchObject({ status: "failed", error: { code: "invalid_message" } })
+        expect(socket.dispatches).toHaveLength(0)
+        const ordinary = f.transport.request("session.interrupt", { sessionID, input: { signalOnly: true } })
+        expect(socket.requests()).toMatchObject([{ operation: "session.interrupt", sessionID, input: { signalOnly: true } }])
+        socket.result(socket.dispatches[0]!, { data: {} })
+        expect((await ordinary).status).toBe("ok")
+        continue
+      }
+      expect(socket.requests()).toMatchObject([{ operation: "session.interrupt", sessionID, input }])
+      socket.drop(1012, "restart")
+      expect((await request).status).toBe("unknown")
+      f.advance(2)
+      f.sockets[1]!.open()
+      expect(f.sockets.flatMap(peer => peer.requests())).toHaveLength(1)
+    } finally { f.transport.close() }
+  }
+})
+
 test("unsupported Remote capture never becomes a plain start and ordinary join stays usable", async () => {
   const older = () => createRelayConnection(
     PeerRole.REMOTE_CLIENT, crypto.randomUUID(), fixtureSourceEpoch, 0, new ReservationBudget(32 * 1024 * 1024),

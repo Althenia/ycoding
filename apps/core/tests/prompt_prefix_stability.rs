@@ -20,6 +20,8 @@ use ycoding_core::{
 use ycoding_schema::{DomainDecode, parse_json, session, session_message, session_pending};
 #[path = "session_support/guardrails.rs"]
 mod guardrails;
+#[path = "prompt_prefix_stability/history.rs"]
+mod history_budget;
 #[path = "prompt_support/continuity.rs"]
 mod project_context;
 #[path = "prompt_support/project_runtime.rs"]
@@ -556,9 +558,7 @@ fn check_prefix(
     for (index, (item, received)) in before.iter().zip(after).enumerate() {
         if stringify_json(item) != stringify_json(received) {
             return Err(format!(
-                "{transition}: serialized input changed at index {index}\nexpected: {}\nactual: {}",
-                stringify_json(item),
-                stringify_json(received)
+                "{transition}: serialized input changed at index {index}"
             ));
         }
     }
@@ -1344,6 +1344,168 @@ data: {"type":"response.completed","response":{"id":"resp_launch","status":"comp
         ],
         "subagent tool round",
     );
+}
+
+#[compio::test]
+async fn subscription_image_tool_and_skill_addresses_survive_a_rejected_edit_and_next_prompt() {
+    use ycoding_core::{
+        resources::mcp,
+        tools::{
+            builtin::{image_gen::ImageGen, read::Read, skill::SkillTool},
+            policy::forms::Forms,
+            registry::Options,
+        },
+    };
+    let fixture = tool_fixture::ToolFixture::new();
+    let tools = registry();
+    let store = support::store();
+    initial_context(&store);
+    let sessions = Service::new(store.client());
+    let server = Arc::new(
+        mcp::Service::new(
+            &[],
+            fixture.root.clone(),
+            "1".into(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let _registration = tools
+        .register(
+            vec![
+                (
+                    "video_gen".into(),
+                    Arc::new(ycoding_core::tools::builtin::video_gen::VideoGen {
+                        paths: fixture.paths(),
+                        files: Arc::default(),
+                        policy: fixture.policy.clone(),
+                        sessions: sessions.clone(),
+                        attachments: Arc::new(attachment_store::Store::new(fixture.root.join("data")).unwrap()),
+                        jobs: Default::default(),
+                        notices: None,
+                        authority: ycoding_core::platform::interaction::Authority::new(Default::default()),
+                        downloads: fixture.root.join("Downloads"),
+                    }),
+                ),
+                (
+                    "image_gen".into(),
+                    Arc::new(ImageGen {
+                        credentials: credential::Service::new(store.client()),
+                        auth: Default::default(),
+                        antigravity: ycoding_core::tools::builtin::antigravity::CatalogSource::new(
+                            None, None,
+                        ),
+                        models: Arc::new(model::Resolver::new(Default::default())),
+                        executor: Arc::new(ycoding_ai::route::Executor::from_factory(|| {
+                            panic!("rejected edits do not dispatch")
+                        })),
+                        forms: Forms::new(
+                            fixture.authority.authority(),
+                            fixture.authority.publisher(),
+                        ),
+                        paths: fixture.paths(),
+                        files: Arc::default(),
+                        policy: fixture.policy.clone(),
+                        sessions: sessions.clone(),
+                        attachments: Arc::new(
+                            attachment_store::Store::new(fixture.root.join("data")).unwrap(),
+                        ),
+                    }),
+                ),
+                (
+                    "skill".into(),
+                    Arc::new(SkillTool {
+                        skills: Arc::new(maitake_sync::Mutex::new(
+                            ycoding_core::resources::skill::Service::new(&fixture.root),
+                        )),
+                        mcp: Arc::downgrade(&server),
+                        sessions: sessions.clone(),
+                        policy: fixture.policy.clone(),
+                        reader: Read {
+                            paths: fixture.paths(),
+                            policy: fixture.policy.clone(),
+                            instructions: Arc::new(
+                                ycoding_core::session::read_instructions::Service::new(
+                                    sessions.clone(),
+                                    fixture.root.clone(),
+                                    Arc::new(ycoding_core::resources::config::Configuration::load(ycoding_core::resources::config::LoadOptions {
+                                        roots: ycoding_core::resources::config::Roots::development(&fixture.root).unwrap(),
+                                        directory: fixture.root.clone(), project: false, file: None, content: None, env: Default::default(),
+                                    }).unwrap()),
+                                ),
+                            ),
+                            collator: Arc::new(|left, right| left.cmp(right)),
+                        },
+                    }),
+                ),
+            ],
+            Options::direct(),
+        )
+        .unwrap();
+    admit(&sessions).await;
+    const REJECTED: &str = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_image\",\"call_id\":\"call_image\",\"type\":\"function_call\",\"name\":\"image_gen\",\"arguments\":\"{\\\"operation\\\":\\\"edit\\\",\\\"prompt\\\":\\\"orange\\\"}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_image\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    let (endpoint, requests, peer) =
+        self::server(vec![REJECTED, RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store, &endpoint, tools,
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "edit without source");
+    let wire: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&second)).unwrap();
+    let defs = wire["tools"].as_array().unwrap();
+    for (name, fields) in [
+        (
+            "image_gen",
+            &["operation", "provider", "references", "savePath"][..],
+        ),
+        (
+            "video_gen",
+            &[
+                "operation",
+                "model",
+                "inputs",
+                "duration",
+                "extendBy",
+                "savePath",
+                "jobID",
+            ][..],
+        ),
+        ("skill", &["id", "server", "uri", "resource"][..]),
+    ] {
+        let tool = defs.iter().find(|tool| tool["name"] == name).unwrap();
+        for field in fields {
+            assert!(
+                tool["parameters"]["properties"].get(*field).is_some(),
+                "missing {name}.{field}"
+            );
+        }
+    }
+    assert!(wire["input"].as_array().unwrap().iter().any(|item| {
+        item["type"] == "function_call_output"
+            && item["call_id"] == "call_image"
+            && item["output"]
+                .as_str()
+                .is_some_and(|value| value.contains("exactly one target"))
+    }));
+    admit_input(
+        &sessions,
+        "second",
+        "How should I specify the target?",
+        "steer",
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    let third = requests.recv().await.unwrap();
+    assert_prefix(&second, &third, "image tool recovery next prompt");
+    peer.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    fixture.cleanup();
 }
 
 #[compio::test]
@@ -2292,6 +2454,22 @@ async fn responses_delegation_replays_only_current_references_at_the_child_bound
 }
 
 async fn recall_slot(anthropic: bool, initially_empty: bool, delegate: bool) {
+    check_reference_slot(anthropic, initially_empty, delegate, false).await;
+}
+
+#[compio::test]
+async fn selected_repository_section_survives_the_next_step_on_both_wires() {
+    for anthropic in [false, true] {
+        check_reference_slot(anthropic, false, false, true).await;
+    }
+}
+
+async fn check_reference_slot(
+    anthropic: bool,
+    initially_empty: bool,
+    delegate: bool,
+    section: bool,
+) {
     use ycoding_core::resources::memory::{Options, Repository, Scope, Service as Memory};
     use ycoding_core::tools::policy::{Authority, permissions::Permissions};
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2321,6 +2499,17 @@ async fn recall_slot(anthropic: bool, initially_empty: bool, delegate: bool) {
         })
         .unwrap(),
     );
+    let document = include_str!("../../../docs/okf/cue-recall.md");
+    let query = if section {
+        "Embedding Model"
+    } else {
+        "renderer fixture shared backend harness"
+    };
+    if section {
+        let path = memory.status(Scope::Repository).unwrap().root;
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("cue-recall.md"), document).unwrap();
+    }
     let write_fixture = || {
         memory.write(
             Scope::Repository,
@@ -2330,7 +2519,7 @@ async fn recall_slot(anthropic: bool, initially_empty: bool, delegate: bool) {
             false,
         )
     };
-    if !initially_empty {
+    if !initially_empty && !section {
         write_fixture().await.unwrap();
     }
     let store = support::store();
@@ -2383,13 +2572,7 @@ async fn recall_slot(anthropic: bool, initially_empty: bool, delegate: bool) {
             ycoding_core::tools::registry::Options::direct(),
         )
         .unwrap();
-    admit_input(
-        &service,
-        "input",
-        "renderer fixture shared backend harness",
-        "steer",
-    )
-    .await;
+    admit_input(&service, "input", query, "steer").await;
     let mut replies = if anthropic {
         vec![ANTHROPIC_TOOL, THINKING]
     } else {
@@ -2446,8 +2629,20 @@ async fn recall_slot(anthropic: bool, initially_empty: bool, delegate: bool) {
     };
     let second = requests.recv().await.unwrap();
     let has_reference = |request: &ycoding_schema::JsonValue| {
-        ycoding_schema::stringify_json(request)
-            .contains("renderer fixture shares one backend harness")
+        let wire = ycoding_schema::stringify_json(request);
+        if section {
+            assert!(!wire.contains("## Injection or Abstention"));
+            assert_eq!(wire.matches("## Embedding Model").count(), 1);
+            let start = document.find("## Embedding Model\n").unwrap();
+            let end = start + document[start..].find("\n## ").unwrap() + 1;
+            let content = &document[start..end];
+            let encoded = serde_json::to_string(content).unwrap();
+            let escaped = serde_json::to_string(&encoded).unwrap();
+            return wire.contains(&escaped[1..escaped.len() - 1])
+                && wire.contains("passage")
+                && wire.contains(&ycoding_core::resources::memory::format::sha256(content));
+        }
+        wire.contains("renderer fixture shares one backend harness")
     };
     assert_eq!(has_reference(&first), !initially_empty);
     assert_eq!(has_reference(&second), !initially_empty);
@@ -7030,3 +7225,121 @@ async fn responses_connector_section_names_connectors_and_extends_the_prefix() {
 
 #[path = "prompt_support/meeting.rs"]
 mod meeting;
+
+#[compio::test]
+async fn validated_constraint_template_is_explicit_and_keeps_the_provider_prefix_after_reopen() {
+    use ycoding_core::{
+        resources::memory::{Options, Repository, Scope, Service as Memory},
+        tools::{
+            builtin::read::Read,
+            context::{
+                Context,
+                consumers::{ConsumerFuture, ReadInstructions},
+            },
+            registry::Tool,
+        },
+    };
+    struct NoExtraInstructions;
+    impl ReadInstructions for NoExtraInstructions {
+        fn load(&self, _: Context, _: Vec<std::path::PathBuf>) -> ConsumerFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    const CLAIM: &str = "The transaction writer holds one lease per repository.";
+    const SOURCE: &str = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_source\",\"call_id\":\"call_source\",\"type\":\"function_call\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"CONSTRAINTS.md\\\"}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_source\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    const TEMPLATE: &str = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_template\",\"call_id\":\"call_template\",\"type\":\"function_call\",\"name\":\"memory\",\"arguments\":\"{\\\"action\\\":\\\"template\\\",\\\"kind\\\":\\\"constraint\\\"}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_template\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    let fixture = tool_fixture::ToolFixture::new();
+    let session = fixture.authority.session("ses_one", None, 0, false, None);
+    let dir = &fixture.root;
+    std::fs::create_dir(dir.join(".git")).unwrap();
+    std::fs::write(
+        dir.join("CONSTRAINTS.md"),
+        format!("## Constraint: Writer lease\n\n{CLAIM}\n"),
+    )
+    .unwrap();
+    let memory = Arc::new(
+        Memory::new(Options {
+            home: dir.clone(),
+            directory: dir.clone(),
+            data: dir.join("data"),
+            repository: Some(Repository {
+                directory: dir.clone(),
+                common_directory: dir.join(".git"),
+                worktrees: vec![dir.clone()],
+            }),
+            limits: Default::default(),
+        })
+        .unwrap(),
+    );
+    let tools = registry();
+    let registration = tools
+        .register(
+            vec![
+                (
+                    "read".to_owned(),
+                    Arc::new(Read {
+                        paths: fixture.paths(),
+                        policy: fixture.policy.clone(),
+                        instructions: Arc::new(NoExtraInstructions),
+                        collator: Arc::new(|a, b| a.cmp(b)),
+                    }) as Arc<dyn Tool>,
+                ),
+                (
+                    "memory".to_owned(),
+                    Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                        service: memory.clone(),
+                        sessions: None,
+                        policy: fixture.policy.clone(),
+                    }),
+                ),
+            ],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    let (endpoint, requests, server) =
+        server(vec![SOURCE, TEMPLATE, RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let runner = || {
+        Coordinator::new(Arc::new(responses_local_with_agent(
+            &store,
+            &endpoint,
+            tools.clone(),
+            agent::empty("test".into()),
+        )))
+    };
+    admit_input(&service, "proof", "Verify the writer constraint", "steer").await;
+    let first = runner();
+    first.run(&session).await.unwrap();
+    first.shutdown().await.unwrap();
+    drop(first);
+    admit_input(&service, "again", "Show the conclusion", "steer").await;
+    let resumed = runner();
+    resumed.run(&session).await.unwrap();
+    resumed.shutdown().await.unwrap();
+    server.await.unwrap();
+    let seen = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(seen.len(), 4);
+    for pair in seen.windows(2) {
+        assert_prefix(
+            &pair[0],
+            &pair[1],
+            "candidate tool results and resumed prompt",
+        );
+    }
+    let counts = seen
+        .iter()
+        .map(|r| {
+            ycoding_schema::stringify_json(r)
+                .matches("repository.[^source]")
+                .count()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(counts, [0, 0, 1, 1]);
+    assert_eq!(memory.list(Scope::Repository, None, None).unwrap().total, 0);
+    drop(resumed);
+    drop(registration);
+    drop(memory);
+    fixture.cleanup();
+}

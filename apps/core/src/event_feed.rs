@@ -478,10 +478,10 @@ impl UsagePublisher {
         } else {
             base_batch
         };
-        let service = crate::session::store::Service::new(feed.0.client.clone());
+        let index = crate::session::index::SessionIndex::for_client(&feed.0.client);
         match work {
             UsageWork::Session(id) => {
-                let outcome = service.get(&id);
+                let outcome = index.get_cached(&id);
                 drop(permit);
                 match outcome {
                     Ok(Some(session)) => {
@@ -490,10 +490,10 @@ impl UsagePublisher {
                             .emit(
                                 Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
                                     session_id: id,
-                                    cost: session.cost,
-                                    tokens: session.tokens,
+                                    cost: session.info.cost,
+                                    tokens: session.info.tokens.clone(),
                                 })),
-                                Some(session.location),
+                                Some(session.info.location.clone()),
                             )
                             .is_err()
                         {
@@ -575,10 +575,15 @@ impl UsagePublisher {
                         let Ok(id) = session::Id::new(row.id) else {
                             continue;
                         };
-                        match service.get(&id) {
+                        match index.get_cached(&id) {
                             Ok(Some(session)) => {
                                 *consecutive_errors = 0;
-                                emitted.push((id, session.cost, session.tokens, session.location));
+                                emitted.push((
+                                    id,
+                                    session.info.cost,
+                                    session.info.tokens.clone(),
+                                    session.info.location.clone(),
+                                ));
                             }
                             Ok(None) => {
                                 *consecutive_errors = 0;
@@ -1012,6 +1017,7 @@ impl Feed {
                                 | "session.usage.recorded.1"
                                 | "session.provider.request.recorded.1"
                                 | "session.provider.request.recorded.2"
+                                | "session.provider.request.recorded.3"
                         )
                     )
                 }) {
@@ -1871,6 +1877,74 @@ mod tests {
             Metadata::new([23; 16], 1),
         )
         .unwrap()
+    }
+
+    #[compio::test]
+    async fn usage_point_and_overflow_publish_committed_values_without_starting_maintenance() {
+        use crate::session::read_pipeline::MAINTENANCE_STARTS;
+        let (store, sessions, created) = crate::session::store::tests::refinement_session().await;
+        let client = store.client();
+        let governor = Arc::new(Governor::new(
+            std::thread::available_parallelism().unwrap().get(),
+        ));
+        governor.evaluate(
+            crate::exec::governor::GaugeSample {
+                active_sessions: sessions.index_snapshot().unwrap().len(),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        let usage = UsagePublisher::with_governor(2, governor);
+        let feed = Feed::attach_internal(
+            &client,
+            RETAINED_ITEMS,
+            SUBSCRIBER_CAPACITY,
+            MAX_RING_BYTES,
+            MAX_SUBSCRIBER_BYTES,
+            None,
+            usage.clone(),
+        );
+        let subscriber = feed
+            .subscribe_types(
+                Scope::Session(created.id.clone()),
+                &["session.usage.updated"],
+                || {},
+            )
+            .unwrap();
+        let position = client.projection_position();
+        let starts = MAINTENANCE_STARTS.get();
+        let mut failures = 0;
+        for work in [UsageWork::Session(created.id.clone()), UsageWork::Rescan] {
+            assert!(usage.process(&feed, work, &mut failures, &mut None));
+            assert_eq!(failures, 0);
+            let event = subscriber.next().unwrap().unwrap();
+            let Payload::Ephemeral(Ephemeral {
+                data: Data::SessionUsageUpdated(value),
+                location,
+                ..
+            }) = &event.payload
+            else {
+                panic!("usage was not published")
+            };
+            assert_eq!(value.session_id, created.id);
+            assert_eq!(value.cost, created.cost);
+            assert_eq!(value.tokens, created.tokens);
+            assert_eq!(location.as_ref(), Some(&created.location));
+            assert!(subscriber.next().unwrap().is_none());
+            assert_eq!(client.projection_position(), position);
+        }
+        assert_eq!(
+            MAINTENANCE_STARTS.get(),
+            starts,
+            "usage attached the ordinary projection worker"
+        );
+        assert_eq!(
+            sessions.get_cached(&created.id).unwrap().unwrap().info,
+            created
+        );
+        drop(subscriber);
+        drop(feed);
+        store.shutdown().unwrap();
     }
 
     #[compio::test]

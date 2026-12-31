@@ -2,13 +2,38 @@ use super::*;
 
 const DIRECTORY_PATH: &str = "/workspace/ycoding";
 
-struct Screens(RefCell<Arc<State>>);
+struct Screens {
+    state: RefCell<Arc<State>>,
+    unexpected: std::cell::Cell<bool>,
+}
+
+impl Screens {
+    fn new(state: State) -> Self {
+        Self {
+            state: RefCell::new(Arc::new(state)),
+            unexpected: std::cell::Cell::new(false),
+        }
+    }
+}
 
 impl Application for Screens {
     fn submit(&self, intent: Intent) -> Result<(), &'static str> {
-        let mut snapshot = self.0.borrow_mut();
+        let mut snapshot = self.state.borrow_mut();
         match intent {
-            Intent::Show(page) => Arc::make_mut(&mut snapshot).page = page,
+            Intent::Send(_)
+            | Intent::RetrySend(_)
+            | Intent::Stop { .. }
+            | Intent::SwitchModel { .. }
+            | Intent::AutoModel { .. }
+            | Intent::SelectSession { .. }
+            | Intent::Answer(_) => self.unexpected.set(true),
+            Intent::Show(page) => {
+                let state = Arc::make_mut(&mut snapshot);
+                if page == Page::Projects {
+                    state.project_home.show_overview();
+                }
+                state.page = page;
+            }
             Intent::Usage(control) => {
                 let state = Arc::make_mut(&mut snapshot);
                 if state.usage_query.change(control, None).is_ok() {
@@ -44,10 +69,10 @@ impl Application for Screens {
         Ok(())
     }
     fn snapshot(&self) -> Arc<State> {
-        self.0.borrow().clone()
+        self.state.borrow().clone()
     }
     fn drain_attention(&self) -> (ui::Connection, Vec<serde_json::Value>) {
-        (self.0.borrow().connection.clone(), Vec::new())
+        (self.state.borrow().connection.clone(), Vec::new())
     }
     fn shutdown(&self) {}
 }
@@ -116,7 +141,7 @@ fn system(source: ui::ModelSource) -> ui::SystemView {
         fields(vec![(
             "device",
             fields(vec![
-                ("id", text("dev_sample")),
+                ("deviceID", text("dev_sample")),
                 ("name", text("Studio Mac")),
             ]),
         )]),
@@ -240,7 +265,7 @@ fn interaction(state: &mut State, id: usize) {
     };
     let generation = Generation("screen-sample".into());
     let status = match id {
-        32 | 33 => Status::Active {
+        32 | 33 | 46 => Status::Active {
             platform: Platform::Macos,
             generation,
             label: if id == 33 {
@@ -806,6 +831,42 @@ fn recap(state: &mut State) {
     state.meeting.notes = Some(notes);
 }
 
+fn context_window(state: &mut State) {
+    use serde_json::json;
+    let response = |step: u64, used: u64| {
+        json!({
+            "type": "assistant", "id": format!("response-{step}"),
+            "model": {"providerID":"fixture-provider", "id":"fixture-model"},
+            "time": {"created": step * 1000, "completed": step * 1000 + 900},
+            "diagnostics": {"contextUsed": used, "contextLimit": 500_000}
+        })
+    };
+    let mut latest = response(12, 275_000);
+    latest["diagnostics"]["contextBreakdown"] = json!({
+        "system": 19_000, "tools": 25_000, "user": 36_000, "assistant": 62_000,
+        "reasoning": 13_000, "toolCalls": 74_000, "other": 46_000
+    });
+    let messages = [
+        response(1, 61_000),
+        response(2, 86_000),
+        response(3, 118_000),
+        response(4, 124_000),
+        response(5, 153_000),
+        response(6, 210_000),
+        response(7, 239_000),
+        json!({"type":"compaction", "jobID":"compact-8", "status":"completed",
+            "time":{"completed":8_000}, "metrics":{"inputTokens":239_000,"retainedTokens":135_000}}),
+        response(9, 158_000),
+        response(10, 187_000),
+        response(11, 232_000),
+        latest,
+    ];
+    state.chat.context = Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: model::context_report(&messages).expect("valid context history"),
+    });
+}
+
 fn child_context(state: &mut State) {
     let report = match &state.chat.context {
         Read::Ready(read) => read.value.clone(),
@@ -868,6 +929,7 @@ fn prepare(state: &mut State, id: usize) {
     }
     match id {
         10 | 12 => shells(state),
+        14 | 15 | 41 => context_window(state),
         19 => rollout(state),
         22 => review(state),
         23 => meeting_home(state),
@@ -1035,6 +1097,7 @@ fn state(id: usize) -> State {
         1..=3 => parity::relay(),
         18 | 45 => intelligent::bicycle(),
         19 => intelligent::workers(),
+        28..=30 => pages::connected(Page::Settings),
         _ => atelier_state(),
     };
     state.chat.requests = Read::Ready(ui::AtRevision {
@@ -1062,7 +1125,7 @@ fn state(id: usize) -> State {
         value: system(ui::ModelSource::Session(SESSION_ID.into())),
     });
     state.meeting = match id {
-        23 | 42 => Scene::MeetingSetup.state().meeting,
+        23 | 28..=30 | 42 | 46 | 112 => Scene::MeetingSetup.state().meeting,
         _ => Scene::MeetingLive.state().meeting,
     };
     if id == 114
@@ -1076,7 +1139,7 @@ fn state(id: usize) -> State {
     if id == 44 {
         state.models = Read::Failed("The model catalog did not respond.".into());
     }
-    if matches!(id, 31..=33 | 43 | 48 | 116) {
+    if matches!(id, 31..=33 | 43 | 46 | 48 | 116) {
         interaction(&mut state, id);
     }
     if matches!(id, 20 | 99) {
@@ -1136,10 +1199,313 @@ fn provider_actions(variant: &str) -> Vec<management_console::Action> {
     }
 }
 
+async fn press_more_control(
+    window: gpui::WindowHandle<Root>,
+    cx: &mut gpui::AsyncApp,
+    id: &str,
+) -> Result<(), String> {
+    let [x, y, w, h] = probe(id).ok_or_else(|| format!("Missing {id}"))?;
+    cx.update_window(window.into(), |_, window, cx| {
+        let size = window.viewport_size();
+        if w < 24.
+            || h < 24.
+            || x < 0.
+            || y < 0.
+            || px(x + w) > size.width
+            || px(y + h) > size.height
+        {
+            return Err(format!("{id} outside the window: {x},{y} {w}x{h}"));
+        }
+        click_at(window, cx, x + w / 2., y + h / 2.);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())??;
+    real_backend::settle_frames(window, cx, 2).await;
+    draw_scene(window.into(), cx)
+}
+
+async fn idle_running_journey(
+    window: gpui::WindowHandle<Root>,
+    cx: &mut gpui::AsyncApp,
+    source: &Screens,
+    output: &std::path::Path,
+) -> Result<Geometry, String> {
+    press_more_control(window, cx, "composer-destination-13").await?;
+    let check = |cx: &mut gpui::AsyncApp| {
+        window
+            .update(cx, |root, window, _| {
+                let d = root.0.as_ref().ok_or("Missing Desktop")?;
+                if window.is_window_active()
+                    || activation_requests() != 0
+                    || source.unexpected.get()
+                    || d.state.chat.selected_session.as_deref() != Some(SESSION_ID)
+                    || d.state
+                        .chat
+                        .session
+                        .as_ref()
+                        .is_none_or(|s| s.running || s.waiting)
+                    || d.screen_index.review_at.is_some()
+                    || d.state.page != Page::Chat
+                {
+                    return Err(
+                        "Idle Running changed the owner, review state or sent a command".to_owned(),
+                    );
+                }
+                Ok(d.visible_companion_tab())
+            })
+            .map_err(|e| e.to_string())?
+    };
+    let tab = check(cx)?;
+    if tab != model::Tab::Running
+        || probe("companion-running-team").is_none()
+        || probe("companion-running-projects").is_none()
+        || probe("activity-recent").is_some()
+    {
+        return Err(format!(
+            "More → Running in an idle Session opened {tab:?} instead of the empty Running dock"
+        ));
+    }
+    press_more_control(window, cx, "composer-more").await?;
+    let menu = GEOMETRY
+        .with(|g| g.borrow().clone())
+        .ok_or("Missing idle Running layout")?;
+    window
+        .update(cx, |_, window, _| window.render_to_image())
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+        .save(output)
+        .map_err(|e| e.to_string())?;
+    real_backend::script_key("escape", window, cx).await?;
+    if check(cx)? != model::Tab::Running
+        || probe("composer-menu").is_some()
+        || probe("companion-running-team").is_none()
+    {
+        return Err("Script Escape must dismiss only More over the idle Running dock".into());
+    }
+    press_more_control(window, cx, "composer-more").await?;
+    if probe("composer-menu").is_none() {
+        return Err("More did not reopen after Escape".into());
+    }
+    press_more_control(window, cx, "composer-more").await?;
+    press_more_control(window, cx, "companion-close").await?;
+    press_more_control(window, cx, "composer-more").await?;
+    press_more_control(window, cx, "composer-destination-5").await?;
+    if check(cx)? != model::Tab::Activity
+        || probe("activity-recent").is_none()
+        || probe("companion-tab-Running").is_some()
+        || probe("companion-running-team").is_some()
+    {
+        return Err("Empty Running leaked into ordinary Activity".into());
+    }
+    Ok(menu)
+}
+
+async fn more_journey(
+    window: gpui::WindowHandle<Root>,
+    cx: &mut gpui::AsyncApp,
+    source: &Screens,
+    output: &std::path::Path,
+) -> Result<Vec<serde_json::Value>, String> {
+    use crate::atelier::View;
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+    const TEXT: &str = "Keep this draft · ร่างงาน 🪶";
+    fs::create_dir(output).map_err(|e| e.to_string())?;
+    let capture = |cx: &mut gpui::AsyncApp, name: &str| {
+        window
+            .update(cx, |_, window, _| window.render_to_image())
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?
+            .save(output.join(format!("{name}.png")))
+            .map_err(|e| e.to_string())?;
+        GEOMETRY
+            .with(|g| g.borrow().clone())
+            .ok_or_else(|| format!("Missing {name} layout"))
+    };
+    let dismiss = |cx: &mut gpui::AsyncApp| {
+        cx.update_window(window.into(), |_, window, cx| {
+            let keystroke = Keystroke::parse("escape").unwrap();
+            window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        })
+        .map_err(|e| e.to_string())
+    };
+    let check = |cx: &mut gpui::AsyncApp, focus: bool| {
+        window.update(cx, |root, window, cx| {
+            let d = root.0.as_ref().ok_or("Missing Desktop")?;
+            if window.is_window_active() || activation_requests() != 0 || source.unexpected.get()
+                || d.state.chat.selected_session.as_deref() != Some(SESSION_ID)
+                || d.composer.text() != TEXT || d.draft.text() != TEXT
+                || d.composer.selection() != (5, 4)
+                || (focus && (!d.composer.focus_handle(cx).is_focused(window) || !d.composer.is_native_first_responder())) {
+                return Err(format!("More changed the owner, draft, selection, focus or sent a command: {:?} on {:?}, selection {:?}, editor focus {}, first responder {}, unexpected {}", d.state.page, d.atelier_view, d.composer.selection(), d.composer.focus_handle(cx).is_focused(window), d.composer.is_native_first_responder(), source.unexpected.get()));
+            }
+            Ok((d.atelier_view.label(), d.state.page))
+        }).map_err(|e| e.to_string())?
+    };
+    dismiss(cx)?;
+    real_backend::settle_frames(window, cx, 2).await;
+    window
+        .update(cx, |root, window, cx| {
+            let d = root.0.as_mut().ok_or("Missing Desktop")?;
+            if d.composer_menu.is_some() || probe("composer-menu").is_some() {
+                return Err("Escape did not dismiss the indexed More menu");
+            }
+            window.focus(&d.composer.focus_handle(cx), cx);
+            if !d.composer.set_text(TEXT) || !d.composer.set_selection(5, 4) {
+                return Err("Could not select part of the native draft");
+            }
+            d.read_composer();
+            Ok(())
+        })
+        .map_err(|e| e.to_string())??;
+    real_backend::settle_frames(window, cx, 2).await;
+    check(cx, true)?;
+    let mut results = Vec::new();
+    for view in View::ALL {
+        let tab = format!("atelier-view-{}", view.label());
+        for (id, target) in [
+            (4, "quick-panel-sessions"),
+            (7, "projects-new"),
+            (5, "activity-recent"),
+            (13, "companion-running-projects"),
+            (22, "screen-22-file-review"),
+            (21, "companion-changes-view"),
+            (14, "companion-context-footer"),
+            (16, "usage-dock-context-link"),
+            (6, "quick-panel-settings"),
+            (20, "inline-artifact-viewer"),
+        ] {
+            press_more_control(window, cx, &tab).await?;
+            if check(cx, false)? != (view.label(), Page::Chat) {
+                return Err(format!("{tab} did not select the requested workspace"));
+            }
+            press_more_control(window, cx, "composer-more").await?;
+            if !window
+                .update(cx, |root, window, _| {
+                    root.0
+                        .as_ref()
+                        .is_some_and(|d| d.composer_menu_focus.is_focused(window))
+                })
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!(
+                    "{tab}: the first More action did not receive focus"
+                ));
+            }
+            press_more_control(window, cx, &format!("composer-destination-{id}")).await?;
+            let (opened, page) = check(cx, false)?;
+            if probe("composer-menu").is_some()
+                || probe(target).is_none()
+                || (page == Page::Projects) != (id == 7)
+                || probe("workbench-inspector").is_some() != (id != 7)
+            {
+                return Err(format!(
+                    "{tab} → {id}: expected {target} alone, got {page:?} / {opened}"
+                ));
+            }
+            if id == 7 && probe("composer-dock").is_some() {
+                return Err("Projects left the Chat composer mounted".into());
+            }
+            let frame = format!("{}-{id:02}", view.label());
+            let geometry = capture(cx, &frame)?;
+            let checked = if id == 7 {
+                press_more_control(window, cx, &tab).await?;
+                None
+            } else {
+                press_more_control(window, cx, "composer-more").await?;
+                if probe("composer-menu").is_none() {
+                    return Err(format!("{tab} → {id}: could not reopen More"));
+                }
+                let marked = capture(cx, &format!("{frame}-menu"))?;
+                dismiss(cx)?;
+                real_backend::settle_frames(window, cx, 2).await;
+                check(cx, true)?;
+                if probe("composer-menu").is_some() || probe(target).is_none() {
+                    return Err(format!("{tab} → {id}: Escape did not dismiss just More"));
+                }
+                let close = if matches!(id, 4 | 6) {
+                    "workbench-inspector-close"
+                } else {
+                    "companion-close"
+                };
+                press_more_control(window, cx, close).await?;
+                Some(marked)
+            };
+            let (back, page) = check(cx, false)?;
+            if page != Page::Chat
+                || probe(target).is_some()
+                || probe("workbench-inspector").is_some()
+                || probe("composer-dock").is_none()
+            {
+                return Err(format!(
+                    "{tab} → {id}: destination did not close back to chat"
+                ));
+            }
+            results.push(
+                serde_json::json!({"from":view.label(),"screen":id,"opened":opened,"back":back,
+                    "frame":frame,"geometry":geometry,"menuGeometry":checked}),
+            );
+        }
+    }
+    for (id, target) in [
+        (4, "quick-panel-sessions"),
+        (20, "inline-artifact-viewer"),
+        (22, "screen-22-file-review"),
+    ] {
+        press_more_control(window, cx, "atelier-view-Timeline").await?;
+        if check(cx, false)? != ("Timeline", Page::Chat) {
+            return Err(format!(
+                "Timeline not selected before index jump to #{id:02}"
+            ));
+        }
+        window
+            .update(cx, |root, window, cx| {
+                let d = root.0.as_mut().ok_or("Missing Desktop")?;
+                d.handle(
+                    Action::ScreenIndex(screen_index::Action::Step(id)),
+                    window,
+                    cx,
+                );
+                Ok::<_, String>(())
+            })
+            .map_err(|e| e.to_string())??;
+        real_backend::settle_frames(window, cx, 2).await;
+        if check(cx, false)? != ("Focus", Page::Chat)
+            || probe(target).is_none()
+            || probe("review-open-index").is_none()
+        {
+            return Err(format!(
+                "Explicit Screen index jump did not open #{id:02} in Focus"
+            ));
+        }
+    }
+    Ok(results)
+}
+
 pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Result<(), String> {
     let (number, light) = name
         .strip_suffix("-daylight")
         .map_or((name, false), |number| (number, true));
+    let journey = number == "38-journey";
+    let idle_running = number == "38-idle";
+    let number = if journey || idle_running {
+        "38"
+    } else {
+        number
+    };
+    let (number, from_projects) = number
+        .strip_suffix("-from-projects")
+        .map_or((number, false), |number| (number, true));
+    let (number, review) = number
+        .strip_suffix("-review")
+        .map_or((number, from_projects), |number| (number, true));
     let (number, providers) = number
         .split_once('-')
         .map_or((number, None), |(number, variant)| (number, Some(variant)));
@@ -1163,17 +1529,46 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
     OVERLAY_HIDDEN.set(false);
     offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
-        MIRROR_COMPOSER.set(true);
+        MIRROR_COMPOSER.set(!journey && !idle_running);
         cx.set_reduce_motion(true);
         motion::set_clock(Some(Duration::ZERO));
         super::seal();
         shell::fix_clock(HOME_HOUR, HOME_NOW);
         cx.set_quit_mode(QuitMode::Explicit);
         let mut initial = state(id);
+        if from_projects {
+            initial.page = Page::Projects;
+        }
+        if review && id == 83 {
+            initial.projects = Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: Vec::new(),
+            });
+            initial.project_home = Default::default();
+        }
+        if idle_running {
+            idle(&mut initial);
+            if let Read::Ready(rail) = &mut initial.sessions {
+                for row in &mut rail.value.items {
+                    row.running = false;
+                    row.waiting = false;
+                }
+            }
+            let panel = initial.companion.as_mut().expect("fixture companion");
+            panel.activity = Read::Ready(workspace::Activity {
+                children: Vec::new(),
+                shells: Vec::new(),
+                total: 0,
+                active_total: 0,
+                subagent_next: None,
+                unattributed_shell_count: 0,
+            });
+        }
         if let Some(variant) = &providers {
             provider_variant(&mut initial, variant);
         }
-        let app = Rc::new(Screens(RefCell::new(Arc::new(initial))));
+        let source = Rc::new(Screens::new(initial));
+        let app = source.clone();
         let layout = output.join("fixture-preferences").join("layout.json");
         let init = result.clone();
         let window = match cx.open_window(
@@ -1215,12 +1610,26 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
             let main: gpui::AnyWindowHandle = window.into();
             let shot = async {
                 draw_scene(main, cx)?;
+                let closed = if id == 38 {
+                    real_backend::settle_frames(window, cx, 3).await;
+                    draw_scene(main, cx)?;
+                    GEOMETRY.with(|geometry| geometry.borrow().clone())
+                } else {
+                    None
+                };
                 window
                     .update(cx, |root, window, cx| {
                         if let Some(desktop) = root.0.as_mut() {
                             desktop.refresh(window, cx);
-                            let destination = if id == 99 { 20 } else { id };
-                            desktop.open_screen_destination(destination, window, cx);
+                            if review {
+                                desktop.handle(
+                                    Action::ScreenIndex(screen_index::Action::Step(id)),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                desktop.open_screen_destination(id, window, cx);
+                            }
                             if let Some(variant) = &providers {
                                 for action in provider_actions(variant) {
                                     desktop.handle(Action::Management(action), window, cx);
@@ -1249,6 +1658,32 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
                         })
                         .map_err(|error| error.to_string())?;
                     draw_scene(main, cx)?;
+                }
+                if review && id == 83 {
+                    for next in 84..=86 {
+                        if probe("projects-empty-back").is_none() {
+                            return Err(format!("Lost the empty project page before #{next}"));
+                        }
+                        let epoch = source.snapshot().project_home.overview_epoch;
+                        window
+                            .update(cx, |root, window, cx| {
+                                let desktop = root.0.as_mut().unwrap();
+                                desktop.handle(
+                                    Action::ScreenIndex(screen_index::Action::Step(next)),
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .map_err(|e| e.to_string())?;
+                        draw_scene(main, cx)?;
+                        real_backend::settle_frames(window, cx, 2).await;
+                        if probe("projects-empty-back").is_none()
+                            || probe(&format!("session-library-rail-page-{next}")).is_none()
+                            || source.snapshot().project_home.overview_epoch != epoch
+                        {
+                            return Err(format!("#{next} navigated back to the Projects overview"));
+                        }
+                    }
                 }
                 if id == 18 {
                     window
@@ -1300,15 +1735,27 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
                 draw_scene(target, cx)?;
                 if id == 46 {
                     window
-                        .update(cx, |root, _, cx| {
-                            if let Some(host) =
-                                root.0.as_mut().and_then(|desktop| desktop.voice.lab.as_mut())
-                            {
-                                host.lab.error = Some("End voice chat or Live control before playing a sample. Changes apply on the next connection.".into());
-                                cx.notify();
+                        .update(cx, |root, window, cx| {
+                            let desktop = root.0.as_mut().ok_or("Missing Voice window")?;
+                            if !desktop.live_holds_voice() {
+                                return Err("Voice contention requires an active owner");
                             }
+                            desktop.voice_action(
+                                voice::Action::Lab(voice_lab::Action::Preview),
+                                window,
+                                cx,
+                            );
+                            let host = desktop.voice.lab.as_ref().ok_or("Voice recovery closed")?;
+                            if !host.lab.has_retryable_audition()
+                                || host.lab.error_kind != Some(crate::voice_audio::ErrorKind::Busy)
+                                || host.lab.playing().is_some()
+                            {
+                                return Err("The active owner did not block the preview");
+                            }
+                            cx.notify();
+                            Ok(())
                         })
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| error.to_string())??;
                     draw_scene(target, cx)?;
                 }
                 let notice = window
@@ -1337,7 +1784,7 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
                 image
                     .save(output.join(format!("{stem}.png")))
                     .map_err(|error| error.to_string())?;
-                let manifest = serde_json::json!({
+                let mut manifest = serde_json::json!({
                     "screen": id,
                     "appearance": if light { "light" } else { "dark" },
                     "state": "simulated",
@@ -1347,6 +1794,21 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
                     "rasterSize": [image.width(), image.height()],
                     "geometry": GEOMETRY.with(|geometry| geometry.borrow().clone()),
                 });
+                if let Some(closed) = closed {
+                    manifest["closedGeometry"] = serde_json::json!(closed);
+                }
+                if idle_running {
+                    let file = output.join(format!("{stem}-running.png"));
+                    manifest["runningGeometry"] =
+                        serde_json::json!(idle_running_journey(window, cx, &source, &file).await?);
+                }
+                if journey {
+                    let frames = format!("{stem}-routes");
+                    manifest["routes"] = serde_json::json!(
+                        more_journey(window, cx, &source, &output.join(&frames)).await?
+                    );
+                    manifest["routeDirectory"] = frames.into();
+                }
                 fs::write(output.join(format!("{stem}.json")), manifest.to_string())
                     .map_err(|error| error.to_string())
             }
@@ -1362,6 +1824,104 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_usage_breakdowns_keep_their_group_and_source_identity() {
+        use crate::usage::{Control, View};
+        let screens = Screens::new(state(117));
+        for (id, label, session) in [
+            (118, "openai/gpt-5.4-codex", None),
+            (119, "2027-01-09", None),
+            (120, "2027-01-15T06:00 UTC", None),
+            (121, "2026-11", None),
+            (122, "Harden relay reconnect backoff", Some("ses_relay")),
+            (123, "Release train", None),
+            (124, "01-09", None),
+            (125, "build", None),
+            (126, "Prompt 1", Some("ses_relay")),
+            (127, "ses_relay", Some("ses_relay")),
+        ] {
+            let view = View::for_screen(id).unwrap();
+            screens
+                .submit(Intent::Usage(Control::Select(view)))
+                .unwrap();
+            let snapshot = screens.snapshot();
+            assert_eq!(snapshot.usage_query.view, view);
+            let Read::Ready(report) = &snapshot.usage else {
+                panic!("{id}: no fixture report");
+            };
+            let bar = &report.value.bars[0];
+            assert_eq!(bar.label, label, "{id}: bar");
+            assert_eq!(bar.session_id.as_deref(), session, "{id}: source");
+            if view == View::Tasks {
+                assert_eq!(report.value.rows[0].label, "Total (inclusive)");
+                assert_eq!(report.value.rows[1].label, "ses_relay (inclusive)");
+                assert_eq!(report.value.task_links[0].session, "ses_relay");
+            } else if view != View::Stats {
+                assert_eq!(report.value.rows[1].label, label, "{id}: row");
+            }
+            if view == View::Projects {
+                assert_eq!(bar.key.as_deref(), Some("cgrp_release"));
+            }
+        }
+        screens
+            .submit(Intent::Usage(Control::Select(View::Models)))
+            .unwrap();
+        screens.submit(Intent::Usage(Control::CycleGroup)).unwrap();
+        let snapshot = screens.snapshot();
+        assert_eq!(snapshot.usage_query.group_key(), Some("provider"));
+        let Read::Ready(report) = &snapshot.usage else {
+            panic!("missing provider grouping");
+        };
+        assert_eq!(report.value.bars[0].label, "openai");
+    }
+
+    #[test]
+    fn numbered_file_previews_exercise_the_split_and_unified_renderer() {
+        for screen in [97, 98] {
+            let Read::Ready(files) = state(screen).chat.files else {
+                panic!("{screen}: no captured changes")
+            };
+            assert_eq!(files.value.len(), 2);
+            for file in files.value {
+                let patch = model::patch::parse(&file.patch)
+                    .unwrap_or_else(|| panic!("{screen}: raw patch fallback for {}", file.path));
+                assert!(!patch.split.is_empty() && !patch.unified.is_empty());
+                if file.deletions > 0 && file.additions > 0 {
+                    assert!(patch.split.len() < patch.unified.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn numbered_contexts_share_one_recorded_marker_with_adjacent_responses() {
+        for screen in [14, 15, 41] {
+            let Read::Ready(read) = state(screen).chat.context else {
+                panic!("missing context")
+            };
+            let report = read.value.expect("context report");
+            assert_eq!(report.history.len(), 12);
+            let point = &report.history[7];
+            assert!(point.is_compaction());
+            assert_eq!(point.job_id.as_deref(), Some("compact-8"));
+            assert_eq!(point.compaction_tokens, Some((239_000, 135_000)));
+            assert_eq!(report.history[6].used, Some(239_000));
+            assert_eq!(report.history[8].used, Some(158_000));
+            assert_eq!(report.history[11].used, Some(report.used));
+            assert!(!report.history[11].is_compaction());
+        }
+    }
+
+    #[test]
+    fn numbered_voice_setup_does_not_require_a_session_or_meeting() {
+        for screen in [28, 29, 30] {
+            let state = state(screen);
+            assert!(state.chat.selected_session.is_none() && state.chat.session.is_none());
+            assert!(state.meeting.room.is_none());
+            assert_eq!(state.page, Page::Settings);
+        }
+    }
 
     #[test]
     fn decision_rows_carry_their_own_request_and_other_pages_carry_none() {

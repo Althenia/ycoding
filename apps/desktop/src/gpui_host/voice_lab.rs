@@ -822,6 +822,7 @@ impl Desktop {
         let Some(screen) = VoiceScreen::from_id(id) else {
             return;
         };
+        self.sync_voice_scope();
         let target = screen.source();
         if let Some(host) = self.voice.lab.as_mut() {
             host.stop();

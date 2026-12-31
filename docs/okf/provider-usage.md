@@ -21,8 +21,8 @@ sources:
 - id: monitoring-spec
   resource: repo:///specs/operational-monitoring.md
 generated:
-  at: '2026-12-28T07:21:13+07:00'
   by: agent:ycoding
+  at: '2026-12-31T03:21:41+00:00'
 verified: []
 ---
 
@@ -76,6 +76,12 @@ Credentials, credential IDs, account emails, key fragments, OAuth tokens, and ra
 
 The machine monitoring row `provider_quota_refresh` samples worker outcomes when a refresh returns an available snapshot, times out, or fails. It is separate from quota balances and does not identify an account or provider. A standard prepared quota read starts no refresh; a missing refresh sample says nothing about the account's balance.[^refresh-source][^monitoring-spec][^guardrail-ops]
 
+## Features and Learning
+
+The optional `features` report matches the ready dashboard’s `revision` and `asOf`. A stale or absent report is not zero activity. Its 64-row limit includes Learning. Truncation marks coverage partial. Retained tool totals precede their action subsets, including settled nested calls; adding both would double-count work.[^spec-v2][^runtime-doc]
+
+Recall and Harness² can contribute to the same attempt. Usage separates requests, physical attempts and measured exposure. An assignment, a successful tool call and a confirmed benefit are different observations.[^runtime-doc]
+
 ## Terminal Presentation
 
 After an upgrade, Usage waits for the runtime to validate or rebuild prepared totals. Returning to a version before 0.5.0-alpha.1 requires the previous binaries and a matching pre-upgrade backup.[^runtime-doc]
@@ -83,6 +89,8 @@ After an upgrade, Usage waits for the runtime to validate or rebuild prepared to
 The Usage screen renders one section per available configured provider, with one section per stored profile for a multi-profile provider, and it never combines account-level percentages.[^guardrail-ops]
 
 A long-lived Web Usage scope evicts inactive reports in least-recently-used order above 32 entries or 2 MiB of serialized data. Selected reports, pending reads and the last visible breakdown stay available during changes. A breakdown sort does not cancel a quota retry.[^runtime-doc]
+
+In Desktop’s Hourly report, the busiest hour comes from the full period rather than the visible bars. Monthly lists up to 200 provider counts. A missing comparison keeps the current chart visible without claiming zero requests.[^runtime-doc]
 
 The footer usage action of a YCoding Session and `<leader>Shift+U` open the Usage screen.[^guardrail-ops]
 

@@ -18,6 +18,8 @@ mod memory_set;
 mod metrics;
 #[path = "../tests/policy_fixture.rs"]
 mod policy_fixture;
+#[path = "recall/real.rs"]
+pub(crate) mod real;
 
 use corpus::{Corpus, Query as Labelled};
 use serde_json::{Value, json};
@@ -31,7 +33,7 @@ use ycoding_core::resources::recall::{
     candidate::{Method, Query},
     document::{Activation, Document, Fields, Kind, Lifecycle, Scope, Source},
     hybrid::{Calibration, Retriever},
-    index::Entry,
+    index::{Entry, Publication},
     semantic::{Config, Semantic, Status},
 };
 
@@ -127,19 +129,34 @@ fn manifest(docs: &[Document]) -> Vec<Entry> {
 }
 
 fn sync(retriever: &Retriever, docs: &[Document]) -> u128 {
+    synchronize(retriever, docs, Duration::from_secs(600))
+        .expect("benchmark indexing")
+        .1
+}
+
+fn synchronize(
+    retriever: &Retriever,
+    docs: &[Document],
+    limit: Duration,
+) -> Result<(Publication, u128), &'static str> {
     let started = Instant::now();
-    retriever
+    let by_key: std::collections::HashMap<_, _> = docs.iter().map(|d| (d.key(), d)).collect();
+    if by_key.len() != docs.len() {
+        return Err("duplicate scoped document");
+    }
+    let publication = retriever
         .sync(
             &manifest(docs),
             |entry| {
-                docs.iter()
-                    .find(|d| d.id == entry.id && d.kind == entry.kind)
+                by_key
+                    .get(&(entry.scope, entry.kind, entry.id.as_str()))
+                    .copied()
                     .cloned()
             },
-            Instant::now() + Duration::from_secs(600),
+            started + limit,
         )
-        .unwrap();
-    started.elapsed().as_micros()
+        .map_err(|_| "index synchronization failed")?;
+    Ok((publication, started.elapsed().as_micros()))
 }
 
 fn query_for(item: &Labelled, limit: usize) -> Query {
@@ -354,29 +371,94 @@ fn variant_bm25(corpus: &Corpus, root: &Path) -> Value {
 }
 
 fn dense(semantic: &Semantic, retriever: &Retriever, item: &Labelled, floor: f32) -> Vec<String> {
-    let Some(vector) = semantic.query_vector(&item.text) else {
-        return Vec::new();
-    };
+    let vector = semantic
+        .query_vector(&item.text)
+        .expect("dense query inference failed");
     let kind = if item.skill {
         Kind::Skill
     } else {
         Kind::Concept
     };
-    let metas = retriever.engine().metas();
-    let candidates = metas
+    let candidates = retriever.engine().metas();
+    let eligible = candidates
         .iter()
         .filter(|(_, m)| m.kind == kind && !(item.skill && m.manual))
-        .map(|(k, m)| (k.as_str(), m.hash.as_str()));
-    semantic
-        .nearest(&vector, candidates, floor, 10)
-        .into_iter()
-        .filter_map(|(key, _)| {
-            metas
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, m)| m.id.clone())
+        .map(|(key, meta)| {
+            (
+                key.as_str(),
+                meta.hash.as_str(),
+                meta.chunk_hashes.as_slice(),
+            )
+        });
+    let (scores, expected) = semantic.score_chunks(&vector, eligible);
+    assert_eq!(
+        scores.len(),
+        expected,
+        "dense result omitted eligible documents"
+    );
+    let mut ranked: Vec<_> = candidates
+        .iter()
+        .filter_map(|(key, meta)| {
+            let score = *scores.get(key)?;
+            (score >= floor).then_some((key, &meta.id, score))
         })
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+    ranked
+        .into_iter()
+        .take(10)
+        .map(|(_, id, _)| id.clone())
         .collect()
+}
+
+fn embedding_keys(document: &Document) -> Vec<String> {
+    ycoding_core::resources::recall::semantic::embedding_chunks(document)
+        .into_iter()
+        .map(|(hash, _)| hash)
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn benchmark_uses_the_same_passage_keys_as_the_index() {
+    use std::collections::BTreeSet;
+    use ycoding_core::resources::recall::semantic::embedding_chunks;
+
+    let docs = documents(&corpus::load());
+    let retriever = Retriever::open(None, None, Calibration::default());
+    sync(&retriever, &docs);
+    let metadata = retriever.engine().metas();
+    assert_eq!(metadata.len(), docs.len());
+    let mut expected = BTreeSet::new();
+    let mut observed = BTreeSet::new();
+    let mut divergent = 0;
+    for doc in &docs {
+        let chunks: Vec<_> = embedding_chunks(doc)
+            .into_iter()
+            .map(|(hash, _)| hash)
+            .collect();
+        let indexed = metadata
+            .iter()
+            .find(|(_, m)| m.kind == doc.kind && m.id == doc.id)
+            .unwrap();
+        assert_eq!(chunks, indexed.1.chunk_hashes);
+        assert!(!chunks.is_empty());
+        let requested = embedding_keys(doc);
+        divergent += usize::from(requested != chunks);
+        expected.extend(chunks);
+        observed.extend(requested);
+    }
+    eprintln!(
+        "documents={}, unique_chunks={}, matched_keys={}, divergent={divergent}",
+        docs.len(),
+        expected.len(),
+        observed.intersection(&expected).count()
+    );
+    assert_eq!(
+        divergent, 0,
+        "benchmark bypasses the production passage keys"
+    );
+    assert_eq!(expected, observed);
 }
 
 fn prepared_semantic(
@@ -402,20 +484,40 @@ fn prepared_semantic(
     wait_embedded(&semantic, Duration::from_secs(900));
     let embedding_wait_ms = embed_started.elapsed().as_millis();
     let sync_to_embeddings_ready_ms = sync_started.elapsed().as_millis();
-    assert!(
-        semantic.pending() == 0
-            && docs
-                .iter()
-                .all(|doc| semantic.cache().contains(&doc.source.content_hash)),
-        "document embeddings incomplete"
-    );
+    let keys: Vec<_> = docs.iter().map(embedding_keys).collect();
+    let chunks: std::collections::BTreeSet<_> = keys.iter().flatten().collect();
+    let coverage = |model: &Semantic| {
+        let complete = keys
+            .iter()
+            .filter(|group| {
+                !group.is_empty() && group.iter().all(|hash| model.cache().contains(hash))
+            })
+            .count();
+        let cached = chunks
+            .iter()
+            .filter(|hash| model.cache().contains(hash))
+            .count();
+        (complete, cached)
+    };
+    let (complete, cached) = coverage(&semantic);
+    assert_eq!(semantic.pending(), 0, "embedding jobs still pending");
+    assert_eq!(cached, chunks.len(), "missing production passage vectors");
+    assert_eq!(complete, docs.len(), "incomplete document coverage");
     semantic.cache().persist().expect("persist vector cache");
+    let reopened = semantic_for(root, models);
+    assert_eq!(
+        coverage(&reopened),
+        (complete, cached),
+        "persisted passage coverage drift"
+    );
+    let (model, revision) = semantic.model();
     let info = json!({
         "provision_and_load_ms": load_ms, "lexical_sync_us": build_us,
         "document_embedding_ms": embedding_wait_ms,
         "document_embedding_ms_basis": "wait after lexical sync; excludes overlapping embedding work",
         "embedding_wait_after_sync_ms": embedding_wait_ms, "sync_to_embeddings_ready_ms": sync_to_embeddings_ready_ms,
-        "documents_embedded": semantic.cache().len(), "vector_cache_bytes": fs::metadata(root.join("vectors.bin")).expect("vector cache metadata").len(),
+        "documents_embedded": complete, "unique_chunks": chunks.len(), "cached_chunks": cached,
+        "reopened_chunks": cached, "model":model, "model_revision":revision, "vector_cache_bytes": fs::metadata(root.join("vectors.bin")).expect("vector cache metadata").len(),
     });
     (semantic, retriever, info)
 }
@@ -458,10 +560,7 @@ fn variant_hybrid(corpus: &Corpus, root: &Path, models: &Path) -> Value {
     let ranked = Retriever::open(
         Some(root.join("hybrid")),
         Some(semantic.clone()),
-        Calibration {
-            bm25_floor: Calibration::default().bm25_floor,
-            ..ranked_calibration()
-        },
+        ranked_calibration(),
     );
     sync(&ranked, &documents(corpus));
     let (samples, cold, first_query) = passes(corpus, |q| ids(&auto, q));
@@ -1075,6 +1174,64 @@ pub(crate) fn variant_precision(root: &Path) -> Value {
     })
 }
 
+pub(crate) fn real_route(args: &[String]) -> Result<Option<String>, &'static str> {
+    let mut flags = std::collections::BTreeMap::new();
+    for pair in args.chunks(2) {
+        let [flag, value] = pair else {
+            return Err("missing benchmark argument");
+        };
+        if !matches!(
+            flag.as_str(),
+            "--variant"
+                | "--scratch"
+                | "--models"
+                | "--corpus"
+                | "--observations"
+                | "--algorithm"
+                | "--profile"
+                | "--documents"
+                | "--split"
+                | "--old"
+                | "--new"
+                | "--executable"
+        ) || value.is_empty()
+            || value.starts_with("--")
+            || flags.insert(flag.as_str(), value.as_str()).is_some()
+        {
+            return Err("invalid or duplicate benchmark argument");
+        }
+    }
+    let variant = *flags.get("--variant").ok_or("missing benchmark variant")?;
+    if !flags.contains_key("--corpus") {
+        if variant == "real"
+            || ["--observations", "--profile", "--algorithm"]
+                .iter()
+                .any(|key| flags.contains_key(key))
+        {
+            return Err("real measurements require --corpus <OKF directory>");
+        }
+        return Ok(None);
+    }
+    let algorithm = match (variant, flags.get("--algorithm")) {
+        ("real", Some(value)) => *value,
+        ("real", None) => return Err("missing real --algorithm"),
+        (other, None) => other,
+        _ => return Err("choose one algorithm"),
+    };
+    let paired = algorithm == "compare";
+    if flags.contains_key("--documents")
+        || flags.contains_key("--split")
+        || (flags.contains_key("--profile") && !flags.contains_key("--models"))
+        || (flags.contains_key("--observations") == (algorithm == "inventory"))
+        || flags.contains_key("--old") != paired
+        || flags.contains_key("--new") != paired
+        || paired && flags.contains_key("--models")
+    {
+        return Err("arguments do not match the real corpus measurement");
+    }
+    Ok(Some(algorithm.to_owned()))
+}
+
 #[compio::main]
 async fn main() {
     let args: Vec<String> = env::args().skip(1).filter(|a| a != "--bench").collect();
@@ -1085,12 +1242,17 @@ async fn main() {
             .cloned()
     };
     let parent = flag("--scratch").expect("--scratch <dir>");
-    let variant = flag("--variant")
-        .expect("--variant bm25|bge|hybrid|scale|prefix|precision|exchange|auto|compare|events|delivery|delivery-compare");
+    let real_algorithm = real_route(&args).unwrap_or_else(|reason| panic!("{reason}"));
+    let variant = if real_algorithm.is_some() {
+        "real".to_owned()
+    } else {
+        flag("--variant").expect("--variant <name>")
+    };
     assert!(
         matches!(
             variant.as_str(),
-            "bm25"
+            "real"
+                | "bm25"
                 | "bge"
                 | "hybrid"
                 | "scale"
@@ -1103,14 +1265,51 @@ async fn main() {
                 | "delivery"
                 | "delivery-compare"
         ),
-        "unknown variant {variant}"
+        "unknown benchmark variant"
     );
-    let root = scratch(Path::new(&parent), &variant).expect("create benchmark scratch directory");
     let models = flag("--models").map(PathBuf::from);
-    let corpus = corpus::load();
+    let source = flag("--corpus").map(PathBuf::from);
+    if let Some(path) = &source {
+        real::check_layout(Path::new(&parent), path, models.as_deref())
+            .unwrap_or_else(|reason| panic!("{reason}"));
+    }
+    let root = scratch(Path::new(&parent), &variant).expect("create benchmark scratch directory");
     let mut report = match variant.as_str() {
+        "real" => {
+            let input = source.expect("--corpus <OKF directory>");
+            let observations = flag("--observations").map(PathBuf::from);
+            let algorithm = real_algorithm.expect("real algorithm");
+            let profile = flag("--profile");
+            let pair = flag("--old").zip(flag("--new"));
+            let scratch = root.0.clone();
+            std::thread::spawn(move || {
+                if let Some((old, new)) = pair {
+                    return real::compare(
+                        &input,
+                        observations
+                            .as_deref()
+                            .ok_or("missing paired observations")?,
+                        Path::new(&old),
+                        Path::new(&new),
+                    );
+                }
+                real::run(
+                    &scratch,
+                    &input,
+                    &algorithm,
+                    models
+                        .as_deref()
+                        .map(|path| real::LocalModel::select(path, profile.as_deref()))
+                        .transpose()?,
+                    observations.as_deref(),
+                )
+            })
+            .join()
+            .expect("local benchmark worker failed")
+            .unwrap_or_else(|reason| panic!("{reason}"))
+        }
         "exchange" => exchange::run(&root.0),
-        "auto" => auto::run(&root.0, &corpus).await,
+        "auto" => auto::run(&root.0, &corpus::load()).await,
         "delivery" => {
             delivery::run(&root.0, flag("--split").as_deref().unwrap_or("development")).await
         }
@@ -1129,20 +1328,40 @@ async fn main() {
             }
         }
         "events" => events::run(&root.0).await,
-        "bm25" => variant_bm25(&corpus, &root.0),
-        "bge" => variant_bge(&corpus, &root.0, models.as_deref().expect("--models <dir>")),
-        "hybrid" => variant_hybrid(&corpus, &root.0, models.as_deref().expect("--models <dir>")),
-        "scale" => variant_scale(
-            &root.0,
-            flag("--documents").map_or(1000, |n| n.parse().unwrap()),
-        ),
         "prefix" => prefix_metrics(&root.0).await,
-        "precision" => variant_precision(&root.0),
+        "bm25" | "bge" | "hybrid" | "scale" | "precision" => {
+            let name = variant.clone();
+            let scratch = root.0.clone();
+            let documents = flag("--documents").map_or(1000, |n| n.parse().unwrap());
+            std::thread::spawn(move || match name.as_str() {
+                "bm25" => variant_bm25(&corpus::load(), &scratch),
+                "bge" => variant_bge(
+                    &corpus::load(),
+                    &scratch,
+                    models.as_deref().expect("--models <dir>"),
+                ),
+                "hybrid" => variant_hybrid(
+                    &corpus::load(),
+                    &scratch,
+                    models.as_deref().expect("--models <dir>"),
+                ),
+                "scale" => variant_scale(&scratch, documents),
+                "precision" => variant_precision(&scratch),
+                _ => unreachable!(),
+            })
+            .join()
+            .expect("local benchmark worker failed")
+        }
         other => panic!("unknown variant {other}"),
     };
-    let usage = metrics::usage();
-    report["evidence"] = json!("synthetic_fixture");
-    report["process"] = json!({"cpu_ms": usage.cpu_ms, "peak_rss_bytes": usage.peak_rss_bytes});
+    if variant != "real" {
+        report["evidence"] = json!("synthetic_fixture");
+    }
+    report["process"] = metrics::measured_usage().map(|usage| json!({"cpu_ms":usage.cpu_ms,"cpu_us":usage.cpu_us,
+        "peak_rss_bytes":usage.peak_rss_bytes,"read_blocks":usage.read_blocks,"written_blocks":usage.written_blocks
+    })).unwrap_or(Value::Null);
+    report["build"] = json!({"version":env!("CARGO_PKG_VERSION"),"os":env::consts::OS,"arch":env::consts::ARCH,
+        "debug_assertions":cfg!(debug_assertions),"parallelism":std::thread::available_parallelism().ok().map(usize::from)});
     let benchmark_executable = env::current_exe().expect("benchmark executable path");
     report["benchmark_executable_bytes"] = json!(
         fs::metadata(benchmark_executable)
@@ -1159,7 +1378,7 @@ async fn main() {
     report["unmeasured"] = json!([
         "transient and staging peak disk bytes",
         "provider cache billing",
-        "isolated document embedding compute time",
+        "provider delivery and verified task benefit",
         "operating-system cold cache"
     ]);
     println!("{}", serde_json::to_string_pretty(&report).unwrap());

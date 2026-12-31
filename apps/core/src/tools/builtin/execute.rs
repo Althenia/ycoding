@@ -14,7 +14,7 @@ use crate::tools::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -77,7 +77,7 @@ impl Tool for Execute {
     fn permission(&self) -> Option<&str> {
         None
     }
-    fn settle(&self, input: JsonValue, context: Context) -> ToolFuture<'_> {
+    fn settle(&self, input: JsonValue, mut context: Context) -> ToolFuture<'_> {
         Box::pin(async move {
             let JsonValue::Object(input) = input else {
                 return Err(Failure::message("Invalid tool input: Expected object"));
@@ -108,6 +108,7 @@ impl Tool for Execute {
                 }
                 registrations.insert(path, (name.clone(), entry.clone()));
             }
+            context.history.start_program();
             let host = Arc::new(Host {
                 registrations,
                 hooks: self.hooks.clone(),
@@ -141,10 +142,19 @@ impl Tool for Execute {
             {
                 return Err(Failure::Defect(error));
             }
-            let mut structured =
-                ObjectEncoder::new().field("toolCalls", &call_list(&host.calls, true));
+            let calls = call_list(&host.calls, true);
+            let mut structured = ObjectEncoder::new().field("toolCalls", &calls);
+            let delivery = host.context.history.program_limit(|| {
+                result.logs.is_empty()
+                    && result.warnings.is_empty()
+                    && result
+                        .value
+                        .as_ref()
+                        .is_ok_and(|value| verbatim_history(&calls, value))
+            });
             let output = match &result.value {
                 Ok(JsonValue::String(value)) => value.clone(),
+                Ok(value) if delivery.is_some() => ycoding_schema::stringify_json(value).into(),
                 Ok(value) => pretty(value, 0).into(),
                 Err(errors) => {
                     structured = structured.field("error", &true);
@@ -185,6 +195,35 @@ impl Tool for Execute {
                     .collect::<Vec<_>>(),
                 "\n\n",
             );
+            let output = match delivery {
+                Some(limit)
+                    if result.truncated
+                        || !host.context.history.fits_output(&output)
+                        || ycoding_schema::stringify_json(&JsonValue::String(output.clone()))
+                            .len()
+                            > limit =>
+                {
+                    if result.value.is_err() {
+                        "History program failed; diagnostic exceeded its delivery budget.".into()
+                    } else {
+                        ycoding_schema::stringify_json(
+                            &ObjectEncoder::new()
+                                .field("action", "history")
+                                .field("sessionID", &host.context.session_id)
+                                .field("stop", "budget")
+                                .field("reason", "Program output exceeds the history allowance.")
+                                .finish(),
+                        )
+                        .into()
+                    }
+                }
+                _ => output,
+            };
+            if delivery.is_some() && !host.context.history.fits_output(&output) {
+                return Err(Failure::message(
+                    "History cannot fit the configured output limit",
+                ));
+            }
             let mut content = vec![ToolContent::Text(ToolTextContent { text: output })];
             let mut files = host.files.lock().unwrap_or_else(|error| error.into_inner());
             files.sort_by_key(|(index, _)| *index);
@@ -195,6 +234,28 @@ impl Tool for Execute {
             })
         })
     }
+}
+
+fn verbatim_history(calls: &JsonValue, value: &JsonValue) -> bool {
+    let JsonValue::Array(calls) = calls else {
+        return false;
+    };
+    let values = match value {
+        JsonValue::Array(values) => values.as_slice(),
+        _ => std::slice::from_ref(value),
+    };
+    let mut records = calls.iter().filter_map(|call| {
+        let JsonValue::Object(fields) = call else {
+            return None;
+        };
+        if !crate::session::readable::history_call(call) {
+            return None;
+        }
+        fields.get(&"structured".into())
+    });
+    values
+        .iter()
+        .all(|item| records.any(|record| record == item))
 }
 
 struct Call {
@@ -284,38 +345,89 @@ fn call_list(calls: &Mutex<Vec<Call>>, settled: bool) -> JsonValue {
         calls
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .map(|call| {
+            .iter_mut()
+            .filter_map(|call| {
+                let live_history = !settled
+                    && call.name.as_deref() == Some("session_control")
+                    && call
+                        .input
+                        .iter()
+                        .chain(&call.structured)
+                        .any(crate::session::readable::history_action);
+                if live_history && call.status != "running" {
+                    return None;
+                }
+                if settled && call.status == "running" {
+                    call.status = "error";
+                    call.structured = None;
+                }
                 let mut output = ObjectEncoder::new()
                     .field("tool", &call.tool)
-                    .field(
-                        "status",
-                        if settled && call.status == "running" {
-                            "error"
-                        } else {
-                            call.status
-                        },
-                    )
-                    .optional("input", &call.input)
+                    .field("status", call.status)
                     .optional("id", &call.id)
-                    .optional("name", &call.name.as_deref().map(LosslessString::from))
-                    .optional("structured", &call.structured);
+                    .optional("name", &call.name.as_deref().map(LosslessString::from));
+                if !live_history {
+                    output = output
+                        .optional("input", &call.input)
+                        .optional("structured", &call.structured);
+                }
                 if let Some(index) = call.index {
                     output = output.field("index", &(index as f64));
                 }
-                output.finish()
+                Some(output.finish())
             })
             .collect(),
     )
+}
+
+fn valid_video_preview(video: &JsonValue) -> bool {
+    static PREVIEW: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+        let mut tool: serde_json::Value = serde_json::from_str(include_str!("video_gen.tool.json"))
+            .expect("embedded video tool definition parses");
+        let schema = &mut tool["outputSchema"]["properties"]["video"];
+        schema["required"] = serde_json::json!(["jobID"]);
+        schema["properties"]["code"] = false.into();
+        jsonschema::options()
+            .offline()
+            .build(schema)
+            .expect("video progress schema compiles")
+    });
+    let JsonValue::Object(fields) = video else {
+        return false;
+    };
+    fields.iter().all(|(_, value)| match value {
+        JsonValue::Bool(_) | JsonValue::String(_) => true,
+        JsonValue::Number(n) => *n <= 9_007_199_254_740_991.0,
+        _ => false,
+    }) && super::native::to_serde(video).is_ok_and(|value| PREVIEW.is_valid(&value))
 }
 
 async fn publish(
     context: &Context,
     calls: &Mutex<Vec<Call>>,
     progress: &maitake_sync::Mutex<()>,
-    content: Vec<ToolContent>,
+    update: Option<(usize, Progress)>,
 ) {
     let _guard = progress.lock().await;
+    let content = if let Some((position, update)) = update {
+        let mut calls = calls.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(call) = calls
+            .get_mut(position)
+            .filter(|call| call.status == "running")
+        else {
+            return;
+        };
+        if call.name.as_deref() == Some("video_gen")
+            && call.tool.as_str() == Some("video_gen")
+            && let Some(video) = update.structured.get(&"video".into())
+            && valid_video_preview(video)
+        {
+            call.structured = Some(ObjectEncoder::new().field("video", video).finish());
+        }
+        update.content
+    } else {
+        Vec::new()
+    };
     let JsonValue::Object(structured) = ObjectEncoder::new()
         .field("toolCalls", &call_list(calls, false))
         .finish()
@@ -428,13 +540,15 @@ impl ToolHost for Host {
                 let calls = calls.clone();
                 let progress = progress.clone();
                 let outer = outer.clone();
-                Box::pin(async move { publish(&outer, &calls, &progress, update.content).await })
+                Box::pin(
+                    async move { publish(&outer, &calls, &progress, Some((index, update))).await },
+                )
             }));
             let pending = self
                 .hooks
                 .invoke_nested(name, entry, input.unwrap_or(JsonValue::Null), context)
                 .await;
-            let output = match pending {
+            let (output, signal) = match pending {
                 Ok(output) => output,
                 Err(error) => {
                     self.settle_invocation(
@@ -443,7 +557,7 @@ impl ToolHost for Host {
                         None,
                     )
                     .await?;
-                    publish(&self.context, &self.calls, &self.progress, Vec::new()).await;
+                    publish(&self.context, &self.calls, &self.progress, None).await;
                     return Err(match error {
                         Failure::Tool { message, .. } => ToolFailure::Safe(message),
                         Failure::Cancelled => ToolFailure::Cancelled,
@@ -457,7 +571,15 @@ impl ToolHost for Host {
                 Some(output.structured.clone()),
             )
             .await?;
-            publish(&self.context, &self.calls, &self.progress, Vec::new()).await;
+            if let Some(signal) = signal {
+                signal
+                    .observe(
+                        self.registrations.get("memory").map(|(_, tool)| tool),
+                        self.ranking.as_ref(),
+                    )
+                    .await;
+            }
+            publish(&self.context, &self.calls, &self.progress, None).await;
             let files = output
                 .content
                 .into_iter()

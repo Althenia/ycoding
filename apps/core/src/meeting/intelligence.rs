@@ -56,7 +56,14 @@ impl Generation {
                     .filter_map(|source| super::sources::lines(source["target"].as_str()?).ok())
                     .map(|(path, _, _)| path.to_owned())
                     .collect();
-                generator.generate_inspected(session, &prompt, paths).await
+                generator
+                    .generate_inspected(
+                        session,
+                        &prompt,
+                        inspection.and_then(|i| i.reviewer.clone()),
+                        paths,
+                    )
+                    .await
             }
         }
     }
@@ -625,6 +632,7 @@ struct Request {
 #[derive(Clone)]
 pub(super) struct Inspection {
     pub question: Option<String>,
+    pub reviewer: Option<ycoding_schema::session::Id>,
     pub sources: Vec<Value>,
 }
 

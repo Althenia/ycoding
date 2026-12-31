@@ -64,7 +64,7 @@ fn allocations() -> Vec<(String, String)> {
 
 #[test]
 fn test_057_every_descriptor_member_has_exactly_one_coverage_class() {
-    assert_eq!(OPERATIONS.len(), 309);
+    assert_eq!(OPERATIONS.len(), 311);
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
     let mut classes: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -102,7 +102,8 @@ fn test_057_every_descriptor_member_has_exactly_one_coverage_class() {
             .or_default()
             .push(&operation.diagnostic_name);
     }
-    assert_eq!(classes["local"].len(), 139);
+    assert_eq!(classes["local"].len(), 141);
+    assert!(classes["local"].contains(&"cue.profile"));
     assert_eq!(classes["connector"].len(), 166);
     assert!(!classes.contains_key("relay-only"));
     let mut notices = classes["notice"].clone();

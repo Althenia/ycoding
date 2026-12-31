@@ -158,7 +158,9 @@ impl Presentations {
         let Some(current) = publication else {
             return false;
         };
-        if self.publication.as_ref().map(|value| &value.revision) != Some(&current.revision) {
+        if self.publication.as_ref().is_none_or(|previous| {
+            previous.revision != current.revision || previous.data.as_of != current.data.as_of
+        }) {
             let previous = self.publication.as_ref();
             let all_standard_current_at_previous = previous.is_some_and(|previous| {
                 self.ready.values().all(|entry| {
@@ -201,6 +203,7 @@ impl Presentations {
                         let previous_value = value.clone();
                         let mut next = (**value).clone();
                         next.revision = current.revision.clone();
+                        next.as_of = current.data.as_of;
                         let updated = Arc::new(next);
                         if all_standard_reusable {
                             *value = updated.clone();
@@ -1790,6 +1793,10 @@ impl Handle {
     ) -> Result<T, Error> {
         let usage = self.usage_stage()?;
         Ok(read(usage.candidate_data(*build)?))
+    }
+
+    pub fn bind_usage_features(&self, build: UsageBuild, digest: [u8; 32]) -> Result<(), Error> {
+        self.usage_stage()?.features(build, digest)
     }
 
     pub fn publish_usage(&self, build: UsageBuild) -> Result<(), Error> {

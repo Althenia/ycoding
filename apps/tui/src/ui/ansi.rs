@@ -173,6 +173,55 @@ pub(crate) fn hyperlink(out: &mut Vec<u8>, target: Option<&str>) {
     out.extend_from_slice(b"\x1b\\");
 }
 
+pub(super) fn landscape(
+    canvas: &mut Canvas,
+    patch: &crate::intro::Patch,
+    depth: Depth,
+    out: &mut Vec<u8>,
+) {
+    let (width, height) = patch.screen();
+    if (width, height) != (canvas.width(), canvas.height()) {
+        return;
+    }
+    let mut at = None;
+    let mut current = Pen::default();
+    let mut region = canvas.subview_mut(0, 0, 0, 0, width, height);
+    for (x, y, glyph, ink) in patch.cells() {
+        let Some(cell) = region.cell(x as isize, y as isize) else {
+            continue;
+        };
+        let prior = cell.text().unwrap_or(" ");
+        if cell.hyperlink.is_some()
+            || !matches!(prior.chars().next(), Some(' ' | '\u{2801}'..='\u{28ff}'))
+        {
+            continue;
+        }
+        let ink = super::screen::color(ink);
+        let mut bytes = [0u8; 4];
+        let text: &str = glyph.encode_utf8(&mut bytes);
+        let mut style = cell.text_style().copied().unwrap_or_default();
+        if prior == text && (glyph == ' ' || style.color == Some(ink)) {
+            continue;
+        }
+        let mut next = pen(cell, depth);
+        next.fg = quantize(ink, depth);
+        if at.is_none() {
+            out.extend_from_slice(b"\x1b[0m");
+        }
+        if at != Some((x, y)) {
+            let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+        }
+        transition(out, &mut current, next);
+        out.extend_from_slice(text.as_bytes());
+        style.color = Some(ink);
+        region.set_text(x as isize, y as isize, text, style);
+        at = Some((x + 1, y));
+    }
+    if at.is_some() {
+        out.extend_from_slice(b"\x1b[0m");
+    }
+}
+
 fn changed(prev: Option<&Canvas>, next: &Canvas, x: usize, y: usize) -> bool {
     prev.and_then(|prev| prev.cell(x, y)) != next.cell(x, y)
 }

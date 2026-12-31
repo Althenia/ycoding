@@ -82,6 +82,7 @@ struct Signal {
 }
 
 struct Active {
+    stop: Option<crate::tools::code_mode::Cancellation>,
     sequence: u64,
     token: u64,
     info: Info,
@@ -230,6 +231,29 @@ impl Jobs {
     }
 
     pub fn start(&self, input: StartInput) -> std::io::Result<Info> {
+        self.start_with_stop(input, None)
+    }
+
+    pub(crate) fn request_stop(&self, id: &str) -> bool {
+        let stop = self
+            .0
+            .lock()
+            .jobs
+            .get(id)
+            .filter(|job| job.info.status == Status::Running)
+            .and_then(|job| job.stop.clone());
+        if let Some(stop) = stop {
+            stop.cancel();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn start_with_stop(
+        &self,
+        input: StartInput,
+        stop: Option<crate::tools::code_mode::Cancellation>,
+    ) -> std::io::Result<Info> {
         let id = match input.id {
             Some(id) => id,
             None => crate::platform::identifier("job_")?,
@@ -238,6 +262,9 @@ impl Jobs {
         if let Some(existing) = state.jobs.get(&id)
             && existing.info.status == Status::Running
         {
+            if stop.is_some() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
             return Ok(existing.info.clone());
         }
         state.counter += 1;
@@ -266,6 +293,7 @@ impl Jobs {
         state.jobs.insert(
             id,
             Active {
+                stop,
                 sequence,
                 token,
                 info: info.clone(),

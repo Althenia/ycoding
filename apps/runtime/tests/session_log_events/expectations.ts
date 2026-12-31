@@ -537,9 +537,9 @@ function wire(schema: DescMessage, input: unknown): unknown {
 }
 
 const cases: { name: string; variant: number; event: Record<string, unknown>; hex: string; streamHex?: string }[] = []
-function add(variant: number, suffix: string, data: Record<string, unknown>, enriched = false) {
+function add(variant: number, suffix: string, data: Record<string, unknown>, enriched = false, previous?: number) {
   const type = `session.${variants[variant - 1]}`
-  const version = definitions[type]
+  const version = previous ?? definitions[type]
   if (version === undefined) throw new Error(`missing public durable definition ${type}`)
   const event = {
     id: "evt_wire_fixture",
@@ -980,8 +980,9 @@ for (const [variant, data] of [
   [85, { ...base, kept: 0, dropped: 0 }],
   [86, { ...base, revision: 0, state: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual" } }],
 ] as const) {
-  add(variant, "absent", data)
-  add(variant, "present", { ...data, ...extra[variant] }, true)
+  const previous = variant === 77 ? 1 : undefined
+  add(variant, "absent", data, false, previous)
+  add(variant, "present", { ...data, ...extra[variant] }, true, previous)
 }
 const autonomy = (state: Record<string, unknown>) => ({
   ...base,
@@ -1010,33 +1011,6 @@ const scenario = { ...base, messageID, part: 0, blockID: "lens", entry: scenario
 add(88, "save", { ...scenario, current: "scn_fixture" }, true)
 add(88, "fork", { ...scenario, entry: { ...scenarioEntry, action: "fork", from: "scn_origin" } })
 add(88, "restore", { ...scenario, entry: { ...scenarioEntry, action: "restore", from: "scn_origin" }, head: 3 })
-const mapping = variants.flatMap((name, index) =>
-  name === undefined
-    ? []
-    : [
-        {
-          variant: index + 1,
-          type: `session.${name}`,
-          tests: cases.filter((item) => item.variant === index + 1).map((item) => item.name),
-        },
-      ],
-)
-for (const [index, item] of cases.entries()) {
-  const schema = schemas.find((schema) => schema.typeName === `ycoding.v5.SessionLogItemValue${item.variant}`)!
-  const event = {
-    ...item.event,
-    id: `evt_wire_stream_${index}`,
-    metadata: undefined,
-    location: undefined,
-    durable: { aggregateID: sessionID, seq: index, version: (item.event.durable as { version: number }).version },
-  }
-  delete event.metadata
-  delete event.location
-  const encoded = create(SessionLogItemSchema, {
-    kind: { case: `value${item.variant}`, value: create(schema, wire(schema, event)) },
-  })
-  item.streamHex = Buffer.from(encodeStrict(SessionLogItemSchema, encoded)).toString("hex")
-}
 add(61, "every-answer-kind", {
   ...base,
   purpose: "advisory",
@@ -1064,6 +1038,55 @@ add(61, "every-answer-kind", {
     },
   ],
 })
+add(77, "ranked-passage", {
+  ...base,
+  key: "rcl_ranked",
+  trigger: "prompt",
+  methods: ["rrf"],
+  outcome: "injected",
+  items: [{
+    kind: "memory",
+    id: "decisions/cobalt",
+    stage: "injected",
+    method: "rrf",
+    reason: "fused",
+    scores: {
+      bm25: 1.5, semantic: 0.81, rrf: 0.032, rank: 0, bm25Rank: 3, semanticRank: 1,
+      startByte: 24, endByte: 79, chunk: "e".repeat(64), digest: "a".repeat(64), decision: "fused",
+    },
+    source: { id: "memory:repository/decisions/cobalt", revision: "sha256:fixture" },
+    tokens: 23,
+  }],
+  elapsedMs: 4,
+  injectedTokens: 23,
+})
+const mapping = variants.flatMap((name, index) =>
+  name === undefined
+    ? []
+    : [
+        {
+          variant: index + 1,
+          type: `session.${name}`,
+          tests: cases.filter((item) => item.variant === index + 1).map((item) => item.name),
+        },
+      ],
+)
+for (const [index, item] of cases.entries()) {
+  const schema = schemas.find((schema) => schema.typeName === `ycoding.v5.SessionLogItemValue${item.variant}`)!
+  const event = {
+    ...item.event,
+    id: `evt_wire_stream_${index}`,
+    metadata: undefined,
+    location: undefined,
+    durable: { aggregateID: sessionID, seq: index, version: (item.event.durable as { version: number }).version },
+  }
+  delete event.metadata
+  delete event.location
+  const encoded = create(SessionLogItemSchema, {
+    kind: { case: `value${item.variant}`, value: create(schema, wire(schema, event)) },
+  })
+  item.streamHex = Buffer.from(encodeStrict(SessionLogItemSchema, encoded)).toString("hex")
+}
 const synced = [undefined, 0, 9007199254740991].map((seq) => {
   const schema = schemas.find((schema) => schema.typeName === "ycoding.v5.SessionLogItemValue52")!
   const domain = {

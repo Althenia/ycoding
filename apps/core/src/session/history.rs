@@ -24,6 +24,16 @@ use ycoding_store::{
     tuple_key,
 };
 
+mod budget;
+mod evidence;
+mod excerpt;
+mod model;
+mod progress;
+pub(crate) use budget::Access;
+pub(super) use budget::budget_key;
+pub(super) use evidence::Evidence;
+pub use progress::{Decision, Next, Progress};
+
 const OBSERVATION_PAGE: usize = 100;
 const OBSERVATION_SOURCES: usize = 3;
 const ROWS_PER_SNAPSHOT: usize = 256;
@@ -117,9 +127,8 @@ struct WindowEntries<T> {
     cursors: Vec<String>,
 }
 
-/// Bytes of an excerpt the model reads at once.
-const EXCERPT_BYTES: u64 = 8 * 1024;
-const EXCERPT_BEFORE_MATCH: u64 = 1024;
+const PAGE_BYTES: usize = 8 * 1024;
+const SEARCH_BYTES: usize = 2 * 1024;
 
 /// Which piece of earlier history the model asks for.
 pub enum Earlier {
@@ -142,6 +151,38 @@ pub struct Piece {
     pub created: i64,
     pub found: Option<u64>,
     pub part: Part,
+}
+
+fn earlier_message(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    message: &session_message::Id,
+    end: i64,
+) -> Result<session_message::Info, Error> {
+    snapshot
+        .get::<MessageTable>(&key(message.as_lossless()))?
+        .filter(|row| &row.session_id == id.as_lossless() && row.seq < end)
+        .filter(|row| matches!(row.type_.as_str(), Some("user" | "assistant" | "shell")))
+        .ok_or_else(unavailable)?
+        .into_info()
+}
+
+fn unavailable() -> Error {
+    Error::Domain {
+        kind: "not_found",
+        message: "No earlier message with this ID can be read in this Session",
+    }
+}
+
+fn provenance(message: &session_message::Info) -> Result<(&'static str, i64), Error> {
+    use session_message::Info;
+    let (role, time) = match message {
+        Info::User(user) => ("user", user.time.created),
+        Info::Assistant(assistant) => ("assistant", assistant.time.created),
+        Info::Shell(shell) => ("shell", shell.time.created),
+        _ => return Err(unavailable()),
+    };
+    Ok((role, time.epoch_millis()))
 }
 
 /// What a snapshot is asked for: a page of messages, or the Session state alone.
@@ -263,9 +304,9 @@ impl Service {
                     Some(needle) => transcript::search(&snapshot, &id, &needle, from)?,
                     None => transcript::Search::Exhausted,
                 };
-                if let transcript::Search::Match(seq, message) = found {
-                    let message = session_message::Id::new(message)
-                        .map_err(super::projector::record_error)?;
+                if let transcript::Search::Match(seq, hit, _) = found {
+                    let message = hit.id().clone();
+                    drop(hit);
                     let (page, _) = store.snapshot_prepared(
                         snapshot,
                         &id,
@@ -309,8 +350,15 @@ impl Service {
                 {
                     end = end.min(message_sequence(&snapshot, &id, message)?);
                 }
-                let (message, offset, needle) = match wanted {
-                    Earlier::At(message, offset) => (message, offset, None),
+                let (info, offset, found) = match wanted {
+                    Earlier::At(message, offset) => {
+                        let _turn = transcript::decoding_turn(i64::MAX);
+                        (
+                            Arc::new(earlier_message(&snapshot, &id, &message, end)?),
+                            offset,
+                            None,
+                        )
+                    }
                     Earlier::Search(text, before) => {
                         if let Some(before) = before {
                             end = end.min(edge(&snapshot, &id, &before)?);
@@ -319,10 +367,8 @@ impl Service {
                             return Ok(Excerpt::default());
                         };
                         match transcript::search(&snapshot, &id, &needle, Place::Before(end))? {
-                            transcript::Search::Match(_, message) => {
-                                let message = session_message::Id::new(message)
-                                    .map_err(super::projector::record_error)?;
-                                (message, 0, Some(needle))
+                            transcript::Search::Match(_, info, (start, _)) => {
+                                (info, start.saturating_sub(256), Some(start))
                             }
                             transcript::Search::Unfinished(seq) => {
                                 return Ok(Excerpt {
@@ -334,33 +380,22 @@ impl Service {
                         }
                     }
                 };
-                let _turn = transcript::decoding_turn(i64::MAX);
-                let row = snapshot
-                    .get::<MessageTable>(&key(message.as_lossless()))?
-                    .filter(|row| &row.session_id == id.as_lossless() && row.seq < end)
-                    .filter(|row| {
-                        matches!(row.type_.as_str(), Some("user" | "assistant" | "shell"))
-                    })
-                    .ok_or(Error::Domain {
-                        kind: "not_found",
-                        message: "No earlier message with this ID can be read in this Session",
-                    })?;
-                let role = row.type_.clone();
-                let created = row.time_created;
-                let info = row.into_info()?;
-                let found = needle.and_then(|needle| needle.find(&info, 0));
-                let offset = found.map_or(offset, |(start, _)| {
-                    start.saturating_sub(EXCERPT_BEFORE_MATCH)
-                });
-                let mut part = Part::for_model(offset, EXCERPT_BYTES);
+                let (role, created) = provenance(&info)?;
+                let message = info.id().clone();
+                let bytes = if found.is_some() {
+                    SEARCH_BYTES
+                } else {
+                    PAGE_BYTES
+                };
+                let mut part = Part::for_model(offset, bytes as u64);
                 super::readable::read(&info, &mut part);
                 Ok(Excerpt {
                     before: found.map(|_| message.as_lossless().clone()),
                     piece: Some(Piece {
                         message,
-                        role,
+                        role: role.into(),
                         created,
-                        found: found.map(|(start, _)| start),
+                        found,
                         part,
                     }),
                 })

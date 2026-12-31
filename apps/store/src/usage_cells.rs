@@ -117,6 +117,7 @@ pub struct Cell {
     pub bucket: i64,
     pub dimensions: Dimensions,
     pub counts: Vec<i64>,
+    pub partial_cost_requests: i64,
     pub amounts: Vec<Decimal>,
     pub generation_rate: f64,
 }
@@ -167,6 +168,7 @@ impl Cell {
             bucket: i64::decode(input)?,
             dimensions: Dimensions::decode(input)?,
             counts: Vec::decode(input)?,
+            partial_cost_requests: 0,
             amounts: Vec::decode(input)?,
             generation_rate: f64::decode(input)?,
         })
@@ -196,6 +198,7 @@ impl Cell {
             || self.generation_rate < 0.0
             || self.amounts[6..=10].iter().any(Decimal::is_negative)
             || self.counts[16] > self.counts[6]
+            || !(0..=self.counts[7]).contains(&self.partial_cost_requests)
             || self.counts[USAGE_REPORTED] > self.counts[0]
             || (self.counts[16] == 0 && self.amounts[10] != Decimal::default())
         {
@@ -223,6 +226,7 @@ impl Cell {
                 task_path: vec![],
             },
             counts: self.counts.clone(),
+            partial_cost_requests: self.partial_cost_requests,
             amounts: self.amounts.clone(),
             generation_rate: self.generation_rate,
         }
@@ -487,6 +491,7 @@ struct Projection {
     time: i64,
     dimensions: Dimensions,
     counts: Vec<i64>,
+    partial_cost_requests: i64,
     amounts: Vec<Decimal>,
     generation_rate: f64,
     samples: Vec<Option<Decimal>>,
@@ -566,8 +571,14 @@ fn projection(request: Measures<'_>, dimensions: Dimensions) -> Result<Projectio
         i64::from(request.cache_write_reported == Some(1)),
         i64::from(aligned),
     ];
+    let known_cost = request.cost.or_else(|| {
+        request
+            .tokens
+            .measurement()
+            .and_then(|measurement| measurement.known_cost)
+    });
     let amounts = vec![
-        request.cost.unwrap_or(0.0),
+        known_cost.unwrap_or(0.0),
         tokens.input.get(),
         tokens.output.get(),
         tokens.reasoning.get(),
@@ -600,6 +611,7 @@ fn projection(request: Measures<'_>, dimensions: Dimensions) -> Result<Projectio
         time: request.time_created,
         dimensions,
         counts,
+        partial_cost_requests: i64::from(request.cost.is_none() && known_cost.is_some()),
         amounts,
         generation_rate: rate.unwrap_or(0.0),
         samples: vec![
@@ -784,6 +796,7 @@ fn accumulate(tx: &mut Write<'_>, contribution: &Cell, sign: i64) -> Result<(), 
     let key = contribution.key();
     let mut cell = tx.get::<CellTable>(&key)?.unwrap_or_else(|| Cell {
         counts: vec![0; COUNTS.len()],
+        partial_cost_requests: 0,
         amounts: vec![Decimal::default(); AMOUNTS.len()],
         generation_rate: 0.0,
         ..contribution.clone()
@@ -798,6 +811,11 @@ fn accumulate(tx: &mut Write<'_>, contribution: &Cell, sign: i64) -> Result<(), 
     for (left, right) in cell.counts.iter_mut().zip(&contribution.counts) {
         *left = count(*left, *right, sign)?;
     }
+    cell.partial_cost_requests = count(
+        cell.partial_cost_requests,
+        contribution.partial_cost_requests,
+        sign,
+    )?;
     for (left, right) in cell.amounts.iter_mut().zip(&contribution.amounts) {
         *left = if sign > 0 {
             left.checked_add(right)?
@@ -855,7 +873,10 @@ fn apply(tx: &mut Write<'_>, leaf: &Leaf, sign: i64) -> Result<(), Error> {
             put::<SampleTable>(tx, &sample)?;
         }
     }
-    if leaf.contribution.counts[7] > 0 {
+    if leaf.contribution.counts[7] > 0
+        && leaf.contribution.counts[1] > 0
+        && leaf.contribution.partial_cost_requests == 0
+    {
         let mut row = Unpriced {
             cell: leaf.contribution.clone(),
             context: leaf.context.clone(),
@@ -880,6 +901,8 @@ fn apply(tx: &mut Write<'_>, leaf: &Leaf, sign: i64) -> Result<(), Error> {
         if row.requests == 0 {
             delete::<UnpricedTable>(tx, &key)?;
         } else {
+            row.cell.counts[11..13].fill(0);
+            row.cell.amounts[6..8].fill(Decimal::default());
             put::<UnpricedTable>(tx, &row)?;
         }
     }
@@ -917,6 +940,7 @@ fn update(
                         .ok_or(Error::Rejected("usage bucket out of range"))?,
                     dimensions: projection.dimensions.clone(),
                     counts: projection.counts.clone(),
+                    partial_cost_requests: projection.partial_cost_requests,
                     amounts: projection.amounts.clone(),
                     generation_rate: projection.generation_rate,
                 },
@@ -1443,6 +1467,7 @@ mod tests {
                 task_path: vec![],
             },
             counts: vec![0; COUNTS.len()],
+            partial_cost_requests: 0,
             amounts: vec![Decimal::default(); AMOUNTS.len()],
             generation_rate: 0.0,
         };
@@ -1539,6 +1564,7 @@ mod tests {
                 c[16] = 1;
                 c
             },
+            partial_cost_requests: 0,
             amounts: vec![Decimal::default(); AMOUNTS.len()],
             generation_rate: 42.5,
         };

@@ -388,6 +388,8 @@ impl CompanionWindow {
 
 impl Render for CompanionWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "visual-fixture")]
+        super::visual_fixture::start_frame(window);
         crate::gpui_view::begin_spoken_frame();
         let Some(root) = self.root.upgrade() else {
             window.remove_window();

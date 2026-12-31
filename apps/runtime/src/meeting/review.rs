@@ -319,6 +319,7 @@ pub(super) async fn revise(
                     &id,
                     &required(&request.revision)?,
                     optional(&request.text)?,
+                    None,
                     Vec::new(),
                 )
                 .await
@@ -424,6 +425,7 @@ pub(super) async fn revise(
                 &id,
                 &required(&request.revision)?,
                 optional(&request.text)?,
+                Some(sid),
                 sources,
             )
             .await

@@ -18,8 +18,8 @@ use ycoding_schema::{
 use ycoding_store::{
     Client, Store,
     session::{
-        Document, EventTable, NewEvent, Notification, NotificationTable, Pending, PendingTable,
-        SessionTable, Task, TaskTable, append,
+        Document, Event, EventTable, NewEvent, Notification, NotificationTable, Pending,
+        PendingTable, SessionTable, Task, TaskTable, append,
     },
 };
 
@@ -139,7 +139,7 @@ fn step(store: &Client, session: &str, message: &str) {
     );
 }
 
-fn exchange(store: &Client, session: &str, options: &Exchange<'_>) {
+fn declaration(store: &Client, session: &str, options: &Exchange<'_>) {
     if options.declaration {
         step(store, session, "msg_work_declaration");
         (options.before_declaration)(store);
@@ -173,6 +173,9 @@ fn exchange(store: &Client, session: &str, options: &Exchange<'_>) {
             json!({"sessionID": session, "assistantMessageID": "msg_work_declaration", "finish": "tool-calls"}),
         );
     }
+}
+
+fn final_reply(store: &Client, session: &str, options: &Exchange<'_>) {
     step(store, session, "msg_work_final");
     let mut ended = json!({"sessionID": session, "assistantMessageID": "msg_work_final", "ordinal": 0, "text": options.text});
     if let Some(phase) = options.phase {
@@ -196,6 +199,11 @@ fn exchange(store: &Client, session: &str, options: &Exchange<'_>) {
             json!({"sessionID": session, "assistantMessageID": "msg_work_final", "finish": options.finish}),
         );
     }
+}
+
+fn exchange(store: &Client, session: &str, options: &Exchange<'_>) {
+    declaration(store, session, options);
+    final_reply(store, session, options);
     let terminal = match options.terminal {
         "succeeded" => json!({"sessionID": session}),
         "failed" => {
@@ -236,7 +244,7 @@ fn completion(store: &Store, jobs: &job::Jobs) -> Completion {
     Completion::new(Service::new(store.client()), jobs.clone())
 }
 
-fn receipts(store: &Store, session: &str) -> Vec<(String, i64, serde_json::Value)> {
+fn receipts(store: &Store, session: &str) -> Vec<Event> {
     let snapshot = store.client().snapshot().unwrap();
     let mut rows = snapshot
         .scan::<EventTable>(
@@ -250,15 +258,8 @@ fn receipts(store: &Store, session: &str) -> Vec<(String, i64, serde_json::Value
             event.aggregate_id.as_str() == Some(session)
                 && event.type_.as_str() == Some("session.work.completed.1")
         })
-        .map(|event| {
-            (
-                event.id.to_utf8().unwrap(),
-                event.seq,
-                serde_json::from_str(&ycoding_schema::stringify_json(&event.data)).unwrap(),
-            )
-        })
         .collect::<Vec<_>>();
-    rows.sort_by_key(|row| row.1);
+    rows.sort_by_key(|row| row.seq);
     rows
 }
 
@@ -267,6 +268,15 @@ async fn complete(store: &Store, jobs: &job::Jobs, session: &str, running: &[&st
         .complete(&session::Id::new(session).unwrap(), active(running))
         .await
         .unwrap();
+}
+
+async fn assert_no_commit(store: &Store, scenario: &str) {
+    let result = completion(store, &job::Jobs::new())
+        .commit(&session::Id::new("ses_one").unwrap(), active(&["ses_one"]))
+        .await
+        .unwrap();
+    assert_eq!(result, None, "{scenario}");
+    assert_eq!(receipts(store, "ses_one"), [], "{scenario}");
 }
 
 fn child(store: &Client, id: &str, parent: &str) {
@@ -296,11 +306,13 @@ async fn verified_work_is_recorded_once_after_the_declaration_and_final_response
 
     let completed = receipts(&store, "ses_one");
     assert_eq!(completed.len(), 1);
-    assert!(
-        completed[0].0.starts_with("evt_work_") && completed[0].0.len() == "evt_work_".len() + 24
-    );
+    let id = completed[0].id.to_utf8().unwrap();
+    assert!(id.starts_with("evt_work_") && id.len() == "evt_work_".len() + 24);
     assert_eq!(
-        completed[0].2,
+        serde_json::from_str::<serde_json::Value>(&ycoding_schema::stringify_json(
+            &completed[0].data
+        ))
+        .unwrap(),
         json!({"sessionID": "ses_one", "inputID": "msg_work_input", "assistantMessageID": "msg_work_final"})
     );
     let snapshot = store.client().snapshot().unwrap();
@@ -318,8 +330,77 @@ async fn verified_work_is_recorded_once_after_the_declaration_and_final_response
             .max()
             .unwrap()
     };
-    assert!(completed[0].1 > last("session.step.ended.1"));
-    assert!(completed[0].1 > last("session.execution.succeeded.1"));
+    assert!(completed[0].seq > last("session.step.ended.1"));
+    assert!(completed[0].seq > last("session.execution.succeeded.1"));
+}
+
+#[compio::test]
+async fn only_the_caller_that_publishes_the_completion_receives_its_durable_receipt() {
+    let store = support::store();
+    let jobs = job::Jobs::new();
+    settled(&store, "ses_two", &Exchange::default());
+    let id = session::Id::new("ses_two").unwrap();
+    let service = completion(&store, &jobs);
+    let (first, second) = futures_util::join!(
+        service.commit(&id, active(&["ses_two"])),
+        service.commit(&id, active(&["ses_two"])),
+    );
+    let receipt = first
+        .unwrap()
+        .xor(second.unwrap())
+        .expect("exactly one publisher");
+    let completed = receipts(&store, "ses_two");
+    assert_eq!(completed.len(), 1);
+    let event = &completed[0];
+    assert_eq!(receipt.id.as_lossless(), &event.id);
+    assert_eq!(receipt.seq, event.seq);
+    assert_eq!(receipt.created, event.created);
+    assert_eq!(receipt.session_id, id);
+    assert_eq!(
+        receipt.input_id,
+        session_message::Id::new("msg_work_input_ses_two").unwrap()
+    );
+    assert_eq!(
+        receipt.assistant_message_id,
+        session_message::Id::new("msg_work_final").unwrap()
+    );
+    assert_eq!(
+        service
+            .latest(Page {
+                after: None,
+                limit: 1
+            })
+            .unwrap()
+            .data,
+        [receipt]
+    );
+    assert_eq!(
+        completion(&store, &jobs)
+            .commit(&id, active(&["ses_two"]))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(receipts(&store, "ses_two"), completed);
+    admit(&store, "ses_two", "msg_new_work");
+    assert_eq!(
+        service.commit(&id, active(&["ses_two"])).await.unwrap(),
+        None
+    );
+    assert_eq!(receipts(&store, "ses_two"), completed);
+}
+
+#[compio::test]
+async fn commit_does_not_report_a_declaration_or_final_reply_before_execution_settles() {
+    let store = support::store();
+    admit(&store, "ses_one", "msg_work_input");
+    started(&store, "ses_one");
+    promote(&store, "ses_one", "msg_work_input");
+    let options = Exchange::default();
+    declaration(&store, "ses_one", &options);
+    assert_no_commit(&store, "declaration without a final reply").await;
+    final_reply(&store, "ses_one", &options);
+    assert_no_commit(&store, "final reply without execution success").await;
 }
 
 #[compio::test]
@@ -385,6 +466,7 @@ async fn replies_without_an_explicit_final_declaration_are_not_verified_work() {
     for (name, options) in scenarios {
         let store = support::store();
         settled(&store, "ses_one", &options);
+        assert_no_commit(&store, name).await;
         complete(&store, &job::Jobs::new(), "ses_one", &["ses_one"]).await;
         assert_eq!(receipts(&store, "ses_one"), [], "{name}");
     }
@@ -454,6 +536,7 @@ async fn work_admitted_during_or_before_the_declaring_step_requires_a_fresh_decl
     ] {
         let store = support::store();
         settled(&store, "ses_one", &options);
+        assert_no_commit(&store, name).await;
         complete(&store, &job::Jobs::new(), "ses_one", &["ses_one"]).await;
         assert_eq!(receipts(&store, "ses_one"), [], "{name}");
     }
@@ -492,13 +575,19 @@ async fn a_revert_committed_after_the_declaring_step_discards_the_completion_but
             ..Exchange::default()
         },
     );
+    assert_no_commit(&store, "committed revert after declaration").await;
     complete(&store, &job::Jobs::new(), "ses_one", &["ses_one"]).await;
     assert_eq!(receipts(&store, "ses_one"), []);
 }
 
 #[compio::test]
 async fn a_change_racing_the_publication_rejects_the_completion_atomically() {
-    for change in ["admission", "revert"] {
+    for (change, check_receipt) in [
+        ("admission", false),
+        ("revert", false),
+        ("admission", true),
+        ("revert", true),
+    ] {
         let store = support::store();
         settled(&store, "ses_one", &Exchange::default());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -520,10 +609,13 @@ async fn a_change_racing_the_publication_rejects_the_completion_atomically() {
                 vec![session::Id::new("ses_one").unwrap()]
             })
         };
-        completion(&store, &job::Jobs::new())
-            .complete(&session::Id::new("ses_one").unwrap(), racing)
-            .await
-            .unwrap();
+        let service = completion(&store, &job::Jobs::new());
+        let id = session::Id::new("ses_one").unwrap();
+        if check_receipt {
+            assert_eq!(service.commit(&id, racing).await.unwrap(), None, "{change}");
+        } else {
+            service.complete(&id, racing).await.unwrap();
+        }
         assert!(calls.load(Ordering::SeqCst) >= 1, "{change}");
         assert_eq!(receipts(&store, "ses_one"), [], "{change}");
     }
@@ -876,7 +968,7 @@ async fn the_latest_receipt_of_each_root_session_pages_by_session_id() {
         first.data[0].assistant_message_id.as_lossless().as_str(),
         Some("msg_work_final")
     );
-    assert_eq!(first.data[0].seq, receipts(&store, "ses_one")[0].1);
+    assert_eq!(first.data[0].seq, receipts(&store, "ses_one")[0].seq);
 
     let second = reader
         .latest(Page {
@@ -966,7 +1058,7 @@ async fn sparse_root_receipts_page_past_receiptless_roots_and_read_their_own_wri
         .unwrap();
     assert_eq!(ids(&written.data), [id("ses_two")]);
     assert_eq!(written.next, None);
-    assert_eq!(written.data[0].seq, receipts(&store, "ses_two")[0].1);
+    assert_eq!(written.data[0].seq, receipts(&store, "ses_two")[0].seq);
 
     settled(&store, "ses_child", &Exchange::default());
     complete(&store, &job::Jobs::new(), "ses_child", &["ses_child"]).await;

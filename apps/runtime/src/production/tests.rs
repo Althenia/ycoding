@@ -366,6 +366,37 @@ fn orderly_worker_stack_reopens_fixed_store_64_times_in_one_process() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(not(feature = "subscription-media"))]
+#[compio::test]
+async fn default_session_excludes_subscription_media_from_direct_and_nested_tools() {
+    let fixture = fixture("{}", "{}");
+    let locations = fixture.locations();
+    let services = fixture.services(&locations);
+    let tools = &services.production.as_ref().unwrap().tools;
+    let available = tools.available(&[]);
+    let materialized = tools.materialize(&[]);
+    let names: Vec<_> = materialized
+        .definitions
+        .iter()
+        .map(|definition| definition.name.as_str().unwrap())
+        .collect();
+    for control in ["interaction", "read"] {
+        assert!(available.contains(control));
+        assert!(names.contains(&control));
+    }
+    for excluded in ["image_gen", "video_gen", "generate_image", "generate_video"] {
+        assert!(
+            !available.contains(excluded),
+            "unexpected registry entry {excluded}"
+        );
+        assert!(
+            !names.contains(&excluded),
+            "unexpected direct entry {excluded}"
+        );
+    }
+    locations.close().unwrap();
+}
+
 #[compio::test]
 async fn harness_lessons_use_one_directory_per_repository() {
     use std::fs;

@@ -34,6 +34,61 @@ impl Render for Usage {
 }
 
 #[gpui::test]
+fn usage_feature_comparison_distinguishes_no_report_from_loading(cx: &mut TestAppContext) {
+    struct Overview(ui::State);
+
+    impl Render for Overview {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(gpui_view::workspace_rows(
+                    &self.0,
+                    Rc::new(|_| panic!("Opening feature evidence must not submit an action")),
+                    None,
+                    None,
+                    None,
+                    ycoding_desktop::presentation::shell_palette("light", false),
+                    false,
+                ))
+        }
+    }
+
+    let (page, cx) = cx.add_window_view(|_, _| {
+        let mut state = ui::State::default();
+        state.page = Page::Usage;
+        Overview(state)
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
+    let tab = cx.debug_bounds("usage-Overview").unwrap();
+    let ledger = cx.debug_bounds("usage-ledger-loading").unwrap();
+    let unavailable = cx
+        .debug_bounds("usage-features-unavailable")
+        .expect("Overview must distinguish a missing feature report from no observations");
+    assert!(unavailable.bottom() <= ledger.top());
+    assert!(cx.debug_bounds("usage-features-loading").is_none());
+    assert!(cx.debug_bounds("usage-feature-receipt").is_none());
+    page.update(cx, |page, cx| {
+        page.0.usage = ui::Read::Loading;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("usage-Overview"), Some(tab));
+    assert_eq!(cx.debug_bounds("usage-ledger-loading"), Some(ledger));
+    assert_eq!(cx.debug_bounds("usage-features-loading"), Some(unavailable));
+    assert!(cx.debug_bounds("usage-features-unavailable").is_none());
+    assert!(cx.debug_bounds("usage-feature-receipt").is_none());
+    page.update(cx, |page, cx| {
+        page.0.usage_query.view = View::Models;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("usage-features-loading").is_none());
+    assert!(cx.debug_bounds("usage-Models").is_some());
+}
+
+#[gpui::test]
 fn usage_tabs_are_clickable_for_all_thirteen_views(cx: &mut TestAppContext) {
     let actions = Rc::new(RefCell::new(Vec::new()));
     let observed = actions.clone();

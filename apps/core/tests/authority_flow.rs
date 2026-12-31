@@ -2096,7 +2096,7 @@ async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
         if permitted {
             assert!(
                 durable.iter().any(
-                    |event| event.type_.as_str() == Some("session.provider.request.recorded.2")
+                    |event| event.type_.as_str() == Some("session.provider.request.recorded.3")
                 ),
                 "{case}: durable attempt settlement"
             );

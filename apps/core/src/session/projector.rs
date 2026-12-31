@@ -195,16 +195,7 @@ fn records_running_work(event: &NewEvent) -> bool {
 }
 
 pub(crate) fn append(tx: &mut Write<'_>, event: &NewEvent) -> Result<Event, Error> {
-    let appended = tables::append(tx, event, None)?;
-    let tables::Append::Appended(event) = appended else {
-        return Err(tx.reject(Error::Rejected("new publication did not append")));
-    };
-    let decoded = decode_record(&event, "new Session event").map_err(|error| tx.reject(error))?;
-    fold_decoded(tx, &event, decoded).map_err(|error| tx.reject(error))?;
-    if event.type_.as_str() == Some("session.task.updated.1") {
-        super::orchestration::end_task_goal(tx, &event).map_err(|error| tx.reject(error))?;
-    }
-    Ok(event)
+    publish_record(tx, event, None)
 }
 
 pub(crate) fn append_invocation(tx: &mut Write<'_>, event: &NewEvent) -> Result<(), Error> {
@@ -264,13 +255,34 @@ pub(crate) fn append_with_metadata(
     event: &NewEvent,
     metadata: JsonObject,
 ) -> Result<Event, Error> {
+    publish_record(tx, event, Some(metadata))
+}
+
+fn publish_record(
+    tx: &mut Write<'_>,
+    event: &NewEvent,
+    metadata: Option<JsonObject>,
+) -> Result<Event, Error> {
+    let sanitized;
+    let event =
+        if let Some(data) = super::provider_request::limit_timing(tx, &event.type_, &event.data)? {
+            sanitized = NewEvent {
+                data,
+                ..event.clone()
+            };
+            &sanitized
+        } else {
+            event
+        };
     let appended = tables::append(tx, event, None)?;
     let tables::Append::Appended(event) = appended else {
         return Err(tx.reject(Error::Rejected("new publication did not append")));
     };
     let mut decoded =
         decode_record(&event, "new Session event").map_err(|error| tx.reject(error))?;
-    decoded.0.metadata = Some(metadata);
+    if metadata.is_some() {
+        decoded.0.metadata = metadata;
+    }
     fold_decoded(tx, &event, decoded).map_err(|error| tx.reject(error))?;
     if event.type_.as_str() == Some("session.task.updated.1") {
         super::orchestration::end_task_goal(tx, &event).map_err(|error| tx.reject(error))?;
@@ -279,6 +291,13 @@ pub(crate) fn append_with_metadata(
 }
 
 pub fn fold(tx: &mut Write<'_>, event: &Event) -> Result<(), Error> {
+    if let Some(data) = super::provider_request::limit_timing(tx, &event.type_, &event.data)? {
+        let sanitized = Event {
+            data,
+            ..event.clone()
+        };
+        return fold_decoded(tx, &sanitized, decode(&sanitized)?);
+    }
     fold_decoded(tx, event, decode(event)?)
 }
 
@@ -295,6 +314,24 @@ fn fold_decoded(
         return Err(Error::Rejected(
             "Session event aggregate differs from sessionID",
         ));
+    }
+    if matches!(
+        event.type_.as_str(),
+        Some(
+            "session.moved.1"
+                | "session.revert.staged.1"
+                | "session.revert.committed.1"
+                | "session.archived.2"
+                | "session.deleted.2"
+                | "session.input.deleted.1"
+        )
+    ) || (event.type_.as_str() == Some("session.message.rated.1")
+        && object
+            .optional::<ycoding_schema::session_message::Rating>("rating")
+            .map_err(record_error)?
+            == Some(ycoding_schema::session_message::Rating::Down))
+    {
+        super::runner::success::revoke(tx, &event.aggregate_id, event.created)?;
     }
     if matches!(
         event.type_.as_str(),
@@ -321,8 +358,17 @@ fn fold_decoded(
             let revision = revision.get();
             if revision > row.autonomy_revision {
                 let state: JsonValue = object.field("state").map_err(record_error)?;
-                if super::autonomy::State::read(Some(&state)).encode() != state {
+                let next = super::autonomy::State::read(Some(&state));
+                if next.encode() != state {
                     return Err(Error::Rejected("invalid autonomy state"));
+                }
+                if next.goal.as_ref().and_then(|g| g.rework).unwrap_or(0)
+                    > super::autonomy::State::read(row.autonomy.as_ref())
+                        .goal
+                        .and_then(|g| g.rework)
+                        .unwrap_or(0)
+                {
+                    super::runner::success::revoke(tx, &event.aggregate_id, event.created)?;
                 }
                 row.autonomy = Some(state);
                 row.autonomy_revision = revision;
@@ -697,6 +743,10 @@ fn fold_decoded(
                 .map_err(record_error)?;
             super::fork::forget(tx, &id)?;
             super::revert::forget(tx, id.as_lossless())?;
+            ycoding_store::resources::remove_kv(
+                tx,
+                &super::history::budget_key(&event.aggregate_id),
+            )?;
             ycoding_store::resources::remove_kv(tx, &super::model_switch::intent_key(&id))?;
             ycoding_store::resources::remove_kv(
                 tx,
@@ -744,9 +794,11 @@ fn fold_decoded(
         Some("session.shell.started.1" | "session.shell.ended.1") => {
             super::shell::apply(tx, event, &decoded.0)?
         }
-        Some("session.provider.request.recorded.1" | "session.provider.request.recorded.2") => {
-            super::provider_request::apply(tx, &object, &event.aggregate_id)?
-        }
+        Some(
+            "session.provider.request.recorded.1"
+            | "session.provider.request.recorded.2"
+            | "session.provider.request.recorded.3",
+        ) => super::provider_request::apply(tx, &object, &event.aggregate_id)?,
         Some("session.usage.recorded.1") => super::usage::apply(tx, &object, &event.aggregate_id)?,
         Some("session.compaction.ended.1") => {
             super::message_updater::fold(tx, event, &decoded.0)?;

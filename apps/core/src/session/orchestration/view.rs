@@ -9,7 +9,7 @@ use ycoding_store::{Error, session};
 
 pub const TEAM_VIEW_BYTES: usize = 32 * 1024;
 pub const TEAM_OBSERVATION_BYTES: usize = 8 * 1024;
-const MAX_OBSERVED_TERMINAL_CHILDREN: usize = 8;
+pub(in crate::session) const MAX_OBSERVED_TERMINAL_CHILDREN: usize = 8;
 const OBSERVED_TERMINAL_DESCRIPTION_CHARS: usize = 120;
 const PREFIX: &str = "Internal orchestration context (JSON). Use it to coordinate work. Do not surface subagent status unless explicitly requested; report a failure only when it blocks the requested outcome:\n";
 const SHELL_GUIDANCE: &str = "Use the latest shell inventory, not historical launch records, to tell which commands are still active. Do not relaunch an active command to recover its result. Background completion is delivered to the owning Session; continue independent work.\n";
@@ -160,10 +160,19 @@ pub fn render_team_observation(tasks: &[Task], max_bytes: usize) -> Rendered {
     render_team_observation_with_shells(tasks, max_bytes, None)
 }
 
-pub(crate) fn render_team_observation_with_shells(
+fn render_team_observation_with_shells(
     tasks: &[Task],
     max_bytes: usize,
     shell_jobs: Option<&JsonValue>,
+) -> Rendered {
+    render_observation(tasks, max_bytes, shell_jobs, false)
+}
+
+pub(in crate::session) fn render_observation(
+    tasks: &[Task],
+    max_bytes: usize,
+    shell_jobs: Option<&JsonValue>,
+    partial: bool,
 ) -> Rendered {
     let mut active = Vec::new();
     let mut terminal = Vec::new();
@@ -205,6 +214,11 @@ pub(crate) fn render_team_observation_with_shells(
                     .collect::<Vec<_>>(),
             )
             .field("omitted", &(omitted as f64));
+        let view = if partial {
+            view.field("omittedIsLowerBound", &true)
+        } else {
+            view
+        };
         let view = if omitted > 0 {
             let mut by_state = ycoding_schema::JsonObject::new();
             for (state, count) in counts {
@@ -220,7 +234,13 @@ pub(crate) fn render_team_observation_with_shells(
         }
         .finish();
         let guidance = shells.map_or("", |_| SHELL_GUIDANCE);
-        let omitted_guidance = if omitted > 0 { OMITTED_GUIDANCE } else { "" };
+        let omitted_guidance = if partial {
+            "Only recent terminal children are sampled. Omitted counts are lower bounds; subagent_control list returns the full inventory.\n"
+        } else if omitted > 0 {
+            OMITTED_GUIDANCE
+        } else {
+            ""
+        };
         let text = format!(
             "{PREFIX}{guidance}{omitted_guidance}{}",
             canonical_json(&view)

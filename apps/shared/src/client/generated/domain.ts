@@ -1766,6 +1766,25 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "3": "chrome-isolated",
     "4": "macos-window",
   },
+  "ycoding.v5.CueProfileAction": {
+    "1": "status",
+    "2": "model-install",
+    "3": "model-pause",
+    "4": "model-resume",
+    "5": "model-retry",
+    "6": "model-reindex",
+    "7": "model-switch",
+    "8": "model-rollback",
+  },
+  "ycoding.v5.CueProfileScope": {
+    "1": "repository",
+    "2": "knowledge",
+  },
+  "ycoding.v5.SessionSubagentRemovalStatus": {
+    "1": "removed",
+    "2": "alreadyRemoved",
+    "3": "refused",
+  },
   "ycoding.v5.NativeTurnStartStatus": {
     "1": "inProgress",
   },

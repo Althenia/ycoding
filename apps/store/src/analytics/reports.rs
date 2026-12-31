@@ -299,6 +299,7 @@ fn cell_row(row: crate::usage_cells::Cell) -> Result<SourceRow, Error> {
     values.extend([
         Value::BigInt(row.counts[16]),
         Value::Blob(row.amounts[10].to_bytes()?),
+        Value::BigInt(row.partial_cost_requests),
     ]);
     Ok(SourceRow {
         identity: identity.clone(),
@@ -312,6 +313,7 @@ fn leaf_row(row: crate::usage_cells::Leaf) -> Result<SourceRow, Error> {
     values.extend([
         Value::BigInt(row.contribution.counts[16]),
         Value::Blob(row.contribution.amounts[10].to_bytes()?),
+        Value::BigInt(row.contribution.partial_cost_requests),
     ]);
     Ok(SourceRow {
         identity: crate::usage_cells::LeafTable::primary_key(&row),
@@ -409,6 +411,24 @@ fn backfill_row(row: crate::usage_cells::Backfill) -> Result<SourceRow, Error> {
     })
 }
 
+fn measurement_values(measurement: Option<&resources::RequestMeasurement>) -> [Value; 5] {
+    let Some(measurement) = measurement else {
+        return std::array::from_fn(|_| Value::Null);
+    };
+    [
+        Value::BigInt(measurement.version),
+        Value::BigInt(measurement.reported_attempts),
+        Value::BigInt(measurement.priced_attempts),
+        measurement
+            .known_cost
+            .map(Value::Double)
+            .unwrap_or(Value::Null),
+        Value::Text(ycoding_schema::stringify_json(
+            &measurement.exposures.encode(),
+        )),
+    ]
+}
+
 fn request(row: resources::Request) -> Result<SourceRow, Error> {
     let anchor = row
         .usage_anchor
@@ -448,6 +468,7 @@ fn request(row: resources::Request) -> Result<SourceRow, Error> {
                 })
                 .unwrap_or(Value::Null),
         ])
+        .chain(measurement_values(row.measurement()))
         .collect(),
     })
 }
@@ -507,6 +528,7 @@ fn usage_fact(row: resources::UsageAnalyticsRequest) -> Result<SourceRow, Error>
                 .join("|"),
         ),
     ]);
+    values.extend(measurement_values(row.measurement()));
     Ok(SourceRow {
         identity: resources::UsageAnalyticsRequestTable::primary_key(&row),
         scope: Vec::new(),
@@ -789,6 +811,16 @@ fn provider_quota_sample(row: resources::ProviderQuotaSample) -> Result<SourceRo
 macro_rules! columns {
     ($($name:literal : $kind:ident),* $(,)?) => { &[$(Column { name: $name, kind: ColumnType::$kind }),*] };
 }
+macro_rules! request_columns {
+    ($($name:literal : $kind:ident),* $(,)?) => {
+        columns!["session_id":Text, "source":Text, "agent":Text, "provider":Text, "model":Text, "variant":Text, "profile":Text, "model_key":Text,
+            "request_order":Integer, "attempts":Integer, "continuation":Text, "cache_reported":Boolean, "cost":Double,
+            "input":Double, "output":Double, "reasoning":Double, "cache_read":Double, "cache_write":Double, "time_created":Integer,
+            "first_ms":Integer, "total_ms":Integer, "generated_tokens":Integer, "generation_ns":Integer, "provider_timed":Boolean,
+            "provider_key":Text, "provider_model_key":Text, "provider_profile_model_key":Text, "model_id_key":Text, "profile_key":Text, "prompt_key":Text, "model_json":Text, "anchor_json":Text, "outcome":Text,
+            $($name:$kind,)* "measurement_version":Integer, "reported_attempts":Integer, "priced_attempts":Integer, "known_cost":Double, "exposures":Text]
+    };
+}
 macro_rules! cell_columns {
     ($($name:literal:$kind:ident),* $(,)?)=>{columns!["family":Text,"span":Integer,"bucket":Integer,"session_id":Text,"source":Text,"agent":Text,"provider":Text,"model":Text,"variant":Text,"profile":Text,"model_key":Text,"project_id":Text,"directory":Text,"workspace_id":Text,"session_updated":Integer,"anchor_session_id":Text,"anchor_input_id":Text,"input_key":Text,"task_entries":Text,"model_json":Text,"provider_key":Text,"provider_model_key":Text,"provider_profile_model_key":Text,"model_id_key":Text,"profile_key":Text,"prompt_key":Text,"cell_identity":Text,"anchor_json":Text,$($name:$kind),*]};
 }
@@ -803,7 +835,7 @@ pub const SOURCES: &[Source] = &[
         allowed: retained,
         load: load_cell,
         page: page_cell,
-        columns: cell_metrics_columns!["cost_nonnegative_requests":Integer,"cost_nonnegative":Decimal],
+        columns: cell_metrics_columns!["cost_nonnegative_requests":Integer,"cost_nonnegative":Decimal,"partial_cost_requests":Integer],
     },
     Source {
         name: "usage_cell_leaf",
@@ -811,7 +843,7 @@ pub const SOURCES: &[Source] = &[
         allowed: retained,
         load: load_leaf,
         page: page_leaf,
-        columns: cell_metrics_columns!["source_identity":Text,"cost_nonnegative_requests":Integer,"cost_nonnegative":Decimal],
+        columns: cell_metrics_columns!["source_identity":Text,"cost_nonnegative_requests":Integer,"cost_nonnegative":Decimal,"partial_cost_requests":Integer],
     },
     Source {
         name: "usage_cell_sample",
@@ -851,12 +883,7 @@ pub const SOURCES: &[Source] = &[
         allowed: retained,
         load: load_request,
         page: page_request,
-        columns: columns!["session_id":Text, "source":Text, "agent":Text, "provider":Text, "model":Text, "variant":Text, "profile":Text, "model_key":Text,
-            "request_order":Integer, "attempts":Integer, "continuation":Text, "cache_reported":Boolean, "cost":Double,
-            "input":Double, "output":Double, "reasoning":Double, "cache_read":Double, "cache_write":Double, "time_created":Integer,
-            "first_ms":Integer, "total_ms":Integer, "generated_tokens":Integer, "generation_ns":Integer, "provider_timed":Boolean,
-            "provider_key":Text, "provider_model_key":Text, "provider_profile_model_key":Text, "model_id_key":Text, "profile_key":Text, "prompt_key":Text, "model_json":Text, "anchor_json":Text, "outcome":Text,
-            "anchor_session_id":Text, "anchor_input_id":Text, "input_key":Text],
+        columns: request_columns!["anchor_session_id":Text, "anchor_input_id":Text, "input_key":Text],
     },
     Source {
         name: "usage_analytics_request",
@@ -864,12 +891,7 @@ pub const SOURCES: &[Source] = &[
         allowed: retained,
         load: load_usage_fact,
         page: page_usage_fact,
-        columns: columns!["session_id":Text, "source":Text, "agent":Text, "provider":Text, "model":Text, "variant":Text, "profile":Text, "model_key":Text,
-            "request_order":Integer, "attempts":Integer, "continuation":Text, "cache_reported":Boolean, "cost":Double,
-            "input":Double, "output":Double, "reasoning":Double, "cache_read":Double, "cache_write":Double, "time_created":Integer,
-            "first_ms":Integer, "total_ms":Integer, "generated_tokens":Integer, "generation_ns":Integer, "provider_timed":Boolean,
-            "provider_key":Text, "provider_model_key":Text, "provider_profile_model_key":Text, "model_id_key":Text, "profile_key":Text, "prompt_key":Text, "model_json":Text, "anchor_json":Text, "outcome":Text,
-            "project_id":Text, "directory":Text, "workspace_id":Text, "session_updated":Integer, "anchor_session_id":Text, "anchor_input_id":Text, "task_entries":Text],
+        columns: request_columns!["project_id":Text, "directory":Text, "workspace_id":Text, "session_updated":Integer, "anchor_session_id":Text, "anchor_input_id":Text, "task_entries":Text],
     },
     Source {
         name: "session",
@@ -1145,7 +1167,12 @@ pub fn value_text(value: &Value) -> Result<&str, Error> {
 
 pub fn metrics(row: &[Value]) -> Result<ycoding_schema::JsonValue, Error> {
     let value = |index| value_number(&row[index]);
-    let priced = value(11)? > 0.0;
+    let known = value(11)? > 0.0
+        || row
+            .get(20)
+            .map(value_number)
+            .transpose()?
+            .is_some_and(|count| count > 0.0);
     let corrections = value(13)? > 0.0;
     let outcomes = if row.len() >= 17 && value(14)? + value(15)? + value(16)? > 0.0 {
         Some(
@@ -1191,10 +1218,10 @@ pub fn metrics(row: &[Value]) -> Result<ycoding_schema::JsonValue, Error> {
                 )
                 .finish(),
         )
-        .optional("cost", &priced.then(|| value(10)).transpose()?)
+        .optional("cost", &known.then(|| value(10)).transpose()?)
         .optional(
             "costProvenance",
-            &priced.then(|| {
+            &known.then(|| {
                 LosslessString::from(if corrections {
                     "current_catalog"
                 } else {

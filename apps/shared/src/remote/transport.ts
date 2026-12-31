@@ -28,6 +28,7 @@ import {
   takeAsset,
   httpBulkQuery,
   isSessionID,
+  validRemoteInput,
   readHttpBulk,
   readMoqBulk,
   WireLimit,
@@ -79,10 +80,12 @@ export type NoticeFrame =
   | (RemoteQuota & { readonly type: "notice.quota"; readonly at: number })
   | { readonly type: "notice.present"; readonly items: readonly NoticePresentationView[] }
 
+type RequestFailure = RemoteError | { readonly code: "conflict"; readonly message: string }
+
 export type RemoteRequestOutcome =
   | { readonly status: "ok"; readonly value: unknown }
-  | { readonly status: "failed"; readonly error: RemoteError }
-  | { readonly status: "unknown"; readonly error: RemoteError }
+  | { readonly status: "failed"; readonly error: RequestFailure }
+  | { readonly status: "unknown"; readonly error: RemoteError; readonly localDeadline?: true }
   | {
       readonly status: "unavailable"
       readonly reason: "not-connected" | "in-flight-limit" | "request-limit" | "cancelled" | "connection-changed"
@@ -981,7 +984,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             entry.resolve({ status: "failed", error })
             continue
           }
-          const error: RemoteError = {
+          const error: RequestFailure = {
             code: record.code ?? (
               entry.operation === "session.deleteMessage" &&
                 decision.payload.typeName === "ycoding.v5.InvalidRequestError" && record.kind === "subagent_read_only"
@@ -2148,10 +2151,12 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (withdrawal) withdrawal.withdrawals++
       const stream = prepared.codec.operation.streaming === Streaming.EVENTS
       const mutation = prepared.codec.operation.mutation === MutationClass.MUTATION && !targetID
+      let localDeadline = false
       const timeoutOutcome = (): RemoteRequestOutcome => {
         if (!entry.sent) return unsentTimedOut
         if (stream) return streamTimedOut
-        if (mutation) return { status: "unknown", error: { code: "outcome_unknown", message: "The transmitted request did not settle before its deadline" } }
+        if (mutation) return { status: "unknown", ...(localDeadline ? { localDeadline: true } : {}),
+          error: { code: "outcome_unknown", message: "The transmitted request did not settle before its deadline" } }
         return readTimedOut
       }
       let transmitted: number | undefined
@@ -2203,7 +2208,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       const abort = () => stop(deadline !== undefined && now() >= deadline ? timeoutOutcome() : entry.sent
         ? { status: "unknown", error: { code: "outcome_unknown", message: "The transmitted request was cancelled before settlement" } }
         : { status: "unavailable", reason: "cancelled" })
-      const expire = (repump = true) => stop(timeoutOutcome(), repump)
+      const expire = (repump = true) => {
+        localDeadline = true
+        stop(timeoutOutcome(), repump)
+      }
       let settled = false
       const entry: Pending = {
         operation,
@@ -2326,6 +2334,14 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       return Promise.resolve({
         status: "failed",
         error: { code: "unknown_operation", message: "This operation is not available over the remote connection." },
+      })
+    }
+    if (operation === "session.interrupt" && (!validRemoteInput(operation, input.input) ||
+      (input.input?.expectedExecutionID !== undefined && !value.connection.hasMatchingContract))) {
+      reportTiming({ operation: requestedOperation, outcome: "failed", queueMs: 0, totalMs: 0 })
+      return Promise.resolve({
+        status: "failed",
+        error: { code: "invalid_message", message: "A verified stop requires a current run ID, signalOnly and a matching runtime." },
       })
     }
     if (
@@ -2539,7 +2555,8 @@ function presentationView(item: Presentation): NoticePresentationView {
   }
 }
 
-function failureCode(type: string, kind?: string): RemoteError["code"] {
+function failureCode(type: string, kind?: string): RequestFailure["code"] {
+  if (type === "ycoding.v5.ConflictError") return "conflict"
   // Operations without ServiceUnavailableError encode backend failures as InvalidRequestError.
   if (type === "ycoding.v5.InvalidRequestError" && kind === "unavailable") return "service_unavailable"
   if (type === "ycoding.v5.InvalidRequestError" && kind === "disk-full") return "disk_full"

@@ -2,7 +2,22 @@ use super::*;
 use crate::gpui_host::icons::{self, Icon};
 use std::cell::{Cell, RefCell};
 
+pub(super) fn device(state: &ui::State) -> Option<(&str, String)> {
+    let (_, revision) = team::current(state)?;
+    let system = crate::view::visible(&state.system, Some(revision))?;
+    let device = crate::management::property(system.sections.get("Remote")?, "device")?;
+    let id = crate::management::text(device, "deviceID")?.trim();
+    let name = crate::management::text(device, "name")
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Current machine");
+    (!id.is_empty()).then(|| (id, safe_text(name)))
+}
+
 pub(super) fn machine(state: &ui::State) -> String {
+    if let Some((_, name)) = device(state) {
+        return name;
+    }
     let mode = match state.connection.mode {
         Some(ui::Mode::Own) => "This Mac",
         Some(ui::Mode::Shared) => "Shared runtime",

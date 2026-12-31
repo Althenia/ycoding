@@ -191,3 +191,37 @@ fn recall_record_rejects_forged_or_unbounded_fields() {
     let decoded = durable("session.recall.recorded", &unknown).unwrap();
     assert_eq!(field(&decoded, "body"), None);
 }
+
+#[test]
+fn v2_retains_the_recorded_components_and_validates_the_passage_as_a_unit() {
+    use ycoding_schema::{DomainEncode, recall};
+    let digest = "a".repeat(64);
+    let chunk = "e".repeat(64);
+    let scores = format!(
+        r#"{{"bm25":1.5,"semantic":0.25,"rrf":0.03,"rank":0,"bm25Rank":4,"semanticRank":1,"startByte":24,"endByte":79,"chunk":"{chunk}","digest":"{digest}","decision":"fused"}}"#
+    );
+    let input = parse_json(&scores).unwrap();
+    assert_eq!(recall::Scores::decode(&input).unwrap().encode(), input);
+    let item = ITEM.replace(
+        r#"{"bm25":1.5,"semantic":0.25,"rrf":0.03,"rank":0}"#,
+        &scores,
+    );
+    let data = recorded(&format!("[{item}]"), "");
+    let public = parse_json(&format!(r#"{{"id":"evt_recall","created":1,"type":"session.recall.recorded","durable":{{"aggregateID":"ses_recall","seq":0,"version":2}},"data":{data}}}"#)).unwrap();
+    let current = session_event::PublicDurableEvent::decode(&public).unwrap();
+    assert_eq!(current.0.data.encode(), parse_json(&data).unwrap());
+    for value in [
+        scores.replace("\"bm25Rank\":4", "\"bm25Rank\":0"),
+        scores.replace("\"endByte\":79", "\"endByte\":24"),
+        scores.replace("\"startByte\":24,", ""),
+        scores.replace(&digest, "body"),
+        scores.replace(&chunk, "query"),
+        scores.replace("fused", "private input"),
+        scores.replace("\"semantic\":0.25,", ""),
+    ] {
+        assert!(
+            recall::Scores::decode(&parse_json(&value).unwrap()).is_err(),
+            "{value}"
+        );
+    }
+}

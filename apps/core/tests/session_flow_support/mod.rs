@@ -39,6 +39,11 @@ pub const RATE_LIMITED: &str = "{\"error\":{\"message\":\"rate limited\"}}";
 pub const REJECTED: &str = "{\"error\":{\"message\":\"request rejected\"}}";
 
 pub struct Root(pub PathBuf);
+impl Default for Root {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Root {
     pub fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -481,7 +486,7 @@ pub fn registry() -> Arc<Registry> {
     ))
 }
 
-fn make_catalog(endpoint: &str) -> Catalog {
+pub fn make_catalog(endpoint: &str) -> Catalog {
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -726,7 +731,27 @@ pub fn local_full(
     directory: &str,
     skill_resolver: Option<Arc<dyn Resolver>>,
 ) -> Local {
-    Local::new(Services {
+    Local::new(services(
+        client,
+        catalog,
+        agents,
+        registry,
+        clock,
+        directory,
+        skill_resolver,
+    ))
+}
+
+pub fn services(
+    client: &ycoding_store::Client,
+    catalog: Catalog,
+    agents: Vec<ycoding_schema::agent::Info>,
+    registry: Arc<Registry>,
+    clock: Arc<dyn ycoding_core::session::runner::Clock>,
+    directory: &str,
+    skill_resolver: Option<Arc<dyn Resolver>>,
+) -> Services {
+    Services {
         generation: ycoding_core::generation_activity::Service::new(clock.now(), clock.nanos()),
         store: Service::new(client.clone()),
         events: ycoding_core::event_feed::Feed::attach(client),
@@ -763,7 +788,7 @@ pub fn local_full(
         session_tools: None,
         claude: None,
         auth: None,
-    })
+    }
 }
 
 pub fn request(

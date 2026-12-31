@@ -624,6 +624,11 @@ impl Output {
                             let name = field(item, "name").unwrap_or("tool");
                             let state = &item["state"];
                             let status = field(state, "status").unwrap_or("unknown");
+                            if let Some(summary) = crate::attachment::media_summary(item) {
+                                lines.push(summary.clone());
+                                content.push(json!({"type":"tool","name":name,"state":{"status":status,"output":summary}}));
+                                continue;
+                            }
                             let output = state["content"]
                                 .as_array()
                                 .into_iter()

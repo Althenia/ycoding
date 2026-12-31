@@ -160,6 +160,7 @@ fn cost(cell: &Cell, corrections: i64) -> UsageCost {
         tokens: std::array::from_fn(|index| amounts[index + 1].clone()),
         known: amounts[0].clone(),
         priced: counts[6],
+        partial: cell.partial_cost_requests,
         unpriced: counts[0] - counts[6],
         catalog: corrections > 0,
     }
@@ -447,6 +448,10 @@ fn add(sum: &mut UsageCost, other: &UsageCost) -> Result<(), ycoding_store::Erro
         .priced
         .checked_add(other.priced)
         .ok_or(ycoding_store::Error::Rejected("Usage count overflow"))?;
+    sum.partial = sum
+        .partial
+        .checked_add(other.partial)
+        .ok_or(ycoding_store::Error::Rejected("Usage count overflow"))?;
     sum.unpriced = sum
         .unpriced
         .checked_add(other.unpriced)
@@ -505,7 +510,7 @@ fn merge(
 }
 
 fn breakdown(cost: &UsageCost, complete: bool) -> Result<Breakdown, Error> {
-    let known = if cost.priced > 0 {
+    let known = if cost.priced > 0 || cost.partial > 0 {
         Some(money::Usd::new(cost.known.to_f64()?)?)
     } else {
         None
@@ -525,8 +530,11 @@ fn breakdown(cost: &UsageCost, complete: bool) -> Result<Breakdown, Error> {
             total: known.filter(|_| complete && cost.unpriced == 0),
             known,
             priced_requests: NonNegativeInt::new(cost.priced)?,
+            partial_requests: (cost.partial > 0)
+                .then(|| NonNegativeInt::new(cost.partial))
+                .transpose()?,
             unpriced_requests: NonNegativeInt::new(cost.unpriced)?,
-            provenance: (cost.priced > 0).then(|| {
+            provenance: known.map(|_| {
                 CostProvenance(
                     if cost.catalog {
                         "current_catalog"

@@ -34,6 +34,7 @@ use crate::atelier::result_summary;
 
 pub(crate) use block::BlockView;
 pub use bridge::{sync_meshes, sync_retry, sync_scenarios};
+pub(super) use viewer::Original;
 
 use self::{
     assembly::Inspection,
@@ -397,10 +398,15 @@ impl Store {
             return;
         }
         let origin = blocks
-            .specs
-            .get(key)
-            .and_then(|spec| spec.scene.as_ref())
-            .and(blocks.transcript.as_ref())
+            .transcript
+            .as_ref()
+            .filter(|_| {
+                key.starts_with("generated-image-")
+                    || blocks
+                        .specs
+                        .get(key)
+                        .is_some_and(|spec| spec.scene.is_some())
+            })
             .map(gpui::ScrollHandle::offset);
         blocks.expanded.insert(key.to_owned(), origin);
     }

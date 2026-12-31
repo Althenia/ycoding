@@ -37,7 +37,15 @@ pub fn analysis_agent() -> ycoding_schema::agent::Info {
     info
 }
 
-type Inspected = Mutex<BTreeMap<session_message::Id, Vec<String>>>;
+#[derive(Clone, PartialEq)]
+pub(super) struct Inspection {
+    pub session: session::Id,
+    pub reviewer: session::Id,
+    pub input: session_message::Id,
+    pub paths: Vec<String>,
+}
+
+type Inspected = Mutex<BTreeMap<session_message::Id, Inspection>>;
 
 struct ScopedRead<'a>(&'a Inspected, session_message::Id);
 
@@ -79,7 +87,7 @@ impl Analysis {
             .contains(id)
     }
 
-    pub(super) fn inspected(&self, input: &session_message::Id) -> Option<Vec<String>> {
+    pub(super) fn inspected(&self, input: &session_message::Id) -> Option<Inspection> {
         self.inspections
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -223,13 +231,15 @@ impl Generator {
     }
 
     pub async fn generate(&self, session: &str, prompt: &str) -> Result<String, String> {
-        self.generate_inspected(session, prompt, Vec::new()).await
+        self.generate_inspected(session, prompt, None, Vec::new())
+            .await
     }
 
     pub(crate) async fn generate_inspected(
         &self,
         session: &str,
         prompt: &str,
+        reviewer: Option<session::Id>,
         paths: Vec<String>,
     ) -> Result<String, String> {
         let id = session::Id::new(session).map_err(|_| "Unknown analysis Session".to_string())?;
@@ -253,14 +263,24 @@ impl Generator {
         .map_err(|error| error.to_string())?;
         let message =
             session_message::Id::new(format!("msg_{suffix}")).map_err(|error| error.to_string())?;
-        let _read = (!paths.is_empty()).then(|| {
-            let inspections = &self.analysis.inspections;
-            inspections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(message.clone(), paths);
-            ScopedRead(inspections, message.clone())
-        });
+        let _read = reviewer
+            .filter(|_| !paths.is_empty() && paths.len() <= 12)
+            .map(|reviewer| {
+                let inspections = &self.analysis.inspections;
+                inspections
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        message.clone(),
+                        Inspection {
+                            session: id.clone(),
+                            reviewer,
+                            input: message.clone(),
+                            paths,
+                        },
+                    );
+                ScopedRead(inspections, message.clone())
+            });
         self.store
             .admit_input(pending::Request {
                 id: message,

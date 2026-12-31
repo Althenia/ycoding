@@ -26,9 +26,11 @@ impl Application for PluginFixture {
             change: ui::SystemChange::ResolveSkillConflict { winner, loser },
         } = intent
         {
-            if !self.allow_skill_resolve.get()
+            if !self.allow_skill_resolve.replace(false)
                 || revision != REVISION
                 || source != ui::ModelSource::Session(SESSION_ID.into())
+                || winner != "skill-a"
+                || loser != "skill-b"
             {
                 self.rejected.set(Some("unexpected Plugins mutation"));
                 return Err("unexpected Plugins mutation");
@@ -195,6 +197,16 @@ fn recorded(id: &str) -> Option<[f32; 4]> {
 
 fn click(id: &str, window: &mut Window, cx: &mut App) -> Option<()> {
     let [left, top, width, height] = recorded(id)?;
+    let size = window.viewport_size();
+    if left < 0.
+        || top < 0.
+        || width <= 0.
+        || height <= 0.
+        || left + width > f32::from(size.width)
+        || top + height > f32::from(size.height)
+    {
+        return None;
+    }
     click_at(window, cx, left + width / 2., top + height / 2.);
     Some(())
 }
@@ -221,6 +233,9 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
     )));
     let result = outcome.clone();
     offscreen::run(outcome.clone(), move |cx| {
+        cx.set_global(offscreen::AnswerProbe(|button, index| {
+            crate::gpui_view::SceneProbe::scene_probe(button, &format!("offscreen-answer-{index}"))
+        }));
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         cx.set_quit_mode(QuitMode::Explicit);
         let backend: Rc<dyn Application> = fixture.clone();
@@ -311,14 +326,30 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                             {
                                 return Some(Err("Plugins inventory leaked outside its tab".into()));
                             }
-                            fixture.allow_skill_resolve.set(true);
-                            desktop.open_management_screen(105, window, cx);
-                            desktop.management_console.more = true;
+                            click("close-system", window, cx)?;
                         }
-                        8 if count == 5 && matches!(desktop.state.system, Read::Loading) => {
+                        8 if desktop.system.is_none() => click("open-screen-index", window, cx)?,
+                        9 if desktop.screen_index.index_open && count == 5 => {
+                            let field = desktop.inputs.get(screen_index::SEARCH_FIELD)?;
+                            if !field.focus_handle(cx).is_focused(window)
+                                || !field.is_native_first_responder() {
+                                return None;
+                            }
+                            fixture.report(None);
+                            if let Err(error) = field.type_for_fixture("105") {
+                                return Some(Err(error));
+                            }
+                        }
+                        10 if desktop.screen_index.query == "105" => {
+                            click("screen-index-jump-105", window, cx)?;
+                        }
+                        11 if count == 6 && matches!(desktop.state.system, Read::Loading)
+                            && desktop.management_console.open == Some(management_console::Page::Skills)
+                            && desktop.screen_index.review_at == Some(105)
+                            && desktop.system == Some(management::Tab::AgentsSkills) => {
                             fixture.report_console_snapshot();
                         }
-                        9 if recorded("management-skill-skill-a").is_some()
+                        12 if recorded("management-skill-skill-a").is_some()
                             && recorded("management-skill-skill-b").is_some()
                             && recorded("management-skill-skill-c").is_some() =>
                         {
@@ -327,20 +358,38 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                                     "Agents leaked into #105 Skills management screen".into(),
                                 ));
                             }
-                            if recorded("management-resolve-Keep skill-a over skill-b").is_none() {
+                            if recorded("Keep skill-a over skill-b").is_none()
+                                || recorded("Keep skill-b over skill-a").is_none() {
                                 return Some(Err(
                                     "Skill conflict resolution control missing on #105".into(),
                                 ));
                             }
+                            click("management-more", window, cx)?;
+                        }
+                        13 if desktop.management_console.more => {
                             click("management-skill-filter-Active", window, cx)?;
                         }
-                        10 if recorded("management-skill-skill-a").is_some()
+                        14 | 16 if desktop.management_console.skill_filter == management_console::SkillFilter::Active
+                            && !desktop.dialog && recorded("management-skill-skill-a").is_some()
                             && recorded("management-skill-skill-b").is_some()
                             && recorded("management-skill-skill-c").is_none() =>
                         {
-                            click("management-resolve-Keep skill-a over skill-b", window, cx)?;
+                            if !fixture.resolved_conflicts.borrow().is_empty() {
+                                return Some(Err("Skill pair changed before confirmation".into()));
+                            }
+                            click("Keep skill-a over skill-b", window, cx)?;
                         }
-                        11 if !fixture.resolved_conflicts.borrow().is_empty() => {
+                        15 | 17 if desktop.dialog && window.has_active_prompt() => {
+                            recorded("offscreen-answer-0")?;
+                            recorded("offscreen-answer-1")?;
+                            if phase == 15 {
+                                click("offscreen-answer-0", window, cx)?;
+                            } else {
+                                click("offscreen-answer-1", window, cx)?;
+                                fixture.allow_skill_resolve.set(true);
+                            }
+                        }
+                        18 if !desktop.dialog && !fixture.resolved_conflicts.borrow().is_empty() => {
                             if fixture.resolved_conflicts.borrow().as_slice()
                                 != [("skill-a".to_owned(), "skill-b".to_owned())]
                             {
@@ -348,13 +397,15 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                                     "Unexpected #105 skill conflict resolution payload".into(),
                                 ));
                             }
-                            fixture.allow_skill_resolve.set(false);
-                            desktop.open_management_screen(106, window, cx);
+                            click("review-next", window, cx)?;
                         }
-                        12 if count == 6 && matches!(desktop.state.system, Read::Loading) => {
+                        19 if count == 7 && matches!(desktop.state.system, Read::Loading)
+                            && desktop.management_console.open == Some(management_console::Page::Plugins)
+                            && desktop.screen_index.review_at == Some(106)
+                            && desktop.system == Some(management::Tab::Plugins) => {
                             fixture.report_console_snapshot();
                         }
-                        13 if recorded("management-plugin-synthetic-z").is_some()
+                        20 if recorded("management-plugin-synthetic-z").is_some()
                             && recorded("management-plugin-synthetic-a").is_some() =>
                         {
                             let [_, first, _, height] = recorded("management-plugin-synthetic-z")?;
@@ -366,7 +417,7 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                             }
                             click("management-plugin-synthetic-a", window, cx)?;
                         }
-                        14 if desktop.management_console.selected_plugin.as_deref()
+                        21 if count == 7 && desktop.management_console.selected_plugin.as_deref()
                             == Some("synthetic-a") =>
                         {
                             let [_, second, _, height] = recorded("management-plugin-synthetic-a")?;
@@ -391,7 +442,7 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                 match step {
                     Ok(Some(checked)) => {
                         if checked.is_ok() {
-                            println!("Plugins failure, empty recovery and loaded rows used the same Session and stayed in the Plugins tab.");
+                            println!("Plugins failure, empty recovery and loaded rows used the same Session and stayed in the Plugins tab. #105 cancelled then confirmed one skill pair; #106 opened the selected plugin.");
                         }
                         *result.borrow_mut() = checked;
                         cx.update(|cx| cx.quit());
@@ -405,7 +456,7 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                     }
                 }
             }
-            *result.borrow_mut() = Err(format!("Plugins fixture did not finish phase {phase}"));
+            *result.borrow_mut() = Err(format!("Plugins fixture did not finish phase {phase} after {} reads and {} changes", fixture.reads.borrow().len(), fixture.resolved_conflicts.borrow().len()));
             cx.update(|cx| cx.quit());
         })
         .detach();

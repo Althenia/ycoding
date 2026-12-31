@@ -603,17 +603,30 @@ fn prompt_request(session: &str, words: &str) -> Vec<u8> {
 #[compio::test]
 async fn three_prompts_in_flight_on_one_connection_are_admitted_in_order_without_holding_another_session()
  {
+    async fn expect_refusal(client: &mut Client, id: &str) {
+        let error = rejected(client.settle(id).await);
+        assert_eq!(error.type_name, v5::InvalidRequestError::full_name());
+        let error = v5::InvalidRequestError::decode(error.payload.as_slice()).unwrap();
+        assert_eq!(units(&error.message), "refused");
+    }
+
     bounded(async {
+        let ordered = "ses_wire_order";
+        let sibling = "ses_wire_other";
+        for session in [ordered, sibling] {
+            insert_session(session, "/project", None).await;
+        }
         let (entered, started) = async_channel::unbounded();
         let (release, released) = see::sync::channel(false);
         let mut dispatcher = Dispatcher::new(OPERATIONS.clone());
         dispatcher
             .handle(
                 "session.prompt",
-                move |_, request: v5::SessionPromptRequest| {
+                move |invocation, request: v5::SessionPromptRequest| {
                     let entered = entered.clone();
                     let mut released = released.clone();
                     async move {
+                        invocation.session(&request.params.session_id)?;
                         let words = units(&request.payload.text);
                         let _ = entered.try_send(words.clone());
                         if words == "one" {
@@ -625,17 +638,17 @@ async fn three_prompts_in_flight_on_one_connection_are_admitted_in_order_without
             )
             .unwrap();
         let server = start(
-            services(LocalAuth::with_password("secret"), false),
+            services(LocalAuth::with_password("secret"), true),
             dispatcher,
         )
         .await;
         let mut client = open(server.address()).await;
         let mut sent = Vec::new();
         for (session, words) in [
-            ("ses_order", "one"),
-            ("ses_order", "two"),
-            ("ses_order", "three"),
-            ("ses_other", "other"),
+            (ordered, "one"),
+            (ordered, "two"),
+            (ordered, "three"),
+            (sibling, "other"),
         ] {
             sent.push(
                 client
@@ -648,19 +661,21 @@ async fn three_prompts_in_flight_on_one_connection_are_admitted_in_order_without
             );
         }
         let first = timeout(Duration::from_secs(10), async {
+            expect_refusal(&mut client, &sent[3]).await;
             [started.recv().await.unwrap(), started.recv().await.unwrap()]
         })
         .await
         .expect("another Session waited for the held prompt");
         assert!(first.contains(&"one".to_string()) && first.contains(&"other".to_string()));
-        let _ = client.settle(&sent[3]).await;
         assert!(started.is_empty(), "a later prompt overtook the held one");
         let _ = release.send_replace(true);
         for id in &sent[..3] {
-            let _ = client.settle(id).await;
+            expect_refusal(&mut client, id).await;
         }
         assert_eq!(started.recv().await.unwrap(), "two");
         assert_eq!(started.recv().await.unwrap(), "three");
+        assert!(started.is_empty());
+        assert!(client.close.is_none());
         server.shutdown().await.unwrap();
     })
     .await;

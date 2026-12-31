@@ -186,6 +186,7 @@ impl Component for Surface {
         if let Some(overlay) = &self.overlay {
             let size = (frame.width, frame.lines.len());
             overlay.place_cursor(
+                &self.scene,
                 frame
                     .cursor
                     .filter(|&(col, row)| usize::from(col) < size.0 && usize::from(row) < size.1),

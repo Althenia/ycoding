@@ -49,16 +49,25 @@ pub(crate) fn digest(bytes: &[u8]) -> Key {
     key
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum Bytes {
     Shared(Arc<[u8]>),
     Attached(Arc<File>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Image {
     key: Key,
     bytes: Bytes,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Image")
+            .field("length", &self.bytes().len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Image {
@@ -1309,6 +1318,25 @@ mod tests {
             .filter_map(|variant| variant.slot.filter(|slot| slot.uploaded))
             .map(|slot| slot.id.get())
             .collect()
+    }
+
+    #[test]
+    fn generated_image_debug_does_not_include_bytes_or_attachment_names() {
+        let bytes = b"private-pixels";
+        let file = File {
+            name: "private-name.png".into(),
+            mime: "image/png",
+            bytes: bytes.to_vec(),
+        };
+        for image in [
+            Image::new(Arc::from(bytes.as_slice())),
+            Image::attached(Arc::new(file), digest(bytes)),
+        ] {
+            let text = format!("{image:?}");
+            assert!(!text.contains("private-"));
+            assert!(!text.contains(&format!("{:?}", image.bytes())));
+            assert!(!text.contains(&format!("{:?}", image.key())));
+        }
     }
 
     #[test]

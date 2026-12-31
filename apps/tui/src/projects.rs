@@ -2129,7 +2129,7 @@ async fn create_session(
 mod tests {
     use super::*;
     use crate::terminal::Key;
-    use crate::testing::{compare, encode, fixture};
+    use crate::testing::{compare, encode};
 
     const MINUTE: u64 = 60_000;
     const NOW: u64 = 1_800_000_000_000;
@@ -2367,7 +2367,7 @@ mod tests {
                 let frame = state.render(size, NOW, "", tick);
                 compare(
                     name,
-                    &fixture(&format!("{name}.panel")),
+                    &crate::testing::selection_fixture(&format!("{name}.panel")),
                     &encode(&frame, (0, 0, size.0, size.1)),
                 )
             })

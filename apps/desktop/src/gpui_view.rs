@@ -18,6 +18,7 @@ mod transcript_focus;
 mod transcript_notice;
 mod transcript_selection;
 mod usage_page;
+mod video;
 pub(crate) use usage_page::HostRail;
 mod workspace_page;
 pub use crate::view::RailFilter;
@@ -138,6 +139,28 @@ pub(crate) trait SceneProbe: ParentElement + Sized {
 }
 
 impl<T: ParentElement> SceneProbe for T {}
+
+fn media_actions(controls: Vec<Stateful<Div>>) -> Div {
+    let bar = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .min_h(px(tokens::CONTROL_SMALL));
+    #[cfg(feature = "visual-fixture")]
+    let bar = bar.when(crate::gpui_host::visual_fixture::probing(), |bar| {
+        let ids = controls.iter().map(gpui::Element::id).collect::<Vec<_>>();
+        bar.on_children_prepainted(move |children, _, _| {
+            for (id, bounds) in ids.iter().zip(children) {
+                if let Some(ElementId::Name(name)) = id {
+                    crate::gpui_host::visual_fixture::record(name, bounds);
+                }
+            }
+        })
+    });
+    bar.children(controls)
+}
 
 pub(crate) fn branch_text(
     state: &ui::State,
@@ -1718,6 +1741,18 @@ fn transcript_rows(
                 for block in crate::view::transcript_blocks(message, presentation) {
                     use crate::view::TranscriptBlock;
                     match block {
+                        TranscriptBlock::Video(index) => {
+                            if let ui::MessagePart::Video(card) = &message.parts[index] {
+                                row = row.child(video::row(
+                                    state,
+                                    message,
+                                    card,
+                                    interaction,
+                                    palette,
+                                    &submit,
+                                ));
+                            }
+                        }
                         TranscriptBlock::Failure(reason) => {
                             row = row.child(response_failure(&message.id, &reason, palette));
                         }
@@ -3105,6 +3140,274 @@ mod conversation_layout_tests {
         cx.simulate_click(retry.center(), Default::default());
         assert_eq!(actions.borrow().len(), 2);
         assert_eq!(actions.borrow()[1], actions.borrow()[0]);
+    }
+
+    #[gpui::test]
+    fn generated_video_focus_refreshes_one_visible_job_and_never_uses_attachments(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui_state_tests::{CLIP, image_state, video_call, video_receipt};
+        use serde_json::json;
+        let mut fixture = paging(0);
+        let job = video_receipt(CLIP, 2, "generating");
+        fixture.state = image_state(json!([
+            video_call("clip", job.clone()),
+            video_call("again", job)
+        ]));
+        let actions = fixture.actions.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.simulate_resize(size(px(640.), px(680.)));
+        cx.run_until_parked();
+        let key = "generated-video-msg_art-clip-0";
+        let original = cx.debug_bounds(key).expect("video job card");
+        assert!(cx.debug_bounds("generated-video-msg_art-again-0").is_none());
+        assert!(
+            cx.debug_bounds("generated-video-msg_art-clip-0-play")
+                .is_none()
+        );
+        assert_eq!(actions.borrow().len(), 1, "one fresh status read on reopen");
+        page_update(&view, cx, |_| {});
+        assert_eq!(cx.debug_bounds(key), Some(original));
+        assert_eq!(actions.borrow().len(), 1);
+        page_update(&view, cx, |state| {
+            state.connection.phase = ui::ConnectionPhase::Reconnecting
+        });
+        assert!(
+            cx.debug_bounds("generated-video-msg_art-clip-0-cancel")
+                .is_none()
+        );
+        assert!(actions.borrow().iter().all(|intent| !matches!(
+            intent,
+            Intent::Send(_) | Intent::PreviewImage { .. } | Intent::Stop { .. }
+        )));
+    }
+
+    #[gpui::test]
+    fn generated_video_hidden_window_retires_its_watch_without_another_frame(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{
+            ui_state_tests::{CLIP, image_state, video_call, video_receipt},
+            video::Command,
+        };
+        let mut fixture = paging(0);
+        let job = video_receipt(CLIP, 2, "generating");
+        fixture.state = image_state(serde_json::json!([video_call("clip", job)]));
+        let actions = fixture.actions.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.run_until_parked();
+        assert!(matches!(
+            actions.borrow().as_slice(),
+            [Intent::Video(Command::Watch(..))]
+        ));
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        cx.run_until_parked();
+        assert!(
+            matches!(actions.borrow().as_slice(), [Intent::Video(Command::Watch(owner,token)),
+            Intent::Video(Command::Leave(previous,old))] if owner == previous && old == token)
+        );
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        page_update(&view, cx, |_| {});
+        assert!(
+            matches!(actions.borrow().as_slice(), [Intent::Video(Command::Watch(owner,token)),
+            Intent::Video(Command::Leave(..)), Intent::Video(Command::Watch(current,new))]
+            if owner == current && new > token)
+        );
+    }
+
+    #[gpui::test]
+    fn generated_video_inactive_stale_and_unowned_cards_never_request_media(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui_state_tests::{CLIP, image_state, video_call, video_receipt};
+        use serde_json::json;
+        let mut fixture = paging(0);
+        let job = video_receipt(CLIP, 2, "completed");
+        fixture.state = image_state(json!([video_call("clip", job)]));
+        fixture.state.chat.selected_session = Some("ses_other".into());
+        let actions = fixture.actions.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.run_until_parked();
+        page_update(&view, cx, |state| {
+            state.chat.selected_session = Some("ses_art".into());
+            state.chat.transcript_refresh_error = Some("stale".into());
+        });
+        page_update(&view, cx, |state| {
+            state.chat.transcript_refresh_error = None;
+            state.connection.generation += 1;
+        });
+        page_update(&view, cx, |state| {
+            state.connection.generation -= 1;
+            state.page = ui::Page::Settings;
+        });
+        assert!(actions.borrow().is_empty());
+        assert!(
+            cx.debug_bounds("generated-video-msg_art-clip-0-play")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("generated-video-msg_art-clip-0-save")
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    fn generated_image_focus_opens_original_returns_focus_and_keeps_its_anchor(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui_state_tests::{image_call, image_result, image_state, webp_fixture};
+        let (digest, bytes) = webp_fixture();
+        let mut fixture = paging(0);
+        fixture.state = image_state(serde_json::json!([image_call(image_result(
+            &digest,
+            bytes.len()
+        ))]));
+        fixture.state.chat.image_previews.push(ui::ImagePreview {
+            revision: 4,
+            session_id: "ses_art".into(),
+            message_id: "msg_art".into(),
+            digest: digest.clone(),
+            status: ui::ImageStatus::Ready {
+                mime: "image/webp".into(),
+                bytes: bytes.into(),
+            },
+        });
+        let actions = fixture.actions.clone();
+        let reused = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let received = reused.clone();
+        fixture.interaction.reuse_image = Some(Rc::new(move |selection| {
+            received.borrow_mut().push(selection)
+        }));
+        let (view, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.simulate_resize(size(px(620.), px(550.)));
+        cx.run_until_parked();
+        let button = "generated-image-msg_art-draw-0";
+        let dialog = "viewer-dialog-generated-image-msg_art-draw-0";
+        let open = cx
+            .debug_bounds(button)
+            .expect("the reopened image is a button");
+        for key in [
+            "generated-image-msg_art-draw-0-save",
+            "generated-image-msg_art-draw-0-reuse",
+        ] {
+            let bounds = cx.debug_bounds(key).unwrap();
+            assert!(
+                bounds.size.height >= px(32.) && bounds.size.width >= px(32.),
+                "{key}: {bounds:?}"
+            );
+        }
+        cx.simulate_click(open.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(dialog).unwrap().size.width > open.size.width);
+        assert!(cx.debug_bounds("generated-original").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(dialog).is_none());
+        assert_eq!(cx.debug_bounds(button), Some(open));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(dialog).is_some());
+        let close = cx.debug_bounds("generated-original-close").unwrap();
+        cx.simulate_click(close.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(dialog).is_none());
+        assert_eq!(cx.debug_bounds(button), Some(open));
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(dialog).is_some());
+        cx.simulate_click(gpui::point(px(2.), px(2.)), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(dialog).is_none());
+        assert_eq!(cx.debug_bounds(button), Some(open));
+        let reuse = cx
+            .debug_bounds("generated-image-msg_art-draw-0-reuse")
+            .unwrap();
+        cx.simulate_click(reuse.center(), Default::default());
+        assert_eq!(reused.borrow().len(), 1);
+        assert_eq!(reused.borrow()[0].session, "ses_art");
+        assert_eq!(reused.borrow()[0].message, "msg_art");
+        assert_eq!(reused.borrow()[0].digest, digest);
+        page_update(&view, cx, |state| {
+            state.chat.selected_session = Some("ses_other".into())
+        });
+        assert!(cx.debug_bounds(button).is_none());
+        assert!(actions.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn generated_image_save_only_keeps_one_thumbnail_and_never_refetches(cx: &mut TestAppContext) {
+        use crate::ui_state_tests::{
+            image_call, image_result, image_save_call, image_state, webp_fixture,
+        };
+        use serde_json::json;
+        let (digest, bytes) = webp_fixture();
+        let mut save = image_save_call();
+        save["state"]["input"]["references"][0]["attachmentURI"] =
+            json!(format!("ycoding-attachment://sha256/{digest}"));
+        let original = image_call(image_result(&digest, bytes.len()));
+        let mut fixture = paging(0);
+        fixture.state = image_state(json!([original, save]));
+        fixture.state.chat.image_previews.push(ui::ImagePreview {
+            revision: 4,
+            session_id: "ses_art".into(),
+            message_id: "msg_art".into(),
+            digest,
+            status: ui::ImageStatus::Ready {
+                mime: "image/webp".into(),
+                bytes: bytes.into(),
+            },
+        });
+        let actions = fixture.actions.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("generated-image-msg_art-draw-0").is_some());
+        assert!(cx.debug_bounds("generated-image-msg_art-save-0").is_none());
+        page_update(&view, cx, |state| *state = image_state(json!([save])));
+        assert!(
+            cx.debug_bounds("generated-image-msg_art-save-0-load")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("generated-image-msg_art-save-0-save")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("generated-image-msg_art-save-0-reuse")
+                .is_none()
+        );
+        assert!(actions.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn generated_image_focus_stops_only_the_active_session(cx: &mut TestAppContext) {
+        use crate::ui_state_tests::{image_call, image_state};
+        let mut call = image_call(serde_json::Value::Null);
+        call["state"] = serde_json::json!({"status":"running","input":{"operation":"edit", "prompt":"private-brief"}});
+        let mut fixture = paging(0);
+        fixture.state = image_state(serde_json::json!([call]));
+        fixture.state.chat.session.as_mut().unwrap().running = true;
+        let actions = fixture.actions.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| fixture);
+        cx.run_until_parked();
+        let stop = cx
+            .debug_bounds("generated-image-msg_art-draw-stop")
+            .expect("Stop image editing");
+        cx.simulate_click(stop.center(), Default::default());
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[Intent::Stop {
+                revision: 4,
+                session_id: "ses_art".into()
+            }]
+        );
+        page_update(&view, cx, |state| {
+            state.connection.phase = ui::ConnectionPhase::Reconnecting
+        });
+        assert!(
+            cx.debug_bounds("generated-image-msg_art-draw-stop")
+                .is_none()
+        );
+        assert_eq!(actions.borrow().len(), 1);
     }
 
     #[gpui::test]

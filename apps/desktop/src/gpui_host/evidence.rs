@@ -422,6 +422,8 @@ impl Desktop {
             .and_then(|key| Attempt::find(messages, key));
         let expanded = self.evidence.expanded;
         let width = (width - 48.).min(if expanded { 1440. } else { 1024. });
+        let split = width >= 768.;
+        let timeline_split = self.atelier_view == View::Timeline && comparison.is_some() && split;
         let header_growth = header - PANEL_BASE_HEADER;
         let mut header = div()
             .flex()
@@ -446,6 +448,7 @@ impl Desktop {
             .scene_probe("evidence-body")
             .min_h_0()
             .flex_1()
+            .when(timeline_split && !expanded, |body| body.flex_auto())
             .gap_2()
             .track_scroll(&self.evidence.scroll)
             .overflow_y_scroll()
@@ -604,7 +607,6 @@ impl Desktop {
                     body = body.child("This file is not in the current capture.");
                 }
             } else if let Some(other) = &comparison {
-                let split = width >= 768.;
                 let available = if split { width / 2. - 22. } else { width - 24. };
                 body = body.child(
                     div()
@@ -684,7 +686,6 @@ impl Desktop {
                 palette,
                 super::Action::Evidence(Action::Close),
             ));
-        let split = width >= 768.;
         let panel_height = if comparison.is_some() && !split {
             336.
         } else if comparison.is_some() {
@@ -698,7 +699,7 @@ impl Desktop {
             120.
         };
         let [track, panel] = self.atelier_fit.get();
-        let panel_height = if self.atelier_view == View::Timeline && track > 0. && panel > 0. {
+        let fitted = if self.atelier_view == View::Timeline && track > 0. && panel > 0. {
             panel_height
                 .min((track + panel - super::atelier::timeline::CONTEXT_TRACK).max(min_height))
         } else {
@@ -725,10 +726,15 @@ impl Desktop {
                 .max_w_full()
                 .when(expanded, |panel| panel.flex_1().min_h_0())
                 .when(!expanded, |panel| {
-                    panel
-                        .flex_shrink(1.)
-                        .min_h(px(min_height))
-                        .h(px(f32::min(panel_height, (height - 264.).max(192.))))
+                    let available = (height - 264.).max(192.);
+                    let panel = panel.flex_shrink(1.).min_h(px(min_height));
+                    if timeline_split {
+                        panel
+                            .min_h(px(fitted.min(available).max(min_height)))
+                            .max_h(px(panel_height.min(available)))
+                    } else {
+                        panel.h(px(fitted.min(available)))
+                    }
                 })
                 .rounded(px(8.))
                 .bg(rgb(palette.sheet))

@@ -1,4 +1,4 @@
-use crate::session::prompt_cache::sha256;
+use crate::{observability::retrieval::Work, session::prompt_cache::sha256};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
+use ycoding_schema::{DomainDecode, JsonValue, session_event::WorkCompleted};
 
 const SESSIONS: usize = 30;
 const SESSIONS_LIMIT: usize = 300;
@@ -81,7 +82,40 @@ struct Settled {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct Recall {
+    prompt: String,
+    scope: String,
+    shown: Vec<String>,
+    used: bool,
+    omitted_read: bool,
+    verified: bool,
+    corrected: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallCounts {
+    pub used: usize,
+    pub omitted_read: usize,
+    pub verified: usize,
+    pub corrected: usize,
+}
+
+pub(crate) struct Delivery<'a> {
+    pub prompt: &'a str,
+    pub scope: &'a str,
+    pub shown: Vec<String>,
+}
+
+pub(crate) enum Observation<'a> {
+    Read { scope: &'a str, item: &'a str },
+    Correction { scope: &'a str, item: &'a str },
+    Completed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Compared {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recall: Option<Recall>,
     id: String,
     session: String,
     cohort: Cohort,
@@ -161,6 +195,8 @@ pub struct Row {
     pub ranked: Arm,
     pub usual: Arm,
     pub unknown: usize,
+    #[serde(default)]
+    pub recall: RecallCounts,
     pub from_ms: i64,
     pub to_ms: i64,
 }
@@ -182,6 +218,7 @@ pub struct Feedback {
     book: Mutex<Book>,
     saving: Mutex<()>,
     pending: Mutex<SaveState>,
+    completions: Mutex<Option<(ycoding_store::WeakClient, ycoding_store::Observation)>>,
 }
 
 impl Default for Feedback {
@@ -236,6 +273,7 @@ impl Feedback {
             book: Mutex::new(book),
             saving: Mutex::new(()),
             pending: Mutex::new(SaveState::Idle),
+            completions: Mutex::default(),
         }
     }
 
@@ -313,6 +351,28 @@ impl Feedback {
             .is_some_and(|verdict| verdict.policy == Policy::Off && !expired(verdict.at_ms, now))
     }
 
+    pub(super) fn local_recall_cohort(
+        &self,
+        scope: &str,
+        space: Option<&str>,
+        intent: crate::resources::recall::router::Intent,
+    ) -> Cohort {
+        use crate::resources::recall::router::{LOCAL_REVISION, Profile};
+        let binding = digest(
+            &locked(&self.book).salt,
+            &format!("{scope}\n{}", space.unwrap_or("lexical")),
+        );
+        Cohort {
+            workflow: super::workflows::RECALL.to_owned(),
+            version: format!(
+                "{LOCAL_REVISION}:{}:{}",
+                Profile::Routed.revision(),
+                intent.as_str()
+            ),
+            model: format!("local/{binding}"),
+        }
+    }
+
     pub fn record(&self, decision: Decision) {
         let now = (self.clock)();
         let mut book = locked(&self.book);
@@ -361,22 +421,85 @@ impl Feedback {
         book.prepare(&cohort);
     }
 
+    pub(super) fn follow(self: &Arc<Self>, client: &ycoding_store::Client) {
+        let mut completions = locked(&self.completions);
+        if completions
+            .as_ref()
+            .is_some_and(|(current, _)| current.refers_to(client))
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let registered = client.observe_event_batches(
+            move |events| {
+                let Some(feedback) = weak.upgrade() else {
+                    return false;
+                };
+                for event in events {
+                    if event.type_.as_str() != Some("session.work.completed.1") {
+                        continue;
+                    }
+                    let Ok(receipt) = WorkCompleted::decode(&event.data) else {
+                        continue;
+                    };
+                    let fields = receipt.0.0;
+                    let Some(JsonValue::String(session)) = fields.get(&"sessionID".into()) else {
+                        continue;
+                    };
+                    let Some(JsonValue::String(prompt)) = fields.get(&"inputID".into()) else {
+                        continue;
+                    };
+                    if *session == event.aggregate_id
+                        && let (Some(owner), Some(prompt)) = (session.as_str(), prompt.as_str())
+                    {
+                        feedback.observe(owner, prompt, Observation::Completed);
+                    }
+                }
+                true
+            },
+            || Work::Skipped.record(1),
+        );
+        match registered {
+            Ok(subscription) => *completions = Some((client.downgrade(), subscription)),
+            Err(_) => Work::Skipped.record(1),
+        }
+    }
+
+    pub(super) fn applies(&self, session: &str, cohort: &Cohort) -> bool {
+        let mut book = locked(&self.book);
+        book.expire((self.clock)());
+        self.use_order(&book, cohort, session)
+    }
+
+    fn use_order(&self, book: &Book, cohort: &Cohort, session: &str) -> bool {
+        !watched(&cohort.workflow)
+            && book.policy(cohort) == Policy::On
+            && self.draw.as_ref().map_or_else(
+                || book.arm(cohort, &digest(&book.salt, session)),
+                |draw| draw(session),
+            )
+    }
+
     pub fn ranks(&self, contest: Contest) -> bool {
-        self.compare(contest, true)
+        self.compare(contest, true, None)
     }
 
     pub fn watches(&self, contest: Contest) {
-        self.compare(contest, false);
+        self.compare(contest, false, None);
     }
 
-    fn compare(&self, contest: Contest, apply: bool) -> bool {
+    pub(super) fn recalled(self: &Arc<Self>, contest: Contest, delivery: Delivery<'_>) {
+        self.compare(contest, false, Some(delivery));
+        self.save_later();
+    }
+
+    fn compare(&self, contest: Contest, apply: bool, delivery: Option<Delivery<'_>>) -> bool {
         let now = (self.clock)();
         let mut book = locked(&self.book);
         book.expire(now);
         let session = digest(&book.salt, &contest.session);
         let cohort = contest.cohort;
-        let disabled = book.policy(&cohort) == Policy::Off;
-        if disabled
+        if book.policy(&cohort) == Policy::Off
             && !book
                 .pairs
                 .iter()
@@ -384,14 +507,15 @@ impl Feedback {
         {
             return false;
         }
-        let active = apply
-            && !watched(&cohort.workflow)
-            && book.policy(&cohort) == Policy::On
-            && self.draw.as_ref().map_or_else(
-                || book.arm(&cohort, &session),
-                |draw| draw(&contest.session),
-            );
-        let id = digest(&book.salt, &format!("{session}\n{}", contest.identity));
+        let active = apply && self.use_order(&book, &cohort, &contest.session);
+        let prompt = delivery
+            .as_ref()
+            .map(|d| digest(&book.salt, d.prompt))
+            .unwrap_or_default();
+        let id = digest(
+            &book.salt,
+            &format!("{session}{prompt}\n{}", contest.identity),
+        );
         if book
             .pairs
             .iter()
@@ -399,7 +523,7 @@ impl Feedback {
         {
             return active;
         }
-        let omissions = |keys: Vec<String>| {
+        let identities = |keys: Vec<String>| {
             let mut ids = keys
                 .into_iter()
                 .map(|key| digest(&book.salt, &key))
@@ -408,11 +532,20 @@ impl Feedback {
             ids.dedup();
             ids
         };
-        let ranked_out = omissions(contest.ranked_out);
-        let usual_out = omissions(contest.usual_out);
-        if ranked_out == usual_out {
+        let ranked_out = identities(contest.ranked_out);
+        let usual_out = identities(contest.usual_out);
+        if ranked_out == usual_out && delivery.is_none() {
             return active;
         }
+        let recall = delivery.map(|delivery| Recall {
+            prompt,
+            scope: digest(&book.salt, delivery.scope),
+            shown: identities(delivery.shown),
+            used: false,
+            omitted_read: false,
+            verified: false,
+            corrected: false,
+        });
         let since = book.verdict(&cohort).map(|v| v.at_ms);
         book.pairs.push(Compared {
             id,
@@ -424,6 +557,7 @@ impl Feedback {
             usual_needed: false,
             since,
             at_ms: now,
+            recall,
         });
         book.bound();
         book.prepare_comparison(&cohort);
@@ -434,35 +568,86 @@ impl Feedback {
         let now = (self.clock)();
         let mut book = locked(&self.book);
         book.expire(now);
-        if book.pairs.is_empty() {
-            return false;
-        }
         let session = digest(&book.salt, session);
         let item = digest(&book.salt, item);
         let Some(index) = book.pairs.iter().rposition(|pair| {
             pair.session == session
                 && pair.cohort.workflow == workflow
-                && (pair.ranked_out.contains(&item) || pair.usual_out.contains(&item))
+                && (workflow == super::workflows::RECALL
+                    || pair.ranked_out.contains(&item)
+                    || pair.usual_out.contains(&item))
         }) else {
             return false;
         };
-        let pair = &mut book.pairs[index];
-        let before = (pair.ranked_needed, pair.usual_needed);
-        pair.ranked_needed |= pair.ranked_out.contains(&item);
-        pair.usual_needed |= pair.usual_out.contains(&item);
-        if before == (pair.ranked_needed, pair.usual_needed) {
+        if book.pairs[index].recall.is_some() {
             return false;
         }
+        book.label(index, &item, now)
+    }
+
+    pub(super) fn observe(
+        self: &Arc<Self>,
+        session: &str,
+        prompt: &str,
+        observation: Observation<'_>,
+    ) {
+        let now = (self.clock)();
+        let mut book = locked(&self.book);
+        book.expire(now);
+        let session = digest(&book.salt, session);
+        let prompt = digest(&book.salt, prompt);
+        let Some(index) = book.pairs.iter().rposition(|pair| {
+            pair.session == session
+                && pair.cohort.workflow == super::workflows::RECALL
+                && pair
+                    .recall
+                    .as_ref()
+                    .is_some_and(|recall| recall.prompt == prompt)
+        }) else {
+            return;
+        };
+        let (scope, item) = match observation {
+            Observation::Read { scope, item } | Observation::Correction { scope, item } => {
+                (digest(&book.salt, scope), digest(&book.salt, item))
+            }
+            Observation::Completed => (String::new(), String::new()),
+        };
+        let pair = &mut book.pairs[index];
+        let Some(recall) = pair.recall.as_mut() else {
+            return;
+        };
+        let shown = recall.shown.contains(&item);
+        let (flag, work) = match observation {
+            Observation::Completed => (&mut recall.verified, Work::VerifiedWork),
+            Observation::Read { .. } if scope == recall.scope && shown => {
+                (&mut recall.used, Work::ReferenceUsed)
+            }
+            Observation::Read { .. }
+                if scope == recall.scope
+                    && (pair.ranked_out.contains(&item) || pair.usual_out.contains(&item)) =>
+            {
+                (&mut recall.omitted_read, Work::OmittedRead)
+            }
+            Observation::Correction { .. } if scope == recall.scope && shown => {
+                (&mut recall.corrected, Work::CorrectedReference)
+            }
+            _ => return,
+        };
+        let newly_seen = !std::mem::replace(flag, true);
         let cohort = pair.cohort.clone();
-        let since = pair.since;
-        if since != book.verdict(&cohort).map(|v| v.at_ms) || book.policy(&cohort) == Policy::Off {
-            return true;
+        let labelled = work == Work::OmittedRead
+            && pair.ranked_out != pair.usual_out
+            && book.label(index, &item, now);
+        if newly_seen {
+            work.record(1);
+            if !labelled {
+                book.prepare_comparison(&cohort);
+            }
         }
-        if !watched(workflow) {
-            book.review(&cohort, now);
+        drop(book);
+        if newly_seen || labelled {
+            self.save_later();
         }
-        book.prepare_comparison(&cohort);
-        true
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -595,6 +780,48 @@ impl Book {
         }
     }
 
+    fn label(&mut self, index: usize, item: &str, now: i64) -> bool {
+        let pair = &mut self.pairs[index];
+        let before = (pair.ranked_needed, pair.usual_needed);
+        pair.ranked_needed |= pair.ranked_out.iter().any(|id| id == item);
+        pair.usual_needed |= pair.usual_out.iter().any(|id| id == item);
+        if before == (pair.ranked_needed, pair.usual_needed) {
+            return false;
+        }
+        let cohort = pair.cohort.clone();
+        let since = pair.since;
+        if since == self.verdict(&cohort).map(|v| v.at_ms)
+            && self.policy(&cohort) != Policy::Off
+            && !watched(&cohort.workflow)
+        {
+            self.review(&cohort, now);
+        }
+        self.prepare_comparison(&cohort);
+        true
+    }
+
+    fn recall(&self, cohort: &Cohort) -> RecallCounts {
+        if cohort.workflow != super::workflows::RECALL {
+            return RecallCounts::default();
+        }
+        let mut sessions = BTreeMap::<&str, [bool; 4]>::new();
+        for pair in self.pairs.iter().filter(|p| p.cohort == *cohort) {
+            let Some(recall) = &pair.recall else { continue };
+            let seen = sessions.entry(&pair.session).or_default();
+            seen[0] |= recall.used;
+            seen[1] |= recall.omitted_read;
+            seen[2] |= recall.verified;
+            seen[3] |= recall.corrected;
+        }
+        let count = |index: usize| sessions.values().filter(|v| v[index]).count();
+        RecallCounts {
+            used: count(0),
+            omitted_read: count(1),
+            verified: count(2),
+            corrected: count(3),
+        }
+    }
+
     fn prepare_comparison(&mut self, cohort: &Cohort) {
         let Ok(index) = self.prepared.binary_search_by(|row| row.cohort.cmp(cohort)) else {
             return;
@@ -602,7 +829,9 @@ impl Book {
         let comparison = self.comparison(cohort);
         let policy = self.policy(cohort);
         let review = self.verdict(cohort).and_then(|v| v.evidence);
+        let recall = self.recall(cohort);
         let row = &mut self.prepared[index];
+        row.recall = recall;
         row.review = review;
         row.policy = policy;
         row.ranked = comparison.ranked;
@@ -619,7 +848,7 @@ impl Book {
         for pair in self
             .pairs
             .iter()
-            .filter(|p| p.cohort == *cohort && p.since == since)
+            .filter(|p| p.cohort == *cohort && p.since == since && p.ranked_out != p.usual_out)
         {
             let counts = sessions.entry(&pair.session).or_default();
             counts.0 |= pair.ranked_needed;
@@ -750,6 +979,7 @@ impl Book {
             ranked: comparison.ranked,
             usual: comparison.usual,
             unknown: comparison.unknown,
+            recall: self.recall(cohort),
             from_ms: entries.iter().map(|entry| entry.at_ms).min().unwrap_or(0),
             to_ms: entries.iter().map(|entry| entry.at_ms).max().unwrap_or(0),
         }
@@ -805,6 +1035,9 @@ impl Row {
                 "  after failure: {} recovered, {failed} still failed",
                 self.recovered
             ));
+        }
+        if self.recall != RecallCounts::default() {
+            lines.push(format!("  Recall by Session: {} opened a shown reference, {} read an omitted reference, {} completed work, {} corrected a reference. Completion alone does not show a benefit.", self.recall.used,self.recall.omitted_read,self.recall.verified,self.recall.corrected));
         }
         if let Some(review) = self.review {
             lines.push(format!(

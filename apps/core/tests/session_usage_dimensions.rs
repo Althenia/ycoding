@@ -2306,7 +2306,19 @@ fn prompt_hints_reject_unrepresentable_input_ids_without_aliasing_replacement_ch
 
 #[compio::test]
 async fn harness_requests_flow_from_durable_events_to_source_report() {
+    use ycoding_core::{session::retention::Settings, telemetry};
+    use ycoding_schema::telemetry::{ConsentInput, NoticeVersion};
+
     let (store, service) = setup();
+    let telemetry = telemetry::Service::new(store.client(), Arc::new(Settings::default));
+    let consent = telemetry
+        .set_consent(ConsentInput {
+            enabled: true,
+            notice_version: NoticeVersion,
+        })
+        .await
+        .unwrap();
+    let time = consent.decided_at.get();
     for (index, source) in [
         "harness-probe",
         "harness-propose",
@@ -2329,8 +2341,8 @@ async fn harness_requests_flow_from_durable_events_to_source_report() {
             id: format!("evt_harness_{index}").as_str().into(),
             aggregate_id: "ses_one".into(),
             type_: format!("session.provider.request.recorded.{version}").as_str().into(),
-            created: 5000,
-            data: json(&format!(r#"{{"sessionID":"ses_one","id":"prq_harness_{index}","source":"{source}","agent":"build","model":{{"providerID":"openai","id":"gpt"}},"routeID":"test","promptCacheKey":"abcdefghijkl","systemDigest":"{}","toolDigest":"{}","request":{},"attempts":1,"invalidation":"first-request","continuation":"full",{evidence}"timing":{{"totalMs":40}},"tokens":{{"input":{input},"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}},"time":5000}}"#, "b".repeat(64), "c".repeat(64), index + 1)),
+            created: time,
+            data: json(&format!(r#"{{"sessionID":"ses_one","id":"prq_harness_{index}","source":"{source}","agent":"build","model":{{"providerID":"openai","id":"gpt"}},"routeID":"test","promptCacheKey":"abcdefghijkl","systemDigest":"{}","toolDigest":"{}","request":{},"attempts":1,"invalidation":"first-request","continuation":"full",{evidence}"timing":{{"totalMs":40}},"tokens":{{"input":{input},"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}},"time":{time}}}"#, "b".repeat(64), "c".repeat(64), index + 1)),
         }).await.unwrap();
     }
     store.price(Arc::new(|_| {

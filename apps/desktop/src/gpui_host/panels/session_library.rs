@@ -151,6 +151,14 @@ fn rail_row_of(query: &str, current: usize) -> Option<usize> {
     Some(position + groups.len())
 }
 
+pub(in crate::gpui_host) fn page_rail_width(width: f32) -> f32 {
+    if width < NARROW_BREAKPOINT {
+        0.
+    } else {
+        (width * 0.22).clamp(240., 304.)
+    }
+}
+
 pub(super) fn coordination_rail(
     rail_search: AnyElement,
     rail_query: &str,
@@ -195,18 +203,18 @@ fn render_tools_rail(
     sender: &Sender<Action>,
     palette: ShellPalette,
 ) -> impl IntoElement {
-    let mut nav = div()
-        .id("session-library-navigation")
+    const ROW_HEIGHT: f32 = 36.;
+    const ROW_GAP: f32 = 2.;
+    let mut nav = super::super::scroll_viewport(div(), "session-library-navigation")
         .debug_selector(|| "session-library-navigation".into())
         .role(Role::Group)
         .aria_label("Session tools navigation")
         .flex()
         .flex_col()
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .when_some(scroll, |nav, scroll| nav.track_scroll(scroll))
-        .gap(px(2.));
+        .when_some(scroll, |nav, scroll| {
+            nav.track_scroll(scroll).pb(px(ROW_HEIGHT + ROW_GAP))
+        })
+        .gap(px(ROW_GAP));
     let mut current_group = None;
     for entry in rail_pages(rail_query, current) {
         if current_group != Some(entry.group) {
@@ -214,7 +222,7 @@ fn render_tools_rail(
             nav = nav.child(
                 div()
                     .flex_none()
-                    .mt(px(14.))
+                    .pt(px(14.))
                     .mb(px(6.))
                     .px(px(10.))
                     .font_family(MONO)
@@ -252,7 +260,7 @@ fn render_tools_rail(
             .flex_none()
             .flex()
             .items_center()
-            .h(px(36.))
+            .h(px(ROW_HEIGHT))
             .px(px(10.))
             .rounded(px(8.))
             .text_size(px(14.))

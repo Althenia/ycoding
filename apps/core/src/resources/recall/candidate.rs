@@ -74,6 +74,10 @@ pub struct Candidate {
     pub content_hash: String,
     pub bytes: usize,
     pub aliases: Vec<String>,
+    pub winning_chunk: Option<String>,
+    pub decision: Option<ycoding_schema::recall::Decision>,
+    pub(crate) activation_rank: Option<usize>,
+    pub(crate) unranked_cosine: Option<f32>,
     pub method: Method,
     pub scores: Vec<MethodScore>,
     pub reason: Reason,
@@ -81,16 +85,35 @@ pub struct Candidate {
 
 impl Candidate {
     pub fn score(&self, method: Method) -> Option<MethodScore> {
+        let mut score = self.contribution(method)?;
+        if method == self.method
+            && let Some(rank) = self.activation_rank
+        {
+            score.rank = rank;
+        }
+        Some(score)
+    }
+
+    pub fn contribution(&self, method: Method) -> Option<MethodScore> {
         self.scores.iter().copied().find(|s| s.method == method)
     }
 
     pub fn order(&self, other: &Self) -> Ordering {
-        let primary = |c: &Self| c.score(c.method).map_or(f64::NEG_INFINITY, |s| s.score);
+        let primary = |c: &Self| {
+            c.contribution(c.method)
+                .map_or(f64::NEG_INFINITY, |s| match c.method {
+                    Method::Bm25 | Method::Semantic if s.rank > 0 => super::hybrid::rrf_score(
+                        [s.rank],
+                        super::hybrid::Calibration::default().rrf_k,
+                    ),
+                    _ => s.score,
+                })
+        };
         primary(other)
             .total_cmp(&primary(self))
+            .then_with(|| self.id.cmp(&other.id))
             .then_with(|| self.scope.cmp(&other.scope))
             .then_with(|| self.kind.cmp(&other.kind))
-            .then_with(|| self.id.cmp(&other.id))
     }
 }
 

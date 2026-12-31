@@ -135,8 +135,12 @@ impl Trace {
 
     fn measure(&self, route: &str, connection: &str, micros: u64, outcome: Outcome) {
         let key = connection_key(connection);
-        if (1..=4096).contains(&self.operation_id) {
-            let workload = self.operation_id as u16 + if route == "remote" { 4096 } else { 0 };
+        if let Some(workload) = (operations::Rpc {
+            operation: self.operation_id,
+            remote: route == "remote",
+        })
+        .encode()
+        {
             operations::record_workload(self.metric, micros, outcome, workload, key);
         } else {
             operations::record_keyed(self.metric, micros, outcome, key);

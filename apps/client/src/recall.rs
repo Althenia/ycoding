@@ -596,6 +596,39 @@ fn item_details(rows: &mut Vec<Detail>, item: &Value, withheld: bool) {
     if !relevance.is_empty() {
         row(rows, "relevance", relevance.join(" · "));
     }
+    let ranks = [
+        ("exact", "exactRank"),
+        ("bm25", "bm25Rank"),
+        ("semantic", "semanticRank"),
+    ]
+    .into_iter()
+    .filter_map(|(name, key)| {
+        scores[key]
+            .as_u64()
+            .filter(|rank| *rank > 0)
+            .map(|n| format!("{name} {n}"))
+    })
+    .collect::<Vec<_>>();
+    if !ranks.is_empty() {
+        row(rows, "source ranks", ranks.join(" · "));
+    }
+    if let Some(decision) = text(scores, "decision") {
+        row(rows, "decision", decision.replace('_', " "));
+    }
+    if let (Some(start), Some(end)) = (scores["startByte"].as_u64(), scores["endByte"].as_u64())
+        && start < end
+    {
+        row(rows, "passage", format!("bytes {start}..{end}"));
+    }
+    for key in ["chunk", "digest"] {
+        if let Some(value) = text(scores, key).filter(|v| {
+            v.len() == 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }) {
+            row(rows, key, value);
+        }
+    }
     if let Some(reason) = text(item, "reason") {
         row(rows, "reason", reason_name(reason));
     }
@@ -819,6 +852,29 @@ mod tests {
         let shown = details(&event, true);
         assert!(contains(&shown, "", "skill testing"));
         assert!(contains(&shown, "outcome", "already present"));
+    }
+
+    #[test]
+    fn detail_uses_recorded_source_ranks_and_the_original_byte_range() {
+        let mut event = recorded("a", "first", 10);
+        let chunk = "e".repeat(64);
+        let digest = "a".repeat(64);
+        event["data"]["items"][0]["scores"] = json!({"rank":0,"semantic":0.8,"semanticRank":3,"chunk":chunk,"digest":digest,"startByte":24,"endByte":79,"decision":"semantic"});
+        let details = details(&event, false);
+        for (label, expected) in [
+            ("source ranks", "semantic 3"),
+            ("passage", "bytes 24..79"),
+            ("chunk", &chunk),
+            ("digest", &digest),
+            ("decision", "semantic"),
+        ] {
+            assert!(
+                details
+                    .iter()
+                    .any(|row| row.label == label && row.value == expected),
+                "{label}"
+            );
+        }
     }
 
     #[test]

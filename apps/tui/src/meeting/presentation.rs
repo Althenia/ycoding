@@ -1598,6 +1598,11 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
             } else {
                 lines.push(line(error, ERROR, false));
             }
+        } else if state.reading()
+            && state.past.is_none()
+            && state.capture_status() == Some(super::CONSENT_PENDING)
+        {
+            lines.push(line(super::CONSENT_PENDING, WARNING, false));
         } else if state.reading() && !state.polling() {
             lines.push(line(
                 if width < 48 {

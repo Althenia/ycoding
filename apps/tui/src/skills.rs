@@ -42,6 +42,7 @@ pub(crate) struct CatalogSkill {
 pub(crate) struct State {
     dialog: Option<Dialog>,
     serial: u64,
+    parked: bool,
 }
 
 #[derive(Default)]
@@ -95,6 +96,7 @@ pub(crate) fn open_conflict(app: &mut App) -> Option<Op> {
 
 fn open_mode(app: &mut App, resolving: bool) -> Option<Op> {
     let op = request(app, None)?;
+    app.skills.parked = false;
     app.skills.dialog = Some(Dialog {
         resolving,
         owner: Some((op.session.clone(), op.epoch.clone(), op.location.clone())),
@@ -140,10 +142,35 @@ fn conflict(skills: &[Value]) -> Option<[&Value; 2]> {
 
 pub(crate) fn reset(app: &mut App) {
     app.skills.dialog = None;
+    app.skills.parked = false;
+}
+
+fn displayed(app: &App) -> Option<&Dialog> {
+    app.skills.dialog.as_ref().filter(|_| !app.skills.parked)
 }
 
 pub(crate) fn engaged(app: &App) -> bool {
-    app.skills.dialog.is_some()
+    displayed(app).is_some()
+}
+
+pub(crate) fn page(app: &App) -> bool {
+    displayed(app).is_some_and(|state| !state.resolving)
+}
+
+pub(crate) fn park(app: &mut App) -> Option<u64> {
+    if !page(app) {
+        return None;
+    }
+    app.skills.parked = true;
+    Some(app.skills.serial)
+}
+
+pub(crate) fn restore(app: &mut App, serial: u64) -> bool {
+    if !app.skills.parked || app.skills.serial != serial || app.skills.dialog.is_none() {
+        return false;
+    }
+    app.skills.parked = false;
+    true
 }
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
@@ -654,7 +681,7 @@ pub(crate) fn settle(app: &mut App, skills: Vec<Value>, scopes: Vec<(String, Str
 }
 
 pub(crate) fn visible(app: &App) -> Option<&'static str> {
-    app.skills.dialog.as_ref().map(|dialog| {
+    displayed(app).map(|dialog| {
         if dialog.detail.is_some() {
             "skill"
         } else {
@@ -664,11 +691,11 @@ pub(crate) fn visible(app: &App) -> Option<&'static str> {
 }
 
 pub(crate) fn dialog_open(app: &App) -> bool {
-    app.skills.dialog.is_some()
+    engaged(app)
 }
 
 pub(crate) fn panel_for(app: &App, size: (usize, usize)) -> Option<Panel> {
-    app.skills.dialog.as_ref().map(|state| panel(state, size))
+    displayed(app).map(|state| panel(state, size))
 }
 
 fn panel(state: &Dialog, size: (usize, usize)) -> Panel {

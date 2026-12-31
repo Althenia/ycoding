@@ -465,7 +465,7 @@ impl World {
             events
                 .iter()
                 .filter(|event| event.aggregate_id == "ses_one".into()
-                    && event.type_.as_str() == Some("session.provider.request.recorded.2"))
+                    && event.type_.as_str() == Some("session.provider.request.recorded.3"))
                 .count(),
             count
         );

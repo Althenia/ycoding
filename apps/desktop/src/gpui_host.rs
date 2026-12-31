@@ -133,7 +133,7 @@ pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<()
     outcome.replace(Ok(()))
 }
 
-fn offscreen_fixture(_cx: &App) -> bool {
+pub(crate) fn offscreen_fixture(_cx: &App) -> bool {
     #[cfg(feature = "visual-fixture")]
     return _cx.has_global::<offscreen::Offscreen>();
     #[cfg(not(feature = "visual-fixture"))]
@@ -160,7 +160,7 @@ struct Root(Option<Desktop>);
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "visual-fixture")]
-        visual_fixture::start_frame();
+        visual_fixture::start_frame(window);
         gpui_view::begin_spoken_frame();
         self.0.as_mut().map_or_else(
             || div().into_any_element(),
@@ -227,8 +227,8 @@ enum Action {
     CustomModel(bool),
     ConfiguredModel(ui::ModelIdentity),
     ComposerDestination(usize),
+    WorkspaceTool(usize),
     ScreenIndex(screen_index::Action),
-    Gallery(component_states::Action),
     Files(files::Action),
     SettingsPage(usize),
     OpenScreen(usize),
@@ -239,6 +239,7 @@ enum Action {
     OpenOffice,
     Mention,
     RemoveImage(String),
+    ReferenceImage(ui::ImageSelection),
     Prefill(&'static str),
     Picker,
     Waiting,
@@ -461,7 +462,7 @@ struct Desktop {
     approval_focus: FocusHandle,
     screen_index: screen_index::ReviewStore,
     guide_focus: FocusHandle,
-    gallery: component_states::Gallery,
+    component_page: Option<usize>,
     files_panel: files::Panel,
     team_ops_route: Option<screen_index::TeamOpsRoute>,
     tab_slide: (usize, usize, usize),
@@ -1573,7 +1574,7 @@ impl Desktop {
             composer_menu: None,
             composer_menu_focus: cx.focus_handle().tab_stop(true),
             approval_focus: cx.focus_handle().tab_stop(true),
-            gallery: component_states::Gallery::default(),
+            component_page: None,
             screen_index: screen_index::ReviewStore::load(
                 layout_path.with_file_name("screen-review-v3.json"),
                 String::new(),
@@ -1655,6 +1656,10 @@ impl Desktop {
         root.transcript_ui.inspect = Some(Rc::new(move |key| {
             let _ = inspect.try_send(Action::Evidence(evidence::Action::Inspect(key)));
         }));
+        let reuse = root.sender.clone();
+        root.transcript_ui.reuse_image = Some(Rc::new(move |selection| {
+            let _ = reuse.try_send(Action::ReferenceImage(selection));
+        }));
         gpui_view::intelligent::persist_scenarios(
             &root.transcript_ui,
             root.layout_path.with_file_name("scenarios.json"),
@@ -1725,7 +1730,7 @@ impl Desktop {
     fn dispatch(&mut self, intent: Intent) {
         if matches!(intent, Intent::Show(_)) {
             self.decision_history = None;
-            self.gallery.screen = None;
+            self.component_page = None;
             self.screen_index.decision = None;
             self.screen_index.sidebar = None;
             self.screen_index.new_chat_location = false;
@@ -2104,8 +2109,14 @@ impl Desktop {
             .media_player
             .as_ref()
             .is_some_and(|player| !player.source.current(&snapshot))
+            || self
+                .transcript_ui
+                .video
+                .as_ref()
+                .is_some_and(|(selection, _)| selection.current(&snapshot).is_none())
         {
             self.media_player = None;
+            self.transcript_ui.video = None;
         }
         self.state = snapshot;
         self.sync_voice_scope();
@@ -3112,6 +3123,19 @@ impl Desktop {
 
 impl Desktop {
     fn handle(&mut self, action: Action, window: &mut Window, cx: &mut Context<Root>) {
+        if let Action::Intent(
+            intent @ Intent::Video(
+                crate::video::Command::Watch(..) | crate::video::Command::Leave(..),
+            ),
+        ) = action
+        {
+            self.write(intent);
+            return;
+        }
+        if let Action::Account(account::Action::Arrived) = action {
+            self.account_action(account::Action::Arrived, cx);
+            return;
+        }
         if self.screen_index.guiding()
             && matches!(
                 &action,
@@ -3235,13 +3259,14 @@ impl Desktop {
                 }
             }
             Action::ComposerDestination(id) => self.open_screen_destination(id, window, cx),
-            Action::ScreenIndex(action) => self.screen_index_action(action, window, cx),
-            Action::Gallery(action) => {
-                self.gallery.apply(action);
-                if action == component_states::Action::Dialog {
-                    self.open_gallery_dialog(window, cx);
+            Action::WorkspaceTool(id) => {
+                if self.composer_menu != Some(38) || self.state.page != Page::Chat {
+                    return;
                 }
+                window.focus(&self.composer.focus_handle(cx), cx);
+                self.route_screen(id, screen_index::Origin::WorkspaceTool, window, cx);
             }
+            Action::ScreenIndex(action) => self.screen_index_action(action, window, cx),
             Action::Files(action) => self.files_action(action),
             Action::SettingsPage(id) => self.open_settings_page(id, window, cx),
             Action::OpenScreen(id) => {
@@ -3364,6 +3389,25 @@ impl Desktop {
                 };
                 self.handle(Action::AtelierView(views[next]), window, cx);
             }
+            Action::ReferenceImage(selection) => {
+                if self.dialog
+                    || !composer_on_page(&self.state)
+                    || self.composer.is_composing()
+                    || self.inline_child_answer_open()
+                {
+                    return;
+                }
+                self.read_composer();
+                match self.draft.reference_image(&self.state, &selection) {
+                    Ok(()) => {
+                        self.caret = self.draft.text().encode_utf16().count();
+                        self.selection = 0;
+                        self.draft_sync = true;
+                        window.focus(&self.composer.focus_handle(cx), cx);
+                    }
+                    Err(reason) => self.notice = Some(reason.into()),
+                }
+            }
             Action::RemoveImage(marker) => {
                 if self.composer.is_composing() || self.draft.locked() {
                     return;
@@ -3444,7 +3488,9 @@ impl Desktop {
                     move |root, _, _| root.dispatch(intent),
                 );
             }
+            Action::Intent(Intent::Video(command)) => self.video_action(command, window, cx),
             Action::Intent(Intent::Artifact(crate::artifact::Command::Play(source))) => {
+                self.transcript_ui.video = None;
                 self.media_player = appkit::media::Player::open(source, self.application.clone());
                 if self.media_player.is_none() {
                     self.notice = Some(
@@ -4865,6 +4911,13 @@ impl Desktop {
                     } if *found == digest => std::path::Path::new(name)
                         .file_name()
                         .and_then(|name| name.to_str()),
+                    ui::MessagePart::GeneratedImage(image) if image.digest == digest => {
+                        Some(match image.mime {
+                            "image/jpeg" => "Image.jpg",
+                            "image/webp" => "Image.webp",
+                            _ => "Image.png",
+                        })
+                    }
                     _ => None,
                 })
             });
@@ -4909,6 +4962,110 @@ impl Desktop {
             });
         })
         .detach();
+    }
+
+    fn video_action(
+        &mut self,
+        command: crate::video::Command,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        use crate::video::Command;
+        match command {
+            Command::Draft(selection, action) => {
+                if self.dialog
+                    || !composer_on_page(&self.state)
+                    || self.composer.is_composing()
+                    || self.inline_child_answer_open()
+                {
+                    return;
+                }
+                self.read_composer();
+                match self
+                    .draft
+                    .reference_video(&self.application.snapshot(), &selection, action)
+                {
+                    Ok(()) => {
+                        self.draft_sync = true;
+                        window.focus(&self.composer.focus_handle(cx), cx);
+                    }
+                    Err(reason) => self.notice = Some(reason.into()),
+                }
+            }
+            Command::Play(selection) => {
+                let state = self.application.snapshot();
+                let Some(source) = selection.current(&state).and_then(|p| p.source.clone()) else {
+                    return;
+                };
+                let muted = offscreen_fixture(cx);
+                self.media_player = appkit::media::Player::inline(
+                    source,
+                    self.application.clone(),
+                    window,
+                    cx,
+                    muted,
+                );
+                self.transcript_ui.video = self
+                    .media_player
+                    .as_ref()
+                    .and_then(|p| p.native.clone())
+                    .map(|native| (selection, native));
+                if self.transcript_ui.video.is_none() {
+                    self.notice =
+                        Some("Playback unavailable. Save the original to watch it locally.".into());
+                }
+            }
+            Command::StopPlayback(selection) => {
+                if self
+                    .transcript_ui
+                    .video
+                    .as_ref()
+                    .is_some_and(|(current, _)| selection == *current)
+                {
+                    self.media_player = None;
+                    self.transcript_ui.video = None;
+                }
+            }
+            Command::Download(selection) => {
+                let state = self.application.snapshot();
+                if self.dialog
+                    || selection.current(&state).is_none_or(|p| {
+                        p.saving
+                            || p.source
+                                .as_ref()
+                                .is_none_or(|source| !source.current(&state))
+                    })
+                {
+                    return;
+                }
+                let opener = window.focused(cx);
+                let directory = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                let response = cx.prompt_for_new_path(&directory, Some("video.mp4"));
+                self.dialog = true;
+                cx.spawn_in(window, async move |root, cx| {
+                    let response = response.await;
+                    let _ = root.update_in(cx, |root, window, cx| {
+                        if let Some(root) = &mut root.0 {
+                            root.dialog = false;
+                            root.refresh(window, cx);
+                            if let Some(opener) = opener {
+                                window.focus(&opener, cx);
+                            }
+                            if let Ok(Ok(Some(path))) = response
+                                && selection.current(&root.state).is_some()
+                            {
+                                root.write(Intent::Video(Command::Save(selection, path)));
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            command => {
+                self.write(Intent::Video(command));
+            }
+        }
     }
 
     fn save_artifact(
@@ -5361,9 +5518,8 @@ impl Desktop {
             return;
         }
         if self.draft.has_images() {
-            self.notice = Some(
-                "Send the pasted images or remove their markers before stashing this draft.".into(),
-            );
+            self.notice =
+                Some("Send the images or remove their markers before stashing this draft.".into());
             return;
         }
         let file = self.layout_path.with_file_name("settings.json");
@@ -5819,10 +5975,7 @@ impl Desktop {
             let _ = tx.try_send(Action::Intent(intent));
         });
         let index_page = self.index_page();
-        let session = self.state.chat.selected_session.as_deref();
-        let frames = if index_page.is_some_and(|id| {
-            !(96..=100).contains(&id) || screen_index::page_without_session(id, session).is_some()
-        }) {
+        let frames = if index_page.is_some() {
             [None, None]
         } else {
             self.shown_frames(window)
@@ -5844,11 +5997,10 @@ impl Desktop {
         } else if self.tools.is_some() {
             self.tools_panel(window, cx)
         } else if let Some(screen) = self
-            .gallery
-            .screen
+            .component_page
             .filter(|_| self.management_console.open.is_none() && self.system.is_none())
         {
-            self.gallery_panel(screen, palette, window, cx)
+            self.component_panel(screen, palette, window, cx)
         } else if self.decision_history_visible() {
             let rail = self.pages_rail(decision_history::SCREEN_ID, window, cx, palette);
             div()
@@ -5899,6 +6051,10 @@ impl Desktop {
                 && self.pane == Pane::Transcript
         }) {
             self.decision_page(id, window, cx, palette)
+                .into_any_element()
+        } else if matches!(index_page, Some(96..=100)) && self.companion_page() {
+            let available = width - panels::page_rail_width(width) - 2. * margin;
+            self.companion_panel(palette, available.min(924.), window, cx)
                 .into_any_element()
         } else {
             match state.page {
@@ -6188,6 +6344,8 @@ impl Desktop {
             Some(Action::Management(management_console::Action::Close))
         } else if self.system.is_some() {
             Some(Action::CloseSystem)
+        } else if index_page.is_some() {
+            Some(Action::CloseIndexPage)
         } else if show_companion
             && (self.quick_panel.is_some()
                 || self.companion.focus.contains_focused(window, cx)
@@ -7387,7 +7545,6 @@ fn field_hint(id: &str) -> &'static str {
         "management-plugin-search" => "Search plugins",
         "management-browser-search" => "Search browser",
         "account-device-search" => "Search devices",
-        "gallery-workspace" => "Project name",
         _ => "",
     }
 }

@@ -224,6 +224,11 @@ impl<R: Reader> Walk<'_, R> {
 
     fn tool(&mut self, tool: &AssistantTool) {
         self.paragraph(true);
+        if !self.out.for_model()
+            && let Some(label) = media_label(tool)
+        {
+            return self.out.push(label);
+        }
         lossless(self.out, &tool.name);
         self.out.push(" ");
         let (input, content, result) = match &tool.state {
@@ -255,6 +260,44 @@ impl<R: Reader> Walk<'_, R> {
     }
 }
 
+fn media_label(tool: &AssistantTool) -> Option<&'static str> {
+    match tool.name.as_str()? {
+        "image_gen" => Some("Image"),
+        "video_gen" => Some("Video"),
+        "execute" => {
+            let structured = match &tool.state {
+                ToolState::Streaming(_) => return Some("Execute"),
+                ToolState::Running(state) => &state.structured,
+                ToolState::Completed(state) => &state.structured,
+                ToolState::Error(state) => &state.structured,
+            };
+            let Some(JsonValue::Array(calls)) = structured.get(&"toolCalls".into()) else {
+                return None;
+            };
+            let mut image = false;
+            let mut video = false;
+            for call in calls {
+                let JsonValue::Object(fields) = call else {
+                    continue;
+                };
+                for key in ["name", "tool"] {
+                    if let Some(JsonValue::String(name)) = fields.get(&key.into()) {
+                        image |= name.as_str() == Some("image_gen");
+                        video |= name.as_str() == Some("video_gen");
+                    }
+                }
+            }
+            match (image, video) {
+                (true, true) => Some("Image · Video"),
+                (true, false) => Some("Image"),
+                (false, true) => Some("Video"),
+                (false, false) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Calls no client shows: goal bookkeeping and a skill that was active already.
 fn shown(tool: &AssistantTool) -> bool {
     match tool.name.as_str() {
@@ -264,6 +307,39 @@ fn shown(tool: &AssistantTool) -> bool {
             ToolState::Completed(state)
                 if state.structured.get(&"alreadyActive".into()) == Some(&JsonValue::Bool(true))
         ),
+        _ => true,
+    }
+}
+
+pub(crate) fn history_action(value: &JsonValue) -> bool {
+    matches!(value, JsonValue::Object(fields) if matches!(fields.get(&"action".into()), Some(JsonValue::String(action)) if action.as_str() == Some("history")))
+}
+
+pub(crate) fn history_call(call: &JsonValue) -> bool {
+    let JsonValue::Object(fields) = call else {
+        return false;
+    };
+    ["tool", "name"].iter().any(|field| {
+        matches!(fields.get(&(*field).into()), Some(JsonValue::String(name)) if matches!(name.as_str(), Some("session_control" | "tools.session_control")))
+    }) && ["input", "structured"].iter().any(|field| fields.get(&(*field).into()).is_some_and(history_action))
+}
+
+fn model_tool(tool: &AssistantTool) -> bool {
+    match tool.name.as_str() {
+        Some("session_control") => false,
+        Some("execute") => {
+            let (input, structured) = match &tool.state {
+                ToolState::Streaming(_) | ToolState::Running(_) => return false,
+                ToolState::Completed(state) => (&state.input, &state.structured),
+                ToolState::Error(state) => (&state.input, &state.structured),
+            };
+            if let Some(JsonValue::Array(calls)) = structured.get(&"toolCalls".into())
+                && calls.iter().any(history_call)
+            {
+                return false;
+            }
+            !matches!(input.get(&"code".into()), Some(JsonValue::String(code)) if code.as_str().is_some_and(|code| code.contains("session_control") && code.contains("history")))
+        }
         _ => true,
     }
 }
@@ -291,9 +367,7 @@ pub fn read(info: &Info, out: &mut impl Reader) {
                 match part {
                     AssistantContent::Text(part) => walk.text(&part.text, true),
                     AssistantContent::Tool(tool)
-                        if shown(tool)
-                            && !(walk.out.for_model()
-                                && tool.name.as_str() == Some("session_control")) =>
+                        if shown(tool) && (!walk.out.for_model() || model_tool(tool)) =>
                     {
                         walk.tool(tool);
                     }
@@ -347,6 +421,10 @@ impl Needle {
             for_model: true,
             ..Self::new(text)?
         })
+    }
+
+    pub(super) fn normalized(&self) -> String {
+        self.letters.iter().collect()
     }
 
     /// Where the first match at or after `from` begins, and where it ends.
@@ -448,6 +526,29 @@ mod tests {
             .unwrap()
             .find(message, from)
             .map(|(start, end)| text.0[start as usize..end as usize].to_owned())
+    }
+
+    #[test]
+    fn media_calls_do_not_expose_private_prompts_or_untrusted_receipts_in_history_search() {
+        for (name, child) in [
+            ("image_gen", "image_gen"),
+            ("video_gen", "video_gen"),
+            ("execute", "image_gen"),
+            ("execute", "video_gen"),
+        ] {
+            let content = serde_json::json!({"type":"tool","id":"call","name":name,"time":{"created":1},"state":{"status":"completed","input":{"code":"private-marker"},"structured":{"toolCalls":[{"name":child,"status":"completed"}]},"content":[{"type":"text","text":"private-receipt"}]}});
+            let message = assistant(&content.to_string());
+            assert_eq!(hit(&message, "private", 0), None);
+            let mut model = Part::for_model(0, 4096);
+            read(&message, &mut model);
+            assert!(model.text.contains("private-marker"));
+            let label = if child == "image_gen" {
+                "Image"
+            } else {
+                "Video"
+            };
+            assert!(hit(&message, label, 0).is_some());
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ tags:
 - explicit-writes
 generated:
   by: agent:ycoding
-  at: '2026-12-29T13:49:08+00:00'
+  at: '2026-12-30T20:19:52+00:00'
 verified: []
 sources:
 - id: memory-doc
@@ -76,7 +76,7 @@ A replacement write passes the current digest and a stale digest overwrites noth
 `supersede` and `retire` mark a concept deprecated and keep it readable, and recall treats it as non-current.[^memory-doc]
 Delete moves an exact digest-checked entry to recoverable trash, and restore, purge and vacuum need the current digest.[^memory-doc]
 The root `index.md` carries `okf_version: "0.3"`, and a mutation refreshes the managed indexes, the log and the graph of its own collection.[^memory-doc]
-Semantic ranking needs the local embedding model that the `model-install` action installs on explicit request.[^memory-doc]
+Semantic ranking uses a local embedding profile. `memory` with `model-install` installs only the active profile with explicit authorization. `scope` selects the collection for access checks, not a model. Status distinguishes installed files, loaded revision and scoped coverage. Local `cue.profile` controls staging and rollback.[^memory-doc]
 
 ## Related Concepts
 

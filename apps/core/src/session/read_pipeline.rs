@@ -1822,6 +1822,7 @@ type Prepared<T> = Result<Arc<T>, SharedError>;
 type Cached<T> = HashMap<session::Id, (Arc<CacheEntry<T>>, usize)>;
 
 pub struct ReadPipeline {
+    pub(super) checked: super::runner::success::Pending,
     state: Arc<State>,
     _projection_observation: ycoding_store::ProjectionObservation,
     _shutdown_observation: ycoding_store::ShutdownObservation,
@@ -2431,9 +2432,17 @@ pub(super) async fn read_rows<T: Send + 'static>(
         })?
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MAINTENANCE_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl ReadPipeline {
+    pub(super) fn for_refinement(client: &Client) -> Arc<Self> {
+        Self::attach(client, false)
+    }
+
     pub fn for_client(client: &Client) -> Arc<Self> {
-        let skills = super::skill_status::Prepared::loader(client);
         static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
         let mut registry = REGISTRY
             .get_or_init(Mutex::default)
@@ -2449,12 +2458,19 @@ impl ReadPipeline {
             return pipeline;
         }
 
+        let pipeline = Self::attach(client, true);
+        registry.push((client.downgrade(), Arc::downgrade(&pipeline)));
+        pipeline
+    }
+
+    fn attach(client: &Client, maintenance: bool) -> Arc<Self> {
+        let skills = maintenance.then(|| super::skill_status::Prepared::loader(client));
         let index = SessionIndex::for_client(client);
         let state = Arc::new(State {
             index,
             client: client.downgrade(),
             dirty: Mutex::new(DirtyState {
-                transcript_maintenance: true,
+                transcript_maintenance: maintenance,
                 changes: Changes {
                     views: Keys {
                         all: true,
@@ -2511,10 +2527,19 @@ impl ReadPipeline {
                 |snapshot, id| diagnostics::read(snapshot, id, None),
                 diagnostics::weight,
             ),
-            skills: Cache::new(skills, super::skill_status::Prepared::weight),
+            skills: Cache::new(
+                move |snapshot, id| {
+                    let load = skills.as_ref().ok_or(Error::Closed)?;
+                    load(snapshot, id)
+                },
+                super::skill_status::Prepared::weight,
+            ),
             observed: AtomicU64::new(client.projection_position()),
             transcript_cache: super::transcript::Cache::default(),
         });
+        if !maintenance {
+            state.stop();
+        }
         let observer = Arc::downgrade(&state);
         let projection_observation =
             client.observe_projections(move |tables, keys, _, position| {
@@ -2522,14 +2547,16 @@ impl ReadPipeline {
                     return false;
                 };
                 state.transcript_cache.observe(position, tables, keys);
-                if tables.iter().any(|table| {
-                    matches!(
-                        *table,
-                        SessionTable::NAME
-                            | ycoding_store::project::ProjectTable::NAME
-                            | ycoding_store::project::DirectoryTable::NAME
-                    )
-                }) {
+                if maintenance
+                    && tables.iter().any(|table| {
+                        matches!(
+                            *table,
+                            SessionTable::NAME
+                                | ycoding_store::project::ProjectTable::NAME
+                                | ycoding_store::project::DirectoryTable::NAME
+                        )
+                    })
+                {
                     let revision = state
                         .index
                         .snapshot()
@@ -2540,12 +2567,13 @@ impl ReadPipeline {
                 }
                 state.invalidate_queries(tables, keys);
                 state.observed.store(position, Ordering::Release);
-                if tables.iter().any(|name| {
-                    matches!(
-                        *name,
-                        TranscriptRebuildTable::NAME | TranscriptCheckpointTable::NAME
-                    )
-                }) || super::transcript::has_waiting_work(keys)
+                if maintenance
+                    && (tables.iter().any(|name| {
+                        matches!(
+                            *name,
+                            TranscriptRebuildTable::NAME | TranscriptCheckpointTable::NAME
+                        )
+                    }) || super::transcript::has_waiting_work(keys))
                 {
                     state.schedule_transcript_maintenance();
                 }
@@ -2602,14 +2630,17 @@ impl ReadPipeline {
                 state.stop();
             }
         });
-        state.dispatch();
-        let pipeline = Arc::new(Self {
+        if maintenance {
+            #[cfg(test)]
+            MAINTENANCE_STARTS.set(MAINTENANCE_STARTS.get() + 1);
+            state.dispatch();
+        }
+        Arc::new(Self {
             state,
+            checked: Default::default(),
             _projection_observation: projection_observation,
             _shutdown_observation: shutdown_observation,
-        });
-        registry.push((client.downgrade(), Arc::downgrade(&pipeline)));
-        pipeline
+        })
     }
 
     pub async fn reconcile_directories(&self) -> Result<(), Error> {

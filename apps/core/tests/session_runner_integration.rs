@@ -3449,7 +3449,7 @@ async fn steer_batch_promotes_and_activates_each_input_in_admission_order_before
     assert!(
         types
             .iter()
-            .any(|event| event == "session.recall.recorded.1")
+            .any(|event| event == "session.recall.recorded.2")
     );
     assert_eq!(
         skill_history_order(
@@ -3609,6 +3609,237 @@ async fn queued_input_is_promoted_and_activated_before_the_following_steers() {
 }
 
 #[compio::test]
+async fn interrupting_a_held_skill_catalog_preserves_pending_inputs_until_explicit_resume() {
+    use futures_channel::oneshot;
+    use ycoding_core::{
+        exec::timeout,
+        session::run_coordinator::{Error, InterruptReason},
+    };
+
+    struct HeldCatalog {
+        skills: FixtureSkills,
+        entered: async_channel::Sender<oneshot::Sender<()>>,
+    }
+    impl Resolver for HeldCatalog {
+        fn list(&self) -> SkillsFuture<'_> {
+            Box::pin(async move {
+                if !self.entered.is_closed() {
+                    let (release, held) = oneshot::channel();
+                    self.entered.try_send(release).unwrap();
+                    held.await.map_err(|_| "catalog closed".to_owned())?;
+                }
+                self.skills.list().await
+            })
+        }
+
+        fn instructions<'a>(&'a self, info: &'a skill::Info) -> InstructionsFuture<'a> {
+            self.skills.instructions(info)
+        }
+    }
+
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
+    let (entered, waiting) = async_channel::bounded(1);
+    let mut services = snapshot_services(&store, &endpoint, registry(), Arc::new(WallClock));
+    services.skill_resolver = Some(Arc::new(HeldCatalog {
+        skills: FixtureSkills(vec![
+            fixture_skill("queued-skill", "Queued", "QUEUED-SKILL-INSTRUCTIONS"),
+            fixture_skill("steer-skill", "Steer", "STEER-SKILL-INSTRUCTIONS"),
+        ]),
+        entered,
+    }));
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    admit_selected_skill(
+        &service,
+        "msg_queued",
+        "QUEUED-USER-INPUT",
+        "queue",
+        "queued-skill",
+        10,
+    )
+    .await;
+    let wait = std::time::Duration::from_secs(5);
+    let interrupted = timeout(wait, async {
+        futures_util::join!(coordinator.run(&id), async {
+            let release = waiting.recv().await.unwrap();
+            admit_selected_skill(
+                &service,
+                "msg_steer",
+                "STEER-USER-INPUT",
+                "steer",
+                "steer-skill",
+                20,
+            )
+            .await;
+            let pending = service.pending_list(&id).unwrap();
+            let stopped = coordinator.interrupt(&id, InterruptReason::User).await;
+            (stopped, release, pending)
+        })
+    })
+    .await;
+    drop(waiting);
+    let Ok((outcome, (stopped, release, pending))) = interrupted else {
+        coordinator.shutdown().await.unwrap();
+        panic!("interrupt waited for a held skill catalog");
+    };
+    stopped.unwrap();
+    assert!(matches!(
+        outcome,
+        Err(Error::Interrupted(InterruptReason::User))
+    ));
+    assert!(
+        release.send(()).is_err(),
+        "the catalog waiter survived interruption"
+    );
+    assert!(coordinator.active().is_empty());
+    assert_eq!(coordinator.deferred_wake_count(), 0);
+    assert_eq!(pending.len(), 2);
+    assert_eq!(service.pending_list(&id).unwrap(), pending);
+    assert!(service.context(&id).unwrap().is_empty());
+    let events = event_types(&store);
+    assert!(promotion_skill_order(&events).is_empty());
+    assert_eq!(count(&events, "session.step.started"), 0);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.starts_with("session.recall.recorded.")
+                || event.starts_with("session.cue.detected."))
+    );
+    assert!(provider_requests(&store).is_empty());
+    assert!(matches!(
+        requests.try_recv(),
+        Err(async_channel::TryRecvError::Empty)
+    ));
+
+    let resumed = timeout(wait, coordinator.run(&id)).await;
+    coordinator.shutdown().await.unwrap();
+    resumed.unwrap().unwrap();
+    timeout(wait, server).await.unwrap().unwrap();
+    let request = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+    assert!(matches!(
+        requests.try_recv(),
+        Err(async_channel::TryRecvError::Closed)
+    ));
+    let positions = [
+        request.find("QUEUED-USER-INPUT").unwrap(),
+        request.find("QUEUED-SKILL-INSTRUCTIONS").unwrap(),
+        request.find("STEER-USER-INPUT").unwrap(),
+        request.find("STEER-SKILL-INSTRUCTIONS").unwrap(),
+    ];
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(service.pending_list(&id).unwrap().is_empty());
+    let events = event_types(&store);
+    assert_eq!(
+        promotion_skill_order(&events),
+        ["user", "skill", "user", "skill"]
+    );
+    assert_eq!(count(&events, "session.step.started"), 1);
+    assert_eq!(count(&events, "session.step.ended"), 1);
+    assert_eq!(provider_requests(&store).len(), 1);
+}
+
+#[compio::test]
+async fn skill_catalog_readback_gives_an_accepted_same_poll_interrupt_precedence() {
+    use ycoding_core::session::run_coordinator::{Error, InterruptReason};
+
+    let outcome = missing_skill_at_catalog_readback(true).await;
+    assert!(
+        matches!(outcome, Error::Interrupted(InterruptReason::User)),
+        "catalog failure displaced an accepted user interrupt: {outcome}"
+    );
+}
+
+#[compio::test]
+async fn skill_catalog_readback_preserves_the_missing_skill_error_without_interrupt() {
+    let outcome = missing_skill_at_catalog_readback(false).await;
+    let ycoding_core::session::run_coordinator::Error::Runner(error) = outcome else {
+        panic!("expected the missing skill error: {outcome}");
+    };
+    assert_eq!(error.r#type.as_str(), Some("skill.unavailable"));
+    assert_eq!(error.message.as_str(), Some("Skill unavailable: missing"));
+}
+
+async fn missing_skill_at_catalog_readback(
+    interrupt: bool,
+) -> ycoding_core::session::run_coordinator::Error {
+    use ycoding_core::session::run_coordinator::InterruptReason;
+
+    struct Catalog {
+        id: session::Id,
+        stop: std::sync::Mutex<Option<Coordinator>>,
+    }
+    impl Resolver for Catalog {
+        fn list(&self) -> SkillsFuture<'_> {
+            Box::pin(async move {
+                let catalog = ycoding_core::resources::skill::Service::list_resolved(Vec::new())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if let Some(owner) = self.stop.lock().unwrap().take() {
+                    assert!(owner.interruptible_generation(&self.id).is_some());
+                    owner
+                        .request_interrupt(&self.id, InterruptReason::User)
+                        .unwrap();
+                    assert!(owner.is_active(&self.id));
+                    assert!(owner.interruptible_generation(&self.id).is_none());
+                }
+                Ok(catalog)
+            })
+        }
+
+        fn instructions<'a>(&'a self, _: &'a skill::Info) -> InstructionsFuture<'a> {
+            panic!("the selected skill is absent from the catalog")
+        }
+    }
+
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    admit_selected_skill(
+        &service,
+        "msg_missing",
+        "Audit this",
+        "steer",
+        "missing",
+        10,
+    )
+    .await;
+    let pending = service.pending_list(&id).unwrap();
+    assert_eq!(pending.len(), 1);
+    let catalog = Arc::new(Catalog {
+        id: id.clone(),
+        stop: std::sync::Mutex::new(None),
+    });
+    let mut services = snapshot_services(
+        &store,
+        "http://127.0.0.1:1",
+        registry(),
+        Arc::new(WallClock),
+    );
+    services.skill_resolver = Some(catalog.clone());
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    if interrupt {
+        *catalog.stop.lock().unwrap() = Some(coordinator.clone());
+    }
+    let outcome =
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(5), coordinator.run(&id)).await;
+    let stop_missed = catalog.stop.lock().unwrap().take().is_some();
+    coordinator.shutdown().await.unwrap();
+    assert!(
+        !stop_missed,
+        "catalog did not reach the interruption boundary"
+    );
+    assert_eq!(service.pending_list(&id).unwrap(), pending);
+    assert!(service.context(&id).unwrap().is_empty());
+    let events = event_types(&store);
+    assert!(promotion_skill_order(&events).is_empty());
+    assert_eq!(count(&events, "session.step.started"), 0);
+    assert!(provider_requests(&store).is_empty());
+    outcome.unwrap().unwrap_err()
+}
+
+#[compio::test]
 async fn denied_selected_skills_remain_pending_without_activation_or_provider_requests() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -3684,7 +3915,9 @@ async fn denied_selected_skills_remain_pending_without_activation_or_provider_re
     assert!(
         !event_types(&store)
             .iter()
-            .any(|event| event == "session.recall.recorded.1" || event == "session.cue.detected.1")
+            .any(|event| event == "session.recall.recorded.1"
+                || event == "session.recall.recorded.2"
+                || event == "session.cue.detected.1")
     );
     coordinator.shutdown().await.unwrap();
 }
@@ -11657,7 +11890,7 @@ async fn interrupting_a_stalled_stream_commits_every_queued_event_before_the_ter
         .expect("the interrupted Step is closed");
     assert_eq!(
         &kinds[terminal + 1..],
-        ["session.provider.request.recorded.2"],
+        ["session.provider.request.recorded.3"],
         "{kinds:?}"
     );
     assert_eq!(count(&kinds, "session.step.started"), 1);
@@ -11772,7 +12005,7 @@ async fn queued_publication_keeps_contiguous_sequence_and_the_awaited_event_orde
             "session.text.started.1",
             "session.text.ended.1",
             "session.step.ended.1",
-            "session.provider.request.recorded.2",
+            "session.provider.request.recorded.3",
             "session.lifecycle.recorded.1",
         ]
     );

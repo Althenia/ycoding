@@ -26,6 +26,7 @@ pub(crate) enum Picture {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Slice {
     pub picture: Picture,
+    pub generated: Option<Arc<crate::attachment::Generated>>,
     pub label: Arc<str>,
     pub col: u16,
     pub row: u16,
@@ -47,6 +48,7 @@ impl Slice {
         let label: Arc<str> = Arc::from(crate::terminal::safe(label).as_ref());
         (0..rows).map(move |row| Self {
             picture: picture.clone(),
+            generated: None,
             label: label.clone(),
             col,
             row,

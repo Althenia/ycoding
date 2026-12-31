@@ -160,7 +160,6 @@ impl Service {
         }
         self.projected(state, |generation, work| {
             work.event_batches += 1;
-            crate::observability::retrieval::Work::EventBatch.record(1);
             let now = self.now();
             let mut remaining = state.limits.max_bundle_bytes.min(2 * 1024 * 1024);
             let mut result = Vec::with_capacity(events.len());
@@ -190,7 +189,10 @@ impl Service {
                     else {
                         continue;
                     };
-                    if read.digest != summary.digest || read.content.len() > remaining {
+                    if read.digest != summary.digest {
+                        return Err(Error::StaleContent);
+                    }
+                    if read.content.len() > remaining {
                         continue;
                     }
                     remaining -= read.content.len();
@@ -201,6 +203,12 @@ impl Service {
                     });
                 }
                 result.push(hits);
+            }
+            if verified
+                .keys()
+                .any(|id| !generation.current(&state.root, id))
+            {
+                return Err(Error::StaleContent);
             }
             Ok(result)
         })

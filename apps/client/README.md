@@ -56,7 +56,7 @@ On explicit selection, `Moment::artifact` requests a [frame or clip](../../specs
 
 The native verifier accepts up to 16 MiB. An `image/png` frame must declare positive dimensions of at most 8,192 on each side and at most 16,777,216 pixels in total. A clip needs a RIFF/WAVE header and a WAV media type (`audio/wav`, `audio/x-wav`, `audio/wave` or `audio/vnd.wave`). YMinutes can report `audio/x-wav`; the host must match the [MCP resource](../../specs/plugin-mcp.md#bounded-yminutes-media) to the descriptor’s original MIME type on every read. These checks do not replace decoding. Keep the verified bytes only for the current selection and discard late replies after a change or disconnect.
 
-Use `meeting::passive` only for an explicit local source, provider and runtime device ID. `Card::can_stop_passive` checks the YMinutes source, ID, state and originating Session before offering stop or recovery. Use that Session, not the viewer's selection.
+Use `meeting::passive` only for an explicit local audio source (`mic` or `remote`), transcription provider and exact runtime device ID. Screen-only requests fail without opening a microphone. `Card::can_stop_passive` checks the YMinutes source, ID, state and originating Session before offering stop or recovery. Use that Session, not the viewer's selection.
 
 ## Project home
 

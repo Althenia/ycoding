@@ -337,6 +337,15 @@ and filesystem entries remain unchanged.
 store, Location services, filesystem search, shell and quota services through
 authenticated connector dispatch.
 
+## Local Session controls
+
+Two matching local-client operations share the [private Session boundary](../../specs/wire-operation-inventory.md#additive-frontend-boundary-operations). Neither is an MCP tool or a Remote operation.
+
+- `session.subagent.removeFinished` checks the selected children again in the deletion transaction. To reconcile a missing reply, read the receipt with the original command and targets. `cargo test --locked -p ycoding-runtime --test remove` covers the operation and its separation from whole-family deletion.
+- `cue.profile` resolves the Session's Location and enforces access to the requested [profile and collection](../../docs/cue-retrieval.md#profile-controls). Status does not install a model. Run `cargo test --locked -p ycoding-runtime --test session_local_operations cue_profile::` and the matching `terminal_workbench` cases in the TUI.
+
+[Features and Learning](../../docs/runtime.md#features-and-learning) are optional sections of the prepared Usage view. `cargo test --locked -p ycoding-runtime --test usage_dashboard_staged --test harness_operator` checks staged publication and operator controls. A missing feature report does not invalidate the accounting summary.
+
 ## Session ingress
 
 `session.create` and the `session_create_in_directory` MCP tool accept an

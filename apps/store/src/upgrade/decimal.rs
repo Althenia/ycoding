@@ -225,6 +225,7 @@ impl LegacyCell {
             span: self.span,
             bucket: self.bucket,
             dimensions: self.dimensions.clone(),
+            partial_cost_requests: 0,
             counts: if empty {
                 vec![0; cells::COUNTS.len()]
             } else {

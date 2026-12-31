@@ -196,7 +196,7 @@ fn selected() -> Recording {
         provider: "openai".into(),
         track: "mic".into(),
         device: "mic-1".into(),
-        model: Some("gpt-live-1.2".into()),
+        model: Some("gpt-live-transcribe".into()),
     }
 }
 
@@ -302,7 +302,7 @@ async fn one_authorized_source_reopens_without_starting_or_retranscribing() {
     assert_eq!(
         world.calls("start"),
         vec![
-            json!({"record":false,"provider":"openai","model":"gpt-live-1.2","sources":{"mic":"mic-1"}})
+            json!({"record":false,"provider":"openai","model":"gpt-live-transcribe","sources":{"mic":"mic-1"}})
         ]
     );
     assert_eq!(world.calls("open"), vec![json!({"mic":"mic-1"})]);
@@ -375,53 +375,45 @@ async fn remote_then_silent_screen_never_adds_an_audio_source_or_invents_speech(
     let world = World::new(None).await;
     let owner = &world.meeting;
     let minutes = world.minutes();
-    for (provider, track, device) in [
-        ("openai", "remote", "loopback-2"),
-        ("google", "screen", "window-3"),
-    ] {
-        let source = Recording::Passive {
-            provider: provider.into(),
-            track: track.into(),
-            device: device.into(),
-            model: None,
-        };
-        let id = owner
-            .start_passive(&minutes, track, "Review", source)
+    let remote = Recording::Passive {
+        provider: "openai".into(),
+        track: "remote".into(),
+        device: "loopback-2".into(),
+        model: None,
+    };
+    let id = owner
+        .start_passive(&minutes, "remote", "Review", remote)
+        .await
+        .unwrap();
+    assert_eq!(owner.stop_passive(&minutes, &id).await.unwrap(), id);
+    let detail = owner.database().review(query(Some(&id))).await.unwrap();
+    assert_eq!(detail.cards[0].summary.status, "stopped");
+    assert_eq!(detail.moments.len(), 1);
+    assert_eq!(detail.moments[0]["track"], "remote");
+    assert_eq!(detail.moments[0]["source"], "remote");
+    let screen = Recording::Passive {
+        provider: "google".into(),
+        track: "screen".into(),
+        device: "window-3".into(),
+        model: None,
+    };
+    assert!(
+        owner
+            .start_passive(&minutes, "screen", "Review", screen)
             .await
-            .unwrap();
-        assert_eq!(owner.stop_passive(&minutes, &id).await.unwrap(), id);
-        let detail = owner.database().review(query(Some(&id))).await.unwrap();
-        assert_eq!(detail.cards[0].summary.status, "stopped");
-        if track == "screen" {
-            assert!(detail.moments.is_empty());
-            assert!(
-                detail.cards[0]
-                    .coverage
-                    .contains("No captured observations")
-            );
-        } else {
-            assert_eq!(detail.moments.len(), 1);
-            assert_eq!(detail.moments[0]["track"], "remote");
-            assert_eq!(detail.moments[0]["source"], "remote");
-        }
-    }
+            .is_err_and(|e| e.contains("screen"))
+    );
+    let page = owner.database().review(query(None)).await.unwrap();
+    assert_eq!(page.cards.len(), 1);
+    assert_eq!(page.cards[0].summary.meeting_id, id);
     assert_eq!(
         world.calls("start"),
-        vec![
-            json!({"record":false,"provider":"openai","sources":{"remote":"loopback-2"}}),
-            json!({"record":false,"provider":"google","sources":{"screen":"window-3"}}),
-        ]
+        vec![json!({"record":false,"provider":"openai","sources":{"remote":"loopback-2"}})]
     );
-    assert_eq!(
-        world.calls("open"),
-        vec![json!({"remote":"loopback-2"}), json!({"screen":"window-3"})]
-    );
-    assert_eq!(
-        world.calls("provider"),
-        vec![json!(1), json!("gemini-4-live")]
-    );
-    assert_eq!(world.calls("stop").len(), 2);
-    assert_eq!(world.calls("closed").len(), 2);
+    assert_eq!(world.calls("open"), vec![json!({"remote":"loopback-2"})]);
+    assert_eq!(world.calls("provider"), vec![json!(1)]);
+    assert_eq!(world.calls("stop").len(), 1);
+    assert_eq!(world.calls("closed").len(), 1);
     assert!(world.calls("ingest").is_empty());
     world.finish().await;
 }
@@ -469,6 +461,10 @@ async fn invalid_selection_denied_stop_and_stale_ownership_cannot_start_a_captur
                 ("auto", "remote", "loopback-2", None),
                 ("openai", "mic,remote", "mic-1", None),
                 ("openai", "screen", "window-3", None),
+                ("google", "screen", "window-3", None),
+                ("google", "screen", "window-3", Some("gemini-4-live")),
+                ("openai", "mic", "mic-1", Some("gpt-live-1.2")),
+                ("google", "remote", "loopback-2", Some("gemini-4-live")),
                 (
                     "google",
                     "screen",

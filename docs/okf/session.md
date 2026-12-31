@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-30T11:45:11+00:00'
+  at: '2026-12-30T22:12:42+00:00'
 verified: []
 ---
 
@@ -44,6 +44,8 @@ With less than 256 MiB free on the Store's volume, admission is refused with `In
 ## Execution Ownership
 
 `Execution::wake` hands a YCoding Session to the run coordinator, which keeps one drain entry per Session ID and pins that Session deterministically onto one `compio` core in `CorePool` by FNV-1a Session-ID hash (`apps/core/src/exec.rs`), so that a second wake for a running Session sets a pending-wake flag while different Sessions drain concurrently across cores.[^arch-doc] YCoding Session execution ownership is process-local, and every runtime that opens a store file takes its lock file so a second runtime cannot open the same store.[^arch-doc]
+
+On Home, the terminal reads one page of up to 50 root Sessions in the current directory and workspace. It shows up to three recent destinations without moving the caret or paging on redraw.[^runtime-doc]
 
 The terminal hides the selected Session and its known descendants from navigation and Project lists once deletion is confirmed. A refusal restores the row. Deleting a Session does not require a live worktree. A deletion command ID identifies the committed root deletion event for retries. Cancellation is signalled before the receipt, but retiring the runner can finish later.[^spec-v2] Committing the deletion also retires that Session's saved interactive scenarios and records a tombstone, so a later event for that Session is rejected rather than recreating it.[^runtime-doc] Web keeps the latest pending settings in separate wire-compatible groups while a request is in flight.[^runtime-doc]
 
@@ -133,6 +135,12 @@ The YCoding `shell` tool waits in the foreground by default. Explicit background
 YCoding presents a bounded current view of running shell work to the owning agent, including after compaction, and updates that view as work changes.[^runtime-doc]
 
 Visible text streams immediately, then in small batches. Incremental draft checkpoints preserve the verified prefix of an interrupted answer without resuming inference. Compaction checkpoints serve a different purpose.[^runtime-doc]
+
+## Bounded History and retention
+
+`session_control history` reads only authorized text from its own Session. An ordinary request shares two scans and an 8 KiB evidence ceiling across Steps, retries and nested calls. A search fits 2 KiB including framing; an explicit page fits 8 KiB. A reused receipt avoids repeating text. A budget stop is not a miss, and opening a transcript starts no search.[^runtime-doc]
+
+The idle-family sweep and the finished-child sweep use the same global age cutoff. A managed task protects its family from whole-family deletion. A settled child can expire independently of recent parent activity. Both sweeps verify the backup and recheck eligibility in the deletion transaction.[^runtime-doc]
 
 ## Checkouts and Snapshots
 

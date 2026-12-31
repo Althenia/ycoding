@@ -16,6 +16,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | Path | Responsibility |
 | --- | --- |
 | `src/launch.rs`, `src/bin/ycoding-runtime.rs` | Flags, channel and store selection, offline `compact` subcommand (`Store::compact`), `compio` runtime, `CorePool` and `ReadPool` startup, registration, signals, shutdown order |
+| `src/launch/trials.rs`, `src/launch/trials/` | Private Harness² CLI, exclusive local store access, operator inspection, trial execution and cancellation. |
 | `src/liveness.rs` | Plain-thread reactor and worker liveness supervisor: `/api/health` returns `503` past 15 s, stops the managed service after a 60 s wedge (longer under host load, at most 300 s), and arms the 60 s managed shutdown deadline ([runtime liveness](../../docs/runtime.md#runtime-liveness)) |
 | `src/bin/ycoding-chrome-host.rs` | The Chrome Native Messaging host: answers `service.address` from `chrome-service.json` and issues a single-use pairing ID only for `profile.connect`. The installer owns browser registration. |
 | `src/production.rs`, `src/production/` | Production composition: startup reconciliation, owner scopes, global services, tools, and `view_consumers.rs` (CQRS `workspace_view` and `usage_cells` consumers plus `usage_fact` retirement) |
@@ -25,6 +26,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | `src/dispatch.rs`, `src/handlers.rs` | `Dispatcher` with role and type checks; `standard()` registers every handler |
 | `src/voice.rs`, `src/voice/` | Speech provider selection, conversational turn identity and scoped work; `--lib voice::tests::` exercises the authenticated path with synthetic peers. |
 | `src/remote_derived/artifact.rs` | Authenticate managed evidence ownership and sharing, resolve references, page entries and serve revision-bound ranges on the producing machine. |
+| `src/production/tools.rs`, `src/prompt_attachments.rs`, `src/remote_derived/file.rs` | Register subscription media only with the non-default `subscription-media` feature. Test the default registry with `cargo test --locked -p ycoding-runtime --lib default_session_excludes_subscription_media` and the optional catalog with `cargo test --locked -p ycoding-runtime --features subscription-media --lib production::tools::interaction_tests::`. Verify same-Session image reuse and exclude private video storage from ordinary files. Serve video only through the [job artifact contract](../../specs/wire-operation-inventory.md#video-job-artifacts). |
 | `src/transcript.rs` | Aligns projected row revisions with typed snapshot segments and omits claimed bytes without changing bulk pacing |
 | `src/session_*.rs`, `src/permission.rs`, `src/question.rs`, `src/pty.rs`, `src/shell.rs` and similar | One module per operation group |
 | `src/monitoring.rs`, `src/monitoring_provider.rs` | Machine-scoped read of live health and prepared operational, provider and consented client diagnostics |

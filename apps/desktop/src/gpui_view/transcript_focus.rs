@@ -49,6 +49,11 @@ struct Tool {
 
 enum Entry<'a> {
     Prompt(&'a ui::Message),
+    Video {
+        message: &'a ui::Message,
+        card: &'a crate::video::Card,
+        lead: bool,
+    },
     Thought {
         message: &'a ui::Message,
         index: usize,
@@ -177,6 +182,15 @@ fn entries<'a>(
         let mut lead = true;
         for block in crate::view::transcript_blocks(message, separate) {
             match block {
+                TranscriptBlock::Video(index) => {
+                    if let ui::MessagePart::Video(card) = &message.parts[index] {
+                        out.push(Entry::Video {
+                            message,
+                            card,
+                            lead: std::mem::replace(&mut lead, false),
+                        });
+                    }
+                }
                 TranscriptBlock::Failure(reason) => out.push(Entry::Failure {
                     message,
                     reason,
@@ -762,7 +776,9 @@ fn prompt_texts(message: &ui::Message) -> Vec<PromptText<'_>> {
         .map(|(index, name)| {
             let number = name
                 .strip_prefix("Image ")
-                .and_then(|stem| stem.strip_suffix(".png"))
+                .and_then(|stem| stem.rsplit_once('.'))
+                .filter(|(_, extension)| matches!(*extension, "png" | "jpg" | "webp"))
+                .map(|(number, _)| number)
                 .filter(|number| {
                     !number.starts_with('0') && number.bytes().all(|byte| byte.is_ascii_digit())
                 })
@@ -966,6 +982,309 @@ fn mono_caps(text: impl Into<String>, color: u32) -> Div {
     )
 }
 
+struct ImageRow<'a> {
+    state: &'a ui::State,
+    interaction: &'a TranscriptUi,
+    submit: &'a Rc<dyn Fn(Intent)>,
+    save: &'a Rc<dyn Fn(u64, String, String, String)>,
+    palette: ShellPalette,
+    message: &'a ui::Message,
+    tool: &'a Tool,
+}
+
+impl ImageRow<'_> {
+    fn render(&self) -> Div {
+        let palette = self.palette;
+        let state = self.state;
+        let key = format!("generated-image-{}-{}", self.message.id, self.tool.item.id);
+        let revision = state.connection.revision();
+        let owner = revision.and_then(|revision| {
+            ui::image_owner(state, revision, &self.message.id).map(|id| (revision, id))
+        });
+        let mut body = div().flex().flex_col().gap_2().w_full().min_w_0();
+        let images = self
+            .message
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ui::MessagePart::GeneratedImage(image) if image.tool == self.tool.item.id => {
+                    Some(image)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let running = matches!(
+            self.tool.item.status.as_str(),
+            "running" | "pending" | "streaming"
+        );
+        let notice = self.tool.item.output.as_deref().and_then(|text| {
+            text.split("\n\n")
+                .find(|line| !images.iter().any(|image| image.label == *line))
+        });
+        if running || images.is_empty() || notice.is_some() || self.tool.item.error.is_some() {
+            let label = notice
+                .or_else(|| {
+                    self.tool
+                        .item
+                        .error
+                        .as_ref()
+                        .map(|err| err.message.as_str())
+                })
+                .unwrap_or(if running {
+                    "Creating image…"
+                } else {
+                    "Image unavailable"
+                });
+            let tone = if running {
+                desk::Status::Running
+            } else if label == ui::SAVED_ORIGINAL {
+                desk::Status::Done
+            } else if label == "Cancelled" {
+                desk::Status::Quiet
+            } else {
+                desk::Status::Failed
+            };
+            let mut line = div()
+                .id(format!("{key}-status"))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .role(Role::Status)
+                .aria_label(label.to_owned())
+                .child(desk::status_label(label, tone, palette));
+            if running
+                && let Some((revision, session)) = owner
+                && state
+                    .chat
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.running)
+            {
+                let stop = self.submit.clone();
+                let session_id = session.to_owned();
+                line = line.child(shell::text_action(
+                    action_button(
+                        format!("{key}-stop"),
+                        "Stop".into(),
+                        "Stop the running step".into(),
+                        None,
+                        Rc::new(move || {
+                            stop(Intent::Stop {
+                                revision,
+                                session_id: session_id.clone(),
+                            });
+                        }),
+                    ),
+                    palette,
+                ));
+            }
+            body = body.child(line);
+        }
+        for (index, image) in images.iter().enumerate() {
+            body = body.child(self.asset(format!("{key}-{index}"), image, owner));
+        }
+        body
+    }
+
+    fn asset(&self, key: String, image: &ui::GeneratedImage, owner: Option<(u64, &str)>) -> Div {
+        let palette = self.palette;
+        let state = self.state;
+        let message = &self.message.id;
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_1()
+            .text_size(px(crate::presentation::tokens::BODY.size))
+            .text_color(rgb(palette.ink))
+            .child(image.label.clone());
+        let slot = div()
+            .relative()
+            .flex_none()
+            .w(px(160.))
+            .h(px(120.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .bg(rgb(palette.recess))
+            .text_color(rgb(palette.secondary_ink));
+        let Some((revision, session)) = owner else {
+            return body.child(slot.child("Image unavailable"));
+        };
+        let selection = ui::ImageSelection {
+            revision,
+            session: session.into(),
+            message: message.clone(),
+            digest: image.digest.clone(),
+        };
+        let preview = state
+            .chat
+            .image_preview(revision, message, &image.digest)
+            .map(|p| &p.status);
+        let loaded = match preview {
+            Some(ui::ImageStatus::Ready { mime, bytes })
+                if mime == image.mime && bytes.len() as u64 == image.bytes =>
+            {
+                self.interaction.managed_image(&image.digest, mime, bytes)
+            }
+            _ => None,
+        };
+        let mut controls = Vec::new();
+        let active = state
+            .attachment
+            .as_ref()
+            .filter(|item| item.message_id == *message && item.digest == image.digest);
+        if active.is_some_and(|a| a.pending) {
+            let cancel = self.submit.clone();
+            controls.push(shell::text_action(
+                action_button(
+                    format!("{key}-cancel"),
+                    "Cancel save".into(),
+                    "Cancel image save".into(),
+                    None,
+                    Rc::new(move || cancel(Intent::CancelAttachment)),
+                ),
+                palette,
+            ));
+        } else if !state.attachment.as_ref().is_some_and(|a| a.pending) {
+            let save = self.save.clone();
+            let target = selection.clone();
+            controls.push(
+                shell::text_action(
+                    action_button(
+                        format!("{key}-save"),
+                        "Save original".into(),
+                        format!("Save original · {}", image.label),
+                        None,
+                        Rc::new(move || {
+                            save(
+                                target.revision,
+                                target.session.clone(),
+                                target.message.clone(),
+                                target.digest.clone(),
+                            );
+                        }),
+                    ),
+                    palette,
+                )
+                .font_weight(FontWeight::SEMIBOLD),
+            );
+        }
+        if let Some(source) = loaded {
+            let reuse = self.interaction.reuse_image.clone();
+            controls.push(shell::text_action(
+                action_button(
+                    format!("{key}-reuse"),
+                    "Use again".into(),
+                    format!("Attach to next message · {}", image.label),
+                    None,
+                    Rc::new(move || {
+                        if let Some(reuse) = &reuse {
+                            reuse(selection.clone());
+                        }
+                    }),
+                ),
+                palette,
+            ));
+            body = body.child(div().flex_none().w(px(160.)).h(px(120.)).child(
+                super::intelligent::Original {
+                    store: super::intelligent::store(self.interaction),
+                    key: key.clone(),
+                    image: source,
+                    label: image.label.clone(),
+                    palette,
+                    size: (image.width, image.height),
+                },
+            ));
+        } else if matches!(preview, Some(ui::ImageStatus::Loading)) {
+            body = body.child(
+                slot.id(format!("{key}-loading"))
+                    .role(Role::Status)
+                    .child("Loading image…"),
+            );
+        } else {
+            let read = Intent::PreviewImage {
+                revision,
+                session_id: session.into(),
+                message_id: message.clone(),
+                digest: image.digest.clone(),
+            };
+            let retry = preview.is_some();
+            let label = if retry { "Retry preview" } else { "Load image" };
+            let load = self.submit.clone();
+            let click = read.clone();
+            let slot = slot.child(shell::text_action(
+                action_button(
+                    format!("{key}-load"),
+                    label.into(),
+                    format!("{label} · {}", image.label),
+                    None,
+                    Rc::new(move || load(click.clone())),
+                ),
+                palette,
+            ));
+            let idle = !state.chat.image_previews.iter().any(|p| {
+                p.revision == revision
+                    && p.session_id == session
+                    && matches!(p.status, ui::ImageStatus::Loading)
+            });
+            let mut budget = ui::DraftImage::MAX_TOTAL_BYTES as u64;
+            let mut count = 0;
+            for p in &state.chat.image_previews {
+                if p.revision == revision
+                    && p.session_id == session
+                    && let Some(other) =
+                        ui::generated_image(state, revision, &p.message_id, &p.digest)
+                {
+                    budget = budget.saturating_sub(other.bytes);
+                    count += 1;
+                }
+            }
+            let eligible =
+                !retry && idle && image.bytes <= budget && count < ui::GENERATED_PREVIEWS;
+            let cache = self.interaction.previews.clone();
+            let submit = self.submit.clone();
+            body = body.child(slot.when(eligible, |slot| {
+                slot.child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            if bounds.intersects(&window.content_mask().bounds)
+                                && cache.borrow().pending.is_none()
+                            {
+                                cache.borrow_mut().pending = Some(read.clone());
+                                cx.defer(move |_| submit(read));
+                            }
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            }));
+            if let Some(ui::ImageStatus::Failed(reason)) = preview {
+                controls.push(
+                    div()
+                        .id(format!("{key}-error"))
+                        .role(Role::Alert)
+                        .text_color(rgb(palette.danger_ink))
+                        .child(reason.clone()),
+                );
+            }
+        }
+        if let Some(export) = active {
+            controls.push(
+                div()
+                    .id(format!("{key}-export"))
+                    .role(Role::Status)
+                    .child(export.notice.clone()),
+            );
+        }
+        body.child(super::media_actions(controls))
+    }
+}
+
 fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
@@ -977,6 +1296,9 @@ fn entry_key(entry: &Entry<'_>) -> Option<String> {
         }
         Entry::Thought { message, index, .. } => format!("thought-{}-{index}", message.id),
         Entry::Tool { message, tool, .. } => format!("tool-{}-{}", message.id, tool.item.id),
+        Entry::Video { message, card, .. } => {
+            format!("video-{}-{}-{}", message.id, card.tool, card.index)
+        }
         Entry::Reply { message, index, .. } => format!("reply-{}-{index}", message.id),
         Entry::Failure { message, .. } => format!("failure-{}", message.id),
         Entry::Captured(message) => format!("captured-{}", message.id),
@@ -990,6 +1312,7 @@ fn entry_message<'a>(entry: &Entry<'a>) -> Option<&'a str> {
         Entry::Prompt(message)
         | Entry::Thought { message, .. }
         | Entry::Tool { message, .. }
+        | Entry::Video { message, .. }
         | Entry::Reply { message, .. }
         | Entry::Failure { message, .. }
         | Entry::Captured(message) => Some(message.id.as_str()),
@@ -1227,14 +1550,20 @@ impl RenderOnce for InkChip {
                 move || id
             })
             .role(Role::Button)
+            .tooltip(crate::gpui_host::icons::hint(&label, palette))
             .aria_label(label)
             .when(expandable, |chip| chip.aria_expanded(open))
             .track_focus(&focus)
             .flex()
             .flex_1()
+            .flex_basis(px(96.))
+            .flex_wrap()
             .items_center()
-            .gap_3()
-            .h_full()
+            .content_center()
+            .gap_x_3()
+            .gap_y_1()
+            .min_h(px(36.))
+            .py_1()
             .px_3()
             .min_w_0()
             .rounded(px(6.))
@@ -1242,11 +1571,17 @@ impl RenderOnce for InkChip {
                 chip.cursor_pointer()
                     .hover(move |style| crate::gpui_host::shell::raise(style, palette))
             })
-            .focus_visible(move |style| style.shadow(shell::glow(palette)))
-            .child(mono_caps(self.tool.family.clone(), palette.tertiary_ink).flex_none())
+            .focus_visible(move |style| style.bg(rgb(palette.recess)).shadow(shell::glow(palette)))
+            .child(
+                mono_caps(self.tool.family.clone(), palette.tertiary_ink)
+                    .flex_none()
+                    .max_w_full()
+                    .truncate(),
+            )
             .child(
                 div()
                     .flex_1()
+                    .flex_basis(px(64.))
                     .min_w_0()
                     .truncate()
                     .font_family(desk::MONO)
@@ -1264,7 +1599,7 @@ impl RenderOnce for InkChip {
                         .child(seconds(millis)),
                 )
             }))
-            .child(status_label(&self.tool, palette))
+            .child(status_label(&self.tool, palette).scene_probe(&format!("{}-status", self.id)))
             .on_key_down(move |event, _, cx| {
                 if expandable && matches!(event.keystroke.key.as_str(), "enter" | "space") {
                     flip(cx, &keyboard);
@@ -1281,8 +1616,10 @@ impl RenderOnce for InkChip {
         let header = div()
             .scene_probe("focus-tool-chip")
             .flex()
+            .flex_wrap()
+            .justify_end()
             .items_center()
-            .h(px(36.))
+            .min_h(px(36.))
             .min_w_0()
             .rounded(px(8.))
             .bg(rgb(palette.recess))
@@ -1598,6 +1935,7 @@ pub fn focus_sheet(
         list.iter().position(|entry| match entry {
             Entry::Prompt(message)
             | Entry::Thought { message, .. }
+            | Entry::Video { message, .. }
             | Entry::Failure { message, .. }
             | Entry::Captured(message)
             | Entry::Reply { message, .. } => message.id == id,
@@ -1799,6 +2137,86 @@ pub fn focus_sheet(
                                     .nested(&format!("r{index}")),
                             ),
                         }),
+                    ),
+                );
+            }
+            Entry::Video {
+                message,
+                card,
+                lead,
+            } => {
+                rows.push(
+                    row(0.).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .min_w_0()
+                            .w_full()
+                            .children(lead.then(|| agent_sigil(&message.author, palette)))
+                            .child(super::video::row(
+                                state,
+                                message,
+                                card,
+                                interaction,
+                                palette,
+                                &submit,
+                            )),
+                    ),
+                );
+            }
+            Entry::Tool {
+                message,
+                tool,
+                lead,
+            } if tool.family == "video_gen" => {
+                let label = tool.item.output.as_deref().unwrap_or("Preparing video…");
+                rows.push(
+                    row(0.).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .min_w_0()
+                            .w_full()
+                            .children(lead.then(|| agent_sigil(&message.author, palette)))
+                            .child(
+                                div()
+                                    .id(format!("video-progress-{}-{}", message.id, tool.item.id))
+                                    .role(Role::Status)
+                                    .text_color(rgb(if tool.kind == ToolKind::Error {
+                                        palette.danger_ink
+                                    } else {
+                                        palette.current_ink
+                                    }))
+                                    .child(label.to_owned()),
+                            ),
+                    ),
+                );
+            }
+            Entry::Tool {
+                message,
+                tool,
+                lead,
+            } if tool.family == "image_gen" => {
+                let image = ImageRow {
+                    state,
+                    interaction,
+                    submit: &submit,
+                    save: &save_attachment,
+                    palette,
+                    message,
+                    tool,
+                };
+                rows.push(
+                    row(0.).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .min_w_0()
+                            .children(lead.then(|| agent_sigil(&message.author, palette)))
+                            .child(image.render()),
                     ),
                 );
             }

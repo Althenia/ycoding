@@ -175,7 +175,7 @@ impl<'a> Attempt<'a> {
                 .or_else(|| tool_field(input, "description"))
                 .unwrap_or_else(|| "Shell".into())
         } else {
-            crate::view::format_tool_name(name, *executed).0
+            crate::view::format_tool_name(part.image_outcome().unwrap_or(name), *executed).0
         };
         let summary = [outcome, crate::view::format_tool_duration(*time)]
             .into_iter()
@@ -235,8 +235,12 @@ impl<'a> Attempt<'a> {
             .or(result.as_ref())
             .or_else(|| error.as_ref().map(|err| &err.message))
             .map_or("", String::as_str);
-        let mut component =
-            ycoding_client::atelier::tool_component(name, input, structured.as_deref(), output);
+        let mut component = ycoding_client::atelier::tool_component(
+            self.part.image_outcome().unwrap_or(name),
+            input,
+            structured.as_deref(),
+            output,
+        );
         component.text = crate::view::safe_text(&component.text);
         component
     }
@@ -437,6 +441,7 @@ pub(crate) fn text_run_start(parts: &[MessagePart], ordinal: usize) -> usize {
     let kind = |part: &MessagePart| match part {
         MessagePart::Tool { .. } => 0,
         MessagePart::Reasoning(_) => 1,
+        MessagePart::Video(_) => 4,
         _ => 2,
     };
     let mut start = ordinal;
@@ -445,6 +450,7 @@ pub(crate) fn text_run_start(parts: &[MessagePart], ordinal: usize) -> usize {
         let visible = match part {
             MessagePart::Text(text) | MessagePart::Reply { text, .. } => !text.trim().is_empty(),
             MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
+            MessagePart::GeneratedImage(_) => false,
             _ => true,
         };
         if visible && last != Some(kind(part)) {
@@ -674,7 +680,11 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                                 "patch" | "apply_patch" => "Apply patch".into(),
                                 "read" => "Read file".into(),
                                 _ => crate::view::safe_text(
-                                    &crate::view::format_tool_name(name, *executed).0,
+                                    &crate::view::format_tool_name(
+                                        part.image_outcome().unwrap_or(name),
+                                        *executed,
+                                    )
+                                    .0,
                                 ),
                             },
                             status: status.into(),
@@ -682,6 +692,16 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                             duration: crate::view::format_tool_duration(*time),
                         }),
                     }
+                }
+                MessagePart::Video(card) => {
+                    unit.tools += 1;
+                    step.parts.push(Recorded::Tool {
+                        key: format!("tool:{}:{}:{}", message.id, card.tool, card.index),
+                        title: format!("Video · {}", card.job.stage.label()),
+                        status: card.job.stage.as_str().into(),
+                        started: card.time.created.or(card.time.ran),
+                        duration: crate::view::format_tool_duration(card.time),
+                    });
                 }
                 MessagePart::Failure { message, completed } => {
                     step.completed = *completed;

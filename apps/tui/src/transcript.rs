@@ -157,6 +157,10 @@ pub(crate) fn belongs_to(session: &str, event: &Value) -> bool {
 }
 
 impl Transcript {
+    pub(crate) fn belongs_to(&self, session: &str, epoch: &str) -> bool {
+        self.session == session && self.epoch == epoch && !epoch.is_empty()
+    }
+
     pub fn known_head(&mut self, source: &url::Url, session: &str, epoch: &str) -> &str {
         if self.source.as_ref() != Some(source) {
             self.source = Some(source.clone());
@@ -716,6 +720,18 @@ impl Transcript {
     }
 
     pub fn event(&mut self, session: &str, epoch: &str, event: &Value) -> Event {
+        if let Some(kind) = field(event, "type")
+            && kind.starts_with("session.tool.")
+            && (field(&event["data"], "sessionID").is_some_and(|owner| owner != session)
+                || matches!(
+                    kind,
+                    "session.tool.invocation-settled"
+                        | "session.tool.success"
+                        | "session.tool.failed"
+                ) && event.get("durable").is_none())
+        {
+            return Event::Ignored;
+        }
         self.grown = self
             .grown
             .saturating_add(ycoding_client::transcript::weight(&event["data"]));
@@ -891,8 +907,10 @@ impl Transcript {
                 {
                     let data = &pending["data"];
                     let mut message = json!({"id":id,"type":"user","text":data["text"],"time":{"created":event["created"]}});
-                    if let Some(files) = data.get("files") {
-                        message["files"] = files.clone();
+                    for key in ["files", "metadata"] {
+                        if let Some(value) = data.get(key) {
+                            message[key] = value.clone();
+                        }
                     }
                     self.messages.push(message);
                     self.promoted.insert(id.to_owned());
@@ -1002,6 +1020,7 @@ impl Transcript {
             | "session.tool.input.started"
             | "session.tool.input.ended"
             | "session.tool.called"
+            | "session.tool.invocation-settled"
             | "session.tool.success"
             | "session.tool.failed" => {
                 if !self.part(session, kind, data) {
@@ -1235,6 +1254,40 @@ impl Transcript {
             let Some(call) = field(data, "callID") else {
                 return false;
             };
+            if kind == "session.tool.invocation-settled" {
+                let Some(part) = content
+                    .iter_mut()
+                    .find(|part| part["type"] == "tool" && part["id"] == call)
+                else {
+                    return false;
+                };
+                if part["name"] != "execute" || part["state"]["status"] != "running" {
+                    return true;
+                }
+                let invocation = &data["invocation"];
+                if !settled(invocation) {
+                    return false;
+                }
+                let structured = &mut part["state"]["structured"];
+                if !structured.is_null() && !structured.is_object() {
+                    return false;
+                }
+                let mut calls = structured
+                    .get_mut("toolCalls")
+                    .and_then(Value::as_array_mut)
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                if let Some(existing) = calls.iter_mut().find(|old| old["id"] == invocation["id"]) {
+                    if !settled(existing) {
+                        *existing = invocation.clone();
+                    }
+                } else {
+                    calls.push(invocation.clone());
+                }
+                calls.sort_by_key(|call| call["index"].as_u64().unwrap_or(u64::MAX));
+                structured["toolCalls"] = Value::Array(calls);
+                return true;
+            }
             let status = match kind {
                 "session.tool.input.started" => "streaming",
                 "session.tool.called" => "running",
@@ -1245,6 +1298,9 @@ impl Transcript {
                 .iter_mut()
                 .find(|part| part["type"] == "tool" && field(part, "id") == Some(call))
             {
+                if matches!(field(&part["state"], "status"), Some("completed" | "error")) {
+                    return true;
+                }
                 part["state"]["status"] = json!(status);
                 part
             } else if let Some(name) = field(data, "name") {
@@ -1263,6 +1319,9 @@ impl Transcript {
                     }
                 }
                 "session.tool.called" => {
+                    if data["executed"].is_boolean() {
+                        part["executed"] = data["executed"].clone();
+                    }
                     if let Some(state) = part["state"].as_object_mut() {
                         state.remove("rawInput");
                     }
@@ -1275,6 +1334,9 @@ impl Transcript {
                     }
                 }
                 "session.tool.success" | "session.tool.failed" => {
+                    if data["executed"].is_boolean() && part["executed"] != true {
+                        part["executed"] = data["executed"].clone();
+                    }
                     if let Some(state) = part["state"].as_object_mut() {
                         state.remove("rawInput");
                     }
@@ -1282,7 +1344,9 @@ impl Transcript {
                         part["state"]["content"] = data["content"].clone();
                     }
                     if data["structured"].is_object() {
-                        part["state"]["structured"] = data["structured"].clone();
+                        project_structured(part, data["structured"].clone(), false);
+                    } else if matches!(field(part, "name"), Some("image_gen" | "video_gen")) {
+                        part["state"]["structured"] = Value::Null;
                     }
                     if data["error"].is_object() {
                         part["state"]["error"] = data["error"].clone();
@@ -1392,6 +1456,48 @@ fn update_buffer(target: &mut Value, buffered: &str, before: usize) {
     }
 }
 
+fn settled(call: &Value) -> bool {
+    field(call, "id").is_some()
+        && call["index"].as_u64().is_some()
+        && field(call, "tool").is_some()
+        && field(call, "name").is_some()
+        && matches!(field(call, "status"), Some("completed" | "error"))
+}
+
+fn project_structured(part: &mut Value, mut next: Value, progress: bool) {
+    if part["name"] == "execute" {
+        let previous = &mut part["state"]["structured"];
+        let mut held = BTreeMap::<String, Value>::new();
+        if let Some(calls) = previous.get_mut("toolCalls").and_then(Value::as_array_mut) {
+            for call in calls.iter_mut().filter(|call| settled(call)) {
+                if let Some(id) = field(call, "id") {
+                    held.insert(id.to_owned(), call.take());
+                }
+            }
+        }
+        if !held.is_empty() || next["toolCalls"].is_array() {
+            let mut calls = next["toolCalls"]
+                .as_array_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            for call in &mut calls {
+                if let Some(settled) = field(call, "id").and_then(|id| held.remove(id)) {
+                    *call = settled;
+                } else if progress && (call["name"] == "video_gen" || call["tool"] == "video_gen") {
+                    call["status"] = json!("running");
+                } else if progress && (call["name"] == "image_gen" || call["tool"] == "image_gen") {
+                    call["status"] = json!("running");
+                    call["structured"] = Value::Null;
+                }
+            }
+            calls.extend(held.into_values());
+            calls.sort_by_key(|call| call["index"].as_u64().unwrap_or(u64::MAX));
+            next["toolCalls"] = Value::Array(calls);
+        }
+    }
+    part["state"]["structured"] = next;
+}
+
 fn apply_tool_progress_json(target: &mut Value, encoded: &str) {
     let Ok(mut progress) = serde_json::from_str::<Value>(encoded) else {
         return;
@@ -1400,7 +1506,7 @@ fn apply_tool_progress_json(target: &mut Value, encoded: &str) {
         target["state"]["content"] = progress["content"].take();
     }
     if progress["structured"].is_object() {
-        target["state"]["structured"] = progress["structured"].take();
+        project_structured(target, progress["structured"].take(), true);
     }
 }
 

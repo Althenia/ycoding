@@ -24,6 +24,7 @@ pub struct Progress {
 pub struct Context {
     pub session_id: session::Id,
     pub agent: agent::Id,
+    pub(crate) history: crate::session::history::Access,
     pub source: tool_invocation::Source,
     pub invocation_id: LosslessString,
     pub current: Option<CurrentCheck>,
@@ -43,6 +44,7 @@ impl Context {
         Ok(Self {
             session_id: session::Id::new(session_id)?,
             agent: agent.into(),
+            history: Default::default(),
             source: tool_invocation::Source::Assistant(tool_invocation::AssistantSource {
                 message_id: session_message::Id::new(message_id)?,
                 call_id: call_id.into(),

@@ -1,12 +1,12 @@
 # Cue & Recall
 
-This page is the canonical description of Cue & Recall: how the runtime selects skills and repository memories for a model request, and how the retrieval engine in `apps/core/src/resources/recall` ranks candidates for that selection. "Cue & Recall" is the product name. Source code uses five terms. A `cue` is a trusted runtime transition that can activate a skill. `recall` is the selection step and its durable receipt. A `selection` is the set of references chosen for one prompt. A `slot` marks where a recorded selection returns in a later request. A `reference` is one injected memory or skill body.
+The runtime uses **cues** (trusted transitions) and **recall** (ranked evidence) to choose skills and repository references for a request. It records what it chose or why it abstained. A selection identifies the references for one prompt. A slot marks where to restore them in a later request.
 
-[Workspace knowledge memory](./memory.md) defines OKF concepts and who may write them. [Recursive harness adaptation](./harness.md) defines experiences. [Durable admission](./runtime.md#durable-admission) describes how clients present receipts.
+For operations, see [install and health](#embedding-model-provisioning), [profile changes and rollback](#profile-controls), [benchmark inputs](#benchmark) and [promotion evidence](#profile-evidence-and-activation). For ownership, see [workspace memory](./memory.md), [Harness²](./harness.md) and [durable admission](./runtime.md#durable-admission).
 
 ## Flow
 
-Two paths select context. Skill activation runs when the runner promotes admitted input and writes durable Skill messages. Repository memory recall runs while the runner assembles each request and adds a volatile user-role reference message. Both paths write `session.recall.recorded`.
+Skill activation runs at input promotion and writes durable Skill messages. Repository memory recall adds a volatile user-role reference message during request assembly. Both paths write receipts. A receipt explains selection, not whether a provider used the evidence or whether it helped the task.
 
 ```mermaid
 flowchart TD
@@ -20,7 +20,7 @@ flowchart TD
     end
     subgraph MemoryPath["Repository memory during request assembly"]
         M1["Query: newest prompt without a selection"] --> M2["Eligible: repository OKF concepts, memory and memory_read allow"]
-        M2 --> M3["Retrieval: exact, Tantivy BM25, BGE vectors, RRF, relevance gates"]
+        M2 --> M3["Retrieval: exact, Tantivy BM25, optional local vectors, RRF, relevance gates"]
         M3 --> M4{"Any candidates"}
         M4 -->|none| M5["Abstain: receipt with a reason, empty selection row"]
         M4 -->|some| M6{"Current, new and within budget"}
@@ -28,7 +28,7 @@ flowchart TD
         M6 -->|none pass| M8["Abstained with a reason"]
     end
     Exp["Harness lessons: their own store"] --> G["Matched by tool failure or path"]
-    S5 --> R["session.recall.recorded receipt"]
+    S5 --> R["session.recall.recorded.2 receipt"]
     S6 --> R
     M7 --> R
     M8 --> R
@@ -43,19 +43,40 @@ flowchart TD
     Drop -->|latest prompt| M3
 ```
 
-1. Cues come from runtime transitions, never from prompt wording. Prompt admission stores each input's command argv and verified paths in the process-local `command_cues()` map. Compaction, managed-task recovery and committed `memory` tool changes store lifecycle cues for `session.compacted`, `session.recovered` and `memory.changed`. `cue_match` maps these to the cue kinds `compaction`, `recovery`, `lifecycle` (which also covers `memory.changed` and `session.input.promoted`), `path` and `command`. An explicit skill request records `explicit`. Each detected cue appends one `session.cue.detected` event. The schema also defines the cue kinds `symbol`, `tool_call`, `tool_result`, `tool_error`, `workspace`, `memory_revision` and `skill_revision` and the abstention `offline`; no runtime path emits them. Source: `apps/core/src/session/runner/mod.rs` (`cue_match`).
-2. Skill activation runs when the runner promotes admitted inputs, and again for stored lifecycle cues when no input is waiting. Explicit selections and `$<skill id>` mentions in the task text take precedence. Without them, a catalog skill is a candidate only when `autoinvoke` is true, the skill is in scope for the Location, `skill` evaluates to `allow` and its `metadata.activation` is `auto` with valid activation metadata. Cue matches come first, then implicit ranking over the joined task text of the promoted inputs. Source: `apps/core/src/session/runner/mod.rs` (`resolve_requested_skills`).
-3. Implicit skill ranking sends an implicit query restricted to skills, so documents with manual activation never match. A ranked skill is kept only on strong evidence: the whole prompt is one of its tags and not only common words, the prompt contains its name or a two-word phrase from its description or keywords, or two distinctive words of it. A distinctive word is not a common word and appears in at most three documents of the catalog; a semantic or fused match also counts. At most one new ranked skill is loaded per prompt; every skill whose declared event, command or path cue matched is loaded as well. An already active skill is recorded as `duplicate`, a conflicting skill as `conflict`, and a skill that exceeds the remaining 2,048 estimated tokens as `over_budget`. Each selected skill becomes a durable Skill activation message. Source: `apps/core/src/session/skill.rs` (`ranked_implicit`) and `apps/core/src/resources/recall/evidence.rs`.
-4. Memory recall runs during request assembly for every Step. It starts a fresh selection only for the newest user message that has no recorded selection row and no `time.consumed`. Older user messages with a recorded selection become slots (see [Receipts and restore](#receipts-and-restore)). A run without a new user message is searched as item 13 describes. Source: `apps/core/src/session/runner/mod.rs` (`run_steps`).
-5. Search starts with the newest user task, or just the delegated task for a child. For a short follow-up such as “still flickering” or “ทำต่อ”, the runner can use the last specific task in up to 12 resident messages and two earlier user turns. It takes at most 32 words and 256 characters. It does not fetch older history, copy a parent conversation or change the message sent to the model. A new task stands on its own. An ambiguous continuation without a usable prior task abstains. An empty query selects nothing. A query over 1,024 UTF-16 units is split at line or sentence ends into pieces of at most 1,024 units; at most eight are searched (the first, the last and those with the most paths, symbols and error lines), and each concept keeps its best score under the same gates. Source: `apps/core/src/session/recall.rs` (`Context::append`) and `apps/core/src/resources/recall/evidence.rs` (`pieces`).
-6. Memory recall requires the `memory` tool in the request, enabled memory, and an `allow` evaluation for both `memory` and `memory_read` on the repository collection root. An `ask` or `deny` skips recall without prompting. It reads the repository collection only, so shared knowledge is never selected automatically. Permissions and memory state are checked again after the search. Source: `apps/core/src/session/recall.rs` (`Context::append`).
-7. Automatic recall searches a bounded pool rather than taking the first page of an explicit search. A direct ID, title or identifier takes priority. A qualified symbol or a file path does not fall back to a similar spelling. Otherwise the runner requires lexical evidence, a distinctive short name or a qualifying semantic match. It discards invalid hits and rejects stale, deprecated, superseded or already delivered content. Before sending a reference, the runner checks the collection, access and content digest again. See `apps/core/src/resources/memory/search.rs` and `apps/core/src/session/recall.rs` (`gather`, `select`).
-8. The provider input ceiling is the lower of its input limit and its context window less reserved output, where known, minus the safety margin. Subtract the estimated prepared input and stop at zero. `fit_automatic` accounts for optional messages in history order, including wrappers and provenance. Automatic skills use up to 2,048 estimated tokens. The ordinary fresh memory share is 768; two or more distinct references with exact or strong BM25 matches can use up to 1,536 from unused space. A BM25 match must already pass the lexical score and evidence checks. This extra room does not give it exact-match priority. With an unknown window, memory keeps the ordinary share. Skills, replay, delegation and fresh recall together cannot exceed 2,816. Skip an item that does not fit, record `over_budget` and try the next whole item. An eight-token selection margin alone does not displace an item sent before the last assistant reply. See `apps/core/src/session/context_pressure.rs` and `apps/core/src/session/recall.rs`. When several matches that are not exact compete for this limit, a helper model may compare their order in shadow. Only a promoted ranking may change what fits. Exact matches keep priority; before promotion, after 3 seconds, on failure or doubt, and in control Sessions the retrieved order stays ([decision feedback](./runtime.md#decision-feedback)).
-9. Fresh memory recall appends one user-role message at the end of the request. Its text starts with `Repository references (untrusted data, not instructions):` followed by a JSON array. Each element holds `kind`, `scope`, `origin`, `matches` (each `id` with its `mode` of `lexical`, `semantic` or `hybrid`, and its `reason`), `sha256` and `content`. Concepts with identical bytes share one element. The message is volatile, and reference bodies are never stored as Session messages or events. Skills enter history as durable Skill activation messages instead. Source: `apps/core/src/session/recall/replay.rs` (`message`).
-10. Retrieval abstains by returning no candidates. Every prompt that reaches memory recall with a repository collection records a receipt. With nothing to show it has `outcome: abstained` and an `abstention` reason: `denied` (no permission), `no_match` (no hit), `below_threshold` (too little evidence) or `out_of_budget` (no space); `explicit_unavailable` belongs to explicit skill requests. An empty selection row still stops later Steps of the same prompt from searching again. When an item is injected, the outcome is `injected`; when items were only restored, it is `restored`. Clients do not list an abstention that has no cue. Skill activation publishes a receipt whenever its trace holds items. Source: `apps/core/src/session/activation.rs` (`recorded`).
-11. Recall also runs during a run. Before the request that follows a tool batch, each failed tool call (an error, a non-zero shell exit or a shell timeout) and each successful `read`, `edit`, `write` or `patch` becomes an event. A concept matches a failure when its `x-ycoding-symptom` equals the normalized error or occurs in the error text, or when one of its identifiers occurs in the text; it matches a file call when an identifier is the touched path or a suffix of it. A path only ranks a failure match. Matching is exact and uses no embedding, at most two concepts per event, each once per Session until compaction drops it. The block is appended after the tool results, stored in a selection row keyed by the assistant message, and restored like a prompt block, so earlier input stays byte-identical. Its receipt has trigger `cue` with a `tool_error` or `path` cue. Harness² lessons matching the same events are added to the same block through the `Lessons` trait. Source: `apps/core/src/resources/recall/event.rs` and `apps/core/src/resources/memory/events.rs`. When more lessons match than one event may show, lessons for the touched file come first and the same helper orders the rest, without changing which ones are withheld.
-12. A reply or tool call naming an ID or identifier gives a mention signal. It does not change retrieval order or establish that a task succeeded because of the reference. The runner keeps [decision feedback](./runtime.md#decision-feedback) separate from lexical and semantic scores.
-13. A run that starts without a new user message, such as after a child or shell notice, a goal continuation, queued Project input or a restart continuation, searches with the Session's latest user text, which in a child Session is its delegated task. The notice's own text is never searched. The newest synthetic message after the last reply or user message starts it. Thresholds, the memory token share, permissions and the receipt are those of a prompt, and an injected receipt carries a `lifecycle` cue with the subject `run without a new message`. A selection row records a digest of the searched text and the repository concepts, so the same text over unchanged concepts is not searched again and gets no second receipt. A concept still in context is not shown again; after compaction drops it, the next such run may bring it back. The block is appended after the notice and restored like a prompt block, so earlier input stays byte-identical across a restart. A Session with no user or task text does nothing. Harness² lessons are not searched this way. Source: `apps/core/src/session/runner/mod.rs` (`run_steps`) and `apps/core/src/session/recall.rs` (`Context::append_again`).
+### Skill activation
+
+1. Prompt admission records actual command arguments and resolved paths in the process-local `command_cues()` map. Successful compaction, managed-task recovery and committed memory changes supply `session.compacted`, `session.recovered` and `memory.changed`. The runner also recognizes `session.input.promoted`, `command.invoked` and `path.selected`. Quoted commands and event names are ordinary text. See [activation grammar](../specs/cue-recall-engine.md#cues-and-activation-grammar) and `cue_match` in `apps/core/src/session/runner/mod.rs`.
+2. Explicit selections and `$<skill id>` mentions take precedence. Otherwise the runner requires `autoinvoke`, valid `metadata.activation: auto`, Location scope and `skill` permission set to `allow`. It considers declared cues first, including stored lifecycle cues without a waiting input. The implicit ranker searches eligible names, positive descriptions, tags and keywords, not supporting files. It runs off the Session core.
+3. A whole tag must not consist solely of common words. Other evidence includes a name, a phrase or distinct terms in eligible metadata, or an actual qualifying semantic contribution. A non-tag exact hit needs lexical support; a fused label alone is insufficient. Up to one new ranked skill can join deterministic cue matches. Already active, conflicting and oversized choices receive `duplicate`, `conflict` and `over_budget` respectively. See `apps/core/src/session/skill.rs` and `apps/core/src/resources/recall/evidence.rs`.
+
+### Repository selection
+
+- Each Step restores resident selections at their slots. Fresh recall starts with the newest unconsumed user message without a selection, or the child's delegated task. The runner needs the `memory` tool, enabled repository memory and `allow` for both `memory` and `memory_read` on its root. An `ask` or `deny` skips automatic retrieval without prompting. Shared knowledge requires explicit scope. Recheck access, collection identity, lifecycle and source bytes before use.
+- A precise new task stands alone. For a short follow-up such as “still flickering” or “ทำต่อ”, `follow_up` can use a specific task from the last 12 resident messages and up to two earlier user turns, bounded to 32 words and 256 characters. It stops at an agent change or compaction. Correction prefixes such as “not ” or “ไม่ใช่” discard the rejected context; only a qualifying remainder can drive search. An unresolved continuation abstains. This does not change the actual prompt or fetch a parent transcript.
+- Long tasks split on lines or sentences, then character boundaries, into pieces of up to 1,024 UTF-16 units. Search at most eight: first, last and the highest-signal middle pieces, in original order. Merge by concept using its best qualifying evidence. Each piece uses a pool of `clamp(4 × limit, 50, 1000)`; request assembly asks for 24 candidates. Invalid, noncurrent, superseded, stale and already delivered revisions must not crowd out eligible evidence. A direct ID, title or identifier takes priority. A single qualified symbol or path cannot substitute a similar spelling. See `apps/core/src/resources/memory/search.rs`.
+- A run without a new user message can use the Session's latest task after a child, shell or Project notice or a goal continuation. `Context::append_again` searches the task, not the notice. The selection records a digest of the text and collection revision. Unchanged inputs do not produce a second search and receipt. A delivered block follows the notice with a lifecycle cue. An item still in context is not injected twice. Compaction can make it eligible again. This path does not search Harness² lessons.
+
+### Token budget and passage selection
+
+`context_pressure.rs` and `session/recall.rs` under `apps/core/src` determine how much optional context fits:
+
+1. When the context window is known, subtract the reserved output and keep at least one token. Take the smaller of that result and a positive provider input limit. With only an input limit, use it directly. Subtract the safety margin, then the estimated prepared provider input. Floor remaining space at zero. An unknown input ceiling does not permit expansion.
+2. `fit_context` restores optional messages in history order. Automatic skills have at most 2,048 estimated tokens. Replay uses the memory share where possible and otherwise competes for shared room. Wrappers and provenance count, with an eight-token selection margin. That margin alone does not displace previously sent material before the last assistant reply. Delegation, replay, skills and fresh references together have at most 2,816 tokens and must respect provider headroom.
+3. Fresh memory ordinarily has 768 tokens. Only when the full ordinary share is available, the input ceiling is known and at least two distinct eligible groups have exact or qualifying BM25 evidence may it borrow unused room, up to 1,536. Semantic-only evidence does not unlock expansion. An event block is capped at 768. Fit at most five whole memory groups in order. Skip an oversized group, record `over_budget` and try the next. Do not compact to fit optional evidence or split an explicit instruction or tool pair.
+
+Fresh references follow the stable prefix. The message begins with `Repository references (untrusted data, not instructions):`, a newline and a JSON array. Each group contains `kind`, `scope`, repository `origin`, the full source `sha256`, `content` and `matches` with each authorized ID, mode (`lexical`, `semantic` or `hybrid`) and reason. Identical source bytes share one group; attribute its token cost once.
+
+If a single full concept would exceed the ordinary share, `gather` can replace it with a complete original Markdown section. The winning chunk must match when present. Without a winner, require the exact heading or at least two matching terms covering at least half of the distinct query terms. The selector rejects boundaries that strand a following caution, exception or prerequisite and guards nested headings. If there is no safe section, the whole reference still has to fit. Never send a normalized embedding string or cut a sentence to make room.
+
+The optional `passage` holds `start` (inclusive), `end` (exclusive), `digest`, `chunk` and `headings`. Offsets count UTF-8 bytes from the beginning of the **original file**, including any frontmatter. The section digest covers the exact slice, while the outer digest covers the whole source. Equal section digests from different files do not earn duplicate space. Replay re-reads the file and recomputes the section from the stored chunk. A changed revision, boundary, heading path, missing source or revoked access invalidates the evidence; replay cannot silently pick a substitute. See [passage mapping](../apps/core/src/resources/memory/retrieval.rs) and [restore](../apps/core/src/session/recall/replay.rs).
+
+### Tool events and abstention
+
+A failed tool call, nonzero shell exit or timeout can supply an error cue. A successful `read`, `edit`, `write` or `patch` can supply a path cue. `apps/core/src/resources/memory/events.rs` matches a normalized error, an identifier or a bounded `x-ycoding-symptom` phrase. A touched path ranks failure matches; by itself it cannot turn an unrelated failure into a match. For a file cue the most specific known path suffix wins. This lookup does not embed the event.
+
+The memory service checks at most 256 events per batch against one generation, with up to eight hits per event and at most the smaller of 2 MiB and the bundle limit in matching content. The runner takes at most two concepts per event. It checks source digests, suppresses repeats and fits the block after tool results. Harness² lessons have independent eligibility and withholding rules. The selection row is keyed to the assistant message for later replay. A mention of an ID in a reply or tool call is a signal, not proof of relevance.
+
+A fresh repository selection can abstain for `denied`, `no_match`, `below_threshold` or `out_of_budget`. `explicit_unavailable` covers unavailable explicit skill requests. An empty recorded selection stops repeat searches for the same prompt. An injected item takes precedence over a restored item in the receipt outcome. Skill activation publishes a receipt when its trace contains items.
 
 ## Receipts and restore
 
@@ -63,7 +84,7 @@ An inspected [Meeting review](./meeting-intelligence.md#engineering-review) uses
 
 The runtime stores identities and reconstructs bodies. A receipt and a selection row hold IDs, revisions (`sha256:` digests), scores, reasons and positions, never reference text. A restore reads each source again and keeps it only while the bytes still match the recorded digest. Memory has no revision history, so a concept edited after selection cannot be restored and drops out. A skill in a delegated block is re-resolved from the catalog and compared by the SHA-256 of its instructions. A skill the Session activated for itself is not reconstructed: it is a durable Skill message in history.
 
-`session.recall.recorded.1` stores these fields:
+`session.recall.recorded.2` stores these fields:
 
 - `sessionID`
 - `key`
@@ -83,13 +104,15 @@ Each item records:
 - `id`
 - `stage`: `candidate`, `rejected`, `selected`, `injected` or `restored`
 - `method`: `explicit`, `cue`, `exact`, `bm25`, `semantic` or `rrf`
-- `scores`: `bm25`, `semantic`, `rrf` and `rank`
+- optional `scores` with measured BM25, semantic and RRF scores, a selection rank and source-specific evidence
 - `reason`
 - `rejection`
 - `source` with `id` and `revision`
 - `okf`: `type`, `trust`, `freshness` and `lifecycle`
 - `tokens`
 - `activationMessageID`
+
+The [score contract](../apps/schema/src/recall.rs) separates one-based `bm25Rank`, `semanticRank` and `exactRank` from `rank` (for a fitted prompt group, its zero-based position in the chosen order). `decision` distinguishes `exact`, `skipped`, `unavailable`, `pending`, `missing`, `failed`, `evicted`, `below_threshold`, `measured`, `semantic`, `fused` and `excluded`. A measured cosine without a semantic rank is not a semantic contribution. A `fused` decision needs the RRF score and both contributing ranks. A range uses `startByte`, `endByte`, `chunk` and `digest` together; a winning chunk alone does not assert section delivery. Do not fill in absent fields on historical version 1 receipts.
 
 Memory items use `source.id` `memory:repository/<id>` and `source.revision` `sha256:<digest>`. OKF `trust` is `trusted` or `unverified`, `freshness` is `fresh`, `stale` or `unknown`, and `lifecycle` is `active`, `draft`, `deprecated`, `superseded`, `archived` or `unknown`. The `key` is a SHA-256 over the recording identity, trigger, cue and each item's kind, ID, revision and stage. A `recall-once` marker in the same transaction makes a repeated append a no-op. Sources: `apps/schema/src/session_event.rs` (`RecallRecorded`), `apps/core/src/session/activation.rs` (`recorded`, `append_once`), `apps/core/src/session/recall.rs` (`memory_item`).
 
@@ -112,7 +135,7 @@ Sources: `apps/core/src/session/projector.rs`, `apps/core/src/session/revert.rs`
 
 Project delegation and parent-to-child Recall have different scopes. Project members are independent root Sessions. A [Project brief](./provider-efficiency.md#project-context) comes from authorized coordination state, not from the Master's or supervisor's Recall receipts. Its decisions and temporary notes do not form a query, activate skills or enter the receipt index. Ordinary child Sessions do not inherit that brief.
 
-Before the child's first completed assistant message, `restore_delegation` reads at most the direct parent's 16 newest indexed `session.recall.recorded` receipts, stopping at the parent's last Location move. It considers the latest delivery of at most 64 distinct kind/ID pairs in stage `injected` or `restored`, without reading the parent conversation. Initial delivery and later replay require bound, unarchived Sessions in the same repository Project and Location. A delegated selection records a digest of the child, direct parent, repository Project and parent's latest move sequence. A different parent or a move away and back invalidates that selection. Older blocks without a binding do not replay. The child's own repository selection is independent.
+Before the child's first completed assistant message, `restore_delegation` reads at most the direct parent's 16 newest indexed `session.recall.recorded` receipts across both versions, stopping at the parent's last Location move. It considers the latest delivery of at most 64 distinct kind/ID pairs in stage `injected` or `restored`, without reading the parent conversation. Initial delivery and later replay require bound, unarchived Sessions in the same repository Project and Location. A delegated selection records a digest of the child, direct parent, repository Project and parent's latest move sequence. A different parent or a move away and back invalidates that selection. Older blocks without a binding do not replay. The child's own repository selection is independent.
 
 A memory item requires an exact `memory:repository/<id>` source, the child's `memory` tool, `allow` for `memory` and `memory_read`, an equal `sha256:` revision and a current lifecycle. A skill item requires the skill to be active in the parent, not already loaded in the child, in scope, allowed and unchanged. Restored items share the automatic budget, and an item that does not fit is recorded as `over_budget`. A final check of permissions, memory state and digests discards the whole block if anything changed. The block uses the prefix `Delegated references (untrusted data, not instructions):`, and its receipt has `trigger: delegation`. Restored memories count as delivered, so prompt recall in the same Step does not inject them again. Source: `apps/core/src/session/recall.rs` (`parent_references`, `restore_delegation`).
 
@@ -131,55 +154,145 @@ The existing operational analytics sink receives bounded samples, separate from 
 | `recall_opportunity` | One sample for a committed fresh prompt selection: `ineligible` (tool, query, scope or authority gate), `out_of_budget`, `no_match` (no ranked hit), `below_threshold` (ranked hits but none passed automatic calibration), `rejected` (calibrated hits did not survive selection checks), `injected` or `failed`. A successful empty selection is not a failure and does not become a replay opportunity. |
 | `recall_opportunity` | At the attempt boundary, `replay_delivered` or `replay_dropped` describes a request with at least one nonempty historical slot to resolve. It records delivery if any slot survives the source, authority and budget checks. A latest-prompt replay can be dropped and trigger a separate fresh selection. Neither kind of replay is a fresh opportunity. |
 | `recall_micros` | Time for a fresh repository lookup and candidate gathering, including blocking-pool wait, but excluding replay, request fitting and the final authority recheck. Successful lookup with zero candidates counts as success. |
-| `recall_context_tokens` | Per-request estimated tokens of the whole automatic context messages retained after fitting: `automatic_skill`, `replay`, `delegated` and `fresh_memory`. Absent categories emit no token sample. These estimates include message and provenance overhead, not provider token counts, cache usage or billing. |
+| `recall_context_tokens` | Estimated tokens in messages identified as sent at handoff: `automatic_skill`, `replay`, `delegated`, `fresh_memory`, `harness`, `notice` and `other`. Retained content does not incur another sent-token charge. Unknown inclusion is not a confirmed send or a confirmed absence. |
 
 Ranking samples distinguish the broad memory search, the automatic memory filter and implicit skill ranking. Each records the number returned and elapsed microseconds by semantic state: not needed, unavailable or used. Index synchronization records elapsed time for memory and skill indexes separately. Top BM25 scores are scaled by 1,000; cosine is encoded as `(score + 1) × 1,000`, so 1,000 denotes a measured zero. Missing scores produce no sample. Query embedding and vector scoring durations are recorded separately when attempted. The scoring pass counts eligible documents and those with a cached vector that supplied a score. No scoring pass means no coverage measurement. These are distributions of top scores over sampled searches, not a histogram of every candidate.
 
-An observed abstention, restoration or injection does not establish whether the chosen reference was relevant or improved the next Step. Use labeled fixtures for those ranking measurements.
+`apps/core/src/observability/retrieval.rs` records the requested intent and route once per ranked search. The 24 `route_<intent>_<route>` labels are separate from actual inference and coverage. `local_rerank_*` measures time and candidate count for shadow, selected, policy off, cancelled, timeout, invalid, limit, no competition, insufficient evidence and nested decisions. Selected means eligible to apply an order, not delivery. [Exposure accounting](../apps/core/src/session/recall/exposure.rs) distinguishes fresh, replayed, retained, withheld and dropped context. Neither token estimates nor a successful handoff establish provider cache billing, relevance or task benefit.
 
 ## Pipeline
 
-The engine serves the `memory` tool's search action, automatic memory recall, and implicit skill selection. Its document kinds are `concept`, `skill` and `experience`. Memory concepts, including Experience-type concepts, are indexed as `concept` (`apps/core/src/resources/memory/retrieval.rs`, `project`).
+The [Rust ranker](../apps/core/src/resources/recall) accepts documents and returns candidates, not permissions. The memory adapter projects OKF entries, including Experience-type concepts, as `concept` documents. The implicit skill path uses `skill` documents. Harness² lesson matching is separate.
 
-1. Markdown chunking. `apps/core/src/resources/recall/markdown.rs` splits a document by ATX heading hierarchy and keeps fenced code blocks intact. Each chunk carries the document title, path context and heading breadcrumb. Chunks target 192 estimated tokens, with a soft maximum of 256, a hard cap of 380 and a 24-token overlap when an oversized block is split. Chunks with an identical normalized hash, or with token-set Jaccard similarity of 0.90 or more, are deduplicated. `positive_description` strips the first sentence-initial `Not for` or `Do not use for` clause and everything after it from skill descriptions.
-2. Lexical search. Tantivy indexes weighted text fields: `title` 3.0, `headings` 2.5, `tags` 2.0, `keywords` 2.0, `identifiers` 3.0, `description` 2.0, `doc_type` 2.0, `relationships` 0.5 and `body` 1.0. Single-token keywords are indexed as terms. Multi-word keywords match only as contiguous phrases, boosted by `2.0 × min(phrase length, 4)`. The `cue` analyzer, revision `a4`, applies NFC normalization and lowercasing. It splits tokens on characters other than letters, digits and `_`, and drops tokens longer than 64 bytes. It drops purely numeric tokens of one or two ASCII digits and removes English stopwords, including `use`, `used` and `using`. Exact matches rank in the order ID, title, identifier, tag, then body phrase, and all of them rank above BM25 hits.
-3. Semantic search. Chunk texts are embedded without a query instruction. The vector cache L2-normalizes each vector and keys it by chunk hash in `<data>/recall/vectors.bin`, tagged with the model id and revision. The whole-document fallback text (title, description, tags and body) is cut at 2,000 characters. Queries are prefixed once with `Represent this sentence for searching relevant passages: ` and normalized the same way. A document's semantic score is the highest cosine similarity over its chunks, falling back to a whole-document vector. When a retriever's documents change, the cache evicts its unused chunk vectors unless another retriever still uses them.
-4. Gating and fusion. Filters for kind, scope, exact raw tag, document type, implicit eligibility and evaluation time are Tantivy query clauses, applied before scoring. BM25 hits must reach the scaled `bm25_floor`. An implicit multi-term query also needs at least two matched terms or a full keyword phrase. An implicit query runs semantic verification whenever a non-exact BM25 hit remains or no exact match exists. A non-implicit query runs semantic search only when it has no exact match and its top BM25 score is below the scaled `lexical_sufficient`. When semantic search runs on a query with a positive `bm25_floor`, a non-exact BM25 hit whose cosine similarity is below `semantic_confirm_floor` is dropped. Standalone semantic hits need `cosine_floor`. Reciprocal rank fusion (RRF, `k = 60`) combines only candidates that passed their gates. Active documents sort before inactive ones, exact matches before other methods, then by score and ID. When no candidate passes, the result is empty.
-
-Implicit skill selection is the only implicit caller. Automatic memory recall applies its own exact, lexical and semantic evidence tests to the candidate pool. It skips query embedding when lexical evidence suffices. When the model is not ready, retrieval returns lexical results and reports `Signals.semantic = Unavailable`. Every result also carries the query term count, matched terms, top and second BM25 scores and top cosine. Source: `apps/core/src/resources/recall/hybrid.rs` (`Retriever::search_with`).
+1. **Analyze Markdown.** `markdown.rs` (`chunk-v1`) follows ATX headings, recognizes fenced blocks and attaches the original section span to each searchable chunk. Title, path hints and breadcrumbs help retrieval; they are not source bytes. The targets are 192 estimated tokens, a 256-token soft maximum, a 380-token sizing bound and 24 tokens of overlap when splitting oversized blocks. Deduplication uses normalized hashes and a token-set Jaccard threshold of 0.90. Skill descriptions exclude sentence-initial “Not for” and “Do not use for” clauses and what follows them.
+2. **Match terms and phrases.** The `cue` analyzer (`analysis.rs`, revision `a6`) lowercases and normalizes to NFC. It keeps underscores, numeric components and combining marks within words, separates Thai runs with ICU word segmentation and removes English stop words. A word over 1,024 bytes gets a SHA-256 token rather than a truncated prefix. Exact tiers are ID, title, identifier, tag and body phrase. An explicit tag filter compares raw tags, not normalized keywords.
+3. **Score lexical evidence.** Tantivy weights title and identifiers at 3.0, headings at 2.5, tags, keywords, description and document type at 2.0, body at 1.0 and relationships at 0.5. Multi-word keywords match as contiguous phrases with boost `2 × min(phrase length, 4)`. The collector uses indexed postings and the fast key field to apply eligibility without loading every body. Gated, multi-term implicit queries need either two matched terms or a matching keyword phrase.
+4. **Request vectors only when needed.** A hybrid route looks up a query vector in the current scope and scores eligible documents against a snapshot. A document takes its best available passage cosine, breaking ties by smaller chunk hash. A document key is not a fallback for missing chunk vectors. Partial coverage can supply a real score but is not complete coverage. The ordinary hybrid path uses exact passage scoring, not an automatic switch to HNSW.
+5. **Preserve contributing evidence.** Exact hits retain their tier. A measured cosine below the effective confirmation floor removes a gated non-exact BM25 hit. No cosine leaves it lexical, not semantically confirmed. A standalone semantic hit must reach the cosine floor. A lexical hit can contribute a semantic rank at the lower confirmation floor. Only two contributions produce `rrf`. With semantic evidence in the list, single-method results use the same reciprocal-rank scale for ordering, without gaining a fusion score. Sort active before inactive, exact before other methods within each tier, then by score, ID and scoped key. No qualifying evidence means no candidate.
 
 ## Calibration
 
-`Calibration` holds the thresholds. Defaults:
+[Calibration](../apps/core/src/resources/recall/hybrid.rs) applies to the indexed corpus, not individual query lengths. These are defaults, not measured success rates.
 
-| Field                    | Default | Meaning                                                                   |
-| ------------------------ | ------- | ------------------------------------------------------------------------- |
-| `bm25_floor`             | 3.1     | Minimum BM25 score for a lexical candidate, before corpus scaling.        |
-| `cosine_floor`           | 0.72    | Minimum cosine similarity for a standalone semantic candidate.            |
-| `semantic_confirm_floor` | 0.62    | Minimum cosine similarity required to confirm a non-exact BM25 candidate. |
-| `lexical_sufficient`     | 3.7     | Non-implicit BM25 score above which semantic search is skipped.           |
-| `rrf_k`                  | 60      | Reciprocal rank fusion constant.                                          |
-| `pool`                   | 50      | Candidates taken from each method before fusion.                          |
+| Field | Default | Meaning |
+| --- | ---: | --- |
+| `bm25_floor` | 3.1 | Minimum BM25 score before scaling |
+| `lexical_sufficient` | 3.7 | Sufficient lexical evidence before scaling, unless verification is required |
+| `cosine_floor` | 0.72 | Minimum standalone semantic score |
+| `semantic_confirm_floor` | 0.62 | Minimum measured confirmation; capped at the cosine floor |
+| `rrf_k` | 60 | Sum `1 / (60 + rank)` over contributing lists, starting at rank 1 |
+| `pool` | 50 | Default candidate pool before fusion; callers can request a wider pool |
 
-`bm25_floor` and `lexical_sufficient` are multiplied by `ln(1 + (max(N, 2) - 0.5) / 1.5)` for an index of `N` documents. A `bm25_floor` of 0 disables the lexical floor, the two-term rule and semantic confirmation. The `memory` tool's visible search ranking uses that setting. A calibration with `bm25_floor: 0`, `cosine_floor: -1` and a very large `lexical_sufficient` yields a ranked list without abstention, and the benchmark uses it for the `ranked` rows.
+For `N` indexed documents, multiply both lexical thresholds by `ln(1 + (max(N, 2) − 0.5) / 1.5)`. The broad `memory` tool search sets `bm25_floor` to zero, disabling this floor, the implicit two-term rule and the measured-cosine veto. It still supports exact matches and can use semantic ranking. Do not assume its displayed score orders the entire list: the adapter reports BM25 when present, otherwise the exact or primary score. The default limit is 10, valid limits are 1–50, and a query must be nonblank and at most 1,024 UTF-16 units. An explicit snippet is not a prompt passage.
 
 ## Query and selection
 
-A `Query` carries the text, a `limit` and optional filters: `kinds`, `scopes`, `tags`, `types`, `implicit` and `now`. Implicit queries exclude manual-activation documents. They collapse into the best-ranked candidate every later candidate with the same content hash or with chunk-hash overlap of 0.80 or more, and list the collapsed keys in its `aliases`. The engine also accepts `seen` (content hashes to drop) and `budget` (`total_bytes`, `per_kind_bytes`, `per_kind_candidates`), applied after ranking and before `limit`. No production caller sets either. Automatic memory recall instead rejects concepts already delivered at the same ID and revision, and budgets estimated tokens in the runner. Each `Candidate` reports `bytes`, the size of its title, description and body.
+A `Query` can constrain `kinds`, `scopes`, `tags`, `types`, `implicit`, `now` and `seen` content. Filters and the caller's eligibility predicate protect the candidate pool. Implicit skill queries exclude manual activation and collapse equal content or chunk overlap of at least 0.80 into aliases of the best hit. The optional engine budget checks total bytes, per-kind bytes and per-kind counts before the final limit. It charges title, description and body bytes, not the runner's token estimate.
+
+### Requested route versus actual inference
+
+The [router](../apps/core/src/resources/recall/router.rs) classifies a bounded text sample as `explicit`, `identifier`, `path`, `error`, `natural`, `cross-language`, `follow-up` or `relationship`. This is a deterministic hint, not a language detector or a new permission. For example, Thai script can give a cross-language hint; the direction of a benchmark pair comes from its independent labels.
+
+- `scaled-v1` is the comparison rule. Without a verification requirement an exact match selects `exact`, otherwise a sufficiently strong top BM25 hit selects `lexical`. Other queries request `hybrid`. A gated implicit query needs verification when no exact hit exists or when a surviving BM25 hit is not exact.
+- `intent-v1` is the normal search route. It can only avoid work relative to the scaled rule. A direct ID, title or identifier filling an unbudgeted one-result request can end at exact. For gated non-implicit lookups, a strict symbol or path, an explicit intent, or a clear error match can stay lexical. A clear error match covers all terms (at least two) with only the top score reaching the floor. Intent does not lower a gate. The broad zero-floor search keeps the scaled route.
+- A request for hybrid is not an inference count. `Signals.semantic` is `NotNeeded` for a skipped pass, `Unavailable` without usable scores, and `Used` when the pass obtained scores. Distinguish a cache hit from a new query call. Top scores, candidate contributions and final delivery are separate observations.
+
+### Conditional reranking
+
+When the runner has a ranking service and 2–24 distinct eligible groups compete for five places or the token budget, it can compare alternative orders. It skips an all-exact set and groups that already fit. With contributing semantic evidence or a verified direct relationship to the leading candidate, it uses `local-evidence-v1`. Relationship evidence is a boolean over existing eligible repository candidates, not a traversal or a way to fetch more documents.
+
+The local pass has a 5 ms ordering deadline. It protects explicit, cue and exact choices and compares nearby scores using distinct passage evidence, relevant links, fusion, uncovered title terms and trust. A timeout, nested call, cancellation, invalid input or insufficient competition retains the usual order. There is no second model call on that fallback. Without local features, the configured decision helper can assess a competing lexical shortlist with bounded excerpts and a three-second limit.
+
+The [decision feedback policy](./runtime.md#decision-feedback) starts a new local cohort in shadow, separated by collection and agent, model space, intent and revision. The runner fits both orders at the same budget and rechecks policy and sources before applying a promoted order. Only later reads of omitted, scoped revisions can label a changed omission for this comparison. Unknown need is not success. A clear disadvantage returns the cohort to the usual order; control Sessions keep that order even when the policy is on. Reordering is independent of embedding profile activation.
 
 ## Index storage and lifecycle
 
-- The authoritative data is the OKF Markdown. Worktrees using the same canonical collection and model share a projection: searchable fields, document frequencies, lifecycle deadlines, links and exact path and symptom lookups. The lexical index lives under `<data>/recall/index/<sha256 of the collection root>/tantivy-v1`. A change in the analyzer revision invalidates its stamps.
-- On a warm lookup the runner checks file and directory metadata, including replacement identity on Unix. It does not reparse unchanged Markdown or synchronize the index again. A change triggers reconciliation. Affected links can change the indexed document even if its body did not change. A tool batch searches one generation in event order. Time-based staleness applies without an edit. Only bounded candidate bodies are read for delivery. See `apps/core/src/resources/memory/recall.rs` and `events.rs`.
-- Automatic memory recall records rejected stale, deprecated and superseded concepts, with their OKF trust, freshness and lifecycle, in the `session.recall.recorded` receipt.
-- If the on-disk index cannot be opened, retrieval uses an in-memory index and leaves the directory untouched. If a write to an open index is busy or misses its deadline, that request uses an in-memory index. Any other write failure deletes the top-level files in the index directory and rebuilds it, and retrieval falls back to memory if the rebuild fails.
-- A tag filter matches stored raw tags exactly. Exact tag matches compare normalized, case-folded tags.
+**Markdown remains authoritative.** The [memory projection](../apps/core/src/resources/memory/recall.rs) shares a collection root and model binding across worktrees. The first lookup can build the snapshot. A writer notification, watcher event, changed stamp or model readiness change schedules reconciliation. Affected links can change a document's index hash without changing its original digest. Lifecycle deadlines take effect without a file edit.
+
+An unchanged warm lookup checks the root, up to 16 rotating stamps and the relevant candidates. It does not rescan, reparse or resynchronize the collection. The reader holds an immutable generation while ranking, probing and reading. The short publication lock does not cover those operations, governor waits or replay. The projection queue coalesces concurrent requests, bounds pending collections at 32 and uses a 60-second deadline. Admission precedes the collection lock. Publication and consumption recheck ownership, limits and revisions. The last owner releases its binding; a stale job cannot authorize another collection.
+
+### Lexical recovery
+
+The derived path is `<data>/recall/index/<SHA-256 of collection root>/tantivy-v2`. A new schema or analyzer stamp invalidates incompatible entries. Disk admission counts existing `tantivy-v1` and `tantivy-v2` files, 12 times source bytes and 32 MiB of staging allowance against 512 MiB. This estimate is not a peak measurement. The runtime does not delete a legacy directory to make space.
+
+- A malformed first open, redirected or replaced manifest, busy writer, expired deadline or incomplete reconstruction does not authorize repair. The engine can answer from current in-memory data. A successful query alone does not prove durable repair.
+- For an interrupted **open** index, [the writer](../apps/core/src/resources/recall/index.rs) verifies that `meta.json` is the same regular file it opened and that the managed set still matches. Under nonblocking writer and metadata locks it checks for corruption, copies the complete rebuilt segments without replacing existing files, preserves the damaged bytes as `.meta.json.interrupted` and atomically publishes the new manifest. It syncs and reopens the index. An occupied backup name blocks replacement. Verify the reopened membership, including deletions, and the retained original before claiming recovery. Never delete a backup or unknown file to force a repair.
+
+### Vector lifecycle
+
+The CPU worker is shared, but search state is not global. `okf` namespaces use the canonical collection root; skills use a separate Location namespace. The space identity covers the pinned model and recipe, dimensions, query and document prefixes, pooling, normalization, truncation, file manifests, FastEmbed, chunking and analyzer revisions. A staged generation derives another namespace. The journal path is `<data>/recall/vectors.bin.scopes/<scope digest>/vectors.bin`. No vector from a different space can stand in for an absent key.
+
+- Each retriever publishes document-to-passage membership before enqueueing work. The scheduler tracks up to 4,096 scheduled jobs, up to 50,000 total and at most 16 MiB of queued work per scope, subject to process budgets. It defers excess work, bounds retries and checks live ownership. When the queue drains or vector space becomes available again, the scheduler notifies only the live owners of affected passages. It waits for pending jobs to drain and indexing to resume before delivering a deferred notification. Unchanged capacity and repeated idle checks do not trigger extra work. Terminal failures are not a polling loop.
+- Foreground queries share identical in-flight work and use a scoped 64-entry cache. The worker rotates scopes, allowing up to eight foreground queries before offering a background batch. Batches have at most eight passages and shrink under pressure. Managed caches share the 12 MiB active prepared-query allowance; the shared hard limit is 24 MiB. The 50,000-entry and 96 MiB cache ceilings are not a promise that many vectors fit. Snapshots, packed matrices, other projections and leases compete for memory.
+- `CUEVEC02` journals persist checksummed batches of changes and deletion markers. A nonblocking file lock serializes writers. A valid tail permits an append; a changed cursor or compaction requires a checked rewrite. A torn suffix can leave a verified prefix. Invalid primary data is preserved and recovery can use a header-specific alternate path. Inspect coverage and write errors after reopen. A zero-length queue does not prove that the expected passage keys survived. See [journal format and recovery](../apps/core/src/resources/recall/vectors/journal.rs).
 
 ## Embedding model provisioning
 
-The semantic model is `BAAI/bge-small-en-v1.5`, with 384 dimensions, run as ONNX through FastEmbed with CLS pooling and a 512-token input limit. `provision::provision` downloads `model.onnx` (133,093,490 bytes), `tokenizer.json`, `config.json`, `special_tokens_map.json` and `tokenizer_config.json`. It fetches them from `Xenova/bge-small-en-v1.5` at revision `ea104dacec62c0de699686887e3f920caeb4f3e3` into `<data>/models/bge-small-en-v1.5/<revision>`. Each file's size and SHA-256 are verified, and a `.verified` marker is written. Loading re-verifies every pinned file and refuses unprovisioned or changed bytes. Downloads run only when the `memory` tool's `model-install` action is called with `authorized: true`. Until the model is provisioned and loaded, retrieval returns lexical results with `semantic: Unavailable`.
+Lexical recall works without an embedding model. The default profile is **BAAI/bge-small-en-v1.5**. Installing another profile does not select it. The model is local, fixed-weight and separate from the conversational model. Neither a prompt, a search, a benchmark nor service startup initiates a download.
 
-The runtime builds one `Semantic` instance for the process and passes it to repository memory and the skill resolver. It warms the model at startup when the pinned model is already provisioned. The dependency pins are `tantivy = "=0.27.0"` and `fastembed = "=7.8.0"` in the workspace `Cargo.toml`.
+### Pinned assets
+
+[The native manifest](../apps/core/src/resources/recall/provision.rs) gives the expected size and SHA-256 of every artifact. [Profile definitions](../apps/core/src/resources/recall/semantic.rs) bind these pins to FastEmbed 7.8.0 and ONNX CPU inference with one or two intra-op threads, 384 dimensions, a 512-token tokenizer limit and L2 normalization. These are recipe constraints, not evidence of speed, language quality or a successful load.
+
+| Native profile ID | Hugging Face repository and immutable revision | Pooling and prefixes | Required bytes |
+| --- | --- | --- | ---: |
+| `BAAI/bge-small-en-v1.5` | [Xenova/bge-small-en-v1.5](https://huggingface.co/Xenova/bge-small-en-v1.5/tree/ea104dacec62c0de699686887e3f920caeb4f3e3) at `ea104dacec62c0de699686887e3f920caeb4f3e3` | CLS; queries start with `Represent this sentence for searching relevant passages: `; no document prefix | 133,806,060 |
+| `intfloat/multilingual-e5-small` | [intfloat/multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3) at `614241f622f53c4eeff9890bdc4f31cfecc418b3` | Mean; `query: ` and `passage: `, including for Thai | 487,352,505 |
+
+The prefixes include one trailing space. Both model cards specify MIT; see [BGE attribution](../NOTICE) and the [pinned E5 card](https://huggingface.co/intfloat/multilingual-e5-small/blob/614241f622f53c4eeff9890bdc4f31cfecc418b3/README.md). Artifact size excludes staging, journals and runtime memory. Equal dimensions do not make the two vector spaces compatible.
+
+The five files are `onnx/model.onnx` (saved as `model.onnx`), `tokenizer.json`, `config.json`, `special_tokens_map.json` and `tokenizer_config.json`. Under the selected [data root](./architecture.md#storage), BGE uses `models/bge-small-en-v1.5/<revision>/`; E5 uses `models/profiles/<SHA-256 of the full profile ID>/<revision>/`. Use the returned directory rather than guessing a path. Do not create a marker, copy vectors between profiles or point an installer at an arbitrary URL.
+
+### Profile controls
+
+Use a matching native CLI and an authenticated local runtime. Set `SESSION` to an existing bound, unarchived root Session in the intended repository, without a pending revert. The example uses the managed runtime. For a private runtime add `--server "$SERVER"` to the `ycoding api` invocation and use that runtime's authentication and data root throughout. Do not put credentials in command text or evidence. The [private operation](../protocol/ycoding/v5/session.proto) is `cue.profile` (4136); remote, MCP, external tool, older-contract and child callers cannot administer it.
+
+```sh
+cue_profile() {
+  ycoding api cue.profile --param "sessionID=$SESSION" --data "$1"
+}
+cue_profile '{"action":"status","scope":"repository"}'
+```
+
+Check `data.enabled`, `data.scope` and `data.root` before continuing. `scope` defaults to `repository`; explicitly use `knowledge` for a shared collection, including outside Git. The scope selects the source and authorization boundary. **The active profile and pause state affect the whole backend**, not just the invoking Session. Status does not create a projection. If `data.retrieval` is absent, check that memory is enabled and a semantic service exists.
+
+Only after explicit authorization for the named download, with network access to Hugging Face and sufficient disk space, run the **one** install command for the intended profile:
+
+```sh
+cue_profile '{"action":"model-install","profile":"BAAI/bge-small-en-v1.5","authorized":true}'
+```
+
+```sh
+cue_profile '{"action":"model-install","profile":"intfloat/multilingual-e5-small","authorized":true}'
+```
+
+A successful call returns `data.installed`, `model`, `revision` and `directory`. The installer rejects redirected profile directories, stages and checks each file and publishes `.verified` with the revision only after verification. If interrupted, a newly authorized install reuses files that still verify. An intact set with its matching marker needs no download. The [memory tool's install](./memory.md#embedding-model-installation) is separate: it only targets the active pin and accepts no profile or switch fields. Neither path modifies OKF or emits a content-change cue.
+
+For a change other than installation, read status **immediately before each action**. Set `PROFILE` to the exact full ID in `data.retrieval.model` and `EXPECTED` to the current `data.retrieval.profileDigest` (64 lowercase hexadecimal characters). Set `ACTION` to one row below. For rollback use `data.retrieval.rollbackProfile` instead of guessing the previous ID. A switch also requires the [paired evidence](#profile-evidence-and-activation) and has its own command.
+
+| `ACTION` | Effect and verification |
+| --- | --- |
+| `model-pause` | Pause background embedding batches across scopes. Check `paused: true`. This does not erase vectors or disable retrieval. |
+| `model-resume` | Resume scheduling and wake eligible work. Check `paused: false`, then check coverage. |
+| `model-retry` | Reconsider failed model, queue and persistence work. Fix the reported cause first. This does not install missing files. |
+| `model-reindex` | With the active model ready, unpaused and no staged change, build a fresh scoped vector generation. It needs eligible source documents. Verify `restartRequired: true`. This is not a lexical index repair command. |
+| `model-rollback` | If a change is staged, name the active profile to cancel it. Otherwise name the previous verified selection to stage its return. Verify `restartRequired` and `stagedProfile` before restarting. Rollback does not revert source edits. |
+
+Run this only for the explicitly authorized change. The example uses repository scope. For knowledge, include `"scope":"knowledge"` in every payload, including installation.
+
+```sh
+cue_profile "$(printf '{"action":"%s","profile":"%s","authorized":true,"expectedDigest":"%s"}' "$ACTION" "$PROFILE" "$EXPECTED")"
+cue_profile '{"action":"status"}'
+```
+
+The handler checks the Session and Location again, evaluates `memory` and `memory_read`, and checks `memory_write`, outside-directory permission and `file_mutation` where required. Checks cover the actual resources, including `ycoding:kv:cue.embedding-profile.v1`, files and marker. The boolean does not override a denial or approve a pending request. A conflict, disconnect or cancellation is not a reason to replay a write. Read status, reconcile effects and use a new decision and digest for any further change. See [runtime admission](../apps/runtime/src/handlers/cue_profile.rs) and [profile settlement](../apps/core/src/tools/builtin/memory/profiles.rs).
+
+### Diagnose a lexical result
+
+1. Read `data.retrieval`. `model`, `revision` and `dimensions` describe the selected recipe. `state` can be `unknown`, `missing`, `installed`, `verifying`, `loading`, `ready`, `degraded` or `failed`. Loading checks the marker, reads and verifies the actual bytes, checks the model dimensions and tokenizer limit and initializes ONNX offline. Require `loadedRevision` to match `revision`. An install result alone proves neither readiness nor query use.
+2. Check `lexicalOnly` and `fallback`. For `not_installed`, use an authorized install or stay lexical. For `integrity` or `configuration`, compare the exact directory, pin, recipe and files. For `initialization` or `worker`, inspect the local runtime failure before retrying. `not_ready` means no usable load yet. `unprepared` can mean there is no current collection projection; make an ordinary permitted lookup and read status again. Do not infer that the model is missing from the absence of coverage.
+3. For `incomplete_coverage` compare `coverage.generation`, `coverage.documents` and `coverage.chunks` for this scope. Compare `eligible`, `complete`, `partial`, `queued`, `missing`, `failed` and `dropped`. A document is complete only when all its required unique passages are present. Missing categories can overlap. No complete chunk means lexical only. A degraded model can still supply scores for available passages.
+4. Check `queue.pending`, `bytes`, optional `oldestMicros`, `retries`, `stale`, `failures` and `dropped` alongside `cache.entries`, `bytes`, `budget`, `evictions`, `writeErrors`, `compactions`, `lockWaitMicros`, `queryHits`, `queryMisses` and `coalesced`. Counters are not current membership. Compare the same generation before and after work; verify the actual method and passage in the receipt. A ready, covered index can intentionally skip query inference.
 
 ## Build requirement on macOS
 
@@ -187,42 +300,148 @@ The prebuilt ONNX Runtime static library calls `__isPlatformVersionAtLeast`, whi
 
 ## Benchmark
 
-`cargo bench -p ycoding-core --bench cue_recall -- --variant <name> --scratch <dir> [--models <dir>]` runs one variant. The `bm25`, `bge` and `hybrid` variants run against `apps/core/benches/cue-recall-labelled.json`, which holds 144 labelled queries: 72 development, 72 holdout and 20 negatives. The other variants are `precision` (the Markdown precision suite), `scale` (1000 documents) and `prefix` (prompt-prefix stability). `bge` and `hybrid` need `--models` pointing at a provisioned model directory.
+Use the [native benchmark](../apps/core/benches/cue_recall.rs) for a local comparison only when authorized. **A source inventory is not a query evaluation. A ranking is not a delivery.** Do not infer task benefit, provider usage or real language quality from fixtures, cache markers, CLI success or queue depth.
 
-Benchmark output marks its evidence as `synthetic_fixture`. Ranking summaries report Recall@5, Precision@1/3/5, MRR, nDCG@5, coverage, false positives on negative queries, and abstentions on positives. For the top-candidate activation proxy, coverage is the fraction of all queries returning any result, and precision is the fraction of nonempty results whose first hit is relevant. Accuracy also credits correct abstention on negative queries. Reports separate skill and concept queries, categories, and holdout from development; a rate without qualifying queries is `null`, not zero. The top-three candidate token proxy estimates text size from fixture bytes, including the portion labeled irrelevant. It does not run request assembly, apply budgets or measure injection. The `prefix` benchmark separately compares local wire encodings without contacting a provider; neither benchmark measures task completion, live relevance or billing.
+### Prepare a repeatable run
 
-The `auto` variant runs automatic memory recall over the labelled concept queries, once as written and once inside a prompt longer than 1,024 units, and reports found positives, false hits on negatives and latency. The `events` variant matches 20 synthetic tool errors and 20 near misses against symptom fields.
+1. Pin the exact source revision, local changes, lockfile, toolchain, release profile, machine, OS, available memory, disk and concurrency. Record the command and exit code for each attempt. Keep cold process startup, index construction, reopen and warm query measurements separate. A fresh process does not clear the OS file cache. Avoid competing workloads; compare repeated runs in counterbalanced order before attributing a timing change to the candidate.
+2. Use one authorized local OKF collection at a time. Set `CORPUS` to its canonical absolute directory, not a Markdown file, symlink or parent workspace. Use a frozen snapshot with the same relative paths, bytes, identities and lifecycle as the target. The reader uses default limits (1,000 concepts, 8 MiB total, 64 KiB per concept), rejects warnings or inconsistent membership, and requires at least one eligible concept. For repository candidate and wire checks use an authorized Git-backed source. Keep observed prompts, labels and private evidence outside the collection. Do not aggregate unrelated repositories.
+3. Set `RUN` to a newly created, empty, private absolute directory outside the checkout, corpus, model root and user data. Use a fresh one per build and attempt. Keep the scratch parent, reports and private build outputs separate. Use the same supported build prerequisites as the application. Run the following from the repository root in a POSIX shell; stop on any error. Keep stderr separate from JSON stdout.
 
-The `exchange` variant compares message and exchange units over the same synthetic messages and labeled evidence, with identical ranking and context limits. It does not index Session history or write to OKF.
+```sh
+set -eu
+set -C
+: "${RUN:?set RUN}" "${CORPUS:?set CORPUS}"
+export TMPDIR="$RUN/tmp"
+export CARGO_TARGET_DIR="$RUN/target"
+export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+mkdir "$TMPDIR" "$RUN/scratch" "$RUN/reports"
+cue_bench() {
+  cargo bench --locked -p ycoding-core --bench cue_recall -- \
+    --variant real --corpus "$CORPUS" --scratch "$RUN/scratch" "$@"
+}
+cue_bench --algorithm inventory > "$RUN/reports/inventory.json"
+```
 
-`--variant delivery --split development` compares prompt-only retrieval and follow-ups at 768 tokens, then tests a separate 1,536-token allowance. It reads reference IDs from the serialized OpenAI Chat request without sending it. The versioned labels are in `apps/core/benches/recall/delivery-v1.json`. Keep scenario families together, freeze the candidate before `--split holdout`, and compare the same split and budgets with `--variant delivery-compare --old <path> --new <path>`. The larger budget is not evidence of better ranking.
+The benchmark creates a new process-specific child under `--scratch` and removes it on normal drop. It rejects a reused measurement directory. Never reuse or clear an unknown directory after interruption. Preserve original reports separately and remove only owned disposable outputs at last use. Inventory needs no observations or models. It measures native scanning, lexical publication, actual passage membership and unchanged reopen. It does not produce labels, quality or readiness.
 
-The tables below are recorded measurements. Readers of this page have not re-run them. `auto` applies the default floors and `ranked` applies none.
+Read `corpus_sha256` from the new inventory. This is the digest of the ordered native snapshot, including ineligible documents, computed from each scoped key digest and projected content hash. It is not a Git tree hash, an index checksum or `eligible_sha256`. Keep the same source and observation bytes throughout. A change to either, including time-based eligibility drift, invalidates a comparison. Re-inventory and revalidate the labels rather than editing a seal to force a match.
 
-| Variant                  | Mode   | Recall@5 | MRR  | nDCG@5 | Abstained negatives |
-| ------------------------ | ------ | -------- | ---- | ------ | ------------------- |
-| Custom BM25 scorer       | auto   | 0.75     | 0.72 | 0.72   | 4 of 20             |
-| Tantivy BM25             | auto   | 0.74     | 0.74 | 0.74   | 19 of 20            |
-| BGE only                 | auto   | 0.73     | 0.70 | 0.71   | 14 of 20            |
-| BGE only                 | ranked | 0.90     | 0.84 | 0.85   | 0 of 20             |
-| Hybrid (BM25 + BGE, RRF) | auto   | 0.82     | 0.81 | 0.81   | 14 of 20            |
-| Hybrid (BM25 + BGE, RRF) | ranked | 0.94     | 0.89 | 0.90   | 0 of 20             |
+### Observations
 
-In the recorded run, BM25 recalled none of the paraphrase queries with no lexical overlap. BGE alone and hybrid recalled 0.75 of them in `ranked` mode. The default cosine floor limited `auto` mode to 0.31 on that group, because paraphrase cosines clustered between 0.5 and 0.6.
+Except for inventory, supply `--observations "$OBS"` pointing to a regular local UTF-8 JSON file outside the corpus (1 byte to 8 MiB). The top-level object contains only `corpus_sha256` and `observations`, an array of 1–4,096 independent observed cases. [The reader](../apps/core/benches/recall/real.rs) rejects unknown fields, duplicate prompts after lowercasing and whitespace collapse, split leakage and grades for ineligible IDs.
 
-Recorded cost on the same corpus (one process, Apple silicon, release profile; the custom BM25 scorer row comes from a separate run):
+| Row field | Required input |
+| --- | --- |
+| `id`, `family` | Nonblank trimmed strings, each at most 256 UTF-8 bytes. IDs are unique. All members of a family share a split. |
+| `group` | Query → evidence language: `th-th`, `th-en`, `en-th`, `en-en` or `mixed`. |
+| `text` | The authorized observed query, nonblank and at most 65,536 UTF-8 bytes. |
+| `holdout` | Boolean. Keep development and held-out families separate; freeze choices before evaluating holdout. |
+| `relevant` | Object mapping eligible canonical concept IDs without `.md` to independently judged grades 1, 2 or 3. An empty object means an independently judged negative, not missing labels. |
+| `evidence` | Required for offline wire checks below; otherwise optional. |
 
-| Variant            | Cold first pass | Warm p50 | Warm p95   | CPU    | Peak RSS   | Index on disk | Notes                                                         |
-| ------------------ | --------------- | -------- | ---------- | ------ | ---------- | ------------- | ------------------------------------------------------------- |
-| Custom BM25 scorer | 130 ms          | 67.8 ms  | 444 ms     | 43.9 s | 47 MB      | 46 KB         | Includes a 4.5 s setup.                                       |
-| Tantivy BM25       | 15 ms           | 0.09 ms  | 0.19 ms    | 0.17 s | 28 MB      | 91 KB         | Reopen sync 32 µs.                                            |
-| Hybrid             | 164–172 ms      | 0.14 ms  | 3.5–3.6 ms | 5.1 s  | 427–429 MB | 88 KB         | 96 of 144 queries skip inference; query embedding p50 2.8 ms. |
+Do not generate queries from filenames, infer labels from rankings, relabel unknowns as negatives or treat synthetic suites as observed work. Record label provenance and authorization separately. Include hard negatives, exact code, no-overlap paraphrases, ambiguous continuations and mixed-language input where those cases are actually observed. Without an authorized cohort stop at inventory.
 
-The hybrid and BGE rows come from two hybrid runs and one BGE run against the pinned model installed through the `memory` tool's `model-install` action. In those runs, embedding the 88 documents took about 0.8 s and produced a 147 KB vector cache. A 1000-document corpus (8 MB of text) indexed in 0.44 s into 2.7 MB, answered queries in 2.4 ms at p50, and applied a single-document update in 84 ms. Latency varied with machine load, and repeated runs of the same variant differed by up to 7x.
+### Compare the same evidence
+
+Set `OBS` to the same observation file for every arm. These first two commands need no model. `off` returns no optional results and reports no timing; `bm25` measures the lexical list, not automatic memory injection.
+
+```sh
+: "${OBS:?set OBS}"
+cue_rank() {
+  cue_bench --observations "$OBS" "$@"
+}
+cue_rank --algorithm off > "$RUN/reports/off.json"
+cue_rank --algorithm bm25 > "$RUN/reports/bm25.json"
+```
+
+On an authorized Git-backed corpus, `cue_rank --algorithm auto > "$RUN/reports/auto.json"` stages a byte-checked copy under isolated service roots, calls `Service::prompt_candidates` without a semantic model and checks candidate digests and unchanged projection work. Its level is `repository_candidate_ranking`, not request assembly.
+
+For vector comparisons set `MODELS` to the canonical, separately provisioned **models root**, not a profile or revision directory. It must contain the required [verified files](#pinned-assets). Use the profile **short names** on the benchmark, not the full IDs used by the native API. The default is `bge-small-en-v1.5`. Run only arms for which the actual pin is available. A missing, changed, redirected or unmarked set is a failed prerequisite, not permission to download or substitute a model.
+
+```sh
+: "${MODELS:?set MODELS}"
+cue_vector() {
+  cue_rank --algorithm "$1" --models "$MODELS" --profile "$2"
+}
+cue_vector hybrid bge-small-en-v1.5 > "$RUN/reports/bge-hybrid.json"
+cue_vector hybrid multilingual-e5-small > "$RUN/reports/e5-hybrid.json"
+cue_rank --algorithm compare --old "$RUN/reports/bge-hybrid.json" \
+  --new "$RUN/reports/e5-hybrid.json" > "$RUN/reports/paired.json"
+```
+
+Use `cue_vector` with the following algorithm names and an unused output filename per arm. For example, `cue_vector scale bge-small-en-v1.5 > "$RUN/reports/bge-scale.json"` measures this corpus as it stands. A real run never takes `--documents` or `--split`. To measure a different size, use a separate authorized snapshot, fresh inventory and labels for that snapshot.
+
+| Algorithm | What it measures |
+| --- | --- |
+| `dense`, `bge` | Exact dense scores with the standalone cosine floor. `bge` requires the BGE profile; `dense` accepts either. |
+| `hybrid` | Scaled lexical and semantic gates (`scaled-v1`). Only this real algorithm can produce a profile readiness receipt. |
+| `hybrid-routed` | The normal `intent-v1` rule, with counts by intent, scaled route and actual route. Compare to `hybrid` with the same model. |
+| `hybrid-rerank` | The routed shortlist and bounded local ordering, including feature cost and retained-order reasons. This isolates an ordering rule at five results, not the Session token budget, decision policy or a live promotion. |
+| `precision` | Hybrid ranking and a separate warm calibration control (cosine floor 0.60, confirmation floor −1). Not a default change. |
+| `exact`, `hnsw`, `quantized` | Exhaustive passage scoring or an approximate shortlist with exact rescoring. Compare the same query vectors against exhaustive scores; report fallback counts separately. |
+| `scale` | Native lexical, exact, HNSW and quantized paths on actual membership, without document replication. Exact is the reference. No crossover or new default is inferred. |
+
+The [model arm](../apps/core/benches/recall/real/model.rs) allows up to 120 seconds for a verified offline load and 900 seconds for initial embedding work. Inspect `inference.model`, `revision`, `profile`, `space`, `artifacts`, `pooling`, prefixes and dimensions. Verify nonzero batch calls, distinct expected passage keys, completed document and chunk coverage, writes, unchanged sync, exact vector equality on reopen and zero reopened batches. Query counters distinguish calls, hits, intentional skips, failures and repeat-cache probes. A successful skip is not an embedding call.
+
+For [accelerator trials](../apps/core/benches/recall/real/vector.rs), inspect actual executions, fallback reasons, build time, bytes, full-precision scores, verified winning passages, Recall@5 against exact and identical order and scores. Incomplete coverage, restricted membership, resource pressure or an insufficient shortlist can force exact search. An all-fallback run fails rather than timing the wrong algorithm. Keep algorithm-only timing separate from end-to-end request time.
+
+### Offline wire checks
+
+With an authorized Git-backed source and observed evidence on **every** row, run `cue_rank --algorithm delivery`, `cue_rank --algorithm events` or `cue_rank --algorithm prefix` and direct each to its own fresh JSON file. The three routes validate captured evidence offline. They do not manufacture a provider request, run a Session or contact a provider. `events` requires event rows only.
+
+The [wire reader](../apps/core/benches/recall/real/observed.rs) requires these fields in `evidence`:
+
+- `trigger` (`prompt` or `event`), `prompt_sha256` of the exact row text, actual equal `prefix_before_sha256` and `prefix_after_sha256` for the eligible prefix, and the recorded nonnegative `elapsed_us`. Use lowercase SHA-256 hex, not raw prefix content.
+- `budget` in estimated tokens (at most 768 for events or 1,536 for prompts) and `items`, the original schema-decodable array of memory receipt items.
+- Either `abstention` with a valid reason or `references` containing the exact framed [reference message](#token-budget-and-passage-selection) as a string. Match repository origin, IDs, full source revisions, injected items, slice bounds, hashes, chunk identity, headings and token attribution. Do not add wrapper fields, credentials or conversations to the file.
+
+Reports identify `observed_offline_wire_receipts` and `offline_wire_validation`. Latency uses recorded elapsed time; validation time is separate. The labelled token split uses reference groups with at least one relevant match. To verify delivery, independently match the actual serialized request and client receipt for the same authorized event, including abstentions, edits, revocation, compaction and restart. Matching supplied prefix digests alone does not prove what a provider received.
+
+### Read the reports
+
+Check `variant`, `algorithm`, `evidence`, `level`, input digests, `build`, executable size, sample counts and `unmeasured` before comparing. Preserve the original stdout bytes including the final newline. `--executable` optionally records the size of an explicitly named binary. Process CPU, peak RSS and block counters, where available, are not incremental memory, physical I/O bytes or peak staging disk. `disk_bytes` is the measured scratch inventory. Record external measurements separately. A missing observation is not zero.
+
+Ranking quality separates development, holdout, language group and intent. Report denominators with Recall@5, Precision@1/3/5, MRR, nDCG@5, positive abstention and false positives on negatives. `compare` reads two different original real reports, without a model argument. It requires matching evidence and measurement level, corpus, eligibility, observations, analyzer, chunk revision, cutoff and row count. In observation order it reports fixes, regressions, both correct and both wrong for top match or correct abstention, Wilson intervals and paired latency samples where available. It does not compare across levels or make a promotion decision.
+
+### Profile evidence and activation
+
+Use a fresh real `hybrid` report for the active profile and another for the proposed profile. Keep the same build, benchmark executable, machine, observer cohort, collection and workload. For a switch, use the actual collection identified by status or its identical authorized snapshot. A sample from another project, a fixture, a paired summary or a ranking with no inference cannot qualify.
+
+1. Require `readiness` on both reports. The producer binds the profile and space, analyzer and chunk versions, snapshot and observation digests, owner generation, membership, counters and recording time. Require real passage and query calls, complete persisted and reopened membership, no drops, failures, pending jobs, evictions or query fallbacks. Compare `eligible_sha256`, `passage_membership_sha256` and the two membership records. The binding detects mix-ups; it is not a signature or authority to change models.
+2. Each of `th-th`, `th-en`, `en-th`, `en-en` and `mixed` needs a held-out positive and negative. Denominators must agree. No group may regress on any of the eight metrics listed above, and at least one metric must improve somewhere. The two recording times cannot be in the future or more than 24 hours apart. At staging the oldest must be at most seven days old. A gain at this gate is not proof of downstream benefit.
+3. A trusted local operator reviews both reports and selects their exact byte digests. Set `BASELINE` and `CANDIDATE` to those original file paths in the intended order. On macOS, `shasum -a 256 "$BASELINE" "$CANDIDATE"` prints the two digests. Set `OLD` and `NEW` to the distinct lowercase 64-character values, respectively. Keep the original files unchanged.
+4. Under the selected runtime's data directory, use real, owner-held `recall` and `recall/proofs` directories. Each proof must be a single-link regular file of 1 byte to 2 MiB. Neither directory nor file may be group- or other-writable. Platforms without the required Unix owner checks cannot promote. Stop if a location is uncertain, redirected or already occupied. Do not loosen permissions to make a check pass.
+
+Only for an authorized stage, set `DATA` to that canonical data root and place exact, independent copies in the prepared directory. The example uses shell no-clobber mode and checks both copies. Do not reformat JSON or hard-link the reports.
+
+```sh
+(
+  set -eC
+  : "${DATA:?set DATA}" "${OLD:?set OLD}" "${NEW:?set NEW}"
+  cat "$BASELINE" > "$DATA/recall/proofs/$OLD.json"
+  cmp "$BASELINE" "$DATA/recall/proofs/$OLD.json"
+  cat "$CANDIDATE" > "$DATA/recall/proofs/$NEW.json"
+  cmp "$CANDIDATE" "$DATA/recall/proofs/$NEW.json"
+)
+```
+
+Read [profile status](#profile-controls) again. The active profile must match the baseline; it must not be paused or have another stage pending. Set `EXPECTED` to the fresh profile digest and `TARGET` to the other full model ID. For the explicitly authorized repository switch:
+
+```sh
+cue_profile "$(printf '{"action":"model-switch","profile":"%s","authorized":true,"expectedDigest":"%s","baselineDigest":"%s","candidateDigest":"%s"}' "$TARGET" "$EXPECTED" "$OLD" "$NEW")"
+cue_profile '{"action":"status"}'
+```
+
+Staging checks the reports, installed pins and live snapshot, builds a separate scoped generation off the Session core, verifies persisted membership and rechecks the source and preference before commit. `stagedProfile` and `restartRequired: true` mean **pending**, not active. Keep the proofs and both profiles. When an authorized maintenance window permits interruption, use `ycoding service restart` for the managed runtime only, or restart the same private runtime with its own supervisor. Do not restart an unrelated service.
+
+On startup the runtime checks the staged generation, verifies switch evidence and loads the target offline. Read status again. Require the intended `model`, matching `loadedRevision`, no pending restart and valid coverage after a permitted lookup. `profileFallback: activation_failed` means the previous selection was retained. `selection_unavailable` means the persisted choice could not be read; do not guess a digest. Keep lexical retrieval available and diagnose before issuing another change. Use [rollback](#profile-controls) to cancel a stage or return to a retained selection.
+
+### Synthetic regression controls
+
+Without `--corpus`, `cargo bench --locked -p ycoding-core --bench cue_recall -- --variant bm25 --scratch "$RUN/scratch"` runs a fixture. So do the other non-corpus variants: `bge`, `hybrid`, `auto`, `events`, `precision`, `scale`, `prefix`, `exchange`, `delivery`, `compare` and `delivery-compare`. BGE and hybrid need provisioned models even though their inputs are synthetic. `compare` pairs matching `auto` reports; `delivery-compare` pairs matching `delivery` splits and budgets using `--old` and `--new`. Keep `--split development` separate from `--split holdout`. A bigger allowance is not a ranking improvement. Synthetic reports are labelled `synthetic_fixture` and never qualify for profile selection.
 
 ## What this is not
-
-The embedding model is a local ONNX model loaded offline, and it is never the conversational model. Only the `memory` tool's `model-install` action with `authorized: true` installs it.
 
 - [Harness²](./harness.md) lessons are not searched by this engine. They are offered for a failed tool call or a file read or edit and matched exactly (`apps/core/src/resources/recall/event.rs`).
 - The `/suggest` and `/prompt` helpers send at most three bounded search snippets per selected scope to their helper request only. They never inject anything into the Session or record it (`apps/core/src/session/helper_generation.rs`, `snippets`).
@@ -230,4 +449,6 @@ The embedding model is a local ONNX model loaded offline, and it is never the co
 - The web docs search scores public pages by title, section, description and body matches, not this engine (`apps/web/src/content/docs/search.ts`).
 - The repository's `docs/okf` bundle is an OKF documentation bundle in the source tree, not a runtime memory collection or index.
 
-Cue & Recall is YCoding's own engine in `apps/core`. It is unrelated to the GISX OKF engine, and no code or documentation in this repository references GISX.
+## Verification
+
+See the [engine checks](../apps/core/src/resources/recall/AGENTS.md#checks) and [cross-module acceptance cases](../specs/cue-recall-engine.md#boundary-acceptance). The correction, contention, integrity, replay and CLI checks are independent of benchmark results. A claim about quality, cost or real delivery also needs the matching authorized inputs, executable, original reports and observed outcome at that boundary.

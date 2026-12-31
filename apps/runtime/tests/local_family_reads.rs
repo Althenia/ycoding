@@ -1099,6 +1099,7 @@ async fn local_activity_uses_each_members_execution_and_omits_idle_activity() {
     assert_eq!(root_only.data.items.len(), 1);
     assert_eq!(units(&root_only.data.items[0].session_id), fixture.root);
     assert!(!root_only.data.items[0].executing && root_only.data.items[0].activity.is_none());
+    assert!(root_only.data.items[0].execution_id.is_none());
     message(&fixture.child, "running", "assistant", 1, &assistant(vec![parse_json(r#"{"type":"tool","id":"read_call","name":"read","state":{"status":"running","input":{"path":"/private/synthetic/code.ts"},"structured":{},"content":[]},"time":{"created":1}}"#).unwrap()], false)).await;
     activate(&fixture.child).await;
     let running: v5::SessionFamilyActivityResult = ask(
@@ -1113,6 +1114,13 @@ async fn local_activity_uses_each_members_execution_and_omits_idle_activity() {
     let child = &running.data.items[1];
     assert_eq!(units(&child.session_id), fixture.child);
     assert!(child.executing);
+    assert!(
+        running
+            .data
+            .items
+            .iter()
+            .all(|member| member.execution_id.is_none())
+    );
     let action = child.activity.as_ref().unwrap();
     assert_eq!((action.kind, action.room), (1, 1));
     assert_eq!(units(&action.text), "Reading code.ts");
@@ -1130,6 +1138,118 @@ async fn local_activity_uses_each_members_execution_and_omits_idle_activity() {
             .iter()
             .all(|member| !member.executing && member.activity.is_none())
     );
+    server.shutdown().await.unwrap();
+    fixture.close().await;
+}
+
+async fn current_execution(client: &mut Client, root: &str) -> Option<v5::LosslessString> {
+    let page: v5::SessionFamilyActivityResult = ask(
+        client,
+        "session.family.activity",
+        session_scope(root),
+        activity(&[]),
+    )
+    .await;
+    let [row] = page.data.items.as_slice() else {
+        panic!("expected only the selected root")
+    };
+    assert_eq!(units(&row.session_id), root);
+    assert_eq!(row.executing, row.execution_id.is_some());
+    row.execution_id.clone()
+}
+
+#[compio::test]
+async fn reviewed_interrupt_only_signals_the_selected_execution_once_across_reconnects() {
+    let fixture = Fixture::new().await;
+    let (server, mut client) = open(&fixture).await;
+    let root = &fixture.root;
+    let id = session::Id::new(root.as_str()).unwrap();
+    let execution = world().core.execution;
+    activate(&fixture.child).await;
+    activate(&fixture.other).await;
+    activate(root).await;
+    let first = current_execution(&mut client, root).await.unwrap();
+    assert!((1..=128).contains(&units(&first).encode_utf16().count()));
+    assert_eq!(
+        current_execution(&mut client, root).await.as_ref(),
+        Some(&first)
+    );
+    drop(client);
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    assert_eq!(
+        current_execution(&mut client, root).await.as_ref(),
+        Some(&first)
+    );
+    stop(root).await;
+    execution.request_resume(&id).await.unwrap();
+    let next = current_execution(&mut client, root).await.unwrap();
+    assert_ne!(first, next);
+    let foreign = current_execution(&mut client, &fixture.other)
+        .await
+        .unwrap();
+    let mut services = fixture.environment(true).services.clone();
+    services.identity.source_epoch = "different-source".into();
+    let peer = support::start(services, standard().unwrap()).await;
+    let mut alternate = Client::open(peer.address(), &[]).await.unwrap();
+    let another_source = current_execution(&mut alternate, root).await.unwrap();
+    drop(alternate);
+    peer.shutdown().await.unwrap();
+    let reviewed = |token, signal_only| v5::SessionInterruptRequest {
+        params: v5::SessionInterruptRequestParams {
+            session_id: text(root),
+            signal_only,
+            expected_execution_id: Some(token),
+        },
+    };
+    for (token, signal) in [
+        (first, Some(true)),
+        (foreign.clone(), Some(true)),
+        (another_source, Some(true)),
+        (next.clone(), None),
+        (next.clone(), Some(false)),
+    ] {
+        let _: v5::InvalidRequestError = refuse(
+            &mut client,
+            "session.interrupt",
+            session_scope(root),
+            reviewed(token, signal),
+        )
+        .await;
+        assert_eq!(
+            current_execution(&mut client, root).await.as_ref(),
+            Some(&next)
+        );
+    }
+    let _: v5::SessionInterruptResult = ask(
+        &mut client,
+        "session.interrupt",
+        session_scope(root),
+        reviewed(next.clone(), Some(true)),
+    )
+    .await;
+    ycoding_core::exec::timeout(connector_support::WAIT, execution.await_idle(&id))
+        .await
+        .unwrap();
+    assert!(current_execution(&mut client, root).await.is_none());
+    execution.request_resume(&id).await.unwrap();
+    let successor = current_execution(&mut client, root).await.unwrap();
+    assert_ne!(next, successor);
+    let _: v5::InvalidRequestError = refuse(
+        &mut client,
+        "session.interrupt",
+        session_scope(root),
+        reviewed(next, Some(true)),
+    )
+    .await;
+    assert_eq!(current_execution(&mut client, root).await, Some(successor));
+    assert_eq!(
+        current_execution(&mut client, &fixture.other).await,
+        Some(foreign)
+    );
+    assert!(execution.is_active(&session::Id::new(fixture.child.as_str()).unwrap()));
+    stop(root).await;
+    stop(&fixture.other).await;
+    stop(&fixture.child).await;
     server.shutdown().await.unwrap();
     fixture.close().await;
 }

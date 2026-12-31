@@ -6486,6 +6486,7 @@ fn priority_requests_bypass_local_smoothing_while_respecting_peer_rate_cap() {
     };
     let interrupt_payload = v5::SessionInterruptRequest {
         params: v5::SessionInterruptRequestParams {
+            expected_execution_id: None,
             signal_only: None,
             session_id: lossless("ses_a"),
         },
@@ -6553,6 +6554,7 @@ fn priority_requests_bypass_local_smoothing_while_respecting_peer_rate_cap() {
             stop_scope.clone(),
             v5::SessionInterruptRequest {
                 params: v5::SessionInterruptRequestParams {
+                    expected_execution_id: None,
                     signal_only: Some(true),
                     session_id: lossless("session")
                 },

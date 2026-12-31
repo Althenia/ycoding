@@ -1202,6 +1202,7 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
                 grouped(total),
                 value["context"]["limit"]
                     .as_f64()
+                    .filter(|limit| *limit > 0.0)
                     .map_or_else(|| "unknown".to_owned(), grouped)
             ),
             None => "not measured".to_owned(),

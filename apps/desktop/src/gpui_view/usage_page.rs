@@ -1,5 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
+mod features;
+
 #[cfg(feature = "visual-fixture")]
 use crate::gpui_host::visual_fixture::UsageControls;
 
@@ -202,6 +204,9 @@ pub(super) fn hinted_field(
         Ok(input) => {
             let palette = crate::gpui_view::frame_palette();
             div()
+                .when(cfg!(feature = "visual-fixture"), |field| {
+                    field.scene_probe(&format!("usage-field-{label}"))
+                })
                 .w_full()
                 .h(px(32.))
                 .px(px(6.))
@@ -575,6 +580,8 @@ fn incident_kpis(summary: &ReportSummary) -> ReportSummary {
 }
 
 fn section_head(title: &str, colors: crate::presentation::ShellPalette) -> Div {
+    #[cfg(test)]
+    let title = crate::gpui_view::said(title.to_owned());
     div()
         .font_family(MONO)
         .text_size(px(11.))
@@ -1838,7 +1845,22 @@ fn supports_report_chart(view: View) -> bool {
     !matches!(view, View::Overview | View::Usage)
 }
 
-fn empty_report_chart(view: View, colors: crate::presentation::ShellPalette) -> Stateful<Div> {
+fn empty_report_chart(
+    view: View,
+    freshness: Freshness,
+    preparing: bool,
+    colors: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let empty = freshness == Freshness::Empty && !preparing;
+    let message = match freshness {
+        _ if preparing => "Waiting for the chart data",
+        Freshness::Empty if view == View::Incidents => "No incidents recorded in this period",
+        Freshness::Empty => "No recorded usage in this period",
+        Freshness::Unavailable | Freshness::Partial => "Chart unavailable. Refresh to retry.",
+        Freshness::Loading => "Waiting for the chart data",
+        Freshness::Stale => "No saved chart for this period",
+        _ => "No chart data reported on this page",
+    };
     div()
         .id("usage-report-chart-empty")
         .debug_selector(|| "usage-report-chart-empty".into())
@@ -1846,6 +1868,7 @@ fn empty_report_chart(view: View, colors: crate::presentation::ShellPalette) -> 
         .aria_label(format!("{} chart", view.label()))
         .flex()
         .flex_col()
+        .flex_none()
         .justify_between()
         .h(px(188.))
         .p_4()
@@ -1865,30 +1888,86 @@ fn empty_report_chart(view: View, colors: crate::presentation::ShellPalette) -> 
                         .text_color(rgb(colors.ink))
                         .child(view.title()),
                 )
-                .child(
-                    div()
-                        .font_family(MONO)
-                        .text_size(px(11.))
-                        .text_color(rgb(colors.tertiary_ink))
-                        .child("0"),
-                ),
+                .when(empty, |head| {
+                    head.child(
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(11.))
+                            .text_color(rgb(colors.tertiary_ink))
+                            .child("0"),
+                    )
+                }),
         )
         .child(
+            crate::gpui_view::says(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_b_1()
+                    .border_color(rgb(colors.divider))
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(colors.secondary_ink)),
+                Role::Status,
+                message,
+            )
+            .when(!empty, |body| {
+                body.debug_selector(|| "usage-report-chart-pending".into())
+            }),
+        )
+}
+
+fn provider_legend(
+    providers: &[(String, u64)],
+    colors: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let series = colors.chart_series();
+    let title = "Requests by provider · selected period";
+    div()
+        .id("usage-report-providers")
+        .debug_selector(|| "usage-report-providers".into())
+        .role(Role::Group)
+        .aria_label(title)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .min_w_0()
+        .pt_3()
+        .border_t_1()
+        .border_color(rgb(colors.divider))
+        .child(section_head(title, colors))
+        .child(
             div()
-                .flex_1()
                 .flex()
-                .items_center()
-                .justify_center()
-                .border_b_1()
-                .border_color(rgb(colors.divider))
-                .font_family(MONO)
-                .text_size(px(12.))
-                .text_color(rgb(colors.secondary_ink))
-                .child(if view == View::Incidents {
-                    "No incidents recorded in this period"
-                } else {
-                    "No recorded usage in this period"
-                }),
+                .flex_wrap()
+                .gap_x_4()
+                .gap_y(px(8.))
+                .min_w_0()
+                .children(providers.iter().enumerate().map(|(index, (id, count))| {
+                    let n = ycoding_client::wording::grouped(*count);
+                    let unit = if *count == 1 { "request" } else { "requests" };
+                    let label = format!("{}: {n} {unit}", safe_text(id));
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .max_w_full()
+                        .child(desk::dot(series[index % series.len()], 8.))
+                        .child(crate::gpui_view::says(
+                            desk::tabular(div())
+                                .min_w_0()
+                                .whitespace_normal()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(rgb(colors.ink)),
+                            Role::Label,
+                            label,
+                        ))
+                })),
         )
 }
 
@@ -1899,12 +1978,12 @@ enum BarSelection {
 }
 
 struct ReportChart<'a> {
-    view: View,
+    query: &'a crate::usage::Query,
     bars: &'a [ReportBar],
+    providers: &'a [(String, u64)],
     metric: ReportMetric,
     on_metric: SelectMetric,
     selected_bar: gpui::Entity<Option<BarSelection>>,
-    group: Option<&'static str>,
     revision: Option<u64>,
     projects: Option<&'a [crate::ui::ProjectGroup]>,
     submit: &'a Rc<dyn Fn(Intent)>,
@@ -1913,17 +1992,19 @@ struct ReportChart<'a> {
 
 fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
     let ReportChart {
-        view,
+        query,
         bars,
+        providers,
         metric,
         on_metric,
         selected_bar,
-        group,
         revision,
         projects,
         submit,
         colors,
     } = chart;
+    let view = query.view;
+    let group = query.group_key();
     let effective_metric = if view == View::Incidents {
         ReportMetric::Requests
     } else {
@@ -2143,9 +2224,8 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
     });
 
     let chart_heading = match view {
-        View::Hourly => "Today · Local time",
-        View::Monthly => "Last six months",
-        _ => "Activity",
+        View::Hourly | View::Monthly => query.chart_period_label(now_ms()),
+        _ => "Activity".into(),
     };
     let token_legend = (effective_metric == ReportMetric::Tokens
         && bars
@@ -2217,6 +2297,9 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
         .child(div().flex().items_end().gap_2().children(columns))
         .children(token_legend)
         .children(detail_row)
+        .when(!providers.is_empty(), |chart| {
+            chart.child(provider_legend(providers, colors))
+        })
 }
 
 fn render(
@@ -2359,6 +2442,7 @@ fn render(
                         && report.rows.iter().any(|row| row.quota.is_some()),
             )
             + usize::from(has_overview_links)
+            + usize::from(query.view == View::Overview)
             + usize::from(has_non_quota_rows)
     }) + usize::from(shown_detail.is_some());
     let row_focus = Rc::new(
@@ -2556,6 +2640,21 @@ fn render(
         .track_scroll(&scroll)
         .gap_4()
         .pb_6();
+    if query.view == View::Overview {
+        let evidence = match report {
+            Some(report) => &report.features,
+            None if matches!(state.usage, Read::Loading) => &Read::Loading,
+            None => &Read::Unavailable,
+        };
+        body = body.child(features::panel(
+            evidence,
+            revision.is_none() || report.is_some_and(|r| r.freshness == Freshness::Stale),
+            colors,
+            width,
+            window,
+            cx,
+        ));
+    }
     if let Some(report) = report {
         if matches!(query.view, View::Prompts | View::Tasks) {
             body = body.child(
@@ -2643,12 +2742,12 @@ fn render(
                 );
                 body = body.child(report_chart(
                     ReportChart {
-                        view: query.view,
+                        query,
                         bars: &report.bars,
+                        providers: &report.providers,
                         metric: current_metric,
                         on_metric,
                         selected_bar,
-                        group: query.group_key(),
                         revision,
                         projects,
                         submit: &submit,
@@ -2657,7 +2756,12 @@ fn render(
                     cx,
                 ));
             } else {
-                body = body.child(empty_report_chart(query.view, colors));
+                body = body.child(empty_report_chart(
+                    query.view,
+                    report.freshness,
+                    report.preparing,
+                    colors,
+                ));
             }
         }
         if let Some(status) = &report.status {
@@ -3114,6 +3218,21 @@ fn render(
             _ => "Usage is not loaded. Use Refresh to read it.".into(),
         };
         body = body.child(div().id("usage-status").role(Role::Status).child(label));
+        if matches!(query.view, View::Hourly | View::Monthly) {
+            let loading = matches!(state.usage, Read::Loading);
+            body = body
+                .child(section_head("Activity", colors))
+                .child(empty_report_chart(
+                    query.view,
+                    if loading {
+                        Freshness::Loading
+                    } else {
+                        Freshness::Unavailable
+                    },
+                    loading,
+                    colors,
+                ));
+        }
         if query.view == View::Overview {
             body = body.child(ledger_card(LedgerCard {
                 ledger: None,
@@ -3214,11 +3333,7 @@ fn render(
                         )
                         .when(more_open, |actions| {
                             actions
-                                .child(desk::chip(
-                                    &crate::usage::Zone::default().label(),
-                                    Tone::Quiet,
-                                    colors,
-                                ))
+                                .child(desk::chip(&query.zone.label(), Tone::Quiet, colors))
                                 .child(refresh)
                         })
                         .child(
@@ -3310,6 +3425,590 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn published_dashboard() -> (ycoding_schema::usage_dashboard::Ready, serde_json::Value) {
+        read_publication("YCODING_TEST_USAGE_DASHBOARD")
+    }
+
+    fn read_publication(
+        variable: &str,
+    ) -> (ycoding_schema::usage_dashboard::Ready, serde_json::Value) {
+        use ycoding_schema::{DomainDecode, usage_dashboard};
+
+        let bytes = std::fs::read(std::env::var_os(variable).unwrap()).unwrap();
+        let source = std::str::from_utf8(&bytes).unwrap();
+        let usage_dashboard::Info::Ready(data) =
+            usage_dashboard::Info::decode(&ycoding_schema::parse_json(source).unwrap()).unwrap()
+        else {
+            panic!("expected a published dashboard");
+        };
+        (*data, serde_json::from_str(source).unwrap())
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD and YCODING_TEST_EARLIER_DASHBOARD with the same revision"]
+    fn usage_feature_receipt_rejects_an_earlier_publication_and_recovers() {
+        let (current, dashboard) = published_dashboard();
+        let (prior, earlier) = read_publication("YCODING_TEST_EARLIER_DASHBOARD");
+        let latest = current
+            .features
+            .as_ref()
+            .expect("current feature publication");
+        let previous = prior
+            .features
+            .as_ref()
+            .expect("earlier feature publication");
+        assert_eq!(prior.revision, current.revision);
+        assert_eq!(previous.as_of, prior.as_of);
+        assert_eq!(latest.as_of, current.as_of);
+        assert!(
+            prior.as_of < current.as_of,
+            "expected two distinct publication times"
+        );
+
+        let present =
+            |value| crate::usage::present(&Default::default(), value, current.as_of.get() as u64);
+        let first = present(&earlier);
+        assert!(matches!(first.features, Read::Ready(report) if report.as_ref() == previous));
+        let mut crossed = dashboard.clone();
+        crossed["features"] = earlier["features"].clone();
+        let refused = present(&crossed);
+        assert!(
+            matches!(&refused.features, Read::Failed(reason) if !reason.is_empty()),
+            "an earlier feature asOf must be refused even when the Usage revision matches"
+        );
+        let recovered = present(&dashboard);
+        assert!(
+            matches!(recovered.features, Read::Ready(report) if report.as_ref() == latest),
+            "the next matching feature publication must be readable"
+        );
+        assert!(recovered.ledger.is_some());
+        assert_eq!(
+            refused.ledger, recovered.ledger,
+            "rejecting stale feature evidence must not discard Activity"
+        );
+    }
+
+    struct Evidence(crate::usage::Report, &'static str);
+    impl Render for Evidence {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let colors = crate::presentation::shell_palette(self.1, false);
+            crate::gpui_view::begin_frame(colors, false);
+            div().size_full().flex().flex_col().child(features::panel(
+                &self.0.features,
+                false,
+                colors,
+                window.viewport_size().width,
+                window,
+                cx,
+            ))
+        }
+    }
+
+    #[gpui::test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD with a completed isolated learning.discovery cycle"]
+    fn usage_feature_receipt_keeps_the_published_discovery_decision_without_live_promotion(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (data, dashboard) = published_dashboard();
+        let evidence = data.features.as_ref().expect("feature evidence");
+        let discovery = evidence
+            .rows
+            .iter()
+            .find(|row| row.id.as_str() == Some("learning.discovery"))
+            .expect("published discovery cycle");
+        assert!(discovery.arms.is_none());
+        let decision = discovery.receipt.as_str().unwrap();
+        for field in [
+            "Retained ",
+            "; next ",
+            "Isolated Git only.",
+            "No live change.",
+        ] {
+            assert!(decision.contains(field), "missing {field}");
+        }
+        let report =
+            crate::usage::present(&Default::default(), &dashboard, data.as_of.get() as u64);
+        let Read::Ready(prepared) = &report.features else {
+            panic!("Overview lost the published feature evidence");
+        };
+        let row = prepared.rows.iter().find(|r| r.id == discovery.id).unwrap();
+        let lines = features::receipt(row, None);
+        let spoken = report_row_label(row.label.as_str().unwrap(), &lines);
+        let uncertainty = discovery.uncertainty.as_ref().unwrap().as_str().unwrap();
+        assert_eq!(spoken.matches(decision).count(), 1);
+        assert!(spoken.contains(uncertainty));
+        assert!(spoken.contains("insufficient evidence · local paired · source check"));
+        assert!(!spoken.contains("policy decisions are not reported"));
+        assert!(!spoken.contains("improved") && !spoken.contains("promoted"));
+        let ordinary = prepared
+            .rows
+            .iter()
+            .find(|r| r.id.as_str() == Some("service.harness"))
+            .unwrap();
+        assert!(ordinary.arms.is_none());
+        assert!(
+            features::receipt(ordinary, None)
+                .iter()
+                .any(|line| line.contains("policy decisions are not reported"))
+        );
+        for theme in ["dark", "light"] {
+            for (width, rem) in [(940., 16.), (480., 20.)] {
+                let (_, screen) = cx.add_window_view(|window, _| {
+                    window.set_rem_size(px(rem));
+                    Evidence(report.clone(), theme)
+                });
+                screen.simulate_resize(gpui::size(px(width), px(1200.)));
+                screen.run_until_parked();
+                for control in [
+                    "usage-features-toggle",
+                    "usage-features-harness",
+                    "usage-feature-learning.discovery",
+                ] {
+                    let button = screen
+                        .debug_bounds(control)
+                        .unwrap_or_else(|| panic!("missing {control}"));
+                    assert!(button.left() >= px(0.) && button.right() <= px(width));
+                    screen.simulate_click(button.center(), Default::default());
+                    screen.run_until_parked();
+                }
+                assert!(
+                    screen
+                        .debug_bounds("usage-feature-service.recall")
+                        .is_none()
+                );
+                let detail = "usage-feature-detail-learning.discovery";
+                let receipt = screen
+                    .debug_bounds(detail)
+                    .expect("selected discovery receipt");
+                assert!(receipt.left() >= px(0.) && receipt.right() <= px(width));
+                assert!(receipt.bottom() <= px(1200.));
+                let focus = screen.update(|window, cx| window.focused(cx).unwrap());
+                screen.simulate_keystrokes("escape");
+                assert!(screen.debug_bounds(detail).is_none());
+                assert!(screen.update(|window, _| focus.is_focused(window)));
+                screen.simulate_keystrokes("enter");
+                assert_eq!(screen.debug_bounds(detail), Some(receipt));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD from Core's empty Usage publication"]
+    fn usage_feature_receipt_names_missing_reasoning_and_cache() {
+        let (data, dashboard) = published_dashboard();
+        let source = data
+            .features
+            .as_ref()
+            .expect("prepared feature publication");
+        assert!(!source.rows.is_empty() && source.rows.iter().all(|row| row.tokens.is_none()));
+        assert!(
+            source
+                .rows
+                .iter()
+                .all(|row| row.cache_read_tokens.is_none() && row.cache_write_tokens.is_none())
+        );
+        let report =
+            crate::usage::present(&Default::default(), &dashboard, data.as_of.get() as u64);
+        let Read::Ready(prepared) = &report.features else {
+            panic!("Overview lost the published feature evidence");
+        };
+        assert_eq!(prepared.as_ref(), source);
+        for row in &prepared.rows {
+            let lines = features::receipt(row, None);
+            let spoken = report_row_label(row.label.as_str().unwrap(), &lines);
+            for label in ["Reasoning", "Cache read", "Cache write"] {
+                let fields = lines
+                    .iter()
+                    .flat_map(|line| line.split(" · "))
+                    .filter(|field| field.starts_with(label))
+                    .collect::<Vec<_>>();
+                let expected = format!("{label} not reported");
+                assert_eq!(
+                    fields,
+                    [expected.as_str()],
+                    "{label} must explicitly report missing usage in the receipt"
+                );
+                assert!(
+                    spoken.contains(&expected),
+                    "spoken detail must include {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD with independently reported cache counts and no full token report"]
+    fn usage_feature_receipt_preserves_cache_without_token_totals() {
+        let (data, dashboard) = published_dashboard();
+        let evidence = data
+            .features
+            .as_ref()
+            .expect("prepared feature publication");
+        let report =
+            crate::usage::present(&Default::default(), &dashboard, data.as_of.get() as u64);
+        let Read::Ready(prepared) = &report.features else {
+            panic!("Overview lost the published feature evidence");
+        };
+        assert_eq!(prepared.revision, evidence.revision);
+        assert_eq!(prepared.as_of, evidence.as_of);
+        let rows = dashboard["features"]["rows"].as_array().unwrap();
+        assert!(
+            rows.iter().any(|row| row.get("tokens").is_none()
+                && (row["cacheReadTokens"].is_number() || row["cacheWriteTokens"].is_number())),
+            "the publication must include cache evidence without a token object"
+        );
+        for source in rows.iter().filter(|row| row.get("tokens").is_none()) {
+            let id = source["id"].as_str().unwrap();
+            let row = prepared
+                .rows
+                .iter()
+                .find(|row| row.id.as_str() == Some(id))
+                .unwrap();
+            assert!(row.tokens.is_none());
+            let lines = features::receipt(row, None);
+            let spoken = report_row_label(row.label.as_str().unwrap(), &lines);
+            let fields = lines
+                .iter()
+                .flat_map(|line| line.split(" · "))
+                .collect::<Vec<_>>();
+            assert!(fields.contains(&"Reasoning not reported"));
+            assert!(
+                !fields
+                    .iter()
+                    .any(|field| field.starts_with("Reported tokens")
+                        || field.starts_with("Input ")
+                        || field.starts_with("Output ")
+                        || field.starts_with("Hit ratio ")),
+                "cache evidence alone must not create token totals or a hit ratio"
+            );
+            for (label, key, count) in [
+                ("Cache read", "cacheReadTokens", row.cache_read_tokens),
+                ("Cache write", "cacheWriteTokens", row.cache_write_tokens),
+            ] {
+                let published = source.get(key).map(|n| n.as_f64().unwrap());
+                assert_eq!(
+                    count.map(|n| n.get()),
+                    published,
+                    "Desktop lost {key} during decoding"
+                );
+                let expected = match published {
+                    Some(0.) => format!("{label} 0 reported"),
+                    Some(n) => format!("{label} ≥{n}"),
+                    None => format!("{label} not reported"),
+                };
+                let prefix = format!("{label} ");
+                let matching = fields
+                    .iter()
+                    .copied()
+                    .filter(|field| field.starts_with(&prefix))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    matching,
+                    [expected.as_str()],
+                    "{label} must be independent of a full token report"
+                );
+                assert!(
+                    spoken.contains(&expected),
+                    "spoken detail must preserve {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD from a real sparse-token publication"]
+    fn usage_feature_receipt_preserves_sparse_token_coverage() {
+        let (data, dashboard) = published_dashboard();
+        let evidence = data
+            .features
+            .as_ref()
+            .expect("prepared feature publication");
+        let report =
+            crate::usage::present(&Default::default(), &dashboard, data.as_of.get() as u64);
+        let Read::Ready(prepared) = &report.features else {
+            panic!("Overview lost the published feature evidence");
+        };
+        assert_eq!(prepared.revision, evidence.revision);
+        assert!(
+            evidence.rows.iter().any(|row| {
+                row.tokens.as_ref().is_some_and(|tokens| {
+                    tokens.reasoning.get() == 0.
+                        || (tokens.cache.read.get() == 0. && row.cache_read_tokens.is_none())
+                        || (tokens.cache.write.get() == 0. && row.cache_write_tokens.is_none())
+                })
+            }),
+            "the publication did not exercise a normalized token zero"
+        );
+        for row in &evidence.rows {
+            let Some(tokens) = &row.tokens else { continue };
+            let displayed = prepared
+                .rows
+                .iter()
+                .find(|other| other.id == row.id)
+                .unwrap();
+            let lines = features::receipt(displayed, None);
+            let spoken = report_row_label(displayed.label.as_str().unwrap(), &lines);
+            let fields = lines
+                .iter()
+                .flat_map(|line| line.split(" · "))
+                .collect::<Vec<_>>();
+            for (label, value, independent) in [
+                ("Reasoning", tokens.reasoning, None),
+                ("Cache read", tokens.cache.read, row.cache_read_tokens),
+                ("Cache write", tokens.cache.write, row.cache_write_tokens),
+            ] {
+                if independent.is_some_and(|n| n.get() == 0.) {
+                    let zero = format!("{label} 0 reported");
+                    assert!(
+                        fields.contains(&zero.as_str()),
+                        "{label} must preserve a measured zero"
+                    );
+                    assert!(spoken.contains(&zero));
+                    assert!(!spoken.contains(&format!("{label} not reported")));
+                    continue;
+                }
+                let value = independent.unwrap_or(value);
+                let expected = if value.get() == 0. {
+                    format!("{label} not reported")
+                } else {
+                    format!("{label} ≥{}", value.get())
+                };
+                assert!(
+                    fields.contains(&expected.as_str()),
+                    "{label} must distinguish an unreported field from a known lower bound"
+                );
+                assert!(spoken.contains(&expected));
+                assert!(!spoken.contains(&format!("{label} 0 reported")));
+            }
+        }
+    }
+
+    #[gpui::test]
+    #[ignore = "requires YCODING_TEST_USAGE_DASHBOARD from Core's empty Usage publication"]
+    fn usage_feature_comparison_reads_the_published_dashboard(cx: &mut gpui::TestAppContext) {
+        let (data, dashboard) = published_dashboard();
+        let evidence = data
+            .features
+            .as_ref()
+            .expect("prepared feature publication");
+        assert_eq!(evidence.status.as_str(), Some("no_observations"));
+        assert_eq!(evidence.collection.as_str(), Some("undecided"));
+        let report =
+            crate::usage::present(&Default::default(), &dashboard, data.as_of.get() as u64);
+        let Read::Ready(prepared) = &report.features else {
+            panic!("Overview lost the published feature evidence");
+        };
+        assert_eq!(prepared.as_ref(), evidence);
+        let harness = evidence
+            .rows
+            .iter()
+            .find(|row| row.id.as_str() == Some("service.harness"))
+            .unwrap();
+        let lines = features::receipt(harness, None);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == harness.receipt.as_str().unwrap())
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Verified not reported"))
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains('$') || line.contains("0 of 0 verified"))
+        );
+
+        let available_at_900_by_820 = 820. - crate::presentation::tokens::STATUS_STRIP - 162.;
+        for (theme, width, rem, filtered_height) in [
+            ("dark", 612., 16., available_at_900_by_820),
+            ("dark", 940., 16., 1200.),
+            ("dark", 480., 20., 1200.),
+            ("light", 940., 16., 1200.),
+            ("light", 480., 20., 1200.),
+            ("light", 612., 16., available_at_900_by_820),
+        ] {
+            let (page, screen) = cx.add_window_view(|window, _| {
+                window.set_rem_size(px(rem));
+                Evidence(report.clone(), theme)
+            });
+            screen.simulate_resize(gpui::size(px(width), px(1200.)));
+            screen.run_until_parked();
+            let click = |screen: &mut gpui::VisualTestContext, id| {
+                let button = screen
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("missing {id}"));
+                assert!(button.left() >= px(0.) && button.right() <= px(width));
+                screen.simulate_click(button.center(), Default::default());
+                screen.run_until_parked();
+            };
+            assert!(
+                screen
+                    .debug_bounds("usage-features-no_observations")
+                    .is_some()
+            );
+            click(screen, "usage-features-toggle");
+            click(screen, "usage-feature-service.harness");
+            let details = screen.debug_bounds("usage-feature-receipt").unwrap();
+            let list = screen.debug_bounds("usage-feature-list").unwrap();
+            assert!(details.right() <= px(width) && details.bottom() <= px(1200.));
+            if width < 700. {
+                assert!(details.top() >= list.bottom());
+            } else {
+                assert!(details.left() >= list.right());
+            }
+            screen.simulate_keystrokes("up");
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-detail-service.recall")
+                    .is_some()
+            );
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-detail-service.harness")
+                    .is_none()
+            );
+            screen.simulate_keystrokes("down");
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-detail-service.harness")
+                    .is_some()
+            );
+            assert_eq!(screen.debug_bounds("usage-feature-receipt"), Some(details));
+            click(screen, "usage-features-sort");
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-detail-service.harness")
+                    .is_some()
+            );
+            click(screen, "usage-features-harness");
+            screen.simulate_resize(gpui::size(px(width), px(filtered_height)));
+            screen.run_until_parked();
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-service.provider")
+                    .is_none()
+            );
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-service.recall")
+                    .is_none()
+            );
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-analytics.telemetry")
+                    .is_none()
+            );
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-detail-service.harness")
+                    .is_some()
+            );
+            click(screen, "usage-feature-service.harness");
+            let anchor = screen
+                .debug_bounds("usage-feature-service.harness")
+                .unwrap();
+            let filtered = screen.debug_bounds("usage-feature-list").unwrap();
+            let receipt = screen.debug_bounds("usage-feature-receipt").unwrap();
+            assert!(anchor.top() >= filtered.top() && anchor.bottom() <= filtered.bottom());
+            if width < 700. {
+                assert!(
+                    filtered.size.height <= anchor.size.height + px(8.),
+                    "one Harness² row must not reserve unused slots: list {filtered:?}, row {anchor:?}"
+                );
+                assert!(receipt.top() >= filtered.bottom());
+            } else {
+                assert!(receipt.left() >= filtered.right());
+            }
+            assert!(
+                receipt.size.height >= anchor.size.height
+                    && receipt.bottom() <= px(filtered_height)
+                    && receipt.left() >= px(0.)
+                    && receipt.right() <= px(width),
+                "the filtered receipt must fit above the status strip: {receipt:?} in {width} × {filtered_height}"
+            );
+            let focus = screen.update(|window, cx| window.focused(cx).unwrap());
+            page.update(screen, |page, cx| {
+                page.0 =
+                    crate::usage::present(&Default::default(), &dashboard, data.as_of.get() as u64);
+                cx.notify();
+            });
+            screen.run_until_parked();
+            assert_eq!(
+                screen.debug_bounds("usage-feature-service.harness"),
+                Some(anchor)
+            );
+            assert_eq!(screen.debug_bounds("usage-feature-list"), Some(filtered));
+            assert_eq!(screen.debug_bounds("usage-feature-receipt"), Some(receipt));
+            assert!(screen.update(|window, _| focus.is_focused(window)));
+            screen.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                is_held: true,
+                prefer_character_input: false,
+            });
+            assert!(screen.debug_bounds("usage-feature-receipt").is_some());
+            screen.simulate_keystrokes("escape");
+            assert!(screen.debug_bounds("usage-feature-receipt").is_none());
+            assert!(screen.update(|window, _| focus.is_focused(window)));
+            screen.simulate_keystrokes("enter");
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-detail-service.harness")
+                    .is_some()
+            );
+            click(screen, "usage-features-close");
+            assert!(screen.debug_bounds("usage-feature-receipt").is_none());
+            assert!(screen.update(|window, _| focus.is_focused(window)));
+            click(screen, "usage-feature-service.harness");
+            assert_eq!(screen.debug_bounds("usage-feature-receipt"), Some(receipt));
+            click(screen, "usage-feature-receipt");
+            let reader = screen.update(|window, cx| window.focused(cx).unwrap());
+            assert!(!screen.update(|window, _| focus.is_focused(window)));
+            screen.simulate_keystrokes("pagedown");
+            assert!(screen.update(|window, _| reader.is_focused(window)));
+            assert_eq!(
+                screen.debug_bounds("usage-feature-service.harness"),
+                Some(anchor)
+            );
+            screen.simulate_keystrokes("escape");
+            assert!(screen.debug_bounds("usage-feature-receipt").is_none());
+            assert!(screen.update(|window, _| focus.is_focused(window)));
+            click(screen, "usage-features-filters");
+            assert!(
+                screen
+                    .debug_bounds("usage-features-Feature revision")
+                    .is_some()
+            );
+            assert!(screen.debug_bounds("usage-features-Build").is_none());
+            click(screen, "usage-features-Evidence");
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-service.harness")
+                    .is_none()
+            );
+            assert!(screen.debug_bounds("usage-feature-receipt").is_none());
+            click(screen, "usage-features-clear");
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-service.provider")
+                    .is_some()
+            );
+            assert!(
+                screen
+                    .debug_bounds("usage-feature-service.harness")
+                    .is_some()
+            );
+            click(screen, "usage-features-toggle");
+            assert!(screen.debug_bounds("usage-feature-list").is_none());
+        }
+    }
 
     #[test]
     fn usage_stat_captions_distinguish_counts_from_cost() {
@@ -4342,6 +5041,93 @@ mod tests {
     }
 
     #[gpui::test]
+    fn revamp_usage_chart_heading_tracks_the_selected_period_and_zone(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{gpui_view::spoken_log, usage::Report};
+
+        struct PeriodPage(State);
+
+        impl Render for PeriodPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                spoken_log::take();
+                div().size_full().flex().flex_col().child(render(
+                    &self.0,
+                    Rc::new(|_| panic!("reading the period must not dispatch an action")),
+                    crate::presentation::shell_palette("dark", false),
+                    window.viewport_size().width,
+                    false,
+                    window,
+                    cx,
+                ))
+            }
+        }
+
+        let (page, screen) = cx.add_window_view(|_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 7,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage_query.view = View::Hourly;
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 7,
+                value: Report {
+                    bars: vec![ReportBar {
+                        label: "2024-02-29T08:00 UTC".into(),
+                        input_tokens: 10,
+                        output_tokens: 2,
+                        total_tokens: 12,
+                        tokens_reported: true,
+                        bounds: Default::default(),
+                        cost: Spend::Unreported,
+                        requests: 1,
+                        key: Some("2024-02-29T08:00:00.000Z".into()),
+                        workspace: None,
+                        session_id: None,
+                    }],
+                    ..Default::default()
+                },
+            });
+            PeriodPage(state)
+        });
+        screen.simulate_resize(gpui::size(px(950.), px(816.)));
+        for (control, expected) in [
+            (Control::SetRange(None), "All time · UTC"),
+            (Control::SetRange(Some(1)), "Today · UTC"),
+            (Control::SetRange(Some(7)), "Last 7 days · UTC"),
+            (Control::Select(View::Monthly), "Last 7 days · UTC"),
+            (Control::SetRange(Some(30)), "Last 30 days · UTC"),
+            (
+                Control::CustomRange("2024-02-29..2024-03-02".into()),
+                "2024-02-29 – 2024-03-01 UTC",
+            ),
+            (Control::Select(View::Hourly), "2024-02-29 – 2024-03-01 UTC"),
+            (Control::Select(View::Models), "Activity"),
+        ] {
+            page.update(screen, |page, cx| {
+                page.0.usage_query.change(control, None).unwrap();
+                cx.notify();
+            });
+            screen.run_until_parked();
+            assert!(screen.debug_bounds("usage-report-chart").is_some());
+            let headings = spoken_log::names()
+                .into_iter()
+                .filter(|heading| heading.contains(" · max "))
+                .collect::<Vec<_>>();
+            assert_eq!(headings, [format!("{expected} · max 100 tokens")]);
+        }
+    }
+
+    #[gpui::test]
     fn header_range_and_period_nav_do_not_overlap_on_monthly_or_narrow_widths(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -4481,6 +5267,88 @@ mod tests {
             .debug_bounds("usage-quota-track-0")
             .expect("quota progress track");
         assert_eq!(track.size.height, px(7.));
+    }
+
+    #[gpui::test]
+    fn calendar_reports_keep_loading_distinct_from_zero_and_render_the_period_provider_legend(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::present;
+        use serde_json::json;
+        struct Calendar(State, f32, &'static str);
+        impl Render for Calendar {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(self.1))
+                    .h(px(816.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.0,
+                        Rc::new(|_| {}),
+                        crate::presentation::shell_palette(self.2, false),
+                        px(self.1),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+        for (width, theme) in [(950., "light"), (1363., "dark")] {
+            let (page, cx) = cx.add_window_view(move |_, _| {
+                let mut state = State {
+                    page: crate::ui::Page::Usage,
+                    ..Default::default()
+                };
+                state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                    revision: 9,
+                    version: "local".into(),
+                    pid: 1,
+                };
+                state.usage_query.view = View::Monthly;
+                state.usage = Read::Ready(crate::ui::AtRevision {
+                    revision: 9,
+                    value: present(
+                        &state.usage_query,
+                        &json!({"status":"ready","asOf":10,"revision":"r1"}),
+                        10,
+                    ),
+                });
+                Calendar(state, width, theme)
+            });
+            assert!(cx.debug_bounds("usage-report-chart-pending").is_some());
+            assert!(cx.debug_bounds("usage-report-bar-0").is_none());
+            assert!(cx.debug_bounds("usage-report-providers").is_none());
+            let data = json!({"status":"ready","asOf":20,"revision":"r2",
+                "breakdown":{"scope":"backend","group":"month","total":{"logical":7},"rowCount":2,
+                    "rows":[{"key":"2026-10","label":"2026-10","logical":3},{"key":"2026-11","label":"2026-11","logical":4}]},
+                "monthly":{"scope":"backend","group":"provider","total":{"logical":7},"rowCount":3,
+                    "rows":[{"key":"alpha","label":"alpha","dimensions":{"group":"provider","providerID":"alpha"},"logical":4},
+                        {"key":"beta","label":"beta","dimensions":{"group":"provider","providerID":"beta"},"logical":2},
+                        {"key":"other","label":"other","dimensions":{"group":"provider","providerID":"other"},"logical":1}]}});
+            for scope in ["backend", "session", "backend"] {
+                let mut next = data.clone();
+                next["monthly"]["scope"] = json!(scope);
+                page.update(cx, |page, cx| {
+                    page.0.usage = Read::Ready(crate::ui::AtRevision {
+                        revision: 9,
+                        value: present(&page.0.usage_query, &next, 20),
+                    });
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("usage-report-chart-pending").is_none());
+                assert!(cx.debug_bounds("usage-report-bar-0").is_some());
+                assert_eq!(
+                    cx.debug_bounds("usage-report-providers").is_some(),
+                    scope == "backend"
+                );
+            }
+        }
     }
 
     #[gpui::test]

@@ -2,6 +2,7 @@ use super::document::Document;
 use ring::digest::{SHA256, digest};
 use std::collections::HashSet;
 
+pub const CHUNK_REVISION: &str = "chunk-v1";
 const TARGET_TOKENS: usize = 192;
 const MAX_CHUNK_TOKENS: usize = 256;
 const HARD_MAX_TOKENS: usize = 380;
@@ -11,6 +12,7 @@ const NEAR_DUPLICATE_JACCARD: f64 = 0.90;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
     pub heading_path: Vec<String>,
+    pub section: Option<std::ops::Range<usize>>,
     pub text: String,
     pub hash: String,
 }
@@ -127,6 +129,7 @@ pub fn parse(doc: &Document) -> Parsed {
                 continue;
             }
 
+            let first = raw_chunks.len();
             let mut current = String::new();
             let mut current_tokens = 0usize;
             for block in &section.blocks {
@@ -171,6 +174,9 @@ pub fn parse(doc: &Document) -> Parsed {
                     section.heading_path.clone(),
                     join_prefix(&prefix, current.trim()),
                 ));
+            }
+            for chunk in &mut raw_chunks[first..] {
+                chunk.section.clone_from(&section.span);
             }
         }
     }
@@ -261,6 +267,7 @@ fn join_prefix(prefix: &str, body: &str) -> String {
 }
 
 struct Section {
+    span: Option<std::ops::Range<usize>>,
     heading_path: Vec<String>,
     blocks: Vec<String>,
 }
@@ -282,7 +289,12 @@ fn split_sections(body: &str) -> Vec<Section> {
         }
     };
 
-    for line in body.lines() {
+    let mut start = 0;
+    let mut offset = 0;
+    for raw in body.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let position = offset;
+        offset += raw.len();
         let trimmed = line.trim_start();
         if let Some((fence_ch, fence_len)) = fence {
             current_block.push(line);
@@ -304,6 +316,7 @@ fn split_sections(body: &str) -> Vec<Section> {
             flush_block(&mut blocks, &mut current_block);
             if !blocks.is_empty() || !stack.is_empty() {
                 sections.push(Section {
+                    span: (!stack.is_empty() && !blocks.is_empty()).then_some(start..position),
                     heading_path: stack.iter().map(|(_, h)| h.clone()).collect(),
                     blocks: std::mem::take(&mut blocks),
                 });
@@ -311,6 +324,7 @@ fn split_sections(body: &str) -> Vec<Section> {
             while stack.last().is_some_and(|(prev, _)| *prev >= level) {
                 stack.pop();
             }
+            start = position;
             stack.push((level, heading));
             continue;
         }
@@ -325,6 +339,8 @@ fn split_sections(body: &str) -> Vec<Section> {
     flush_block(&mut blocks, &mut current_block);
     if !blocks.is_empty() || !stack.is_empty() {
         sections.push(Section {
+            span: (fence.is_none() && !stack.is_empty() && !blocks.is_empty())
+                .then_some(start..body.len()),
             heading_path: stack.iter().map(|(_, h)| h.clone()).collect(),
             blocks,
         });
@@ -442,12 +458,13 @@ fn make_chunk(heading_path: Vec<String>, text: String) -> Chunk {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    let hash: String = digest(&SHA256, format!("chunk-v1:{normalized}").as_bytes())
+    let hash: String = digest(&SHA256, format!("{CHUNK_REVISION}:{normalized}").as_bytes())
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
     Chunk {
+        section: None,
         heading_path,
         text,
         hash,

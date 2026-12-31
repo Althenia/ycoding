@@ -910,7 +910,7 @@ async fn launch(
         .await
         .map_err(crate::session_subagent::failure)?;
     Ok(v5::SessionSubagentLaunchResult {
-        data: convert::task(&task).map_err(|error| Failure::Unavailable(error.to_string()))?,
+        data: crate::session_subagent::task_reply(&core.orchestration, &task, None).await?,
     })
 }
 
@@ -946,7 +946,8 @@ async fn switch_child_model(
         .await
         .map_err(child_switch_failure)?;
     Ok(v5::SessionSubagentSwitchModelResult {
-        data: crate::session_subagent::numbered(&core.orchestration, &task)?,
+        data: crate::session_subagent::task_reply(&core.orchestration, &task, Some(&invocation))
+            .await?,
     })
 }
 

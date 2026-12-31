@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, time::Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use ycoding_client::live_deltas::{
     DeltaKey, DeltaPart, LIVE_METADATA, LiveOverlay, Offer, REREAD_EVERY, delta_offset,
 };
@@ -195,7 +195,31 @@ impl TranscriptOverlay {
                         executed,
                     );
                 }
-                let progress = tool_progress_text(payload);
+                let key = (
+                    session_id.to_owned(),
+                    message_id.to_owned(),
+                    call_id.to_owned(),
+                );
+                if self
+                    .tool_names
+                    .get(&key)
+                    .is_some_and(|name| matches!(name.as_str(), "execute" | "image_gen"))
+                    && crate::video::calls(&payload["structured"]).next().is_some()
+                {
+                    self.tool_names.insert(key.clone(), "video_gen".into());
+                }
+                if self
+                    .tool_names
+                    .get(&key)
+                    .is_some_and(|name| name == "execute")
+                    && crate::workspace::image_calls(&payload["structured"])
+                        .next()
+                        .is_some()
+                {
+                    self.tool_names.insert(key.clone(), "image_gen".into());
+                }
+                let progress =
+                    tool_progress_text(payload, self.tool_names.get(&key).map(String::as_str));
                 self.apply_fragment(
                     session_id,
                     message_id,
@@ -341,6 +365,33 @@ impl TranscriptOverlay {
                         }
                         Some("tool") => {
                             if let Some(call_id) = item.get("id").and_then(Value::as_str) {
+                                let key = (
+                                    session_id.to_owned(),
+                                    message_id.to_owned(),
+                                    call_id.to_owned(),
+                                );
+                                if let Some(name) = item["name"].as_str() {
+                                    let name = if name == "execute"
+                                        && crate::video::calls(&live["tool"][call_id]["structured"])
+                                            .next()
+                                            .is_some()
+                                    {
+                                        "video_gen"
+                                    } else if name == "execute"
+                                        && crate::workspace::image_calls(
+                                            &live["tool"][call_id]["structured"],
+                                        )
+                                        .next()
+                                        .is_some()
+                                    {
+                                        "image_gen"
+                                    } else {
+                                        name
+                                    };
+                                    self.tool_names
+                                        .entry(key.clone())
+                                        .or_insert_with(|| name.to_owned());
+                                }
                                 let status = item
                                     .get("state")
                                     .and_then(|state| state.get("status"))
@@ -352,11 +403,8 @@ impl TranscriptOverlay {
                                     Some("completed" | "error") => {
                                         settled_parts.push(DeltaPart::ToolInput(call_id.into()));
                                         settled_parts.push(DeltaPart::ToolProgress(call_id.into()));
-                                        self.tool_names.remove(&(
-                                            session_id.to_owned(),
-                                            message_id.to_owned(),
-                                            call_id.to_owned(),
-                                        ));
+                                        self.tool_names.remove(&key);
+                                        self.tool_executed.remove(&key);
                                     }
                                     _ => {}
                                 }
@@ -402,9 +450,25 @@ impl TranscriptOverlay {
             if (tool.get("content").is_some() || tool.get("structured").is_some())
                 && !self.inner.holds(&key)
             {
-                let text = tool_progress_text(
-                    &json!({"content": tool["content"], "structured": tool["structured"]}),
-                );
+                if tool.get("input").is_some()
+                    && message["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part["type"] == "tool"
+                                && part["id"] == call.as_str()
+                                && part["name"] == "execute"
+                                && part["state"]["status"] == "streaming"
+                        })
+                    })
+                {
+                    continue;
+                }
+                let name = message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|part| part["type"] == "tool" && part["id"] == call.as_str())
+                    .and_then(|part| part["name"].as_str());
+                let text = tool_progress_text(tool, name);
                 self.apply_fragment(session_id, message_id, progress, None, &text);
             }
         }
@@ -655,7 +719,20 @@ fn apply_tool_input(
     executed: Option<bool>,
     content: &str,
 ) {
-    let safe = if matches!(name, "shell" | "bash") {
+    let safe = if matches!(name, "image_gen" | "video_gen" | "execute")
+        || name == "tool"
+            && (content.contains("image_gen")
+                || content.contains("video_gen")
+                || content.contains("jobID")
+                || content.contains("ycoding-attachment://")
+                || serde_json::from_str::<Value>(content)
+                    .ok()
+                    .is_none_or(|input| {
+                        input.get("prompt").is_some() || input.get("code").is_some()
+                    }))
+    {
+        String::new()
+    } else if matches!(name, "shell" | "bash") {
         serde_json::from_str::<Value>(content)
             .ok()
             .filter(Value::is_object)
@@ -694,6 +771,16 @@ fn apply_tool_input(
     });
 }
 
+fn image_route(progress: &str) -> Option<&'static str> {
+    match progress {
+        "Generating with GPT Image · ChatGPT subscription" => Some("GPT Image · ChatGPT"),
+        "Generating with Nano Banana · Antigravity CLI subscription" => {
+            Some("Nano Banana · Antigravity")
+        }
+        _ => None,
+    }
+}
+
 fn apply_tool_progress(
     parts: &mut Vec<ui::MessagePart>,
     call_id: &str,
@@ -701,7 +788,14 @@ fn apply_tool_progress(
     executed: Option<bool>,
     content: &str,
 ) {
-    let lines = if content.is_empty() {
+    let route = image_route(content);
+    let image_progress = |action: &str| match route {
+        Some(route) => format!("{action} · {route}"),
+        None => action.to_owned(),
+    };
+    let lines = if name == "image_gen" {
+        vec![image_progress("Creating image…")]
+    } else if content.is_empty() {
         Vec::new()
     } else {
         vec![content.to_owned()]
@@ -710,8 +804,13 @@ fn apply_tool_progress(
         if let ui::MessagePart::Tool {
             id,
             status,
+            input,
+            name: existing_name,
             content: existing,
             executed: existing_executed,
+            structured,
+            result,
+            error,
             ..
         } = part
             && id == call_id
@@ -721,6 +820,21 @@ fn apply_tool_progress(
             }
             if executed.is_some() {
                 *existing_executed = executed;
+            }
+            if name != "video_gen" && existing_name == "image_gen" && !existing.is_empty() {
+                if route.is_some()
+                    && matches!(existing[0].as_str(), "Creating image…" | "Editing image…")
+                {
+                    existing[0] = image_progress(&existing[0]);
+                }
+                return;
+            }
+            if matches!(name, "image_gen" | "video_gen") {
+                input.clear();
+                *existing_name = name.to_owned();
+                *structured = None;
+                *result = None;
+                *error = None;
             }
             *existing = lines;
             return;
@@ -740,7 +854,24 @@ fn apply_tool_progress(
     });
 }
 
-fn tool_progress_text(payload: &Value) -> String {
+fn tool_progress_text(payload: &Value, name: Option<&str>) -> String {
+    let structured = &payload["structured"];
+    if name == Some("video_gen")
+        || structured.get("video").is_some()
+        || crate::video::calls(structured).next().is_some()
+    {
+        return crate::video::progress(structured).unwrap_or_else(|| "Preparing video…".into());
+    }
+    if crate::workspace::image_calls(&payload["structured"])
+        .next()
+        .is_some()
+    {
+        return payload["content"][0]["text"]
+            .as_str()
+            .filter(|progress| image_route(progress).is_some())
+            .unwrap_or("Creating image…")
+            .into();
+    }
     let mut lines = Vec::new();
     if let Some(items) = payload.get("content").and_then(Value::as_array) {
         for item in items {
@@ -849,6 +980,170 @@ mod tests {
         assert!(
             matches!(&parts[..], [ui::MessagePart::Tool { input, .. }] if input.contains("Build project"))
         );
+    }
+
+    #[test]
+    fn generated_image_resume_hides_partial_tool_input_and_progress_without_a_start_event() {
+        for (name, status) in [
+            ("image_gen", "running"),
+            ("execute", "streaming"),
+            ("execute", "running"),
+        ] {
+            let mut snapshot = live_snapshot(json!({"tool":{"call_1":{
+                "input":"private-partial", "content":[{"type":"text", "text":"private-result"}],
+                "structured":{}
+            }}}));
+            if name == "execute" && status == "running" {
+                snapshot[0]["metadata"][LIVE_METADATA]["tool"]["call_1"]["structured"] =
+                    json!({"toolCalls":[{"name":"image_gen","status":"running"}]});
+            }
+            snapshot[0]["content"] = json!([{"type":"tool", "id":"call_1", "name":name,
+                "state":{"status":status, "input":"private-partial"}}]);
+            let mut overlay = TranscriptOverlay::default();
+            overlay.reconcile_snapshot("ses_1", &snapshot);
+            let mut messages = Vec::new();
+            overlay.apply_to_messages("ses_1", &mut messages);
+            assert!(!messages.is_empty());
+            let body = crate::view::transcript_body(&messages[0], false);
+            assert!(!body.contains("private-"));
+            if status == "running" {
+                assert!(body.contains("Creating image"));
+            }
+        }
+        let mut parts = Vec::new();
+        apply_tool_progress(
+            &mut parts,
+            "draw",
+            "image_gen",
+            Some(false),
+            "Generating with Nano Banana · Antigravity CLI subscription",
+        );
+        assert!(
+            matches!(&parts[..], [ui::MessagePart::Tool {content,..}] if content[0].contains("Nano Banana · Antigravity"))
+        );
+        let mut unknown = Vec::new();
+        apply_tool_input(&mut unknown, "other", "tool", None, r#"{"cmd":"ls"}"#);
+        assert!(
+            matches!(&unknown[..], [ui::MessagePart::Tool {input,..}] if input == r#"{"cmd":"ls"}"#)
+        );
+    }
+
+    #[test]
+    fn generated_video_direct_and_code_mode_progress_use_only_structured_estimates() {
+        use crate::ui_state_tests::{CLIP, video_receipt};
+        for name in ["video_gen", "execute"] {
+            let mut overlay = TranscriptOverlay::default();
+            let mut messages = Vec::new();
+            let video = video_receipt(CLIP, 2, "submitting");
+            let structured = if name == "execute" {
+                json!({"toolCalls":[{"id":"inner","index":0,"name":"video_gen","tool":"video_gen","status":"running",
+                    "input":{"prompt":"private-brief"},"structured":{"video":video}}]})
+            } else {
+                json!({"video":video})
+            };
+            for (kind, mut data) in [
+                (
+                    "session.tool.input.started",
+                    json!({"name":name,"executed":false}),
+                ),
+                (
+                    "session.tool.input.delta",
+                    json!({"delta":r#"{"prompt":"private-brief","code":"private-script"}"#}),
+                ),
+                (
+                    "session.tool.progress",
+                    json!({"structured":structured,"content":[{"type":"text","text":"private-echo 94%"}]}),
+                ),
+            ] {
+                data["sessionID"] = json!("ses_art");
+                data["assistantMessageID"] = json!("msg_art");
+                data["callID"] = json!("clip");
+                overlay.observe_event(&json!({"type":kind,"data":data}), Some("ses_art"));
+                overlay.apply_to_messages("ses_art", &mut messages);
+                assert!(!format!("{messages:?}").contains("private-"));
+            }
+            let text = crate::view::transcript_body(&messages[0], false);
+            for field in [
+                "Submitting",
+                "Flow",
+                "Omni Flash 1.2",
+                "3 s",
+                "360p",
+                "16:9",
+                "7 credits estimated",
+            ] {
+                assert!(text.contains(field), "missing {field}");
+            }
+            assert!(!text.contains('%') && !text.contains("vid_") && !text.contains("confirmed"));
+        }
+    }
+
+    #[test]
+    fn generated_video_code_mode_shows_the_estimate_after_an_earlier_image_call() {
+        use crate::ui_state_tests::{CLIP, video_receipt};
+        let calls = json!([{"name":"image_gen","id":"first","index":0,"tool":"image_gen","status":"running"}]);
+        let mut both = calls.clone();
+        both[0]["status"] = json!("completed");
+        both.as_array_mut().unwrap().push(json!({"name":"video_gen","id":"next","index":1,"tool":"video_gen","status":"running",
+            "structured":{"video":video_receipt(CLIP,1,"queued")},"input":{"prompt":"private-brief"}}));
+        let mut overlay = TranscriptOverlay::default();
+        let mut messages = Vec::new();
+        for (kind, mut data) in [
+            (
+                "session.tool.input.started",
+                json!({"name":"execute","executed":false}),
+            ),
+            (
+                "session.tool.progress",
+                json!({"structured":{"toolCalls":calls}}),
+            ),
+            (
+                "session.tool.progress",
+                json!({"structured":{"toolCalls":both},"content":[{"type":"text","text":"private-echo 96%"}]}),
+            ),
+        ] {
+            data["sessionID"] = json!("ses_art");
+            data["assistantMessageID"] = json!("msg_art");
+            data["callID"] = json!("code");
+            overlay.observe_event(&json!({"type":kind,"data":data}), Some("ses_art"));
+            overlay.apply_to_messages("ses_art", &mut messages);
+        }
+        let body = crate::view::transcript_body(&messages[0], false);
+        assert!(body.contains("7 credits estimated") && body.contains("Omni Flash 1.2"));
+        assert!(!body.contains("private-") && !body.contains("96%") && !body.contains("vid_"));
+        assert!(ui::image_targets(&messages).is_empty());
+    }
+
+    #[test]
+    fn generated_image_progress_is_indeterminate_and_hides_prompts_even_before_settlement() {
+        for name in ["image_gen", "execute"] {
+            let mut overlay = TranscriptOverlay::default();
+            let mut messages = Vec::new();
+            for (kind, mut data) in [
+                (
+                    "session.tool.input.started",
+                    json!({"name":name,"executed":false}),
+                ),
+                (
+                    "session.tool.input.delta",
+                    json!({"delta":r#"{"code":"return tools.image_gen({prompt: 'private-script'})","prompt":"private-brief"}"#}),
+                ),
+                (
+                    "session.tool.progress",
+                    json!({"structured":{"toolCalls":[{"name":"image_gen", "tool":"image_gen", "status":"running", "input":{"prompt":"private-inner"}}]}, "content":[{"type":"text", "text":"private-echo 80%"}]}),
+                ),
+            ] {
+                data["sessionID"] = json!("ses_art");
+                data["assistantMessageID"] = json!("msg_art");
+                data["callID"] = json!("draw");
+                overlay.observe_event(&json!({"type":kind, "data":data}), Some("ses_art"));
+                overlay.apply_to_messages("ses_art", &mut messages);
+                assert!(!format!("{messages:?}").contains("private-"));
+            }
+            let text = crate::view::transcript_body(&messages[0], false);
+            assert!(text.contains("image") && text.contains("running") && !text.contains('%'));
+            assert!(ui::image_targets(&messages).is_empty());
+        }
     }
 
     #[test]

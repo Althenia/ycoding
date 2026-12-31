@@ -1,17 +1,21 @@
-use super::{Local, antigravity, compaction::Helper, publish};
+use super::{Local, antigravity, compaction::Helper};
 use crate::{
     session::{
         compaction_gate, context_pressure,
+        generation_meter::Outcome,
         helper_generation::{Generate, Generation, Request, units},
-        projector, prompt_cache, provider_request, usage,
+        projector, prompt_cache, provider_request,
         usage_attribution::Attribution,
     },
-    tools::{code_mode::Cancellation, policy::helper::CompactionScope},
+    tools::{
+        code_mode::Cancellation,
+        policy::helper::{CompactionScope, Metering},
+    },
 };
 use futures_util::FutureExt;
-use std::{collections::BTreeMap, sync::Arc};
-use ycoding_ai::llm;
-use ycoding_schema::{DomainEncode, JsonValue, ObjectEncoder, session, session_message};
+use std::collections::BTreeMap;
+use ycoding_ai::{llm, route::Handoff};
+use ycoding_schema::{DomainEncode, JsonValue, session, session_message};
 
 pub(super) struct StreamInput<'a> {
     pub helper: &'a Helper,
@@ -39,9 +43,13 @@ impl Local {
         let services = &self.0.services;
         let helper = input.helper;
         let session = input.session;
-        let info = services.store.get(session).ok()??;
+        let info = services.store.get_async(session).await.ok()??;
         let input_id = if input.source == "goal" {
-            match services.store.latest(session, "user").ok()? {
+            match self
+                .read_session(session, |store, id| Ok(store.latest(id, "user")?))
+                .await
+                .ok()?
+            {
                 Some(session_message::Info::User(user)) => Some(user.id),
                 _ => None,
             }
@@ -123,42 +131,51 @@ impl Local {
             settled: false,
             cancelled: false,
         };
-        let mut length = 0;
-        let mut finishes = Vec::new();
-        let clock = services.clock.clone();
-        let mut meter = services.generation.start(
-            session.clone(),
-            pending.id.clone(),
-            1,
-            helper.selection.clone(),
-            Arc::new(move || clock.nanos()),
-        );
-        meter.waiting(services.clock.nanos());
-        let reading = async {
-            let opened = match input.cancellation {
-                Some(cancellation) => futures_util::select_biased! {
-                    _ = cancellation.cancelled().fuse() => None,
-                    opened = services.executor.stream(&request).fuse() => Some(opened),
-                },
-                None => Some(services.executor.stream(&request).await),
-            };
-            match opened {
-                None => streamed.cancelled = true,
-                Some(Err(_)) => streamed.failed = true,
-                Some(Ok(mut stream)) => loop {
+        let handoff = Handoff::new(false, None);
+        let mut settlement = Metering {
+            store: &services.store,
+            generation: &services.generation,
+            clock: &services.clock,
+            source: input.source,
+            agent: input.agent,
+            input_id: input_id.as_ref(),
+            request: &request,
+            costs: &helper.costs,
+        }
+        .start(begin, pending, Some(handoff.clone()));
+        let ended = {
+            let reading = async {
+                let mut length = 0;
+                let open = services.executor.stream_observed(&request, handoff);
+                let opened = match input.cancellation {
+                    Some(cancellation) => futures_util::select_biased! {
+                        _ = cancellation.cancelled().fuse() => None,
+                        opened = open.fuse() => Some(opened),
+                    },
+                    None => Some(open.await),
+                };
+                match opened {
+                    None => {
+                        streamed.cancelled = true;
+                        return;
+                    }
+                    Some(Err(_)) => {
+                        streamed.failed = true;
+                        return;
+                    }
+                    Some(Ok(stream)) => settlement.opened(stream),
+                }
+                loop {
                     let next = match input.cancellation {
                         Some(cancellation) => futures_util::select_biased! {
                             _ = cancellation.cancelled().fuse() => {
                                 streamed.cancelled = true;
                                 break;
                             }
-                            next = stream.next().fuse() => next,
+                            next = settlement.next().fuse() => next,
                         },
-                        None => stream.next().await,
+                        None => settlement.next().await,
                     };
-                    if let Ok(Some(event)) = &next {
-                        meter.observe(event, services.clock.nanos());
-                    }
                     match next {
                         Ok(Some(llm::Event::TextDelta(delta))) => {
                             let text = delta.text.to_utf8().unwrap_or_default();
@@ -171,9 +188,6 @@ impl Local {
                             }
                         }
                         Ok(Some(llm::Event::ProviderError { .. })) => streamed.failed = true,
-                        Ok(Some(llm::Event::StepFinish {
-                            finish: settled, ..
-                        })) => finishes.push(settled),
                         Ok(Some(llm::Event::Finish(settled))) => {
                             streamed.settled = true;
                             if input.require_stop && settled.reason != llm::FinishReason::Stop {
@@ -187,93 +201,28 @@ impl Local {
                             break;
                         }
                     }
-                },
-            }
-        };
-        let ended = match input.deadline {
-            Some(deadline) => crate::exec::timeout_at(deadline, reading).await.is_ok(),
-            None => {
-                reading.await;
-                true
+                }
+            };
+            match input.deadline {
+                Some(deadline) if deadline <= std::time::Instant::now() => false,
+                Some(deadline) => crate::exec::timeout_at(deadline, reading).await.is_ok(),
+                None => {
+                    reading.await;
+                    true
+                }
             }
         };
         if !ended && !streamed.settled {
             streamed.failed = true;
         }
         let outcome = if streamed.cancelled {
-            super::super::generation_meter::Outcome::Cancelled
+            Outcome::Cancelled
         } else if streamed.failed || !streamed.settled {
-            super::super::generation_meter::Outcome::Failed
+            Outcome::Failed
         } else {
-            super::super::generation_meter::Outcome::Completed
+            Outcome::Completed
         };
-        meter.settle(outcome, services.clock.nanos());
-        let mut totals = usage::AttemptUsage::default();
-        for finish in &finishes {
-            totals.observe(finish, &helper.costs, &request, services.clock.now());
-        }
-        let usage_reported = !finishes.is_empty() && totals.usage_reported;
-        let cost = totals.cost;
-        let tokens = totals.tokens();
-        if input.source == "goal" && !finishes.is_empty() {
-            publish(
-                &services.store,
-                session,
-                None,
-                "session.usage.recorded",
-                ObjectEncoder::new()
-                    .field("source", input.source)
-                    .field("cost", &cost.unwrap_or(0.0))
-                    .field("tokens", &tokens)
-                    .finish(),
-                services.clock.now(),
-            )
-            .await
-            .ok()?;
-        }
-        let invalidation = if finishes.is_empty() || !totals.read_reported {
-            "provider-not-reported"
-        } else if totals.counts[3] > 0.0 {
-            "stable-hit"
-        } else {
-            pending.default_invalidation
-        };
-        let fields = provider_request::recorded_fields(
-            &begin,
-            &pending,
-            &provider_request::Completion {
-                outcome,
-                source: input.source,
-                agent: input.agent,
-                invalidation,
-                continuation: "full",
-                attempts: 1,
-                cache_read_reported: (!finishes.is_empty()).then_some(totals.read_reported),
-                cache_write_reported: (!finishes.is_empty()).then_some(totals.write_reported),
-                usage_reported,
-                timing: meter.recorded_timing(services.store.telemetry_enabled().ok()?),
-                cost,
-                tokens: &tokens,
-                time: services.clock.now(),
-            },
-        )
-        .ok()?;
-        let JsonValue::Object(mut fields) = fields else {
-            return None;
-        };
-        if let Some(input_id) = input_id {
-            fields.insert("inputID".into(), input_id.encode());
-        }
-        publish(
-            &services.store,
-            session,
-            None,
-            "session.provider.request.recorded",
-            JsonValue::Object(fields),
-            services.clock.now(),
-        )
-        .await
-        .ok()?;
+        settlement.finish(outcome).await.ok()?;
         Some(streamed)
     }
 
@@ -475,6 +424,176 @@ pub(super) fn session_headers(
         );
     }
     headers
+}
+
+#[cfg(test)]
+mod telemetry_helpers {
+    use super::*;
+    use crate::{
+        resources::{attachment_store, tool_output_store},
+        session::{
+            recall::replay::telemetry_exposure::Workspace,
+            runner::{Clock, Executor, Services, WallClock},
+        },
+        tools::{
+            policy::helper::telemetry_helpers::{agents, assert_receipts, models, resolved},
+            registry::Registry,
+        },
+    };
+    use std::{
+        future::{Future, poll_fn},
+        sync::Arc,
+        task::Poll,
+        time::Instant,
+    };
+
+    async fn runner(workspace: &Workspace) -> (Local, Helper) {
+        let models = models(workspace);
+        let resolved = resolved(workspace, &models).await;
+        let roots = workspace.configuration.roots();
+        let clock = Arc::new(WallClock);
+        let local = Local::new(Services {
+            store: workspace.store.clone(),
+            events: workspace.events.clone(),
+            location: workspace.session.location.clone(),
+            agents: agents(workspace),
+            models: models.models,
+            credentials: models.credentials,
+            tools: Arc::new(Registry::new(
+                Arc::new(tool_output_store::Store::new(roots)),
+                Some(workspace.configuration.clone()),
+                Default::default(),
+                Arc::new(|left, right| left.cmp(right)),
+            )),
+            attachments: Arc::new(attachment_store::Store::new(roots.data.clone()).unwrap()),
+            instructions: Vec::new(),
+            analysis: None,
+            generation: crate::generation_activity::Service::new(clock.now(), clock.nanos()),
+            clock,
+            executor: Arc::new(Executor::default_http()),
+            compaction: Default::default(),
+            guardrails: workspace.guardrails.clone(),
+            helpers: models.settings,
+            claude: None,
+            auth: Some(models.auth),
+            skill_resolver: None,
+            snapshots: None,
+            configuration: Some(workspace.configuration.clone()),
+            image_analyzer: None,
+            extensions: Vec::new(),
+            session_tools: None,
+        });
+        let helper = Helper {
+            model: resolved.model,
+            selection: resolved.selection,
+            costs: resolved.info.cost,
+            account_identity: resolved.account_identity,
+            context_window: resolved.info.limit.context.get(),
+            binding: None,
+        };
+        (local, helper)
+    }
+
+    fn input<'a>(workspace: &'a Workspace, helper: &'a Helper) -> StreamInput<'a> {
+        StreamInput {
+            helper,
+            session: &workspace.session.id,
+            source: "harness-reflect",
+            agent: workspace.session.agent.as_ref().unwrap(),
+            system: include_str!("../harness_prompts/reflect.md"),
+            prompt: workspace.session.title.to_utf8().unwrap(),
+            cancellation: None,
+            deadline: None,
+            character_limit: None,
+            require_stop: true,
+            attribution: Attribution::Unset,
+        }
+    }
+
+    #[compio::test]
+    async fn runner_rejects_before_handoff_and_preserves_offline_failure() {
+        let workspace = Workspace::new().await;
+        let (local, helper) = runner(&workspace).await;
+        let mut denied = helper.clone();
+        denied.model.defaults.http.body =
+            Some(ycoding_schema::parse_json(r#"{"input":[]}"#).unwrap());
+        for attempt in [&denied, &helper] {
+            let result = local
+                .stream_helper(input(&workspace, attempt))
+                .await
+                .unwrap();
+            assert!(result.failed && !result.cancelled && !result.settled);
+            assert!(result.text.is_empty());
+        }
+        assert_eq!(local.0.services.generation.active(), 0);
+        assert_receipts(
+            &workspace,
+            &[
+                ("harness-reflect", "failed", 0),
+                ("harness-reflect", "failed", 1),
+            ],
+        );
+    }
+
+    #[compio::test]
+    async fn cancellation_and_expired_compaction_do_not_open_transport() {
+        let workspace = Workspace::new().await;
+        let (local, helper) = runner(&workspace).await;
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        let result = local
+            .stream_helper(StreamInput {
+                cancellation: Some(&cancel),
+                ..input(&workspace, &helper)
+            })
+            .await
+            .unwrap();
+        assert!(result.cancelled && !result.settled);
+        let result = local
+            .stream_helper(StreamInput {
+                source: "compaction",
+                agent: &"compaction".into(),
+                deadline: Some(Instant::now()),
+                ..input(&workspace, &helper)
+            })
+            .await
+            .unwrap();
+        assert!(result.failed && !result.settled);
+        assert_eq!(local.0.services.generation.active(), 0);
+        assert_receipts(
+            &workspace,
+            &[
+                ("harness-reflect", "cancelled", 0),
+                ("compaction", "failed", 0),
+            ],
+        );
+    }
+
+    #[compio::test]
+    async fn dropped_reflection_keeps_the_interrupted_handoff_exactly_once() {
+        let workspace = Workspace::new().await;
+        let (local, helper) = runner(&workspace).await;
+        let mut call = Box::pin(local.stream_helper(input(&workspace, &helper)));
+        poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            if local.0.services.generation.active() == 1 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        drop(call);
+        workspace
+            .store
+            .client
+            .submit(|_| Ok(()))
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(local.0.services.generation.active(), 0);
+        assert_receipts(&workspace, &[("harness-reflect", "cancelled", 1)]);
+    }
 }
 
 #[cfg(test)]

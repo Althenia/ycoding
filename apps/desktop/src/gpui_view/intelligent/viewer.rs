@@ -5,12 +5,128 @@ use gpui::{
     prelude::*, px,
 };
 
-use super::BlockView;
+use super::{BlockView, Store};
 use crate::{
     gpui_host::{motion, shell},
-    gpui_view::SceneProbe,
+    gpui_view::{SceneProbe, action_button_with_context},
+    presentation::ShellPalette,
     view::safe_text,
 };
+
+struct Frame<'a> {
+    store: &'a Store,
+    key: &'a str,
+    title: String,
+    palette: ShellPalette,
+}
+
+#[derive(IntoElement)]
+pub(in crate::gpui_view) struct Original {
+    pub store: Store,
+    pub key: String,
+    pub image: std::sync::Arc<gpui::Image>,
+    pub label: String,
+    pub palette: ShellPalette,
+    pub size: (u32, u32),
+}
+
+impl gpui::RenderOnce for Original {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let viewer = Viewer::for_answer(&self.key, window, cx);
+        let palette = self.palette;
+        let store = self.store.clone();
+        let key = self.key.clone();
+        let open = store.expanded(&key);
+        let toggle = Rc::new(move |cx: &mut App| {
+            if store.expanded(&key) == open {
+                store.toggle_expanded(&key);
+                cx.refresh_windows();
+            }
+        });
+        let title = format!("Image: {}", self.label);
+        let picture = gpui::img(self.image)
+            .object_fit(gpui::ObjectFit::Contain)
+            .with_fallback(|| div().child("Image unavailable").into_any_element());
+        let card = if open {
+            let body = gpui::div()
+                .id("generated-original")
+                .scene_probe("generated-original")
+                .debug_selector(|| "generated-original".into())
+                .role(Role::Image)
+                .aria_label(title.clone())
+                .flex()
+                .items_center()
+                .justify_center()
+                .min_h_0()
+                .flex_1()
+                .child(
+                    picture
+                        .size_full()
+                        .max_w(px(self.size.0 as f32))
+                        .max_h(px(self.size.1 as f32)),
+                );
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .p_3()
+                .gap_2()
+                .bg(gpui::rgb(palette.sheet))
+                .text_color(gpui::rgb(palette.ink))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().min_w_0().truncate().child(title.clone()))
+                        .child(
+                            shell::text_action(
+                                action_button_with_context(
+                                    "generated-original-close".into(),
+                                    "Close",
+                                    "Close image".into(),
+                                    None,
+                                    toggle,
+                                ),
+                                palette,
+                            )
+                            .flex_none()
+                            .track_focus(&viewer.scene),
+                        ),
+                )
+                .child(body)
+                .into_any_element()
+        } else {
+            action_button_with_context(
+                self.key.clone(),
+                picture.size_full(),
+                format!("Open image {}", self.label),
+                None,
+                toggle,
+            )
+            .track_focus(&viewer.opener)
+            .flex()
+            .w(px(160.))
+            .h(px(120.))
+            .p_0()
+            .overflow_hidden()
+            .bg(gpui::rgb(palette.recess))
+            .into_any_element()
+        };
+        viewer.frame(
+            Frame {
+                store: &self.store,
+                key: &self.key,
+                title,
+                palette,
+            },
+            card,
+            window,
+            cx,
+        )
+    }
+}
 
 pub(super) struct Viewer {
     pub opener: FocusHandle,
@@ -49,10 +165,30 @@ impl Viewer {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let open = view.store.expanded(&view.key);
+        self.frame(
+            Frame {
+                store: &view.store,
+                key: &view.key,
+                title: format!("{} · Expanded viewer", safe_text(&view.block.spec.title)),
+                palette: view.palette,
+            },
+            card,
+            window,
+            cx,
+        )
+    }
+
+    fn frame(
+        self: Rc<Self>,
+        view: Frame<'_>,
+        card: AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let open = view.store.expanded(view.key);
         if self.open.replace(open) != open {
             self.returned.set(!open);
-            if !open && view.store.0.borrow_mut().drags.remove(&view.key).is_some() {
+            if !open && view.store.0.borrow_mut().drags.remove(view.key).is_some() {
                 window.release_pointer();
             }
             window.focus(if open { &self.scene } else { &self.opener }, cx);
@@ -74,7 +210,7 @@ impl Viewer {
                 slot.into_any_element()
             };
         }
-        let key = view.key.clone();
+        let key = view.key.to_owned();
         let store = view.store.clone();
         let dialog = self.dialog.clone();
         let scene = self.scene.clone();
@@ -85,10 +221,7 @@ impl Viewer {
             .scene_probe(&panel_id)
             .debug_selector(move || panel_id)
             .role(Role::Dialog)
-            .aria_label(format!(
-                "{} · Expanded viewer",
-                safe_text(&view.block.spec.title)
-            ))
+            .aria_label(view.title)
             .track_focus(&dialog)
             .tab_group()
             .occlude()
@@ -120,7 +253,7 @@ impl Viewer {
             })
             .child(card);
         let store = view.store.clone();
-        let key = view.key.clone();
+        let key = view.key.to_owned();
         let scrim = div()
             .id(format!("viewer-scrim-{key}"))
             .absolute()

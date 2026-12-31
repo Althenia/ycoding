@@ -1,4 +1,8 @@
-use crate::resources::recall::candidate::{Method, Reason};
+use crate::resources::recall::{
+    SEARCH_LIMIT, SearchControl,
+    candidate::{Candidate, Method, Reason},
+    search_blocking,
+};
 use std::{future::Future, pin::Pin};
 use ycoding_schema::{JsonObject, JsonValue, LosslessString, skill};
 
@@ -88,13 +92,14 @@ pub async fn ranked_implicit_async(
     items: Vec<(skill::Info, JsonObject)>,
     query: String,
     semantic: Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>>,
-) -> Vec<(usize, Method, Reason, f64)> {
-    crate::exec::spawn_blocking(move || {
+) -> Vec<(usize, Candidate)> {
+    let deadline = std::time::Instant::now() + SEARCH_LIMIT;
+    search_blocking(deadline, move |control| {
         let refs = items
             .iter()
             .map(|(info, metadata)| (info, metadata))
             .collect::<Vec<_>>();
-        ranked_implicit(&refs, &query, semantic)
+        ranked_implicit(&refs, &query, semantic, control)
     })
     .await
     .unwrap_or_default()
@@ -104,7 +109,8 @@ pub(crate) fn ranked_implicit(
     items: &[(&skill::Info, &JsonObject)],
     query: &str,
     semantic: Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>>,
-) -> Vec<(usize, Method, Reason, f64)> {
+    control: SearchControl<'_>,
+) -> Vec<(usize, Candidate)> {
     use crate::resources::recall::{
         candidate::Query,
         document::{Activation, Document, Fields, Kind, Lifecycle, Scope, Source},
@@ -115,7 +121,7 @@ pub(crate) fn ranked_implicit(
     use std::{
         collections::HashMap,
         sync::{Arc, LazyLock},
-        time::{Duration, Instant},
+        time::Instant,
     };
     static CATALOGS: LazyLock<std::sync::Mutex<HashMap<String, Arc<Retriever>>>> =
         LazyLock::new(Default::default);
@@ -124,6 +130,7 @@ pub(crate) fn ranked_implicit(
     }
     let documents: Vec<Document> = items
         .iter()
+        .take_while(|_| control.active())
         .map(|(info, metadata)| {
             let keywords = activation(metadata).map(|a| a.keywords).unwrap_or_default();
             let tags = match metadata.get(&"tags".into()) {
@@ -185,6 +192,9 @@ pub(crate) fn ranked_implicit(
             }
         })
         .collect();
+    if !control.active() {
+        return Vec::new();
+    }
     let by_id: HashMap<&str, &Document> = documents.iter().map(|d| (d.id.as_str(), d)).collect();
     let manifest: Vec<Entry> = documents
         .iter()
@@ -208,27 +218,36 @@ pub(crate) fn ranked_implicit(
     .iter()
     .map(|b| format!("{b:02x}"))
     .collect::<String>();
-    let catalog = format!("{catalog}:{:?}", semantic.as_ref().map(Arc::as_ptr));
+    let fingerprint = semantic.as_ref().map(|model| model.cache().revision());
+    let catalog = format!(
+        "{catalog}:{fingerprint:?}:{:?}",
+        semantic.as_ref().map(Arc::as_ptr)
+    );
     let retriever = {
         let Ok(mut catalogs) = CATALOGS.lock() else {
             return Vec::new();
         };
-        if catalogs.len() >= 8 && !catalogs.contains_key(&catalog) {
-            catalogs.clear();
-        }
-        catalogs
+        let retired = (catalogs.len() >= 8 && !catalogs.contains_key(&catalog))
+            .then(|| catalogs.keys().min().cloned())
+            .flatten()
+            .and_then(|key| catalogs.remove(&key));
+        let active = catalogs
             .entry(catalog)
             .or_insert_with(|| Arc::new(Retriever::open(None, semantic, Calibration::default())))
-            .clone()
+            .clone();
+        drop(catalogs);
+        drop(retired);
+        active
     };
     let started = Instant::now();
-    let sync = retriever.sync(
+    let sync = retriever.sync_until(
         &manifest,
         |entry| by_id.get(entry.id.as_str()).map(|d| (*d).clone()),
-        Instant::now() + Duration::from_secs(60),
+        control.deadline,
+        Some(control),
     );
     crate::observability::retrieval::sync(started, true, sync.is_ok());
-    if sync.is_err() {
+    if sync.is_err() || !control.active() {
         return Vec::new();
     }
     let ids: HashMap<&str, usize> = documents
@@ -237,49 +256,66 @@ pub(crate) fn ranked_implicit(
         .map(|(i, d)| (d.id.as_str(), i))
         .collect();
     let started = Instant::now();
-    let ranked = retriever.search(&Query {
-        text: query.to_owned(),
-        kinds: vec![Kind::Skill],
-        implicit: true,
-        limit: documents.len(),
-        ..Query::default()
-    });
+    let Some((ranked, _, plan)) = retriever.search_filtered(
+        &Query {
+            text: query.to_owned(),
+            kinds: vec![Kind::Skill],
+            implicit: true,
+            limit: documents.len(),
+            ..Query::default()
+        },
+        &Calibration::default(),
+        None,
+        control,
+    ) else {
+        return Vec::new();
+    };
     crate::observability::retrieval::ranked(
         started,
         crate::observability::retrieval::Route::Skills,
         &ranked,
     );
-    let evidence = Evidence::new(&documents);
+    crate::observability::retrieval::routing(plan);
+    let evidence = Evidence::new(documents.iter().take_while(|_| control.active()));
+    if !control.active() {
+        return Vec::new();
+    }
     let words = words(query);
-    ranked
+    let distinct = evidence.distinct_terms(&words, |_| true);
+    let selected = ranked
         .candidates
-        .iter()
-        .filter(|c| {
-            matches!(c.method, Method::Semantic | Method::Rrf)
-                || whole_tag(c.reason, &words)
-                || evidence.strong(&c.id, &words)
+        .into_iter()
+        .take_while(|_| control.active())
+        .filter(|candidate| {
+            candidate
+                .score(Method::Semantic)
+                .is_some_and(|score| score.score >= f64::from(Calibration::default().cosine_floor))
+                || whole_tag(candidate.reason, &words)
+                || evidence.strong_for(&candidate.id, &words, &distinct)
         })
-        .filter_map(|c| {
-            let index = ids.get(c.id.as_str()).copied()?;
-            if c.reason == Reason::ExactTag {
-                return Some((
-                    index,
-                    Method::Exact,
-                    Reason::ExactTag,
-                    c.score(Method::Exact)?.score,
-                ));
+        .filter_map(|mut candidate| {
+            let index = ids.get(candidate.id.as_str()).copied()?;
+            if candidate.method == Method::Exact && candidate.reason != Reason::ExactTag {
+                candidate.score(Method::Bm25)?;
+                candidate.method = if candidate.score(Method::Rrf).is_some() {
+                    Method::Rrf
+                } else {
+                    Method::Bm25
+                };
+                candidate.reason = if candidate.method == Method::Rrf {
+                    Reason::Fused
+                } else {
+                    Reason::Lexical
+                };
             }
-            if c.method == Method::Exact {
-                return Some((
-                    index,
-                    Method::Bm25,
-                    Reason::Lexical,
-                    c.score(Method::Bm25)?.score,
-                ));
-            }
-            Some((index, c.method, c.reason, c.score(c.method)?.score))
+            Some((index, candidate))
         })
-        .collect()
+        .collect();
+    if control.active() {
+        selected
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -297,17 +333,20 @@ mod relevance_tests {
         let zeta = info("zeta");
         let alpha = info("alpha");
         let items = [(&zeta, &metadata), (&alpha, &metadata)];
-        assert!(ranked_implicit(&items, "alpha", None).is_empty());
-        assert!(ranked_implicit(&items, "cobalt birch", None).is_empty());
-        assert!(ranked_implicit(&items, "unrelated query", None).is_empty());
+        assert!(ranked_implicit(&items, "alpha", None, SearchControl::default()).is_empty());
+        assert!(ranked_implicit(&items, "cobalt birch", None, SearchControl::default()).is_empty());
+        assert!(
+            ranked_implicit(&items, "unrelated query", None, SearchControl::default()).is_empty()
+        );
         assert_eq!(
             ranked_implicit(
                 &items,
                 "cobalt birch alder willow maple oak pine cedar elm amber quartz violet",
-                None
+                None,
+                SearchControl::default(),
             )
             .into_iter()
-            .map(|(index, _, _, _)| index)
+            .map(|(index, _)| index)
             .collect::<Vec<_>>(),
             vec![1, 0]
         );
@@ -328,10 +367,13 @@ mod relevance_tests {
         };
         let once = metadata(words);
         let repeated = metadata(&format!("{words}, {words}"));
-        let first = ranked_implicit(&[(&info, &once)], words, None);
-        let second = ranked_implicit(&[(&info, &repeated)], words, None);
+        let first = ranked_implicit(&[(&info, &once)], words, None, SearchControl::default());
+        let second = ranked_implicit(&[(&info, &repeated)], words, None, SearchControl::default());
         assert_eq!(first.len(), 1);
-        assert_eq!(first, second);
+        assert_eq!(first[0].0, second[0].0);
+        assert_eq!(first[0].1.method, second[0].1.method);
+        assert_eq!(first[0].1.reason, second[0].1.reason);
+        assert_eq!(first[0].1.scores, second[0].1.scores);
     }
 }
 

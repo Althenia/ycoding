@@ -99,35 +99,44 @@ impl Completion {
     }
 
     pub async fn complete(&self, session_id: &session::Id, active: Active) -> Result<(), Error> {
+        self.commit(session_id, active).await.map(drop)
+    }
+
+    pub async fn commit(
+        &self,
+        session_id: &session::Id,
+        active: Active,
+    ) -> Result<Option<Receipt>, Error> {
         let snapshot = self.sessions.client.snapshot()?;
         let mut reader = Reader::Snapshot(&snapshot);
         let Some(candidate) = candidate(&mut reader, session_id)? else {
-            return Ok(());
+            return Ok(None);
         };
         if reader
             .get::<EventTable>(&key(&candidate.id.as_str().into()))?
             .is_some()
             || unfinished(&mut reader, &self.jobs, session_id, &active)?
         {
-            return Ok(());
+            return Ok(None);
         }
         let (open, reviews) = super::review_fold::family_open(&snapshot, session_id.as_lossless())?;
         if open > 0 {
-            return Ok(());
+            return Ok(None);
         }
         drop(snapshot);
+        let pipeline = self.sessions.pipeline.clone();
         let (jobs, session_id) = (self.jobs.clone(), session_id.clone());
         self.sessions
             .client
             .submit(move |tx| {
                 if !reviews.holds(tx)? {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let mut reader = Reader::Transaction(tx);
                 let publishable =
                     candidate_is_current(&mut reader, &jobs, &session_id, &active, &candidate)?;
                 if !publishable {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let appended = tables::append(
                     tx,
@@ -145,7 +154,15 @@ impl Completion {
                     None,
                 )?;
                 match appended {
-                    Append::Appended(_) => Ok(()),
+                    Append::Appended(event) => {
+                        let published = receipt(&event).map_err(|error| tx.reject(error))?;
+                        if let Some(evidence) = pipeline.checked.take(&session_id) {
+                            evidence
+                                .publish(tx, &published)
+                                .map_err(|error| tx.reject(error))?;
+                        }
+                        Ok(Some(published))
+                    }
                     _ => Err(tx.reject(Error::Rejected("completion did not append"))),
                 }
             })?

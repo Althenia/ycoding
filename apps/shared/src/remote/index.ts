@@ -1,4 +1,5 @@
 import { enumLabels } from "../client/generated/domain"
+import type { RemoteFeatureReport } from "./usage-features"
 import { Telemetry_RequestSample_operationSchema } from "../protocol/generated/v5/ycoding/v5/platform_pb"
 import { parseProviderAuthInput, providerAuthOperations } from "./provider-auth.ts"
 import { isSessionDirectoryPath } from "./session-directory.ts"
@@ -10,6 +11,7 @@ export { takeAsset } from "./asset"
 export { startVoice, VoiceStartError, voiceCatalog, voiceSelectionValid, type VoicePersona, type VoiceRoute, type VoiceChoice, type VoiceOptions, type VoiceStream, type VoiceEvent, type VoiceProvider, type VoiceStatus, type VoiceError } from "./voice"
 export { httpBulkQuery, readHttpBulk, readMoqBulk } from "./http"
 export { quotaFromWire, quotaToWire } from "./quota"
+export { readFeatureReport, type RemoteFeatureReport, type RemoteFeatureRow, type RemoteFeatureArm, type RemoteFeaturePoint } from "./usage-features"
 export { createRemoteConnection, remotePayloadCodecs, encodeRemoteRequest, decodeRemoteResult, decodeRemoteEvent, encodeRemoteScope, decodeRemoteScope } from "./client"
 export type { RemoteConnectionOptions, RemotePayload } from "./client"
 export * from "./payloads"
@@ -589,6 +591,7 @@ export type RemoteCompactionHistory = {
 export type RemoteFamilyActivity = {
   readonly sessionID: string
   readonly executing: boolean
+  readonly executionID?: string
   readonly activity?: {
     readonly kind: "tool" | "thinking" | "replying"
     readonly room: "research" | "qa" | "meeting" | "developer" | "hold"
@@ -1178,7 +1181,9 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     typeof input.callID === "string" && input.callID.length >= 1 && input.callID.length <= 256 && !/[\u0000-\u001f\u007f]/.test(input.callID) &&
     typeof input.uri === "string" && input.uri.length >= 1 && input.uri.length <= 2048 && !/[\u0000-\u001f\u007f]/.test(input.uri)
   if (operation === "session.interrupt") return input === undefined || isRecord(input) &&
-    Object.keys(input).every((key) => key === "signalOnly" && typeof input.signalOnly === "boolean")
+    Object.keys(input).every((key) => key === "signalOnly" && typeof input.signalOnly === "boolean" ||
+      key === "expectedExecutionID" && input.signalOnly === true && typeof input.expectedExecutionID === "string" &&
+      input.expectedExecutionID.length > 0 && input.expectedExecutionID.length <= 128)
   if (operation === "session.interaction.status" || operation === "session.interaction.detail" || operation === "session.interaction.capabilities") return input === undefined
   if (operation === "session.interaction.control") return isRecord(input) && isInteractionGeneration(input.generation) &&
     Object.keys(input).every((key) => ["generation", "action", "text", "source"].includes(key)) &&
@@ -2139,7 +2144,7 @@ export type RemoteUsageReportValue = { readonly data: { readonly group: RemoteUs
   readonly total: RemoteUsageMetrics; readonly rowCount: number; readonly nextOffset?: number; readonly speed?: RemoteUsageSpeed;
   readonly scope?: RemoteUsageScope } }
 
-export type RemoteUsageCost = RemoteUsageCostCoverage & { readonly total?: number; readonly known?: number; readonly provenance?: "recorded" | "current_catalog" }
+export type RemoteUsageCost = RemoteUsageCostCoverage & { readonly total?: number; readonly partialRequests?: number; readonly known?: number; readonly provenance?: "recorded" | "current_catalog" }
 export type RemoteUsageBreakdown = { readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cost: RemoteUsageCost }
 export type RemoteUsageHelper = RemoteUsageBreakdown & { readonly source: "step" | "title" | "goal" | "compaction" | "decision" | "prediction" | "prompt" | "harness-probe" | "harness-propose" | "harness-compose" | "harness-reflect" }
 export type RemoteUsagePromptInput = { readonly inputIDs: readonly string[] }
@@ -2178,7 +2183,7 @@ export type RemoteUsageDashboard =
   | { readonly status: "preparing"; readonly notice?: string }
   | { readonly status: "error"; readonly message: string }
   | { readonly status: "ready"; readonly asOf: number; readonly revision: string; readonly summary: RemoteUsageSummaryValue["data"]; readonly quota: RemoteUsageDashboardQuota; readonly live: RemoteUsageLive;
-    readonly daily?: RemoteUsageReportValue["data"]; readonly monthly?: RemoteUsageReportValue["data"]; readonly breakdown?: RemoteUsageReportValue["data"]; readonly backfilling?: boolean }
+    readonly daily?: RemoteUsageReportValue["data"]; readonly monthly?: RemoteUsageReportValue["data"]; readonly breakdown?: RemoteUsageReportValue["data"]; readonly backfilling?: boolean; readonly features?: RemoteFeatureReport }
 export type RemoteUsageDashboardValue = { readonly data: RemoteUsageDashboard }
 
 export type RemoteIncidentKind = "fallback" | "guardrail-escalated" | "guardrail-rejected"

@@ -68,18 +68,25 @@ impl Trigger {
     }
 }
 
-struct Call {
-    tool: String,
-    input: JsonObject,
-    failure: Option<(String, NormalizedError)>,
-    path: Option<String>,
-    settled: bool,
+const MAX_FAILURES: usize = 8;
+const MAX_INPUT_BYTES: usize = 8 * 1024;
+const MAX_CALLS: usize = 512;
+
+struct Failure {
+    input: String,
+    program: Option<String>,
+    trigger: Trigger,
 }
 
-enum Item {
-    User(String),
-    Call(Box<Call>),
-    Step(Option<String>),
+#[derive(Default)]
+pub struct Detector {
+    pending: Vec<Failure>,
+    fixed: Option<Trigger>,
+    rework: Option<Trigger>,
+    last_path: Option<String>,
+    unanswered: bool,
+    calls: usize,
+    gap: bool,
 }
 
 fn excerpt(text: &str) -> String {
@@ -219,52 +226,12 @@ fn field(input: &JsonObject, key: &str) -> Option<String> {
     }
 }
 
-fn items(session: &session::Id, messages: &[Info]) -> Vec<Item> {
-    let mut items = Vec::new();
-    for message in messages {
-        match message {
-            Info::User(user) => items.push(Item::User(user.text.to_utf8().unwrap_or_default())),
-            Info::Assistant(assistant) => {
-                let agent = assistant.agent.as_str().unwrap_or_default();
-                for content in &assistant.content {
-                    let AssistantContent::Tool(tool) = content else {
-                        continue;
-                    };
-                    let (input, interrupted) = match &tool.state {
-                        ToolState::Completed(state) => (&state.input, false),
-                        ToolState::Error(state) => (
-                            &state.input,
-                            state.error.r#type.as_str() == Some(INTERRUPTED),
-                        ),
-                        ToolState::Streaming(_) | ToolState::Running(_) => continue,
-                    };
-                    let event = Event::from_tool(session, agent, tool);
-                    let failure = event
-                        .as_ref()
-                        .and_then(|event| event.failure.as_ref())
-                        .filter(|failure| !interrupted && !failure.text.contains(UNSTARTED))
-                        .map(|failure| (failure.text.clone(), failure.error.clone()));
-                    items.push(Item::Call(Box::new(Call {
-                        tool: tool.name.to_utf8().unwrap_or_default(),
-                        input: input.clone(),
-                        path: event
-                            .and_then(|event| event.paths.into_iter().next())
-                            .or_else(|| field(input, "path")),
-                        settled: !interrupted,
-                        failure,
-                    })));
-                }
-                let error = assistant
-                    .error
-                    .as_ref()
-                    .filter(|error| error.r#type.as_str() != Some(INTERRUPTED))
-                    .map(|error| error.message.to_utf8().unwrap_or_default());
-                items.push(Item::Step(error));
-            }
-            _ => {}
-        }
-    }
-    items
+pub(super) fn usable_path(path: &str) -> bool {
+    !path.trim().is_empty()
+        && path.len() <= EXCERPT_CHARS
+        && !path.contains(['\\', ':', '\0', '\n', '\r'])
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && secretless(path)
 }
 
 fn denied(text: &str) -> bool {
@@ -298,152 +265,166 @@ fn program(command: &str) -> Option<&str> {
     None
 }
 
-fn related(failed: &Call, later: &Call) -> bool {
-    if failed.tool != later.tool || failed.input == later.input {
-        return false;
-    }
-    if let (Some(failed), Some(later)) = (&failed.path, &later.path) {
-        return std::path::Path::new(failed).file_name() == std::path::Path::new(later).file_name();
-    }
-    match (
-        field(&failed.input, "command"),
-        field(&later.input, "command"),
-    ) {
-        (Some(failed), Some(later)) => {
-            program(&failed).is_some_and(|name| program(&later) == Some(name))
+impl Detector {
+    pub fn push(&mut self, session: &session::Id, message: &Info) {
+        if let Info::User(_) = message {
+            self.pending.clear();
+            self.last_path = None;
+            return;
         }
-        _ => true,
-    }
-}
-
-fn failed_call(kind: Kind, call: &Call) -> Trigger {
-    let command = field(&call.input, "command").unwrap_or_default();
-    let (text, error) = call
-        .failure
-        .as_ref()
-        .map(|(text, error)| {
-            let shown = environment(&command)
-                .into_iter()
-                .map(|(_, value)| value.trim_matches(['\'', '"']))
-                .filter(|value| value.chars().count() >= SCRUBBED_CHARS)
-                .fold(text.clone(), |text, value| text.replace(value, HIDDEN));
-            (excerpt(&shown), Some(error.clone()))
-        })
-        .unwrap_or_default();
-    Trigger {
-        tool: Some(call.tool.clone()),
-        error,
-        path: call.path.clone(),
-        error_text: text,
-        failed_input: input_text(&call.input),
-        ..Trigger::new(kind)
-    }
-}
-
-fn fixed_failure(items: &[Item]) -> Option<Trigger> {
-    items.iter().enumerate().find_map(|(index, item)| {
-        let Item::Call(failed) = item else {
-            return None;
+        let Info::Assistant(assistant) = message else {
+            return;
         };
-        let (text, _) = failed.failure.as_ref()?;
-        if denied(text) {
-            return None;
+        self.unanswered = assistant.error.is_some();
+        if self.gap || self.fixed.is_some() {
+            return;
         }
-        let later = items[index + 1..].iter().find_map(|item| match item {
-            Item::Call(later)
-                if later.settled && later.failure.is_none() && related(failed, later) =>
+        let agent = assistant.agent.as_str().unwrap_or_default();
+        for content in &assistant.content {
+            let AssistantContent::Tool(tool) = content else {
+                continue;
+            };
+            self.calls += 1;
+            if self.calls > MAX_CALLS {
+                self.gap = true;
+                self.pending.clear();
+                return;
+            }
+            let (input, completed) = match &tool.state {
+                ToolState::Completed(state) => (
+                    &state.input,
+                    !matches!(state.structured.get(&"exit".into()), Some(JsonValue::Number(exit)) if *exit != 0.0)
+                        && !matches!(
+                            state.structured.get(&"timeout".into()),
+                            Some(JsonValue::Bool(true))
+                        ),
+                ),
+                ToolState::Error(state) if state.error.r#type.as_str() != Some(INTERRUPTED) => {
+                    (&state.input, false)
+                }
+                _ => continue,
+            };
+            let Some(name) = tool
+                .name
+                .as_str()
+                .filter(|name| !name.is_empty() && name.len() <= 128)
+            else {
+                continue;
+            };
+            if input.heap_bytes() > MAX_INPUT_BYTES {
+                continue;
+            }
+            let path = field(input, "path").filter(|path| usable_path(path));
+            if let Some(path) = &path {
+                self.last_path = Some(path.clone());
+            }
+            if completed
+                && name == "goal"
+                && self.rework.is_none()
+                && self.last_path.is_some()
+                && field(input, "action").as_deref() == Some("rework")
+                && field(input, "state").as_deref() == Some("opened")
+                && let Some(reason) = field(input, "reason").filter(|text| !text.trim().is_empty())
             {
-                Some(later)
-            }
-            _ => None,
-        })?;
-        Some(Trigger {
-            later_input: input_text(&later.input),
-            ..failed_call(Kind::FixedFailure, failed)
-        })
-    })
-}
-
-fn denial(items: &[Item]) -> Option<Trigger> {
-    items.iter().find_map(|item| match item {
-        Item::Call(call) if call.failure.as_ref().is_some_and(|(text, _)| denied(text)) => {
-            Some(failed_call(Kind::Denial, call))
-        }
-        _ => None,
-    })
-}
-
-fn correction(items: &[Item]) -> Option<Trigger> {
-    let mut answered = false;
-    let mut last: Option<&Call> = None;
-    for item in items {
-        match item {
-            Item::Call(call) => {
-                answered = true;
-                last = Some(call);
-            }
-            Item::Step(_) => answered = true,
-            Item::User(text) if answered => {
-                return Some(Trigger {
-                    path: last.and_then(|call| call.path.clone()),
-                    failed_input: last.map_or_else(String::new, |call| input_text(&call.input)),
-                    note: excerpt(text),
-                    ..Trigger::new(Kind::Correction)
+                self.rework = Some(Trigger {
+                    path: self.last_path.clone(),
+                    note: excerpt(&reason),
+                    ..Trigger::new(Kind::Rework)
                 });
             }
-            Item::User(_) => {}
-        }
-    }
-    None
-}
-
-fn rework(items: &[Item]) -> Option<Trigger> {
-    let mut last_path = None;
-    for item in items {
-        let Item::Call(call) = item else {
-            continue;
-        };
-        if call.tool == "goal"
-            && call.failure.is_none()
-            && field(&call.input, "action").as_deref() == Some("rework")
-            && field(&call.input, "state").as_deref() == Some("opened")
-        {
-            return Some(Trigger {
-                path: last_path,
-                note: excerpt(&field(&call.input, "reason").unwrap_or_default()),
-                ..Trigger::new(Kind::Rework)
+            let command = field(input, "command");
+            let executable = command.as_deref().and_then(program);
+            if path.is_none() && executable.is_none() {
+                continue;
+            }
+            let key = crate::resources::memory::format::sha256(stringify_json(&JsonValue::Object(
+                input.clone(),
+            )));
+            if completed {
+                if let Some(at) = self.pending.iter().position(|prior| {
+                    prior.trigger.tool.as_deref() == Some(name)
+                        && prior.input != key
+                        && prior.trigger.path == path
+                        && prior.program.as_deref() == executable
+                }) {
+                    let prior = self.pending.remove(at);
+                    self.fixed = Some(Trigger {
+                        later_input: input_text(input),
+                        ..prior.trigger
+                    });
+                    self.pending.clear();
+                    return;
+                }
+                continue;
+            }
+            let Some(failure) =
+                Event::from_tool(session, agent, tool).and_then(|event| event.failure)
+            else {
+                continue;
+            };
+            if denied(&failure.text)
+                || denied(failure.error.as_str())
+                || failure.text.contains(UNSTARTED)
+            {
+                self.pending.clear();
+                self.last_path = None;
+                continue;
+            }
+            let mut text = failure.text;
+            let mut normalized = failure.error;
+            if let Some(command) = &command {
+                for (_, value) in environment(command) {
+                    let value = value.trim_matches(['\'', '"']);
+                    if !value.is_empty()
+                        && (value.chars().count() >= SCRUBBED_CHARS || text.contains(value))
+                    {
+                        text = text.replace(value, HIDDEN);
+                        if normalized.as_str().contains(value) {
+                            let Some(error) = NormalizedError::of(&text) else {
+                                return;
+                            };
+                            normalized = error;
+                        }
+                    }
+                }
+            }
+            if !secretless(normalized.as_str()) {
+                continue;
+            }
+            if self.pending.len() == MAX_FAILURES {
+                self.pending.remove(0);
+            }
+            self.pending.push(Failure {
+                input: key,
+                program: executable.map(str::to_owned),
+                trigger: Trigger {
+                    tool: Some(name.to_owned()),
+                    error: Some(normalized),
+                    path,
+                    error_text: excerpt(&text),
+                    failed_input: input_text(input),
+                    ..Trigger::new(Kind::FixedFailure)
+                },
             });
         }
-        last_path = call.path.clone().or(last_path);
     }
-    None
-}
 
-fn fixed_step(items: &[Item]) -> Option<Trigger> {
-    let steps: Vec<_> = items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Step(error) => Some(error),
-            _ => None,
-        })
-        .collect();
-    let failed = steps.iter().position(|error| error.is_some())?;
-    let error = steps[failed].as_ref()?;
-    steps[failed + 1..]
-        .iter()
-        .any(|error| error.is_none())
-        .then(|| Trigger {
-            error: NormalizedError::of(error),
-            error_text: excerpt(error),
-            ..Trigger::new(Kind::FixedStep)
-        })
+    pub fn unanswered(&self) -> bool {
+        self.unanswered
+    }
+
+    pub fn finish(self) -> Option<Trigger> {
+        if self.gap || self.unanswered {
+            return None;
+        }
+        self.fixed.or(self.rework)
+    }
 }
 
 pub fn detect(session: &session::Id, messages: &[Info]) -> Option<Trigger> {
-    let items = items(session, messages);
-    fixed_failure(&items)
-        .or_else(|| denial(&items))
-        .or_else(|| fixed_step(&items))
-        .or_else(|| correction(&items))
-        .or_else(|| rework(&items))
+    let mut detector = Detector::default();
+    for message in messages {
+        detector.push(session, message);
+    }
+    detector.finish()
 }

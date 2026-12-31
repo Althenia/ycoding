@@ -650,6 +650,100 @@ fn team_keyboard_moves_through_visible_rows_without_acting_on_the_owner(
     assert_eq!(sent.borrow().len(), 1);
 }
 
+fn machine_status(revision: u64, id: &str) -> Read<ui::AtRevision<ui::SystemView>> {
+    use ui::DisplayValue::{Fields, Text};
+    let device = Fields(
+        [
+            ("deviceID".into(), Text(id.into())),
+            ("name".into(), Text("Studio".into())),
+        ]
+        .into(),
+    );
+    Read::Ready(ui::AtRevision {
+        revision,
+        value: ui::SystemView {
+            source: ui::ModelSource::Session("ses_root".into()),
+            sections: [("Remote".into(), Fields([("device".into(), device)].into()))].into(),
+            notices: vec![],
+            pairing: None,
+            dots_attachment: None,
+            dots_consent_binding: None,
+        },
+    })
+}
+
+#[gpui::test]
+fn revamp_team_machine_scope_combines_with_folder_and_rejects_replaced_identity(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut input = across_folders();
+    input.jump = Some(39);
+    input.state.system = machine_status(7, "dev_current");
+    let sent = input.sent.clone();
+    let (view, cx) = cx.add_window_view(move |_, _| input);
+    cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+    assert!(cx.debug_bounds("team-machine-option-all").is_some());
+    click(cx, "team-machine-option-active");
+    assert!(cx.debug_bounds("team-machine-option-active").is_none());
+    assert!(cx.debug_bounds("team-filters-clear").is_some());
+    assert!(cx.debug_bounds("tree-agent-detail-ses_owner").is_some());
+    click(cx, "team-filter-project-toggle");
+    click(cx, "team-filter-project-dir:/docs");
+    assert!(cx.debug_bounds("tree-agent-detail-ses_owner").is_none());
+    click(cx, "tree-agent-detail-ses_other");
+    assert!(cx.debug_bounds("team-detail-open-ses_other").is_some());
+    view.update(cx, |w, cx| {
+        w.state.system = machine_status(7, "dev_other");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("team-empty-machine").is_some());
+    assert!(cx.debug_bounds("tree-agent-detail-ses_other").is_none());
+    assert!(cx.debug_bounds("team-detail-open-ses_other").is_none());
+    assert!(cx.debug_bounds("team-lead-open").is_none());
+    click(cx, "team-machine-filter-toggle");
+    click(cx, "team-machine-option-all");
+    assert!(cx.debug_bounds("tree-agent-detail-ses_owner").is_none());
+    assert!(cx.debug_bounds("tree-agent-detail-ses_other").is_some());
+    click(cx, "team-filters-clear");
+    assert!(cx.debug_bounds("tree-agent-detail-ses_owner").is_some());
+    assert!(sent.borrow().is_empty());
+}
+
+#[gpui::test]
+fn revamp_team_machine_requires_current_identity_and_refresh_never_pairs(
+    cx: &mut gpui::TestAppContext,
+) {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let mut input = workspace(39, sent.clone());
+    input.state.system = machine_status(6, "dev_old");
+    let (view, cx) = cx.add_window_view(move |_, _| input);
+    cx.simulate_resize(gpui::size(px(950.), px(816.)));
+    assert!(cx.debug_bounds("team-machine-option-active").is_none());
+    click(cx, "team-machine-refresh");
+    assert!(matches!(&sent.borrow()[..], [Intent::RefreshRemote {
+        revision: 7,
+        source: ui::ModelSource::Session(id),
+        discard_pairing: false,
+    }] if id == "ses_root"));
+    view.update(cx, |w, cx| {
+        w.state.system = machine_status(7, "dev_ready");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "team-machine-option-active");
+    view.update(cx, |w, cx| {
+        w.state.connection.phase = ui::ConnectionPhase::Reconnecting;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("team-empty-machine").is_some());
+    click(cx, "team-machine-filter-toggle");
+    assert!(cx.debug_bounds("team-machine-option-active").is_none());
+    assert!(cx.debug_bounds("team-machine-refresh").is_none());
+    assert_eq!(sent.borrow().len(), 1);
+}
+
 #[gpui::test]
 fn team_machine_disclosure_keeps_one_runtime_and_drops_out_of_scope_project_actions(
     cx: &mut gpui::TestAppContext,

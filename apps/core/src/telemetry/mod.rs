@@ -402,7 +402,7 @@ impl Service {
     }
 }
 
-fn allowed(tx: &mut Write<'_>) -> Result<bool, ycoding_store::Error> {
+pub(crate) fn allowed(tx: &mut Write<'_>) -> Result<bool, ycoding_store::Error> {
     Ok(tx
         .get::<resources::ConsentTable>(&tuple_key(&[KeyPart::I64(1)]))?
         .is_some_and(|row| {
@@ -413,6 +413,7 @@ fn allowed(tx: &mut Write<'_>) -> Result<bool, ycoding_store::Error> {
         }))
 }
 fn prune(tx: &mut Write<'_>, cutoff: i64) -> Result<(), ycoding_store::Error> {
+    crate::session::runner::success::expire(tx, cutoff)?;
     loop {
         let page = tx.index_range::<resources::LatencyTable>(
             "web_latency_received_at_idx",

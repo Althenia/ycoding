@@ -4,7 +4,7 @@ use super::{
     v6, wire,
 };
 use std::sync::Arc;
-use ycoding_ai::route::{LanguageAttempt, LanguageFuture, ProcessInput};
+use ycoding_ai::route::{LanguageAttempt, LanguageFuture, LanguageHandoff, ProcessInput};
 use ycoding_schema::JsonValue;
 
 pub async fn claim(
@@ -48,9 +48,36 @@ struct ProcessLanguage {
     options: JsonValue,
 }
 
+#[cfg(all(test, unix))]
+pub(super) fn dispatch_test_route(
+    shared: Arc<Shared>,
+    info: &ycoding_schema::model::Info,
+) -> ycoding_ai::llm::Model {
+    use ycoding_schema::DomainEncode;
+    crate::resources::model::from_language(
+        info,
+        Arc::new(ProcessLanguage {
+            shared,
+            package: info.package.as_ref().unwrap().to_utf8().unwrap(),
+            model: info.encode(),
+            options: JsonValue::Object(Default::default()),
+        }),
+    )
+    .unwrap()
+}
+
 impl LanguageAttempt for ProcessLanguage {
     fn attempt(&self, input: ProcessInput) -> LanguageFuture<'_> {
+        self.attempt_observed(input, LanguageHandoff::default())
+    }
+
+    fn attempt_observed(
+        &self,
+        input: ProcessInput,
+        handoff: LanguageHandoff,
+    ) -> LanguageFuture<'_> {
         Box::pin(async move {
+            handoff.validate().await?;
             wire::check_value(&input.body).map_err(|_| {
                 ycoding_ai::Error::invalid("Plugin language model request does not fit one frame")
             })?;
@@ -67,7 +94,7 @@ impl LanguageAttempt for ProcessLanguage {
                 ));
             }
             self.shared
-                .language(attempt)
+                .language(attempt, handoff.on_enqueue())
                 .await
                 .map_err(super::supervisor::language_error)
         })

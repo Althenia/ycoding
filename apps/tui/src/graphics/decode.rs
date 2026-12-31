@@ -134,7 +134,7 @@ fn refusal(error: ImageError, limits: &Limits) -> Refusal {
     }
 }
 
-fn check(width: u32, height: u32, limits: &Limits) -> Result<(), Refusal> {
+pub(crate) fn check(width: u32, height: u32, limits: &Limits) -> Result<(), Refusal> {
     if width == 0 || height == 0 {
         return Err(Refusal::DimensionsZero);
     }

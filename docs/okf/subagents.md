@@ -23,7 +23,7 @@ sources:
   resource: repo:///docs/architecture.md
 generated:
   by: agent:ycoding
-  at: '2026-12-29T22:40:41+07:00'
+  at: '2026-12-30T20:19:52+00:00'
 verified: []
 ---
 
@@ -44,6 +44,8 @@ The default selectable YCoding primary agent is `god`, and the selectable primar
 ## Lifecycle and Controls
 
 A YCoding parent receives durable notifications of eight kinds, `question`, `completed`, `failed`, `cancelled`, `lost`, `resumed`, `progress` and `handback`.[^arch-doc] Live outbox notifications, including `progress` and `handback`, and runtime notices such as finished shell jobs share the same wake gates when still pending and un-reverted: a root Session or a `running` task wakes, a `completed` or `supervising` task returns to `running` and wakes when no open review blocks resume, and waiting, held, terminal, reverted or review-blocked tasks are not resumed (`resume: false` wakes nothing); restart-loss notifications (`lost` after restart) are admitted without a wake when the parent next starts execution.[^runtime-doc] A parent can stop silently after observing only `handback`, `progress` or TeamView updates, while a `completed` notification or internal tool-result follow-up can stop silently only while an active child or an outstanding shell job of that Session or a wakeable descendant remains; the last completion needs an answer. A direct user prompt still requires a reply after tools, even while a child or shell runs.[^runtime-doc] A YCoding parent controls only its direct children: it can send with `steer` or `queue`, answer, cancel, resume and switch model.[^arch-doc] YCoding subagent task states are `starting`, `running`, `waiting`, `supervising`, `cancelling`, `cancelled`, `completed`, `failed` and `lost`.[^arch-doc] A YCoding owner with attached members settles to the non-terminal state `supervising`, which is neither model execution nor user waiting.[^runtime-doc] Running children receive a status, blocker and ETA request every ten minutes. Omitted or `null` `timeout` means no child runtime deadline. A limit of 1 through 86,400,000 ms interrupts the child on expiry and notifies the parent of failure.[^runtime-doc]
+
+The terminal can remove eligible finished agents from the current page. The confirmation names the parent, each direct child, its revision and run. The runtime rechecks protection and returns per-target results. This does not stop the parent, remove siblings outside the selection or select shell jobs.[^runtime-doc]
 
 ## Projects
 

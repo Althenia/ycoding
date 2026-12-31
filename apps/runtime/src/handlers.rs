@@ -49,6 +49,7 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     crate::catalog_ops::register(&mut dispatcher)?;
     crate::config_ops::register(&mut dispatcher)?;
     crate::coordination::register(&mut dispatcher)?;
+    dispatcher.handle("cue.profile", cue_profile::settle)?;
     crate::interaction::register(&mut dispatcher)?;
     crate::meeting::register(&mut dispatcher)?;
     dispatcher.handle("telemetry.append", crate::telemetry::append)?;
@@ -213,6 +214,10 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("session.autonomy.get", session_autonomy::get)?;
     dispatcher.handle("session.autonomy.set", session_autonomy::set)?;
     dispatcher.handle("session.subagent.list", session_subagent::list)?;
+    dispatcher.handle(
+        "session.subagent.removeFinished",
+        session_subagent::remove_finished,
+    )?;
     dispatcher.handle("session.subagent.message", session_subagent::message)?;
     dispatcher.handle("session.subagent.answer", session_subagent::answer)?;
     dispatcher.handle("session.subagent.cancel", session_subagent::cancel)?;
@@ -298,6 +303,7 @@ async fn session_get(
     })
 }
 
+mod cue_profile;
 mod native_turn;
 
 async fn session_prompt(
@@ -1152,7 +1158,11 @@ async fn session_log(
     })
 }
 
-const RECALL_TYPES: &[&str] = &["session.cue.detected.1", "session.recall.recorded.1"];
+const RECALL_TYPES: &[&str] = &[
+    "session.cue.detected.1",
+    "session.recall.recorded.1",
+    "session.recall.recorded.2",
+];
 const LIFECYCLE_TYPES: &[&str] = &[
     "session.lifecycle.recorded.1",
     "session.harness.evaluated.1",
@@ -1302,6 +1312,43 @@ async fn session_interrupt(
 ) -> Result<v5::SessionInterruptResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
+    let failure = |error| match error {
+        run_coordinator::Error::Runner(error) if error.r#type.as_str() == Some("not_found") => {
+            Failure::SessionNotFound(name(&id))
+        }
+        run_coordinator::Error::TurnConflict(message) => Failure::Invalid(message.into()),
+        _ => Failure::Unavailable("Session interruption unavailable".into()),
+    };
+    if let Some(expected) = &request.params.expected_execution_id {
+        if request.params.signal_only != Some(true) || invocation.older_peer {
+            return Err(Failure::Invalid(
+                "A verified stop requires a matching client and signalOnly".into(),
+            ));
+        }
+        let stale = || Failure::Invalid("The selected execution has changed".into());
+        let expected = convert::domain(expected)?;
+        let epoch = &invocation.environment.services.identity.source_epoch;
+        let coordinator = core.execution.coordinator();
+        let generation = coordinator
+            .interruptible_generation(&id)
+            .ok_or_else(stale)?;
+        if expected.as_str() != Some(ids::execution_id(epoch, &id, generation).as_str()) {
+            return Err(stale());
+        }
+        let _transition = coordinator.transition(&id).await.map_err(failure)?;
+        core.execution
+            .signal_execution(&id, generation)
+            .map_err(failure)?;
+        core.coordination
+            .pause_master_async(&id)
+            .await
+            .map_err(|_| {
+                Failure::Unavailable(
+                    "Stop signalled, but the Project pause was not confirmed".into(),
+                )
+            })?;
+        return Ok(v5::SessionInterruptResult { data: v5::Empty {} });
+    }
     core.coordination
         .pause_master_async(&id)
         .await
@@ -1311,12 +1358,7 @@ async fn session_interrupt(
     } else {
         core.execution.interrupt(&id).await
     }
-    .map_err(|error| match error {
-        run_coordinator::Error::Runner(error) if error.r#type.as_str() == Some("not_found") => {
-            Failure::SessionNotFound(name(&id))
-        }
-        _ => Failure::Unavailable("Session interruption unavailable".into()),
-    })?;
+    .map_err(failure)?;
     Ok(v5::SessionInterruptResult { data: v5::Empty {} })
 }
 

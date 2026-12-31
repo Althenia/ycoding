@@ -319,6 +319,7 @@ impl JsonTransport {
                 }
             };
             tracker.settle(true, false, None);
+            prepared.handoff.send(prepared, None).await?;
             socket
                 .send(Message::Text(stringify_json(&message).into()))
                 .await
@@ -428,6 +429,11 @@ impl JsonTransport {
             tracker.settle(true, false, None);
             session.socket = Some(socket);
         }
+        let retained = continued
+            .as_ref()
+            .and(session.previous.as_ref())
+            .map(|previous| previous.message_boundary + 1);
+        prepared.handoff.send(prepared, retained).await?;
         let socket = session
             .socket
             .as_mut()

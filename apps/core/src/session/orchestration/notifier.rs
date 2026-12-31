@@ -11,7 +11,7 @@ use ycoding_schema::{
     JsonValue, LosslessString, ObjectEncoder, session, session_message,
     session_orchestration::{Change, NotificationType},
 };
-use ycoding_store::session::{Notification, NotificationTable, TaskTable};
+use ycoding_store::session::{Notification, NotificationTable, Task, TaskTable};
 
 enum Delivery {
     Admitted,
@@ -63,8 +63,9 @@ impl Service {
                 Ok(Delivery::Retry) => {
                     blocked_tasks.insert(row.task_session_id.clone());
                 }
-                Ok(Delivery::Admitted | Delivery::Quarantined) => {
-                    match self.mark_delivered(&row.id).await {
+                Ok(outcome @ (Delivery::Admitted | Delivery::Quarantined)) => {
+                    let delivered_at = matches!(outcome, Delivery::Admitted).then(now);
+                    match self.settle_notice(&row.id, delivered_at).await {
                         Ok(()) => delivered += 1,
                         Err(error) => {
                             blocked_tasks.insert(row.task_session_id.clone());
@@ -173,26 +174,8 @@ impl Service {
         if self.sessions.get(&parent_id)?.is_none() {
             return Ok(Delivery::Retry);
         }
-        let kind = notification_type(row)?;
-        let ids: Launch = launch_ids(&task)?;
-        let data = ObjectEncoder::new()
-            .field("source", "subagent_notification")
-            .field("childID", &row.task_session_id)
-            .field("agent", &task.agent)
-            .field("type", notification_name(&kind))
-            .field("revision", &(row.revision as f64))
-            .optional("excerpt", &row.excerpt)
-            .finish();
-        let input = synthetic(
-            format!(
-                "Subagent notification:\n{}",
-                ycoding_schema::stringify_json(&data)
-            ),
-            "Subagent notification",
-            data,
-            "steer",
-        )?;
-        let message_id = ids.notification(row.revision, &kind);
+        let (message_id, text, data) = notification_input(&task, row)?;
+        let input = synthetic(text, "Subagent notification", data, "steer")?;
         let _guard = self.lock(parent_id.as_lossless()).await;
         let admitted = self.admit(&parent_id, &message_id, input, None).await;
         let held = match admitted {
@@ -327,9 +310,12 @@ impl Service {
         Ok(())
     }
 
-    async fn mark_delivered(&self, id: &LosslessString) -> Result<(), Error> {
+    async fn settle_notice(
+        &self,
+        id: &LosslessString,
+        delivered_at: Option<i64>,
+    ) -> Result<(), Error> {
         let id = id.clone();
-        let time = now();
         self.sessions
             .client
             .submit(move |tx| {
@@ -337,7 +323,7 @@ impl Service {
                     && row.delivered == 0
                 {
                     row.delivered = 1;
-                    row.time_delivered = Some(time);
+                    row.time_delivered = delivered_at;
                     NotificationTable::put(tx, &row)?;
                 }
                 Ok(())
@@ -345,6 +331,27 @@ impl Service {
             .await?;
         Ok(())
     }
+}
+
+pub(super) fn notification_input(
+    task: &Task,
+    row: &Notification,
+) -> Result<(session_message::Id, String, JsonValue), Error> {
+    let kind = notification_type(row)?;
+    let ids: Launch = launch_ids(task)?;
+    let data = ObjectEncoder::new()
+        .field("source", "subagent_notification")
+        .field("childID", &row.task_session_id)
+        .field("agent", &task.agent)
+        .field("type", notification_name(&kind))
+        .field("revision", &(row.revision as f64))
+        .optional("excerpt", &row.excerpt)
+        .finish();
+    let text = format!(
+        "Subagent notification:\n{}",
+        ycoding_schema::stringify_json(&data)
+    );
+    Ok((ids.notification(row.revision, &kind), text, data))
 }
 
 fn notification_type(row: &Notification) -> Result<NotificationType, Error> {

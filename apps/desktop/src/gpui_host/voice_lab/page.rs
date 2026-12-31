@@ -764,32 +764,37 @@ impl Desktop {
                     ),
             );
 
-        let error = lab.error.clone().map(|error| {
-            div()
-                .id("voice-lab-error")
-                .scene_probe("voice-lab-error")
-                .role(Role::Alert)
-                .aria_label(error.clone())
-                .mt(px(12.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .text_size(px(13.))
-                .text_color(rgb(palette.danger_ink))
-                .child(div().flex_1().min_w_0().child(error))
-                .when(lab.has_retryable_audition(), |row| {
-                    row.child(settings_pages::pref_option_button(
-                        self.lab_button(
-                            "voice-lab-retry",
-                            div().child("Retry"),
-                            "Retry preview".into(),
-                            None,
-                            Action::Retry,
-                        ),
-                        palette,
-                    ))
-                })
-        });
+        let error = lab
+            .error
+            .as_ref()
+            .filter(|_| host.screen != Some(VoiceScreen::VoiceBusy))
+            .cloned()
+            .map(|error| {
+                div()
+                    .id("voice-lab-error")
+                    .scene_probe("voice-lab-error")
+                    .role(Role::Alert)
+                    .aria_label(error.clone())
+                    .mt(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.danger_ink))
+                    .child(div().flex_1().min_w_0().child(error))
+                    .when(lab.has_retryable_audition(), |row| {
+                        row.child(settings_pages::pref_option_button(
+                            self.lab_button(
+                                "voice-lab-retry",
+                                div().child("Retry"),
+                                "Retry preview".into(),
+                                None,
+                                Action::Retry,
+                            ),
+                            palette,
+                        ))
+                    })
+            });
         let consent = host
             .disclosure
             .as_ref()

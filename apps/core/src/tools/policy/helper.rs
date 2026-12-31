@@ -736,6 +736,7 @@ pub struct Streamed {
     pub failed: bool,
     pub finished: bool,
     pub cancelled: bool,
+    pub(crate) timed_out: bool,
     pub too_large: bool,
     pub error: Option<ycoding_ai::Error>,
     pub finish_reason: Option<ycoding_ai::llm::FinishReason>,
@@ -749,20 +750,61 @@ pub async fn stream(
     executor: &ycoding_ai::route::Executor,
     input: StreamInput<'_>,
 ) -> Result<Streamed, String> {
-    stream_inner(store, executor, input, false).await
+    stream_observed(
+        store,
+        executor,
+        input,
+        false,
+        ycoding_ai::route::Handoff::new(false, None),
+        None,
+    )
+    .await
 }
 pub async fn stream_with_tools(
     store: &crate::session::store::Service,
     executor: &ycoding_ai::route::Executor,
     input: StreamInput<'_>,
 ) -> Result<Streamed, String> {
-    stream_inner(store, executor, input, true).await
+    stream_observed(
+        store,
+        executor,
+        input,
+        true,
+        ycoding_ai::route::Handoff::new(false, None),
+        None,
+    )
+    .await
 }
-async fn stream_inner(
+pub(crate) async fn stream_observed(
+    store: &crate::session::store::Service,
+    executor: &ycoding_ai::route::Executor,
+    input: StreamInput<'_>,
+    allow_tool_calls: bool,
+    handoff: ycoding_ai::route::Handoff,
+    deadline: Option<std::time::Instant>,
+) -> Result<Streamed, String> {
+    let request_id =
+        crate::session::provider_request::new_id().map_err(|error| error.to_string())?;
+    stream_observed_with_id(
+        store,
+        executor,
+        input,
+        allow_tool_calls,
+        handoff,
+        deadline,
+        request_id,
+    )
+    .await
+}
+
+pub(crate) async fn stream_observed_with_id(
     store: &crate::session::store::Service,
     executor: &ycoding_ai::route::Executor,
     mut input: StreamInput<'_>,
     allow_tool_calls: bool,
+    handoff: ycoding_ai::route::Handoff,
+    deadline: Option<std::time::Instant>,
+    request_id: ycoding_schema::provider_request::Id,
 ) -> Result<Streamed, String> {
     use crate::session::{compaction_gate, prompt_cache, provider_request};
     let input_tokens = compaction_gate::estimated_provider_input_tokens(&input.request);
@@ -770,7 +812,6 @@ async fn stream_inner(
         .request
         .fit_output(input_tokens)
         .map_err(|error| error.to_string())?;
-    let request_id = provider_request::new_id().map_err(|error| error.to_string())?;
     input.request.id = Some(request_id.as_lossless().clone());
     let begin = provider_request::Begin {
         session: input.session.id.clone(),
@@ -798,18 +839,38 @@ async fn stream_inner(
         .begin_provider_request_attributed_with_id(&begin, request_id, input.attribution.clone())
         .await
         .map_err(|error| error.to_string())?;
+    let settlement = input
+        .metering(store)
+        .start(begin, pending, Some(handoff.clone()));
     consume_inner(
-        store,
         &input,
-        begin,
-        pending,
-        executor.stream(&input.request),
+        settlement,
+        executor.stream_observed(&input.request, handoff),
         allow_tool_calls,
+        deadline,
     )
     .await
 }
 
-trait Events {
+impl StreamInput<'_> {
+    fn metering<'a>(&'a self, store: &'a crate::session::store::Service) -> Metering<'a> {
+        Metering {
+            store,
+            generation: self.generation,
+            clock: self.clock,
+            source: self.source,
+            agent: &self.agent.id,
+            input_id: self.input_id,
+            request: &self.request,
+            costs: &self.resolved.info.cost,
+        }
+    }
+}
+
+pub(crate) trait Events {
+    fn reported_usage(&self) -> Option<ycoding_ai::llm::Usage> {
+        None
+    }
     fn next(
         &mut self,
     ) -> impl std::future::Future<Output = Result<Option<ycoding_ai::llm::Event>, ycoding_ai::Error>>
@@ -817,6 +878,9 @@ trait Events {
 }
 
 impl Events for ycoding_ai::route::EventStream {
+    fn reported_usage(&self) -> Option<ycoding_ai::llm::Usage> {
+        ycoding_ai::route::EventStream::reported_usage(self)
+    }
     async fn next(&mut self) -> Result<Option<ycoding_ai::llm::Event>, ycoding_ai::Error> {
         ycoding_ai::route::EventStream::next(self).await
     }
@@ -830,39 +894,19 @@ async fn consume<S: Events>(
     pending: crate::session::provider_request::Pending,
     open: impl std::future::Future<Output = Result<S, ycoding_ai::Error>>,
 ) -> Result<Streamed, String> {
-    consume_inner(store, input, begin, pending, open, false).await
+    let settlement = input.metering(store).start(begin, pending, None);
+    consume_inner(input, settlement, open, false, None).await
 }
 
 async fn consume_inner<S: Events>(
-    store: &crate::session::store::Service,
     input: &StreamInput<'_>,
-    begin: crate::session::provider_request::Begin,
-    pending: crate::session::provider_request::Pending,
+    mut settlement: Settlement<'_, S>,
     open: impl std::future::Future<Output = Result<S, ycoding_ai::Error>>,
     allow_tool_calls: bool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Streamed, String> {
-    use crate::session::usage;
+    use crate::session::generation_meter::Outcome;
     use ycoding_ai::llm;
-    let clock = std::sync::Arc::clone(input.clock);
-    let mut meter = input.generation.start(
-        input.session.id.clone(),
-        pending.id.clone(),
-        1,
-        input.resolved.selection.clone(),
-        std::sync::Arc::new(move || clock.nanos()),
-    );
-    meter.waiting(input.clock.nanos());
-    let mut settlement = Settlement {
-        store,
-        input,
-        begin,
-        pending: Some(pending),
-        tokens: None,
-        totals: usage::AttemptUsage::default(),
-        meter,
-        outcome: crate::session::generation_meter::Outcome::Cancelled,
-        has_finish: false,
-    };
     let mut result = Streamed {
         text: "".into(),
         tokens: None,
@@ -870,6 +914,7 @@ async fn consume_inner<S: Events>(
         failed: false,
         finished: false,
         cancelled: false,
+        timed_out: false,
         too_large: false,
         error: None,
         finish_reason: None,
@@ -880,19 +925,17 @@ async fn consume_inner<S: Events>(
     };
     let mut units = Vec::new();
     let mut bytes = 0;
-    let opened = futures_util::select_biased! { _ = input.cancellation.cancelled().fuse() => { result.cancelled = true; None }, opened = open.fuse() => Some(opened) };
-    match opened {
-        None => {}
-        Some(Err(error)) => {
-            result.failed = true;
-            result.error = Some(error);
-        }
-        Some(Ok(mut response)) => loop {
-            let next = futures_util::select_biased! { _ = input.cancellation.cancelled().fuse() => { result.cancelled = true; break; }, next = response.next().fuse() => next };
-            if let Ok(Some(event)) = &next {
-                settlement.meter.observe(event, input.clock.nanos());
+    let reading = async {
+        match open.await {
+            Ok(stream) => settlement.opened(stream),
+            Err(error) => {
+                result.failed = true;
+                result.error = Some(error);
+                return;
             }
-            match next {
+        }
+        loop {
+            match settlement.next().await {
                 Ok(Some(llm::Event::TextDelta(delta))) => {
                     bytes += delta.text.to_utf8().unwrap_or_default().len();
                     if input.byte_limit.is_some_and(|limit| bytes > limit) {
@@ -931,17 +974,6 @@ async fn consume_inner<S: Events>(
                     {
                         result.failed = true;
                     }
-                    result.reported_usage.observe(finish.usage.as_ref());
-                    settlement.has_finish = true;
-                    settlement.totals.observe(
-                        &finish,
-                        &input.resolved.info.cost,
-                        &input.request,
-                        chrono::Utc::now().timestamp_millis(),
-                    );
-                    if finish.usage.is_some() || input.source == "title" {
-                        settlement.tokens = Some(settlement.totals.tokens());
-                    }
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => break,
@@ -951,73 +983,203 @@ async fn consume_inner<S: Events>(
                     break;
                 }
             }
-        },
+        }
+    };
+    let expired = async {
+        match deadline {
+            Some(at) if at <= std::time::Instant::now() => (),
+            Some(at) => crate::exec::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
+    futures_util::select_biased! {
+        _ = input.cancellation.cancelled().fuse() => result.cancelled = true,
+        _ = expired.fuse() => result.timed_out = true,
+        _ = reading.fuse() => {},
     }
     result.text = LosslessString::from_utf16(units);
-    result.tokens = settlement.tokens.clone();
-    settlement.outcome = if result.cancelled {
-        crate::session::generation_meter::Outcome::Cancelled
-    } else if result.failed || !result.finished || result.too_large {
-        crate::session::generation_meter::Outcome::Failed
+    let outcome = if result.cancelled {
+        Outcome::Cancelled
+    } else if result.timed_out || result.failed || !result.finished || result.too_large {
+        Outcome::Failed
     } else {
-        crate::session::generation_meter::Outcome::Completed
+        Outcome::Completed
     };
-    settlement
-        .submit()?
-        .await
-        .map_err(|error| error.to_string())?;
+    (result.tokens, result.reported_usage) = settlement.finish(outcome).await?;
     Ok(result)
 }
 
-struct Settlement<'a> {
-    store: &'a crate::session::store::Service,
-    input: &'a StreamInput<'a>,
-    begin: crate::session::provider_request::Begin,
-    pending: Option<crate::session::provider_request::Pending>,
-    tokens: Option<JsonValue>,
-    totals: crate::session::usage::AttemptUsage,
-    meter: crate::session::generation_meter::Meter,
-    outcome: crate::session::generation_meter::Outcome,
-    has_finish: bool,
+pub(crate) struct Metering<'a> {
+    pub store: &'a crate::session::store::Service,
+    pub generation: &'a crate::generation_activity::Service,
+    pub clock: &'a std::sync::Arc<dyn crate::session::runner::Clock>,
+    pub source: &'a str,
+    pub agent: &'a ycoding_schema::agent::Id,
+    pub input_id: Option<&'a ycoding_schema::session_message::Id>,
+    pub request: &'a ycoding_ai::llm::Request,
+    pub costs: &'a [model::Cost],
 }
 
-impl Settlement<'_> {
-    fn submit(&mut self) -> Result<ycoding_store::Receipt<()>, String> {
-        use crate::session::{projector, provider_request, usage};
-        self.meter.settle(self.outcome, self.input.clock.nanos());
-        let pending = self
-            .pending
+pub(crate) struct Settlement<'a, S: Events> {
+    input: Metering<'a>,
+    begin: crate::session::provider_request::Begin,
+    active: Option<(
+        crate::session::provider_request::Pending,
+        crate::session::generation_meter::Meter,
+    )>,
+    handoff: Option<ycoding_ai::route::Handoff>,
+    response: Option<S>,
+    totals: crate::session::usage::AttemptUsage,
+    reported_usage: ReportedUsage,
+    has_finish: bool,
+    has_usage: bool,
+}
+
+impl<'a> Metering<'a> {
+    pub(crate) fn start<S: Events>(
+        self,
+        begin: crate::session::provider_request::Begin,
+        pending: crate::session::provider_request::Pending,
+        handoff: Option<ycoding_ai::route::Handoff>,
+    ) -> Settlement<'a, S> {
+        let clock = self.clock.clone();
+        let mut meter = self.generation.start(
+            begin.session.clone(),
+            pending.id.clone(),
+            1,
+            begin.model.clone(),
+            std::sync::Arc::new(move || clock.nanos()),
+        );
+        meter.waiting(self.clock.nanos());
+        Settlement {
+            input: self,
+            begin,
+            active: Some((pending, meter)),
+            handoff,
+            response: None,
+            totals: Default::default(),
+            reported_usage: Default::default(),
+            has_finish: false,
+            has_usage: false,
+        }
+    }
+}
+
+impl<S: Events> Settlement<'_, S> {
+    pub(crate) fn opened(&mut self, response: S) {
+        self.response = Some(response);
+    }
+
+    pub(crate) async fn next(
+        &mut self,
+    ) -> Result<Option<ycoding_ai::llm::Event>, ycoding_ai::Error> {
+        use ycoding_ai::llm::Event;
+        let response = self.response.as_mut().expect("helper stream is open");
+        let next = response.next().await?;
+        if let Some(event) = &next {
+            let (_, meter) = self
+                .active
+                .as_mut()
+                .expect("helper is active while reading");
+            meter.observe(event, self.input.clock.nanos());
+            let finish = match event {
+                Event::StepFinish { finish, .. } => Some(finish),
+                Event::Finish(finish) if !self.has_finish => Some(finish),
+                _ => None,
+            };
+            if let Some(finish) = finish {
+                self.has_finish = true;
+                self.has_usage |= finish.usage.is_some();
+                self.reported_usage.observe(finish.usage.as_ref());
+                self.totals.observe(
+                    finish,
+                    self.input.costs,
+                    self.input.request,
+                    self.input.clock.now(),
+                );
+            }
+        }
+        Ok(next)
+    }
+
+    pub(crate) async fn finish(
+        mut self,
+        outcome: crate::session::generation_meter::Outcome,
+    ) -> Result<(Option<JsonValue>, ReportedUsage), String> {
+        self.submit(outcome)?
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok((
+            self.has_usage.then(|| self.totals.tokens()),
+            self.reported_usage,
+        ))
+    }
+
+    fn submit(
+        &mut self,
+        outcome: crate::session::generation_meter::Outcome,
+    ) -> Result<ycoding_store::Receipt<()>, String> {
+        use crate::session::{projector, provider_request, usage::AttemptUsage};
+        use ycoding_schema::DomainEncode;
+        use ycoding_store::{KeyPart, resources::ConsentTable, session::NewEvent, tuple_key};
+        let (pending, mut meter) = self
+            .active
             .take()
             .expect("helper settlement is submitted once");
+        meter.settle(outcome, self.input.clock.nanos());
+        let attempts = self.handoff.as_ref().map_or(1, |trace| trace.state().sends);
+        if let Some(stream) = self.response.take()
+            && !self.has_finish
+            && let Some(report) = stream.reported_usage()
+        {
+            self.has_usage = true;
+            self.reported_usage.observe(Some(&report));
+            self.totals =
+                AttemptUsage::reported(&report, self.input.costs, &self.begin.route_id, None);
+        }
+        if !self.has_usage || attempts > 1 {
+            self.totals = self.totals.add(AttemptUsage::missing());
+            self.reported_usage.observe(None);
+        }
+        let (pending, kind) = match &self.handoff {
+            Some(_) => (
+                pending.with_usage(self.totals),
+                "session.provider.request.recorded.3",
+            ),
+            None => (pending, "session.provider.request.recorded.2"),
+        };
         let request_id = pending.id.as_lossless().to_utf8().unwrap_or_default();
-        let usage_reported = self.has_finish && self.totals.usage_reported;
-        let cost = self.totals.cost;
+        let source = self.input.source;
+        let now = self.input.clock.now();
+        let tokens = self.totals.tokens();
+        let session = &self.begin.session;
         let events = (|| {
-            let now = chrono::Utc::now().timestamp_millis();
             let mut events = Vec::with_capacity(2);
-            if let Some(tokens) = &self.tokens {
-                events.push(ycoding_store::session::NewEvent {
-                    id: projector::random_event_id()?.as_lossless().clone(),
-                    aggregate_id: self.input.session.id.as_lossless().clone(),
+            if (self.has_usage && matches!(source, "decision" | "title" | "goal"))
+                || (self.has_finish && matches!(source, "title" | "goal"))
+            {
+                events.push(NewEvent {
+                    id: projector::random_event_id()?.into_lossless(),
+                    aggregate_id: session.as_lossless().clone(),
                     type_: "session.usage.recorded.1".into(),
                     created: now,
                     data: ObjectEncoder::new()
-                        .field("sessionID", &self.input.session.id)
-                        .field("source", self.input.source)
-                        .field("cost", &cost.unwrap_or(0.0))
-                        .field("tokens", tokens)
+                        .field("sessionID", session)
+                        .field("source", source)
+                        .field("cost", &self.totals.known_cost.unwrap_or_default())
+                        .field("tokens", &tokens)
                         .finish(),
                 });
             }
-            let tokens = self.tokens.clone().unwrap_or_else(|| usage::tokens(None));
+            let cache = source != "title" && (source == "decision" || self.has_finish || self.has_usage);
             let fields = provider_request::recorded_fields(
                 &self.begin,
                 &pending,
                 &provider_request::Completion {
-                    outcome: self.outcome,
-                    source: self.input.source,
-                    agent: &self.input.agent.id,
-                    invalidation: if !self.has_finish || !self.totals.read_reported {
+                    outcome,
+                    source,
+                    agent: self.input.agent,
+                    invalidation: if !self.totals.read_reported {
                         "provider-not-reported"
                     } else if self.totals.counts[3] > 0.0 {
                         "stable-hit"
@@ -1025,38 +1187,29 @@ impl Settlement<'_> {
                         pending.default_invalidation
                     },
                     continuation: "full",
-                    attempts: 1,
-                    cache_read_reported: (self.input.source != "title")
-                        .then_some(self.has_finish && self.totals.read_reported),
-                    cache_write_reported: (self.input.source != "title")
-                        .then_some(self.has_finish && self.totals.write_reported),
-                    timing: self
-                        .meter
-                        .recorded_timing(self.store.telemetry_enabled()?),
-                    usage_reported,
-                    cost,
+                    attempts,
+                    cache_read_reported: cache.then_some(self.totals.read_reported),
+                    cache_write_reported: cache.then_some(self.totals.write_reported),
+                    timing: None,
+                    usage_reported: self.totals.usage_reported,
+                    cost: self.totals.cost,
                     tokens: &tokens,
                     time: now,
                 },
             )?;
-            let JsonValue::Object(mut fields) = fields else {
-                unreachable!()
-            };
-            fields.insert(
-                "sessionID".into(),
-                ycoding_schema::DomainEncode::encode(&self.input.session.id),
-            );
+            let JsonValue::Object(mut fields) = fields else { unreachable!() };
+            fields.insert("sessionID".into(), session.encode());
             if let Some(id) = self.input.input_id {
-                fields.insert("inputID".into(), ycoding_schema::DomainEncode::encode(id));
+                fields.insert("inputID".into(), id.encode());
             }
-            events.push(ycoding_store::session::NewEvent {
-                id: projector::random_event_id()?.as_lossless().clone(),
-                aggregate_id: self.input.session.id.as_lossless().clone(),
-                type_: "session.provider.request.recorded.2".into(),
+            let request = NewEvent {
+                id: projector::random_event_id()?.into_lossless(),
+                aggregate_id: session.as_lossless().clone(),
+                type_: kind.into(),
                 created: now,
                 data: JsonValue::Object(fields),
-            });
-            Ok::<_, ycoding_store::Error>(events)
+            };
+            Ok::<_, ycoding_store::Error>((events, request))
         })()
         .map_err(|error| {
             tracing::error!(request_id = %request_id, category = "encoding", "Helper settlement failed");
@@ -1064,35 +1217,40 @@ impl Settlement<'_> {
         })?;
         let observed_id = request_id.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        self.store
-            .client
-            .submit_owned(
-                move |tx| {
-                    for event in events {
-                        projector::append(tx, &event)?;
-                    }
-                    Ok(())
-                },
-                move |result| {
-                    if let Err(error) = result {
-                        tracing::dispatcher::with_default(&dispatch, || {
-                            tracing::error!(request_id = %observed_id, category = settlement_error(error), "Helper settlement failed");
-                        });
-                    }
-                    drop(pending);
-                },
-            )
-            .map_err(|error| {
-                tracing::error!(request_id = %request_id, category = settlement_error(&error), "Helper settlement admission failed");
-                error.to_string()
-            })
+        self.input.store.client.submit_owned(
+            move |tx| {
+                let (usage, mut request) = events;
+                let consent = tx.get::<ConsentTable>(&tuple_key(&[KeyPart::I64(1)]))?.is_some_and(|row| row.enabled == 1);
+                if let Some(timing) = meter.recorded_timing(consent)
+                    && let JsonValue::Object(fields) = &mut request.data
+                {
+                    fields.insert("timing".into(), timing);
+                }
+                for event in usage {
+                    projector::append(tx, &event)?;
+                }
+                projector::append(tx, &request)?;
+                Ok(())
+            },
+            move |result| {
+                if let Err(error) = result {
+                    tracing::dispatcher::with_default(&dispatch, || {
+                        tracing::error!(request_id = %observed_id, category = settlement_error(error), "Helper settlement failed");
+                    });
+                }
+                drop(pending);
+            },
+        ).map_err(|error| {
+            tracing::error!(request_id = %request_id, category = settlement_error(&error), "Helper settlement admission failed");
+            error.to_string()
+        })
     }
 }
 
-impl Drop for Settlement<'_> {
+impl<S: Events> Drop for Settlement<'_, S> {
     fn drop(&mut self) {
-        if self.pending.is_some() {
-            drop(self.submit());
+        if self.active.is_some() {
+            drop(self.submit(crate::session::generation_meter::Outcome::Cancelled));
         }
     }
 }
@@ -1126,6 +1284,331 @@ fn settlement_error(error: &ycoding_store::Error) -> &'static str {
 #[cfg(test)]
 #[path = "helper_deadline_test.rs"]
 mod deadline_tests;
+
+#[cfg(test)]
+pub(crate) mod telemetry_helpers {
+    use super::*;
+    use crate::{
+        resources::{agent, catalog::Catalog, credential, decision, domain_state::DomainState},
+        session::{
+            pending, projector, provider_request,
+            recall::replay::telemetry_exposure::Workspace,
+            runner::{Clock, WallClock},
+            usage_activity,
+            usage_attribution::Attribution,
+        },
+        tools::code_mode::Cancellation,
+    };
+    use std::{ops::Bound, sync::Arc};
+    use ycoding_ai::{llm, route::Executor};
+    use ycoding_schema::{
+        parse_json, session_delivery::Delivery, session_message, session_pending,
+    };
+    use ycoding_store::{IndexOrder, resources, session::EventTable};
+
+    pub(crate) fn models(workspace: &Workspace) -> Models {
+        let mut catalog = Catalog::new(Vec::new());
+        catalog
+            .configure(&[parse_json(
+                r#"{"model":{"providerID":"openai","model":"gpt-6.3-astra"},"providers":{"openai":{"package":"@ycoding-ai/ai/providers/openai","settings":{"baseURL":"http://127.0.0.1:0","apiKey":""},"models":{"gpt-6.3-astra":{}}}}}"#,
+            )
+            .unwrap()])
+            .unwrap();
+        Models {
+            standalone: None,
+            models: Arc::new(crate::resources::model::Resolver::new(catalog)),
+            credentials: credential::Service::new(workspace.store.client.clone()),
+            auth: crate::resources::auth::Preparation {
+                providers: Some(
+                    crate::resources::model::ProviderContext::new(
+                        Default::default(),
+                        env!("CARGO_PKG_VERSION"),
+                    )
+                    .unwrap(),
+                ),
+                ..Default::default()
+            },
+            claude: None,
+            store: workspace.store.clone(),
+            settings: Settings::default(),
+        }
+    }
+
+    pub(crate) fn agents(workspace: &Workspace) -> DomainState<agent::Service> {
+        DomainState::new(agent::Service::new(
+            agent::builtin::catalog(workspace.configuration.roots(), workspace.session.scope)
+                .unwrap(),
+        ))
+    }
+
+    pub(crate) async fn resolved(workspace: &Workspace, models: &Models) -> Resolved {
+        let selection = models.models.catalog().default_selection(&[]).unwrap();
+        let resolved = models
+            .resolve(&workspace.session, &selection)
+            .await
+            .unwrap();
+        assert_eq!(resolved.model.route.endpoint.base_url, "http://127.0.0.1:0");
+        resolved
+    }
+
+    pub(crate) fn assert_receipts(workspace: &Workspace, expected: &[(&str, &str, i64)]) {
+        let snapshot = workspace.store.client.snapshot().unwrap();
+        let session = &workspace.session.id;
+        let rows = resources::requests(
+            &snapshot,
+            session.as_lossless(),
+            IndexOrder::Ascending,
+            None,
+            expected.len() + 1,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), expected.len());
+        let summary = provider_request::summary_in(&snapshot, session).unwrap();
+        assert_eq!(summary.logical.get(), expected.len() as i64);
+        assert_eq!(summary.helpers, summary.logical);
+        assert_eq!(
+            summary.physical.get(),
+            expected.iter().map(|row| row.2).sum::<i64>()
+        );
+        assert!(summary.cost.is_none());
+        let events = snapshot
+            .scan::<EventTable>(Bound::Unbounded, Bound::Unbounded, 64)
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.type_.as_str() == Some("session.usage.recorded.1"))
+        );
+        let mut receipts = events
+            .iter()
+            .filter(|event| {
+                event
+                    .type_
+                    .as_str()
+                    .unwrap()
+                    .starts_with("session.provider.request.recorded.")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(receipts.len(), rows.len());
+        receipts.sort_by_key(|event| event.seq);
+        for ((entry, event), &(source, outcome, attempts)) in
+            rows.iter().zip(receipts).zip(expected)
+        {
+            let row = &entry.record;
+            assert_eq!(row.source.as_str(), Some(source));
+            assert_eq!(
+                row.outcome.as_ref().and_then(LosslessString::as_str),
+                Some(outcome)
+            );
+            assert_eq!(
+                (row.attempts, row.usage_reported, row.cost),
+                (attempts, Some(0), None)
+            );
+            assert!(row.assistant_message_id.is_none());
+            let analytics = snapshot
+                .get::<resources::UsageAnalyticsRequestTable>(&crate::session::key(&row.id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (analytics.attempts, analytics.usage_reported, analytics.cost),
+                (attempts, Some(0), None)
+            );
+            assert_eq!(analytics.source, row.source);
+            assert_eq!(analytics.outcome, row.outcome);
+            assert_eq!(
+                event.type_.as_str(),
+                Some("session.provider.request.recorded.3")
+            );
+            let fields = projector::decode(event).unwrap().0.data.0;
+            assert_eq!(
+                fields.get(&"id".into()),
+                Some(&JsonValue::String(row.id.clone()))
+            );
+            assert_eq!(
+                fields.get(&"measurementVersion".into()),
+                Some(&JsonValue::Number(2.0))
+            );
+            for field in ["reportedAttempts", "pricedAttempts"] {
+                assert_eq!(fields.get(&field.into()), Some(&JsonValue::Number(0.0)));
+            }
+            assert_eq!(
+                fields.get(&"exposures".into()),
+                Some(&JsonValue::Array(vec![]))
+            );
+            for field in ["knownCost", "cost", "timing"] {
+                assert!(fields.get(&field.into()).is_none());
+            }
+        }
+        assert!(
+            usage_activity::snapshot(&workspace.store.client)
+                .requests
+                .is_empty()
+        );
+    }
+
+    #[compio::test]
+    async fn rejected_and_cancelled_before_transport_are_not_physical_attempts() {
+        let workspace = Workspace::new().await;
+        let resolved = resolved(&workspace, &models(&workspace)).await;
+        let agents = agents(&workspace).snapshot();
+        let agent = agents.get(&"decision".into()).unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(WallClock);
+        let generation = crate::generation_activity::Service::new(clock.now(), clock.nanos());
+        let executor = Executor::default_http();
+        for cancel in [false, true] {
+            let cancellation = Cancellation::default();
+            let mut request = request(
+                &workspace.session,
+                &resolved,
+                agent.system.iter().cloned().map(Into::into).collect(),
+                vec![llm::Message::user(workspace.session.title.clone())],
+            );
+            if cancel {
+                cancellation.cancel();
+            } else {
+                request.http.body = Some(parse_json(r#"{"input":[]}"#).unwrap());
+            }
+            let result = stream(
+                &workspace.store,
+                &executor,
+                StreamInput {
+                    generation: &generation,
+                    clock: &clock,
+                    session: &workspace.session,
+                    resolved: &resolved,
+                    agent,
+                    source: "decision",
+                    input_id: None,
+                    request,
+                    cancellation: &cancellation,
+                    byte_limit: Some(decision::judgment::BYTE_LIMIT),
+                    require_stop: true,
+                    attribution: Attribution::Unset,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.cancelled, cancel);
+            assert_eq!(result.failed, !cancel);
+            if !cancel {
+                assert!(result.error.unwrap().message.contains("protocol-owned"));
+            }
+            assert_eq!(result.reported_usage.result(), (None, false));
+            assert!(result.tokens.is_none());
+            assert_eq!(generation.active(), 0);
+        }
+        assert_receipts(
+            &workspace,
+            &[("decision", "failed", 0), ("decision", "cancelled", 0)],
+        );
+    }
+
+    #[compio::test]
+    async fn decision_transport_failure_and_retry_keep_one_owner_and_two_receipts() {
+        let workspace = Workspace::new().await;
+        let models = models(&workspace);
+        let resolved = resolved(&workspace, &models).await;
+        let clock = Arc::new(WallClock);
+        let service = decision::Service {
+            generation: crate::generation_activity::Service::new(clock.now(), clock.nanos()),
+            clock,
+            store: workspace.store.clone(),
+            agents: agents(&workspace),
+            models: Arc::new(models),
+            executor: Arc::new(Executor::default_http()),
+            flights: Default::default(),
+            feedback: Default::default(),
+        };
+        let session = &workspace.session.id;
+        let event_id = projector::random_event_id().unwrap();
+        let input_id = session_message::Id::from_event(&event_id);
+        service
+            .store
+            .admit(pending::Request {
+                id: input_id.clone(),
+                session_id: session.clone(),
+                input: session_pending::Message::User(session_pending::UserMessage {
+                    data: session_pending::UserData {
+                        text: workspace.session.title.clone(),
+                        files: None,
+                        agents: None,
+                        metadata: None,
+                    },
+                    delivery: Delivery::Steer,
+                }),
+                event_id,
+                created: service.clock.now(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            service
+                .store
+                .promote_input(session, input_id.as_lossless(), service.clock.now())
+                .await
+                .unwrap(),
+            pending::Promotion::Promoted
+        );
+        let input = parse_json(r#"{"provider":"agent","request":{"state":{},"questions":[{"name":"package","type":"predicate","instructions":"Does the first manifest line declare a package?"}]}}"#).unwrap();
+        let result = service
+            .evaluate(
+                &input,
+                decision::Invocation {
+                    session_id: session,
+                    input_id: Some(&input_id),
+                    cancellation: &Cancellation::default(),
+                    attribution: Attribution::Unset,
+                    invocation_key: None,
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(decision::Error::ProviderFailed)));
+        assert_eq!(service.generation.active(), 0);
+        let snapshot = workspace.store.client.snapshot().unwrap();
+        let rows = resources::requests(
+            &snapshot,
+            session.as_lossless(),
+            IndexOrder::Ascending,
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        let first = &rows[0].record;
+        let retry = &rows[1].record;
+        assert_ne!(retry.id, first.id);
+        assert!(retry.request > first.request);
+        assert_eq!(retry.prompt_cache_key, first.prompt_cache_key);
+        assert_eq!(retry.system_digest, first.system_digest);
+        assert_eq!(retry.tool_digest, first.tool_digest);
+        for row in [first, retry] {
+            assert_eq!(row.model.domain().unwrap(), resolved.selection);
+            assert_eq!(row.agent.as_str(), Some("decision"));
+            assert_eq!(row.input_id.as_ref(), Some(input_id.as_lossless()));
+            let anchor = row.usage_anchor.as_ref().unwrap().domain().unwrap();
+            assert_eq!(&anchor.session_id, session);
+            assert_eq!(anchor.input_id, input_id);
+        }
+        drop(snapshot);
+        assert_receipts(
+            &workspace,
+            &[("decision", "failed", 1), ("decision", "failed", 1)],
+        );
+    }
+
+    #[test]
+    fn absent_reports_cannot_make_an_unpriced_retry_complete() {
+        let mut usage = ReportedUsage::default();
+        usage.observe(None);
+        usage.add(ReportedUsage::default());
+        assert_eq!(usage.result(), (None, false));
+        let missing = crate::session::usage::AttemptUsage::missing();
+        let totals = missing.add(missing);
+        assert!(!totals.usage_reported && !totals.read_reported && !totals.write_reported);
+        assert_eq!((totals.reported_attempts, totals.priced_attempts), (0, 0));
+        assert_eq!((totals.cost, totals.known_cost), (None, None));
+    }
+}
 
 pub async fn publish(
     store: &crate::session::store::Service,

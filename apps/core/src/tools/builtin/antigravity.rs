@@ -451,6 +451,19 @@ impl CatalogSource {
         catalog.provider_policy_allows(&provider::Id(PROVIDER_ID.into()))
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn image_candidate(&self) -> bool {
+        let Some(executable) = self.executable().await else {
+            return false;
+        };
+        let current = self.observation();
+        current.executable.as_ref() != Some(&executable)
+            || !matches!(
+                current.failure,
+                Some(Error::AuthenticationRequired | Error::SubscriptionRequired)
+            )
+    }
+
     async fn executable(&self) -> Option<Executable> {
         let source = self.executable.clone();
         crate::exec::spawn_blocking(move || Self::stat_executable(&source))

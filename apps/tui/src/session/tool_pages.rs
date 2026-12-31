@@ -799,7 +799,7 @@ mod detail_acceptance {
         ("goal", "Autonomous goal", "Conversation"),
         ("setgoal", "Set autonomous goal", "Conversation"),
         ("terminal", "Session terminal", "Conversation"),
-        ("team", "Team & processes", "Team & work"),
+        ("team", "Team & shells", "Team & work"),
         ("tasks", "Running tasks", "Team & work"),
         ("swarm", "Swarm", "Team & work"),
         ("office", "Office", "Team & work"),
@@ -1097,6 +1097,28 @@ mod detail_acceptance {
     #[track_caller]
     fn heading(app: &App, title: &str, size: (usize, usize)) -> Vec<String> {
         let result = grid(app, size).rows();
+        assert!(
+            !result.iter().any(|line| line.contains("ALL SCREENS")),
+            "{title} did not replace the finder"
+        );
+        if title == "New session" {
+            assert!(result[1].trim_start().starts_with("▚▞  YCoding"));
+            assert!(result.iter().any(|r| r.contains("Start a conversation")));
+            assert!(!result.iter().any(|r| r.contains("WORKSPACE")));
+            return result;
+        }
+        if title == "Team & shells" && app.id.is_some() {
+            assert!(app.inspecting());
+            assert!(
+                result
+                    .iter()
+                    .any(|r| r.contains(title) && r.contains("Esc Close"))
+            );
+            assert!(result.iter().any(|r| r.contains("Running shells")));
+            assert!(result.iter().any(|r| r.contains("Finished")));
+            assert!(app.page_spots.borrow().is_empty());
+            return result;
+        }
         let (_, line) = result[1].rsplit_once(" / ").unwrap_or_else(|| {
             panic!(
                 "expected {title} in the header at {size:?}; observed {:?}",
@@ -1108,10 +1130,6 @@ mod detail_acceptance {
                 .is_some_and(|rest| rest.starts_with(' ')),
             "expected {title} at {size:?}; observed {:?}",
             result[1]
-        );
-        assert!(
-            !result.iter().any(|line| line.contains("ALL SCREENS")),
-            "{title} did not replace the finder"
         );
         result
     }
@@ -1301,8 +1319,13 @@ mod detail_acceptance {
             for size in [WIDE, COMPACT, (118, 32), (119, 31), (119, 32), WIDE] {
                 let rows = heading(&app, title, size);
                 assert!(
-                    rows[size.1 - 2].contains("Esc"),
-                    "missing back hint on {id} at {size:?}"
+                    if id == "team" {
+                        rows.iter().any(|r| r.contains("Esc Back"))
+                    } else {
+                        rows[size.1 - 3].contains("F1 Keys")
+                            && rows[size.1 - 2].chars().skip(39).all(char::is_whitespace)
+                    },
+                    "missing navigation help or extra controls on {id} at {size:?}"
                 );
                 assert_eq!(app.id, session, "{id}");
                 assert_eq!(app.draft.text(), DRAFT, "{id}");
@@ -1560,9 +1583,9 @@ mod detail_acceptance {
         let page = grid(&app, WIDE);
         at(&page, 37, 8, "▌ Appearance");
         let selected = iocraft::Color::Rgb {
-            r: 42,
-            g: 43,
-            b: 56,
+            r: 38,
+            g: 40,
+            b: 53,
         };
         assert_eq!(
             page.row(8)[37].fg,
@@ -1686,6 +1709,16 @@ mod detail_acceptance {
             "Meetings",
             "Next action",
             "Return",
+            "Toggle sidebar",
+            "Fold or restore landscape",
+            "Pause landscapes",
+            "New conversation",
+            "Return to Chat",
+            "Recorded searches",
+            "Team & shells",
+            "Usage",
+            "Terminal graphics",
+            "Commands",
             "Keyboard shortcuts",
         ]
         .iter()
@@ -2182,7 +2215,7 @@ mod detail_acceptance {
             b: color as u8,
         };
         for (mode, name, selected, accent, primary) in [
-            ("dark", "ycoding", 0x2a2b38, 0x73e3bd, 0xf2f2fa),
+            ("dark", "ycoding", 0x262835, 0x73e3bd, 0xf2f2fa),
             ("light", "ycoding", 0xe4e4f2, 0x06614a, 0x191927),
             ("dark", "high-contrast", 0x282735, 0x86ffd5, 0xffffff),
             ("dark", "monochrome", 0x383838, 0xffffff, 0xffffff),

@@ -1,6 +1,6 @@
 use crate::{
     dialog,
-    graphics::Picture,
+    pictures::Source,
     session::App,
     terminal::{self, Frame, Hit, Line},
     wire::field,
@@ -18,6 +18,7 @@ pub(crate) enum Item {
     CopyLink(usize),
     CopyTable(usize),
     Preview(usize),
+    Video(usize),
     Undo,
     Edit,
 }
@@ -33,7 +34,8 @@ pub(crate) struct Table {
 pub(crate) struct Context {
     pub links: Vec<String>,
     pub tables: Vec<Table>,
-    pub pictures: Vec<(Picture, String)>,
+    pub pictures: Vec<Source>,
+    pub videos: Vec<String>,
 }
 
 impl Context {
@@ -43,7 +45,9 @@ impl Context {
             context.link(url);
         }
         context.table(line);
-        if let Some(picture) = crate::image_view::picture_at(line, col) {
+        if let Some(id) = line.hit.as_ref().and_then(crate::video::hit_id) {
+            context.videos.push(id.to_owned());
+        } else if let Some(picture) = crate::image_view::picture_at(line, col) {
             context.pictures.push(picture);
         }
         context
@@ -56,16 +60,20 @@ impl Context {
                 context.link(&link.url);
             }
             context.table(line);
-            for slice in &line.images {
-                if context.pictures.len() < MAX_TARGETS
-                    && !context
-                        .pictures
-                        .iter()
-                        .any(|(picture, _)| *picture == slice.picture)
+            if let Some(id) = line.hit.as_ref().and_then(crate::video::hit_id) {
+                if context.videos.len() < MAX_TARGETS
+                    && !context.videos.iter().any(|existing| existing == id)
                 {
-                    context
-                        .pictures
-                        .push((slice.picture.clone(), slice.label.to_string()));
+                    context.videos.push(id.to_owned());
+                }
+                continue;
+            }
+            for slice in &line.images {
+                if context.pictures.len() < MAX_TARGETS {
+                    let source = Source::from_slice(slice);
+                    if !context.pictures.contains(&source) {
+                        context.pictures.push(source);
+                    }
                 }
             }
         }
@@ -122,6 +130,7 @@ impl Item {
             Self::CopyLink(index) => numbered("Copy link", index, context.links.len()),
             Self::CopyTable(index) => numbered("Copy table", index, context.tables.len()),
             Self::Preview(index) => numbered("Preview image", index, context.pictures.len()),
+            Self::Video(index) => numbered("Video details", index, context.videos.len()),
             Self::Undo => "Undo".into(),
             Self::Edit => "Edit".into(),
         }
@@ -131,7 +140,11 @@ impl Item {
         let label = self.label(context);
         let detail = match self {
             Self::OpenLink(index) | Self::CopyLink(index) => context.links.get(index).cloned(),
-            Self::Preview(index) => context.pictures.get(index).map(|(_, name)| name.clone()),
+            Self::Preview(index) => context.pictures.get(index).and_then(|source| match source {
+                Source::Picture(_, name) => Some(name.clone()),
+                Source::Generated(image) => Some(image.name.clone()),
+                Source::Draft(_) => None,
+            }),
             _ => None,
         };
         terminal::safe(&match detail {
@@ -206,6 +219,7 @@ pub(crate) fn items(app: &App, id: &str, context: &Context) -> Vec<Item> {
     }
     items.extend((0..context.tables.len()).map(Item::CopyTable));
     items.extend((0..context.pictures.len()).map(Item::Preview));
+    items.extend((0..context.videos.len()).map(Item::Video));
     if withdrawable(app, id) {
         items.push(Item::Undo);
         if editable(app, id) {

@@ -10,8 +10,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use ycoding_ai::{
     llm,
     route::{
-        LanguageAttempt, LanguageFuture, LanguageParts, ProcessInput, Protocol, Route,
-        StreamParser, Transport,
+        Inclusion, LanguageAttempt, LanguageFuture, LanguageHandoff, LanguageParts, ProcessInput,
+        Protocol, Route, StreamParser, Transport,
     },
 };
 use ycoding_schema::{JsonObject, JsonValue, LosslessString};
@@ -280,6 +280,7 @@ struct Live {
     pending: downstream::PendingBatch,
     permissions: Permissions,
     history: Vec<Value>,
+    users: Vec<Inclusion>,
     tools: Value,
     system: String,
     system_updates: Vec<String>,
@@ -650,6 +651,14 @@ impl Host {
 
 impl LanguageAttempt for Attempt {
     fn attempt(&self, input: ProcessInput) -> LanguageFuture<'_> {
+        self.attempt_observed(input, LanguageHandoff::default())
+    }
+
+    fn attempt_observed(
+        &self,
+        input: ProcessInput,
+        handoff: LanguageHandoff,
+    ) -> LanguageFuture<'_> {
         Box::pin(async move {
             let (sender, receiver) = async_channel::bounded(32);
             let host = self.host.clone();
@@ -664,7 +673,7 @@ impl LanguageAttempt for Attempt {
                     context,
                     conversation,
                     prepared,
-                    input,
+                    (input, handoff),
                     &sender,
                 ))
                 .await;
@@ -685,7 +694,7 @@ async fn run(
     _: crate::tools::context::Context,
     _: Conversation,
     _: Arc<Mutex<Option<Prepared>>>,
-    _: ProcessInput,
+    _: (ProcessInput, LanguageHandoff),
     _: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
     Err(ycoding_ai::Error::invalid(
@@ -700,7 +709,7 @@ async fn run(
     context: crate::tools::context::Context,
     conversation: Conversation,
     prepared: Arc<Mutex<Option<Prepared>>>,
-    input: ProcessInput,
+    (input, handoff): (ProcessInput, LanguageHandoff),
     sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
     let failed = |phase: &'static str| {
@@ -754,7 +763,7 @@ async fn run(
             None
         }
         Some(SessionSlot::Live(mut previous)) => match resume(
-            &previous,
+            &mut previous,
             &system,
             &system_updates,
             &tools,
@@ -783,12 +792,21 @@ async fn run(
                     previous.cancel().await;
                     return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
                 }
+                if let Err(error) = handoff.validate().await {
+                    previous.cancel().await;
+                    return Err(error);
+                }
                 match previous
                     .pending
                     .deliver_matched(results, |mcp| previous.name_map.logical_from_mcp(mcp))
                 {
                     Ok(()) => {
                         previous.deferred_context |= deferred_context;
+                        previous.users.resize(
+                            history.iter().filter(|item| item["role"] == "user").count(),
+                            Inclusion::Dropped,
+                        );
+                        handoff.dispatched(&previous.users, false);
                         Some(previous)
                     }
                     Err(downstream::ToolDeliveryError::ReceiverGone) => {
@@ -824,11 +842,17 @@ async fn run(
                         return Err(error);
                     }
                 };
+                if let Err(error) = handoff.validate().await {
+                    previous.cancel().await;
+                    return Err(error);
+                }
                 previous.sampling.begin_turn();
                 previous.prompt = Some(prompt_blocks(
                     &previous.provider.connection.client,
                     &previous.session,
                     blocks,
+                    &handoff,
+                    &previous.users,
                 ));
                 Some(previous)
             }
@@ -1067,9 +1091,8 @@ async fn run(
                     .map_err(|_| failed("could not finish provider session setup"))?;
             }
         }
-        let pending = match send_prompt(
+        let (blocks, users) = match prepare_prompt(
             &provider.connection.client,
-            &session,
             &history,
             &input.current_user_inputs,
         ) {
@@ -1080,6 +1103,18 @@ async fn run(
                 return Err(error);
             }
         };
+        if let Err(error) = handoff.validate().await {
+            let _ = provider.connection.close_session(&session).await;
+            let _ = provider.connection.shutdown().await;
+            return Err(error);
+        }
+        let pending = prompt_blocks(
+            &provider.connection.client,
+            &session,
+            blocks,
+            &handoff,
+            &users,
+        );
         Live {
             provider,
             bridge,
@@ -1089,6 +1124,7 @@ async fn run(
             pending: downstream::PendingBatch::default(),
             permissions: Default::default(),
             history: history.clone(),
+            users,
             tools: Value::Array(tools.clone()),
             system: system.clone(),
             system_updates: system_updates.clone(),
@@ -1239,13 +1275,29 @@ async fn run(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn send_prompt(
     client: &Client,
     session: &schema::SessionId,
     history: &[Value],
     current_user_inputs: &[usize],
 ) -> Result<Prompt, ycoding_ai::Error> {
+    let (blocks, users) = prepare_prompt(client, history, current_user_inputs)?;
+    Ok(prompt_blocks(
+        client,
+        session,
+        blocks,
+        &LanguageHandoff::default(),
+        &users,
+    ))
+}
+
+#[cfg(unix)]
+fn prepare_prompt(
+    client: &Client,
+    history: &[Value],
+    current_user_inputs: &[usize],
+) -> Result<(Vec<schema::ContentBlock>, Vec<Inclusion>), ycoding_ai::Error> {
     if let Some(rejection) = prompt_rejection(
         history,
         current_user_inputs,
@@ -1254,7 +1306,7 @@ fn send_prompt(
         tracing::warn!(%rejection, "ACP prompt rejected locally");
         return Err(rejection.branch.error());
     }
-    let text = current_user_prompt(
+    let (text, users) = prompt_window(
         history,
         current_user_inputs,
         user_prompt_text,
@@ -1264,11 +1316,7 @@ fn send_prompt(
         ycoding_ai::Error::output("ACP provider session failed: invalid user message format")
     })?;
     let media = current_user_media(history, current_user_inputs);
-    Ok(prompt_blocks(
-        client,
-        session,
-        prompt_content_blocks(client, text, media)?,
-    ))
+    Ok((prompt_content_blocks(client, text, media)?, users))
 }
 
 /// Antigravity keeps only the first 192,000 bytes of a wrapped user input and silently
@@ -1506,6 +1554,8 @@ fn prompt_blocks(
     client: &Client,
     session: &schema::SessionId,
     blocks: Vec<schema::ContentBlock>,
+    handoff: &LanguageHandoff,
+    users: &[Inclusion],
 ) -> Prompt {
     let request = schema::PromptRequest::new(session.clone(), blocks);
     let request = match request.to_untyped_message() {
@@ -1513,6 +1563,12 @@ fn prompt_blocks(
         Err(error) => return Box::pin(std::future::ready(Err(error))),
     };
     let response = client.connection.send_request(request).block_task();
+    handoff.dispatched(
+        users,
+        users
+            .iter()
+            .all(|state| matches!(state, Inclusion::Sent | Inclusion::Retained)),
+    );
     Box::pin(async move { Ok(serde_json::from_value(response.await?)?) })
 }
 
@@ -1598,7 +1654,7 @@ fn resume_context(previous: &Live) -> ResumeContext<'_> {
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn resume(
-    previous: &Live,
+    previous: &mut Live,
     system: &str,
     system_updates: &[String],
     tools: &[Value],
@@ -1607,7 +1663,8 @@ fn resume(
     history: &[Value],
     current_user_inputs: &[usize],
 ) -> Result<Resume, ycoding_ai::Error> {
-    resume_state(
+    let mut added = Vec::new();
+    let result = resume_window(
         &resume_context(previous),
         system,
         system_updates,
@@ -1616,7 +1673,15 @@ fn resume(
         selection,
         history,
         current_user_inputs,
-    )
+        &mut added,
+    )?;
+    for state in &mut previous.users {
+        if *state == Inclusion::Sent {
+            *state = Inclusion::Retained;
+        }
+    }
+    previous.users.extend(added);
+    Ok(result)
 }
 
 #[cfg(unix)]
@@ -1630,6 +1695,32 @@ fn resume_state(
     selection: &Selection,
     history: &[Value],
     current_user_inputs: &[usize],
+) -> Result<Resume, ycoding_ai::Error> {
+    resume_window(
+        previous,
+        system,
+        system_updates,
+        tools,
+        tool_payloads,
+        selection,
+        history,
+        current_user_inputs,
+        &mut Vec::new(),
+    )
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn resume_window(
+    previous: &ResumeContext<'_>,
+    system: &str,
+    system_updates: &[String],
+    tools: &[Value],
+    tool_payloads: Option<&serde_json::Map<String, Value>>,
+    selection: &Selection,
+    history: &[Value],
+    current_user_inputs: &[usize],
+    users: &mut Vec<Inclusion>,
 ) -> Result<Resume, ycoding_ai::Error> {
     let tools_match = previous
         .tools
@@ -1709,7 +1800,7 @@ fn resume_state(
     if matched_inputs != current_user_inputs.len() || current_user_inputs.is_empty() {
         return Ok(Resume::Fresh("the conversation changed"));
     }
-    let text = match bound_priority_joined(&current, PROMPT_TEXT_BYTES) {
+    let (text, coverage) = match bound_priority_joined(&current, PROMPT_TEXT_BYTES) {
         Some(text) => text,
         None => return Err(ycoding_ai::Error::output(PROMPT_LIMIT_ERROR)),
     };
@@ -1717,6 +1808,7 @@ fn resume_state(
         return Ok(Resume::Fresh("the conversation changed"));
     }
     let media = current_user_media(history, current_user_inputs);
+    *users = coverage;
     Ok(Resume::Turn { text, media })
 }
 
@@ -1961,17 +2053,21 @@ fn fits_priority_budget(parts: &[(String, bool)], max_bytes: usize) -> bool {
     len.saturating_add(2 * count.saturating_sub(1)) <= max_bytes
 }
 
-fn bound_priority_joined(parts: &[(String, bool)], max_bytes: usize) -> Option<String> {
+fn bound_priority_joined(
+    parts: &[(String, bool)],
+    max_bytes: usize,
+) -> Option<(String, Vec<Inclusion>)> {
     let all_separators = 2 * parts.len().saturating_sub(1);
     let raw_all = parts.iter().map(|(text, _)| text.len()).sum::<usize>() + all_separators;
     if raw_all <= max_bytes {
-        return Some(
+        return Some((
             parts
                 .iter()
                 .map(|(text, _)| text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n"),
-        );
+            vec![Inclusion::Sent; parts.len()],
+        ));
     }
     let priority_parts = parts
         .iter()
@@ -1995,7 +2091,8 @@ fn bound_priority_joined(parts: &[(String, bool)], max_bytes: usize) -> Option<S
         for (pos, &index) in other_indices.iter().enumerate() {
             cap_by_index[index] = other_caps[pos];
         }
-        return Some(
+        let mut coverage = vec![Inclusion::Sent; parts.len()];
+        return Some((
             parts
                 .iter()
                 .enumerate()
@@ -2003,15 +2100,36 @@ fn bound_priority_joined(parts: &[(String, bool)], max_bytes: usize) -> Option<S
                     if *priority {
                         text.clone()
                     } else {
-                        bound_text(text, cap_by_index[index])
+                        let cap = cap_by_index[index];
+                        if cap < text.len() {
+                            coverage[index] = if cap == 0 {
+                                Inclusion::Dropped
+                            } else {
+                                Inclusion::Unknown
+                            };
+                        }
+                        bound_text(text, cap)
                     }
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n"),
-        );
+            coverage,
+        ));
     }
     if !priority_parts.is_empty() && priority_len + priority_separators <= max_bytes {
-        return Some(priority_parts.join("\n\n"));
+        return Some((
+            priority_parts.join("\n\n"),
+            parts
+                .iter()
+                .map(|(_, priority)| {
+                    if *priority {
+                        Inclusion::Sent
+                    } else {
+                        Inclusion::Dropped
+                    }
+                })
+                .collect(),
+        ));
     }
     None
 }
@@ -2022,28 +2140,37 @@ pub(crate) fn current_user_prompt(
     read_text: impl Fn(&Value) -> Option<String>,
     max_bytes: usize,
 ) -> Option<String> {
+    prompt_window(history, current_user_inputs, read_text, max_bytes).map(|(text, _)| text)
+}
+
+fn prompt_window(
+    history: &[Value],
+    current_user_inputs: &[usize],
+    read_text: impl Fn(&Value) -> Option<String>,
+    max_bytes: usize,
+) -> Option<(String, Vec<Inclusion>)> {
     if !awaits_reply(history, current_user_inputs) {
         return None;
     }
     let mut previous = Vec::new();
     let mut anchor = None;
     let mut current: Vec<(String, bool)> = Vec::new();
-    let mut user_index = 0;
+    let mut users = Vec::new();
     let mut selected = current_user_inputs.iter().copied().peekable();
     for message in history {
-        if message["role"] == "user" {
-            let index = user_index;
-            user_index += 1;
+        let user = (message["role"] == "user").then_some(users.len());
+        if let Some(index) = user {
+            users.push(Inclusion::Dropped);
             if selected.next_if_eq(&index).is_some() {
                 current.push((read_text(message)?, message[PROMPT_CONTEXT] != true));
                 continue;
             }
             if message[REPLAY_ANCHOR] == true {
-                anchor = Some((previous.len(), history_json(message)?));
+                anchor = Some((previous.len(), history_json(message)?, index));
                 continue;
             }
         }
-        previous.push(message);
+        previous.push((message, user));
     }
     if selected.peek().is_some() {
         return None;
@@ -2066,30 +2193,38 @@ pub(crate) fn current_user_prompt(
     } else {
         0
     };
-    let anchor = anchor.filter(|(_, entry)| entry.len() <= available);
-    if let Some((_, entry)) = &anchor {
+    let anchor = anchor.filter(|(_, entry, _)| entry.len() <= available);
+    if let Some((_, entry, _)) = &anchor {
         available -= entry.len();
     }
     let mut retained = Vec::new();
-    for message in previous.iter().rev() {
+    for &(message, user) in previous.iter().rev() {
         let encoded = history_json(message)?;
         let size = encoded.len() + usize::from(anchor.is_some() || !retained.is_empty());
         if size > available {
             break;
         }
         available -= size;
+        if let Some(index) = user {
+            users[index] = Inclusion::Sent;
+        }
         retained.push(encoded);
     }
     retained.reverse();
-    if let Some((index, entry)) = anchor {
+    if let Some((index, entry, user)) = anchor {
+        users[user] = Inclusion::Sent;
         retained.insert(index.saturating_sub(previous.len() - retained.len()), entry);
     }
-    if retained.is_empty() {
-        return bound_priority_joined(&current, max_bytes);
+    let prefix = if retained.is_empty() {
+        String::new()
+    } else {
+        format!("{HEADER}\n[{}]{request}", retained.join(","))
+    };
+    let (body, coverage) = bound_priority_joined(&current, max_bytes.saturating_sub(prefix.len()))?;
+    for (&index, state) in current_user_inputs.iter().zip(coverage) {
+        users[index] = state;
     }
-    let prefix = format!("{HEADER}\n[{}]{request}", retained.join(","));
-    let body = bound_priority_joined(&current, max_bytes.saturating_sub(prefix.len()))?;
-    Some(format!("{prefix}{body}"))
+    Some((format!("{prefix}{body}"), users))
 }
 
 #[cfg(unix)]

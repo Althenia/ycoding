@@ -564,6 +564,13 @@ extern "C" fn tile(scroll: &AnyObject, _: Sel) {
         let minimum: NativeSize = msg_send![document, minSize];
         if minimum.height != viewport.size.height {
             let _: () = msg_send![document, setMinSize: NativeSize { width: 0.0, height: viewport.size.height }];
+            let composer: Bool = msg_send![document, isKindOfClass: composer_class()];
+            if composer.as_bool() && viewport.size.height > 0. {
+                let style: *mut AnyObject = msg_send![document, defaultParagraphStyle];
+                let line: f64 = msg_send![style, minimumLineHeight];
+                let inset = ((viewport.size.height - line) / 2.).max(0.);
+                let _: () = msg_send![document, setTextContainerInset: NativeSize { width: 5., height: inset }];
+            }
         }
         if frame.size.width != viewport.size.width || frame.size.height < viewport.size.height {
             let _: () = msg_send![document, setFrameSize: NativeSize { width: viewport.size.width, height: frame.size.height.max(viewport.size.height) }];
@@ -649,7 +656,7 @@ fn native_color(rgb: u32) -> Retained<AnyObject> {
     }
 }
 
-pub(crate) const COMPOSER_HEIGHT: f32 = 26.;
+pub(crate) const COMPOSER_HEIGHT: f32 = 44.;
 pub(crate) const FIELD_HEIGHT: f32 = 29.;
 
 fn interface_font() -> Result<Retained<AnyObject>, String> {
@@ -883,19 +890,6 @@ impl Input {
             let attributed: Retained<AnyObject> =
                 msg_send![attributed, initWithString: &*text, attributes: attributes];
             let _: () = msg_send![&*self.editor, setPlaceholderAttributedString: &*attributed];
-        }
-    }
-
-    pub(crate) fn composer_height(&self) -> f32 {
-        unsafe {
-            let layout: *mut AnyObject = msg_send![&*self.editor, layoutManager];
-            let container: *mut AnyObject = msg_send![&*self.editor, textContainer];
-            let _: () = msg_send![layout, ensureLayoutForTextContainer: container];
-            let used: NativeRect = msg_send![layout, usedRectForTextContainer: container];
-            let extra: NativeRect = msg_send![layout, extraLineFragmentRect];
-            let inset: NativeSize = msg_send![&*self.editor, textContainerInset];
-            let bottom = (used.origin.y + used.size.height).max(extra.origin.y + extra.size.height);
-            ((bottom + 2. * inset.height).ceil() as f32).clamp(COMPOSER_HEIGHT, 104.)
         }
     }
 

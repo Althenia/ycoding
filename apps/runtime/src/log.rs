@@ -50,6 +50,7 @@ pub fn record(
     let seq = u64::try_from(entry.seq).map_err(|_| Unrepresentable("event seq"))?;
     let version = u32::try_from(entry.version).map_err(|_| Unrepresentable("event version"))?;
     let expected = match event.event_type.as_str() {
+        Some("session.recall.recorded") if version == 2 => 2,
         Some(
             "session.created"
             | "session.deleted"
@@ -547,6 +548,7 @@ pub fn record(
                 assistant_message_id: text(data, "assistantMessageID")?,
                 finish: literal(data, "finish", payload::FINISH)?,
                 cost: number(data, "cost")?,
+                cost_reported: data.opt("costReported").map(J::boolean).transpose()?,
                 tokens: message::tokens(data.field("tokens")?)?,
                 context_limit: opt_count(data, "contextLimit")?,
                 context_breakdown: data
@@ -574,6 +576,7 @@ pub fn record(
                 assistant_message_id: text(data, "assistantMessageID")?,
                 error: message::structured_error(data.field("error")?)?,
                 cost: opt_number(data, "cost")?,
+                cost_reported: data.opt("costReported").map(J::boolean).transpose()?,
                 tokens: data.opt("tokens").map(message::tokens).transpose()?,
                 context_limit: opt_count(data, "contextLimit")?,
                 context_breakdown: data
@@ -1102,6 +1105,7 @@ pub fn excluded(type_: &str) -> bool {
             | "session.usage.recorded.1"
             | "session.provider.request.recorded.1"
             | "session.provider.request.recorded.2"
+            | "session.provider.request.recorded.3"
             | "session.harness.before.1"
             | "session.harness.after.1"
             | "session.compaction.admitted.1"

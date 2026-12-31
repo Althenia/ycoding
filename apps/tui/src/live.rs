@@ -11,11 +11,21 @@ use crate::{
 pub(crate) fn shown(app: &App) -> bool {
     app.id.is_some()
         && app.online
-        && (app.transcript.running || crate::rail::side::has_running_work(app))
+        && (app.transcript.running
+            || crate::rail::side::has_running_work(app)
+            || app.transcript.waiting_for_space())
 }
 
 pub(crate) fn moving(app: &App) -> bool {
-    shown(app) && app.transcript.running && app.settings.animations() && !app.transcript.still
+    shown(app)
+        && app.transcript.running
+        && !app.transcript.waiting_for_space()
+        && !app.terminal_hidden()
+        && !app.inspecting()
+        && !app.finder_open()
+        && matches!(app.modal, crate::session::Modal::None)
+        && app.settings.animations()
+        && !app.transcript.still
 }
 
 pub(crate) fn links() -> [(&'static str, Intent); 3] {
@@ -107,7 +117,7 @@ pub(crate) fn draw_summary(
 }
 
 pub(crate) fn rows(app: &App, width: usize, hits: &mut Vec<Hotspot>) -> Vec<Line> {
-    if !shown(app) {
+    if !shown(app) || width < 6 {
         return Vec::new();
     }
     let now = app
@@ -125,7 +135,14 @@ pub(crate) fn rows(app: &App, width: usize, hits: &mut Vec<Hotspot>) -> Vec<Line
         None => tone,
     };
     let running = app.transcript.running;
-    let label = if running { "Working" } else { "Background" };
+    let label = if app.transcript.waiting_for_space() {
+        "Waiting for disk space"
+    } else if running {
+        "Working"
+    } else {
+        "Background"
+    };
+    let label = terminal::trim_cells(label, width - 5);
     let inks = ink::shimmer(app, tone, label.chars().count(), motion);
     let mut spans = vec![
         (style(TEXT, BACKGROUND, false), "   ".into()),
@@ -138,60 +155,50 @@ pub(crate) fn rows(app: &App, width: usize, hits: &mut Vec<Hotspot>) -> Vec<Line
             .zip(inks)
             .map(|(glyph, ink)| (style(ink, BACKGROUND, true), glyph.to_string())),
     );
-    let mut room = width.saturating_sub(5 + label.len());
-    let interrupt = crate::atelier::key_label(app, "session_interrupt")
-        .filter(|_| app.live_interrupt())
-        .map(|key| format!("{key} to interrupt"))
-        .filter(|text| terminal::cell_width(text) + 3 <= room);
+    let mut end = 5 + terminal::cell_width(&label);
+    let mut right = width.saturating_sub(3).max(end);
+    let interrupt = app
+        .keymap
+        .platform("session_interrupt", false)
+        .split(", ")
+        .next()
+        .filter(|key| !key.is_empty() && app.live_interrupt())
+        .map(|key| format!("{}  Interrupt", if key == "Escape" { "Esc" } else { key }))
+        .filter(|text| terminal::cell_width(text) + end + 3 <= right);
     if let Some(text) = &interrupt {
-        room -= terminal::cell_width(text) + 3;
+        right -= terminal::cell_width(text) + 3;
     }
     let mut append = |text: String| {
-        let needed = terminal::cell_width(&text) + 3;
-        if needed <= room {
-            room -= needed;
+        let cells = terminal::cell_width(&text) + 3;
+        if end + cells <= right {
             spans.push((style(LABEL, BACKGROUND, false), format!(" · {text}")));
+            end += cells;
         }
     };
-    if running
-        && let Some(at) = app
-            .transcript
-            .execution_started
-            .or_else(|| {
-                app.transcript
-                    .newest()
-                    .iter()
-                    .rev()
-                    .find(|message| message["type"] == "user")
-                    .and_then(|message| message["time"]["created"].as_u64())
-            })
-            .filter(|at| *at <= now)
-    {
-        append(crate::message::duration(now - at));
-    }
     let agents = crate::composer::active_agents(app);
     if agents > 0 {
-        append(crate::sheet_view::plural(agents, "subagent"));
+        append(crate::sheet_view::plural(agents, "agent"));
     }
-    let shells = crate::composer::running(app);
-    if shells > 0 {
+    if crate::composer::running(app) > 0 {
         append(crate::sheet_view::noun(
             &crate::composer::running_label(app),
             "shell",
         ));
     }
-    let (cost, color) = crate::atelier::cost(app);
-    if color != SUBDUED {
-        append(cost);
-    }
+    hits.push(Hotspot {
+        row: 0,
+        cols: 3..end,
+        intent: Intent::Destination("team"),
+    });
     if let Some(text) = interrupt {
-        let end = width - room;
+        let start = right + 3;
+        spans.push((style(TEXT, BACKGROUND, false), " ".repeat(start - end)));
         hits.push(Hotspot {
             row: 0,
-            cols: end - terminal::cell_width(&text)..end,
+            cols: start..start + terminal::cell_width(&text),
             intent: Intent::Run(Command::Interrupt),
         });
-        spans.push((style(LABEL, BACKGROUND, false), format!(" · {text}")));
+        spans.push((style(LABEL, BACKGROUND, false), text));
     }
     vec![chrome::line(spans, width, BACKGROUND)]
 }

@@ -21,6 +21,7 @@ const CORRECTION: &str = "meeting-engineering-correction";
 const TITLE: &str = "meeting-engineering-title";
 const RECORDING: &str = "meeting-engineering-recording";
 const DEVICE: &str = "meeting-engineering-device";
+const PASSIVE_SOURCES: [(&str, &str); 2] = [("remote", "Remote audio"), ("mic", "Microphone")];
 const HISTORY: &str = "meeting-recent-search";
 const FILTER: &str = "meeting-engineering-filter";
 const CHANGED: &str = "The evidence changed. Refresh and select it again.";
@@ -113,8 +114,8 @@ impl Form {
         let body = match &self.edit {
             Edit::Import => recording(session, value, self.provider)?,
             Edit::Passive => {
-                if value.trim().chars().any(char::is_control) || view::safe_text(value) != value {
-                    return Err("Enter one device ID from the runtime computer.");
+                if view::safe_text(value) != value {
+                    return Err("Enter the exact YMinutes device ID");
                 }
                 passive(
                     session,

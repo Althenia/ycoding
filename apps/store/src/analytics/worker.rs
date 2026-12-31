@@ -480,13 +480,22 @@ impl Worker {
                 self.finish_snapshot_report(&captured, Vec::new())
             }
             Operation::Wake => {
-                self.synchronize(cancellation, deadline)?;
                 if self.read_state()?.pending_purge() {
-                    self.finish_purge(cancellation, deadline)?;
+                    self.maintain(cancellation, deadline)?;
+                } else {
+                    self.synchronize(cancellation, deadline)?;
                 }
                 Ok(Vec::new())
             }
             Operation::Rebuild => {
+                {
+                    let snapshot = self.store.snapshot()?;
+                    if crate::resources::telemetry_erasure_owed(&snapshot)?
+                        || crate::resources::telemetry_usage_cut(&snapshot)?.is_some()
+                    {
+                        return Err(Error::Privacy);
+                    }
+                }
                 self.rebuild(cancellation, deadline)?;
                 Ok(Vec::new())
             }
@@ -778,14 +787,24 @@ impl Worker {
         deadline: Instant,
     ) -> Result<Maintenance, Error> {
         cancellation.enter(Phase::UsageBackfill, None, deadline)?;
-        if crate::resources::telemetry_erasure_owed(&self.store.snapshot()?)? {
-            return Ok(Maintenance::Complete);
-        }
-        if self
-            .sources
-            .iter()
-            .any(|source| source.name == "usage_cell_backfill")
+        let through = {
+            let snapshot = self.store.snapshot()?;
+            if crate::resources::telemetry_erasure_owed(&snapshot)? {
+                return Ok(Maintenance::Complete);
+            }
+            crate::resources::telemetry_usage_cut(&snapshot)?
+        };
+        if (through.is_some()
+            || self
+                .sources
+                .iter()
+                .any(|source| source.name == "usage_cell_backfill"))
             && !crate::usage_cells::maintain(&self.store)?
+        {
+            return Ok(Maintenance::Pending);
+        }
+        if let Some(through) = through
+            && crate::usage_cells::consume(&self.store)?.position.cursor < through
         {
             return Ok(Maintenance::Pending);
         }
@@ -801,7 +820,7 @@ impl Worker {
         };
         let copied = self.copied == Some((active.generation, active.privacy));
         if active.pending_purge() || (active.owes_compaction() && copied) {
-            self.finish_purge(cancellation, deadline)?;
+            self.finish_purge(cancellation, deadline, through)?;
         } else if active.owes_compaction()
             && self
                 .compacted
@@ -1113,6 +1132,7 @@ impl Worker {
         &mut self,
         cancellation: &Cancellation,
         deadline: Instant,
+        through: Option<i64>,
     ) -> Result<(), Error> {
         cancellation.check(deadline)?;
         self.staged.take();
@@ -1135,6 +1155,7 @@ impl Worker {
                     || current.rebuilding
                     || current.generation != generation
                     || current.privacy != privacy
+                    || !crate::resources::acknowledge_telemetry_purge(tx, through)?
                 {
                     return Ok(false);
                 }

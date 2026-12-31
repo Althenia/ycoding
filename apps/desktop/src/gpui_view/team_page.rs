@@ -451,7 +451,15 @@ impl RenderOnce for Page {
         });
         let data = Arc::new(data);
         let mut ops_snapshot = selection.read(cx).ops.clone();
-        let active_machine_label = rows::machine(&self.state);
+        let device = rows::device(&self.state);
+        let machine_id = device.as_ref().map(|(id, _)| *id);
+        let selected_machine = ops_snapshot.filters.machine_id.as_deref();
+        let outside_machine = selected_machine.is_some() && selected_machine != machine_id;
+        let machine_name = match (&device, selected_machine) {
+            (_, None) => "All machines",
+            (Some((id, name)), Some(selected)) if selected == *id => name,
+            _ => "Machine unavailable",
+        };
         let project_menu_open = window.use_keyed_state("team-project-menu-open", cx, |_, _| false);
         let projects_open = *project_menu_open.read(cx);
         let state_menu_open = window.use_keyed_state("team-state-menu-open", cx, |_, _| false);
@@ -495,15 +503,19 @@ impl RenderOnce for Page {
                 .unwrap_or(&empty_project)
         });
         let in_project = |owner: &str| {
-            project_sessions
-                .is_none_or(|members| members.contains(owner) || members.contains(&data.session_id))
+            !outside_machine
+                && project_sessions.is_none_or(|members| {
+                    members.contains(owner) || members.contains(&data.session_id)
+                })
                 && folder.as_ref().is_none_or(|folder| {
                     folder.children.contains(owner)
                         || (owner == data.session_id && selected_folder == folders.lead)
                 })
         };
-        let visible_children = team::filter_children(&data, &ops_snapshot, project_sessions, None);
-        let visible_shells = team::filter_shells(&data, &ops_snapshot, project_sessions, None);
+        let visible_children =
+            team::filter_children(&data, &ops_snapshot, project_sessions, machine_id);
+        let visible_shells =
+            team::filter_shells(&data, &ops_snapshot, project_sessions, machine_id);
 
         selection.update(cx, |state, cx| {
             if self.jump.is_some() {
@@ -549,6 +561,9 @@ impl RenderOnce for Page {
                     state.followed_restart = request.ticket;
                 }
             }
+            if outside_machine {
+                state.ops.detail = None;
+            }
             if let Some((kind, Some(id))) = &state.ops.detail {
                 let outside_project = match kind {
                     team::OpsDetail::Agent => !in_project(id),
@@ -589,7 +604,7 @@ impl RenderOnce for Page {
 
         ops_snapshot.detail = selection.read(cx).ops.detail.clone();
         let (running_children, running_shells) =
-            team::running_for_scope(&data, &ops_snapshot, project_sessions, None);
+            team::running_for_scope(&data, &ops_snapshot, project_sessions, machine_id);
         let running_total = running_children.len() + running_shells.len();
         let nav_bar = desk::segmented(
             "team-ops-views",
@@ -627,7 +642,7 @@ impl RenderOnce for Page {
             let select = selection.clone();
             desk::pill_with_context(
                 "team-machine-filter-toggle".into(),
-                "All machines \u{25be}",
+                &format!("{machine_name} \u{25be}"),
                 if ops_snapshot.machine_menu_open {
                     Tone::Primary
                 } else {
@@ -725,10 +740,10 @@ impl RenderOnce for Page {
         let empty_notice = ops_snapshot.filters.is_active().then(|| {
             let count = |ops: &team::OpsState, members: Option<&BTreeSet<String>>| {
                 let (children, shells) = match ops.view {
-                    team::OpsView::Running => team::running_for_scope(&data, ops, members, None),
+                    team::OpsView::Running => team::running_for_scope(&data, ops, members, machine_id),
                     _ => (
-                        team::filter_children(&data, ops, members, None),
-                        team::filter_shells(&data, ops, members, None),
+                        team::filter_children(&data, ops, members, machine_id),
+                        team::filter_shells(&data, ops, members, machine_id),
                     ),
                 };
                 match ops.view {
@@ -739,7 +754,7 @@ impl RenderOnce for Page {
             };
             let mut unfiltered = ops_snapshot.clone();
             unfiltered.filters.clear();
-            if count(&ops_snapshot, project_sessions) > 0 || count(&unfiltered, None) == 0 {
+            if !outside_machine && (count(&ops_snapshot, project_sessions) > 0 || count(&unfiltered, None) == 0) {
                 return None;
             }
             let mut without_project = ops_snapshot.clone();
@@ -747,7 +762,9 @@ impl RenderOnce for Page {
             without_project.filters.folder = None;
             let mut without_state = ops_snapshot.clone();
             without_state.filters.state = team::StateFilter::All;
-            let (selector, message) = if count(&without_project, None) > 0 {
+            let (selector, message) = if outside_machine {
+                ("team-empty-machine", "The selected machine is unavailable. Clear the filter or reconnect to that machine.")
+            } else if count(&without_project, None) > 0 {
                 ("team-empty-project", "Nothing matches the Project filter.")
             } else if count(&without_state, project_sessions) > 0 {
                 ("team-empty-state", "Nothing matches the State filter.")
@@ -877,31 +894,75 @@ impl RenderOnce for Page {
         });
 
         let machine_menu = ops_snapshot.machine_menu_open.then(|| {
-            let close = selection.clone();
-            let all = Rc::new(move |cx: &mut App| {
-                close.update(cx, |state, cx| {
-                    state.ops.machine_menu_open = false;
-                    cx.notify();
-                });
-            });
-            div()
+            let option = |key: &str, name: &str, id: Option<&str>| {
+                let select = selection.clone();
+                let active = selected_machine == id;
+                let id = id.map(str::to_owned);
+                desk::pill_with_context(
+                    key.into(),
+                    name,
+                    if active { Tone::Primary } else { Tone::Quiet },
+                    28.,
+                    palette,
+                    Rc::new(move |cx| {
+                        select.update(cx, |state, cx| {
+                            state.ops.filters.machine_id.clone_from(&id);
+                            state.ops.machine_menu_open = false;
+                            cx.notify();
+                        });
+                    }),
+                )
+                .aria_toggled(if active {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .max_w_full()
+                .truncate()
+            };
+            let menu = div()
+                .scene_probe("team-machine-menu")
                 .id("team-machine-menu")
                 .debug_selector(|| "team-machine-single-source".into())
-                .role(Role::Status)
+                .role(Role::Group)
+                .aria_label("Machine filter")
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_1()
                 .p_2()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(palette.divider))
-                .bg(rgb(palette.chrome))
-                .child(desk::pill_with_context(
-                    "team-machine-all".into(),
-                    "All machines \u{2713}",
+                .bg(rgb(palette.chrome));
+            let menu = if let Some((id, name)) = &device {
+                menu.child(option("team-machine-option-all", "All machines", None))
+                    .child(option("team-machine-option-active", name, Some(id)))
+            } else {
+                menu.child(option("team-machine-all", "All machines", None))
+                    .child(line(&rows::machine(&self.state), false, palette))
+                    .child(line("No registered machine reported.", false, palette))
+            };
+            let available = actionable_revision
+                .filter(|_| !self.state.system_busy && self.state.remote_pending.is_none());
+            menu.when_some(available, |menu, revision| {
+                let send = self.submit.clone();
+                let source = ui::ModelSource::Session(data.session_id.clone());
+                menu.child(desk::pill(
+                    "team-machine-refresh".into(),
+                    "Refresh machine",
                     Tone::Quiet,
                     28.,
                     palette,
-                    all,
+                    Rc::new(move || {
+                        send(Intent::RefreshRemote {
+                            revision,
+                            source: source.clone(),
+                            discard_pairing: false,
+                        })
+                    }),
                 ))
-                .child(line(&active_machine_label, false, palette))
+            })
         });
 
         let undo_bar = actionable_revision.and_then(|revision| {
@@ -1028,6 +1089,12 @@ impl RenderOnce for Page {
                     }),
             );
 
+        if outside_machine {
+            if let Some(previous) = selection.update(cx, |state, _| state.return_focus.take()) {
+                window.focus(&previous, cx);
+            }
+            return root;
+        }
         let now = crate::gpui_host::shell::now_ms();
         let master_title = self
             .state
@@ -1171,7 +1238,8 @@ impl RenderOnce for Page {
                     selection: &selection,
                     now,
                 };
-                let tree = team::build_team_tree(&data, &ops_snapshot, project_sessions, None);
+                let tree =
+                    team::build_team_tree(&data, &ops_snapshot, project_sessions, machine_id);
                 let list = if ops_snapshot.view == team::OpsView::Running {
                     rows.render(&tree, &running_children, &running_shells)
                 } else {

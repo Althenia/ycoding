@@ -17,7 +17,7 @@ sources:
   resource: repo:///docs/configuration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-30T10:53:01+00:00'
+  at: '2026-12-31T02:36:52+00:00'
 verified: []
 ---
 
@@ -67,6 +67,10 @@ A server with Resources and the Skills extension can list skills without sending
 
 The `ycoding.tool.session-control` plugin supplies `session_control` in bound Sessions. Neither that tool nor `goal` is an external Session tool.[^repo-resources]
 Only the Master may use the scoped `project` tool’s `work`, `track`, `link`, `prioritize` and `resolve` actions for tracked Project outcomes.[^repo-resources]
+
+## Subscription media
+
+Only a runtime compiled with `subscription-media` registers `image_gen` and `video_gen`, directly and through Code Mode. A child can use its own attachments and jobs, not its parent’s. Saving an existing image is a local copy. A video receipt identifies a job, not a verified clip. Reading status uses the saved revision and never contacts Flow.[^repo-resources]
 
 ## Related Concepts
 

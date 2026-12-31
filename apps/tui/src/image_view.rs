@@ -2,7 +2,7 @@ use crate::style::{Color, ContentStyle};
 use crate::{
     chrome,
     graphics::{Picture, Slice, decode, store::Image},
-    pictures::{self, Preview, Remote, Source, THUMB_COLS, THUMB_GAP},
+    pictures::{self, Preview, Remote, Save, Source, THUMB_COLS, THUMB_GAP},
     session::{App, Modal},
     terminal::{self, Frame, Key, Line},
 };
@@ -117,6 +117,67 @@ pub(crate) fn tray(app: &App, width: usize) -> Vec<Line> {
     lines
 }
 
+fn generated<'a>(
+    app: &'a App,
+    original: &crate::attachment::Generated,
+) -> Result<&'a Image, &'static str> {
+    if !original.current(app) {
+        return Err("Image unavailable in the current Session");
+    }
+    match app.pictures.remote(&original.digest) {
+        Some(Remote::Ready(image)) if original.matches(app, image) => Ok(image),
+        Some(Remote::Ready(_)) => Err("Original does not match the saved image"),
+        Some(Remote::Failed(error)) if error.contains("timed out") => {
+            Err("Attachment read timed out")
+        }
+        Some(Remote::Failed(_)) => Err("Could not read the original image"),
+        Some(Remote::Deferred(_)) => Err("Too many images on screen"),
+        Some(Remote::Loading) | None => Err("Loading image…"),
+    }
+}
+
+const SAVE: &str = "dialog.image.save";
+const ATTACH: &str = "dialog.image.attach";
+const RETRY: &str = "dialog.image.retry";
+
+pub(crate) fn is_action(commands: &[&str]) -> bool {
+    commands
+        .iter()
+        .any(|name| matches!(*name, SAVE | ATTACH | RETRY))
+}
+
+fn actions(app: &App, preview: &Preview) -> Vec<(&'static str, String)> {
+    let mut actions = Vec::new();
+    let Source::Generated(original) = &preview.source else {
+        return actions;
+    };
+    let mut add = |binding: &'static str, title: &str| {
+        if let Some(key) = app.keymap.label(binding, false) {
+            actions.push((binding, format!("{key} {title}")));
+        }
+    };
+    if generated(app, original).is_ok() {
+        if matches!(preview.save, None | Some(Save::Failed(_))) {
+            add(SAVE, "save");
+        }
+        if !crate::composer::worker(app) {
+            add(ATTACH, "attach");
+        }
+    } else if original.current(app)
+        && matches!(
+            app.pictures.remote(&original.digest),
+            Some(Remote::Failed(_))
+        )
+    {
+        add(RETRY, "retry");
+    }
+    actions
+}
+
+fn inset(width: usize) -> usize {
+    if width < 20 { 1 } else { TRAY_LEFT }
+}
+
 pub(crate) fn preview_frame(
     app: &App,
     preview: &Preview,
@@ -153,6 +214,11 @@ pub(crate) fn preview_frame(
                 format!("  {} of {}", index + 1, files.len()),
             )
         }
+        Source::Generated(original) => (
+            generated(app, original).cloned().map_err(str::to_owned),
+            original.name.clone(),
+            String::new(),
+        ),
         Source::Picture(picture, name) => {
             let found = match picture {
                 Picture::Ready(image) | Picture::Overlay(image) => Ok(image.clone()),
@@ -160,7 +226,7 @@ pub(crate) fn preview_frame(
                 Picture::Attachment(digest) => match app.pictures.remote(digest) {
                     Some(Remote::Ready(image)) => Ok(image.clone()),
                     Some(Remote::Failed(error)) => Err(error.clone()),
-                    Some(Remote::Deferred) => Err(decode::Refusal::Exhausted.to_string()),
+                    Some(Remote::Deferred(_)) => Err(decode::Refusal::Exhausted.to_string()),
                     Some(Remote::Loading) | None => Err("Loading image…".to_owned()),
                 },
             };
@@ -180,7 +246,7 @@ pub(crate) fn preview_frame(
         .and_then(|image| app.pictures.size(image))
         .map(|(width, height)| format!("  ·  {width}×{height}"))
         .unwrap_or_default();
-    let inset = if width < 20 { 1 } else { TRAY_LEFT };
+    let inset = inset(width);
     let close = if width < 20 { "Esc" } else { "Esc close" };
     let header_room = width - inset * 2 - terminal::cell_width(close) - 1;
     let title = fit(&name, header_room);
@@ -203,7 +269,25 @@ pub(crate) fn preview_frame(
         width,
         chrome::BAND,
     );
-    let mut groups = vec!["= − zoom", "0 fit", "1 original", "←↑↓→ pan"];
+    if let Some(save) = &preview.save {
+        let text = match save {
+            Save::Pending(_) => "Saving original…".into(),
+            Save::Saved(name) => format!("Saved {name}"),
+            Save::Unconfirmed => "Save not confirmed · check your files before saving again".into(),
+            Save::Failed(reason) => reason.clone(),
+        };
+        lines[1] = chrome::line(
+            vec![(
+                style(chrome::SUBDUED, background),
+                format!("{}{}", " ".repeat(inset), fit(&text, width - inset * 2)),
+            )],
+            width,
+            background,
+        );
+    }
+    let choices = actions(app, preview);
+    let mut groups: Vec<&str> = choices.iter().map(|(_, text)| text.as_str()).collect();
+    groups.extend(["= − zoom", "0 fit", "1 original", "←↑↓→ pan"]);
     if matches!(preview.source, Source::Draft(_)) {
         groups.extend(["Tab next", "Delete remove"]);
     }
@@ -326,20 +410,113 @@ pub(crate) fn open_draft(app: &mut App, index: usize) -> bool {
 }
 
 pub(crate) fn open_picture(app: &mut App, picture: Picture, name: &str) {
-    app.modal = Modal::Image(Preview::new(Source::Picture(picture, name.to_owned())));
+    open(app, Source::Picture(picture, name.to_owned()));
 }
 
-pub(crate) fn picture_at(line: &Line, col: usize) -> Option<(Picture, String)> {
+pub(crate) fn open(app: &mut App, source: Source) {
+    if let Source::Generated(image) = &source
+        && !image.current(app)
+    {
+        app.status("This image is no longer available in this Session", true);
+        return;
+    }
+    app.modal = Modal::Image(Preview::new(source));
+}
+
+pub(crate) fn picture_at(line: &Line, col: usize) -> Option<Source> {
     line.images
         .iter()
         .find(|slice| (usize::from(slice.col)..usize::from(slice.col + slice.cols)).contains(&col))
-        .map(|slice| (slice.picture.clone(), slice.label.to_string()))
+        .map(Source::from_slice)
 }
 
 pub(crate) fn resolve(app: &App, frame: &mut Frame) {
     for slice in frame.lines.iter_mut().flat_map(|line| &mut line.images) {
-        app.pictures.resolve(&mut slice.picture);
+        if let Some(original) = &slice.generated {
+            match generated(app, original) {
+                Ok(image) => slice.picture = Picture::Ready(image.clone()),
+                Err("Loading image…") => {}
+                Err(reason) => slice.picture = Picture::Missing(reason.into()),
+            }
+        } else {
+            app.pictures.resolve(&mut slice.picture);
+        }
     }
+}
+
+pub(crate) fn edit(
+    app: &mut App,
+    pressed: &Key,
+    prefixed: bool,
+    (width, height): (usize, usize),
+) -> Option<crate::files::Op> {
+    let Modal::Image(preview) = &app.modal else {
+        return None;
+    };
+    let commands = app.keymap.commands(prefixed, pressed);
+    let inset = inset(width);
+    if let Key::Click { row: 0, col } = *pressed {
+        let close = if width < 12 || height < 6 {
+            0..(if width < 9 { 3.min(width) } else { 9 })
+        } else {
+            let cells = if width < 20 { 3 } else { 9 };
+            width.saturating_sub(inset + cells)..width.saturating_sub(inset)
+        };
+        if close.contains(&col) {
+            key(app, &Key::Escape);
+        }
+        return None;
+    }
+    let mut left = inset;
+    let action = actions(app, preview).into_iter().find_map(|(binding, text)| {
+        if commands.contains(&binding) {
+            return Some(binding);
+        }
+        let right = left + terminal::cell_width(&text);
+        if right > width.saturating_sub(inset) || height < 6 || width < 12 {
+            return None;
+        }
+        let hit = matches!(*pressed, Key::Click {row, col} if row + 1 == height && (left..right).contains(&col));
+        left = right + 3;
+        hit.then_some(binding)
+    });
+    let (Source::Generated(original), Some(action)) = (&preview.source, action) else {
+        if !prefixed {
+            key(app, pressed);
+        }
+        return None;
+    };
+    match action {
+        RETRY => app.pictures.retry(&original.digest),
+        SAVE => {
+            let image = generated(app, original).ok()?.clone();
+            let name = original.name.clone();
+            if let Modal::Image(preview) = &mut app.modal {
+                return Some(crate::files::save_image(preview, name, image));
+            }
+        }
+        ATTACH => {
+            let cursor = app.draft.visible_cursor().1;
+            let file = crate::completion::Kind::File {
+                uri: format!("{}{}", crate::attachment::MANAGED, original.digest),
+                name: original.name.clone(),
+                description: None,
+                directory: false,
+            };
+            app.draft.complete(cursor, &file, false);
+            if app.draft.visible_cursor().1 == cursor {
+                app.status(
+                    "The draft is full. Shorten it before attaching an image.",
+                    true,
+                );
+                return None;
+            }
+            app.compose_with_media();
+            crate::graphics::retire();
+        }
+        _ => {}
+    }
+    None
 }
 
 pub(crate) fn key(app: &mut App, key: &Key) {

@@ -30,6 +30,10 @@ use std::{
 };
 use ycoding_client::transcript::Place;
 
+mod video_jobs;
+#[cfg(test)]
+mod video_tests;
+
 pub const APP_VERSION: &str = match option_env!("YCODING_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
@@ -426,17 +430,43 @@ impl Application for DesktopApplication {
         let workspace = self.workspace.clone();
         let snapshot = self.snapshot.clone();
         let task = lock(&self.worker).as_ref()?.runtime.spawn(async move {
-            let result = workspace
-                .artifact_read(source.revision, &request)
-                .await
-                .ok()
-                .filter(|chunk| {
-                    chunk.size == source.size
-                        && chunk.revision == request.expected_revision
-                        && chunk.data.len() == request.length as usize
-                        && source.current(&lock(&snapshot))
-                });
-            reply(result.map(|chunk| chunk.data));
+            if !source.current(&lock(&snapshot)) {
+                reply(None);
+                return;
+            }
+            let result = workspace.artifact_read(source.revision, &request).await;
+            let data = {
+                let mut state = lock(&snapshot);
+                if !source.current(&state) {
+                    None
+                } else {
+                    match result {
+                        Ok(chunk)
+                            if chunk.size == source.size
+                                && (source.video.is_none()
+                                    || chunk.mime.as_deref() == Some("video/mp4"))
+                                && chunk.revision == request.expected_revision
+                                && chunk.data.len() == request.length as usize =>
+                        {
+                            Some(chunk.data)
+                        }
+                        failed => {
+                            if let Some(video) = &source.video
+                                && let Some(held) = snapshot
+                                    .edit(&mut state)
+                                    .chat
+                                    .videos
+                                    .jobs
+                                    .get_mut(&video.owner.id)
+                            {
+                                video_jobs::invalidate(held, failed.err());
+                            }
+                            None
+                        }
+                    }
+                }
+            };
+            reply(data);
         });
         let abort = task.abort_handle();
         task.detach();
@@ -970,6 +1000,7 @@ struct ManagedJobOutcome {
 
 #[derive(Default)]
 struct View {
+    videos: HashMap<String, video_jobs::Watch>,
     runs: crate::attention::Runs,
     meshes: Arc<crate::mesh_artifact::Hub>,
     scenario_epoch: Arc<std::sync::atomic::AtomicU64>,
@@ -1156,6 +1187,7 @@ struct RemoteWrite {
 }
 
 enum Job {
+    Video,
     TranscriptCopy {
         token: u64,
         revision: Revision,
@@ -2251,7 +2283,13 @@ async fn window_loop(
                         let valid = workspace.revision() == Some(revision)
                             && view.selected.as_deref() == Some(session_id.as_str())
                             && std::path::Path::new(&path).is_absolute()
-                            && matches!(&lock(&snapshot).chat.transcript, ui::Read::Ready(messages) if messages.revision == revision && messages.value.iter().any(|message| message.id == message_id && message.from_user && message.parts.iter().any(|part| matches!(part, ui::MessagePart::Attachment { digest: value, .. } if value == &digest))));
+                            && export_allowed(
+                                &lock(&snapshot),
+                                revision,
+                                &session_id,
+                                &message_id,
+                                &digest,
+                            );
                         if !valid {
                             continue;
                         }
@@ -2307,29 +2345,13 @@ async fn window_loop(
                             {
                                 continue;
                             }
+                            let Some(declared) =
+                                preview_declaration(&state, revision, &message_id, &digest)
+                            else {
+                                continue;
+                            };
                             let chat = &mut snapshot.edit(&mut state).chat;
-                            let ui::Read::Ready(messages) = &chat.transcript else {
-                                continue;
-                            };
-                            if messages.revision != revision {
-                                continue;
-                            }
-                            let targets = ui::image_targets(&messages.value);
-                            let Some(target) = targets.iter().find(|target| {
-                                target.message == message_id && target.digest == digest
-                            }) else {
-                                continue;
-                            };
-                            chat.image_previews.retain(|preview| {
-                                preview.revision == revision
-                                    && preview.session_id == session_id
-                                    && (preview.message_id != message_id
-                                        || preview.digest != digest)
-                                    && targets.iter().any(|target| {
-                                        target.message == preview.message_id
-                                            && target.digest == preview.digest
-                                    })
-                            });
+                            chat.prepare_image(revision, &session_id, &message_id, &digest);
                             chat.image_previews.push(ui::ImagePreview {
                                 revision,
                                 session_id: session_id.clone(),
@@ -2337,7 +2359,7 @@ async fn window_loop(
                                 digest: digest.clone(),
                                 status: ui::ImageStatus::Loading,
                             });
-                            (target.mime.to_owned(), target.bytes)
+                            declared
                         };
                         view.image_request = view.image_request.wrapping_add(1);
                         let token = view.image_request;
@@ -2354,6 +2376,9 @@ async fn window_loop(
                                 outcome,
                             }
                         }));
+                    }
+                    Intent::Video(command) => {
+                        video_jobs::handle(&workspace, &snapshot, &mut view, &mut jobs, command)
                     }
                     Intent::Artifact(command) => {
                         handle_artifact_command(
@@ -5147,6 +5172,7 @@ async fn window_loop(
                                 if view.selected.as_ref() == Some(session_id) {
                                     update(&snapshot, |state| {
                                         if !state.deleting.contains_key(session_id) {
+                                            state.chat.videos.blocked = true;
                                             state.notice = Some(SESSION_TRACK_ENDED.into());
                                         }
                                     });
@@ -5174,6 +5200,7 @@ async fn window_loop(
                                 if selected_matches {
                                     reload_scenarios(&workspace, &mut jobs, &view);
                                     update(&snapshot, |state| {
+                                        state.chat.videos.blocked = false;
                                         if state.notice.as_deref() == Some(SESSION_TRACK_ENDED) {
                                             state.notice = None;
                                         }
@@ -5555,13 +5582,21 @@ async fn window_loop(
                     session_id,
                     path,
                     outcome,
-                })) => finish_attachment(
-                    &workspace,
-                    &snapshot,
-                    &mut view,
-                    (token, revision, &session_id, &path),
-                    outcome,
-                ),
+                })) => {
+                    if lock(&snapshot)
+                        .attachment
+                        .as_ref()
+                        .is_some_and(|item| item.pending)
+                    {
+                        finish_attachment(
+                            &workspace,
+                            &snapshot,
+                            &mut view,
+                            (token, revision, &session_id, &path),
+                            outcome,
+                        );
+                    }
+                }
                 Some(Ok(Job::Image {
                     token,
                     revision,
@@ -7146,6 +7181,7 @@ async fn window_loop(
             }
             update(&snapshot, |state| state.editor_context = None);
         }
+        video_jobs::retire(&workspace, &snapshot, &mut view);
         sync_interaction(&workspace, &snapshot, &mut view, &mut jobs, &safety);
         let lost_companion = {
             let state = lock(&snapshot);
@@ -8049,6 +8085,22 @@ fn save_attachment(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
     file.write_all(bytes)
 }
 
+fn export_allowed(
+    state: &ui::State,
+    revision: u64,
+    session: &str,
+    message: &str,
+    digest: &str,
+) -> bool {
+    state.chat.selected_session.as_deref() == Some(session)
+        && (ui::generated_image(state, revision, message, digest).is_some()
+            || crate::view::visible(&state.chat.transcript, Some(revision)).is_some_and(|messages| {
+                messages.iter().any(|row| row.from_user && row.id == message && row.parts.iter().any(|part| {
+                    matches!(part, ui::MessagePart::Attachment { digest: value, .. } if value == digest)
+                }))
+            }))
+}
+
 fn preview_declaration(
     state: &ui::State,
     revision: u64,
@@ -8060,6 +8112,9 @@ fn preview_declaration(
     };
     if messages.revision != revision {
         return None;
+    }
+    if let Some(image) = ui::generated_image(state, revision, message_id, digest) {
+        return Some((image.mime.into(), image.bytes));
     }
     ui::image_targets(&messages.value)
         .into_iter()
@@ -8834,6 +8889,7 @@ fn handle_artifact_command(
                     &session_id,
                     &target,
                     destination_path.clone(),
+                    None,
                 )
                 .await;
                 Job::ArtifactSave {
@@ -8892,6 +8948,7 @@ async fn save_artifact_original(
     session_id: &str,
     target: &crate::artifact::SaveTarget,
     destination: PathBuf,
+    video: Option<(&Snapshot, &crate::video::Selection)>,
 ) -> Result<u64, crate::artifact::ArtifactError> {
     use crate::artifact::{
         ArtifactError, ArtifactErrorKind, MAX_ARTIFACT_READ_BYTES, ReadRequest, SAVE_CHUNK_BYTES,
@@ -8904,8 +8961,36 @@ async fn save_artifact_original(
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+    let changed = || {
+        ArtifactError::new(
+            ArtifactErrorKind::Changed,
+            "Video changed or access ended. Nothing was saved.",
+        )
+    };
+    let mut verify = if let Some((snapshot, selection)) = video {
+        let state = lock(snapshot);
+        let held = selection.current(&state).ok_or_else(changed)?;
+        let source = held
+            .source
+            .as_ref()
+            .filter(|source| {
+                source.revision == revision
+                    && source.session_id == session_id
+                    && &source.target == target
+                    && source.current(&state)
+            })
+            .ok_or_else(changed)?;
+        let clip = held.job.original.as_ref().ok_or_else(changed)?;
+        Some((
+            source.size,
+            clip.digest.clone(),
+            ring::digest::Context::new(&ring::digest::SHA256),
+        ))
+    } else {
+        None
+    };
     let destination_check = destination.clone();
-    let (mut file, tmp_path) = crate::runtime::spawn_blocking(move || {
+    let (mut file, tmp_path, mut guard) = crate::runtime::spawn_blocking(move || {
         if destination_check.symlink_metadata().is_ok() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -8927,7 +9012,7 @@ async fn save_artifact_original(
                 .mode(0o600)
                 .open(&candidate)
             {
-                Ok(file) => return Ok((file, candidate)),
+                Ok(file) => return Ok((file, candidate.clone(), TempSaveGuard::new(candidate))),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
@@ -8941,13 +9026,20 @@ async fn save_artifact_original(
     .map_err(|_| ArtifactError::new(ArtifactErrorKind::Error, "Save task stopped unexpectedly."))?
     .map_err(|error| map_save_io_error(&error))?;
 
-    let mut guard = TempSaveGuard::new(tmp_path.clone());
     let chunk_size = SAVE_CHUNK_BYTES.min(MAX_ARTIFACT_READ_BYTES);
     let mut offset: u64 = 0;
     let mut pinned_revision = target.expected_revision.clone();
     let mut expected_size: Option<u64> = None;
 
     loop {
+        if let Some((snapshot, selection)) = video
+            && selection.current(&lock(snapshot)).is_none()
+        {
+            return Err(changed());
+        }
+        let length = verify.as_ref().map_or(chunk_size, |(size, _, _)| {
+            (*size - offset).min(u64::from(chunk_size)) as u32
+        });
         let chunk = workspace
             .artifact_read(
                 revision,
@@ -8956,13 +9048,23 @@ async fn save_artifact_original(
                     path: target.resolved_path.clone(),
                     resource: target.resource.clone(),
                     offset,
-                    length: chunk_size,
+                    length,
                     artifact_id: Some(target.artifact_id.clone()),
                     expected_revision: pinned_revision.clone(),
                 },
             )
             .await?;
 
+        if let Some((size, _, hash)) = verify.as_mut() {
+            if *size != chunk.size
+                || chunk.revision != pinned_revision
+                || chunk.mime.as_deref() != Some("video/mp4")
+                || chunk.data.len() != length as usize
+            {
+                return Err(changed());
+            }
+            hash.update(&chunk.data);
+        }
         if let Some(chunk_revision) = chunk.revision.as_deref() {
             if let Some(expected) = pinned_revision.as_deref() {
                 if expected != chunk_revision {
@@ -9019,11 +9121,23 @@ async fn save_artifact_original(
         }
     }
 
-    let commit_tmp = tmp_path.clone();
+    if let Some((_, expected, hash)) = verify
+        && crate::video::hex(&hash.finish()) != expected
+    {
+        return Err(changed());
+    }
+    let commit = video.map(|(s, v)| (s.clone(), v.clone(), workspace.clone()));
+    let commit_tmp = tmp_path;
     let commit_dest = destination;
     crate::runtime::spawn_blocking(move || {
         file.sync_all()?;
         drop(file);
+        if let Some((snapshot, selection, workspace)) = &commit {
+            let state = lock(snapshot);
+            if workspace.revision() != Some(revision) || selection.current(&state).is_none() {
+                return Err(std::io::Error::other("Video no longer available"));
+            }
+        }
         std::fs::hard_link(&commit_tmp, &commit_dest)?;
         let _ = std::fs::remove_file(&commit_tmp);
         Ok::<(), std::io::Error>(())
@@ -9292,12 +9406,18 @@ fn finish_image(
         return;
     }
     view.image_job = None;
+    let generated = ui::generated_image(&lock(snapshot), revision, &key.1, &key.2).cloned();
     let status = match outcome {
         Ok(asset)
             if asset.mime == declared.0
                 && asset.bytes.len() as u64 == declared.1
-                && ui::previewable_image(&asset.mime, asset.bytes.len() as u64)
-                && ui::safe_static_raster(&asset.mime, &asset.bytes) =>
+                && generated.as_ref().map_or_else(
+                    || {
+                        ui::previewable_image(&asset.mime, asset.bytes.len() as u64)
+                            && ui::safe_static_raster(&asset.mime, &asset.bytes)
+                    },
+                    |image| image.matches(&asset),
+                ) =>
         {
             ui::ImageStatus::Ready {
                 mime: asset.mime,
@@ -9342,6 +9462,24 @@ fn finish_attachment(
         return;
     }
     view.attachment_job = None;
+    let outcome = outcome.and_then(|asset| {
+        let state = lock(snapshot);
+        if let Some(export) = &state.attachment
+            && (!export_allowed(
+                &state,
+                revision,
+                session_id,
+                &export.message_id,
+                &export.digest,
+            ) || ui::generated_image(&state, revision, &export.message_id, &export.digest)
+                .is_some_and(|image| !image.matches(&asset)))
+        {
+            return Err(WorkspaceError::Read(
+                "The attachment changed. Reopen it before saving.",
+            ));
+        }
+        Ok(asset)
+    });
     let notice = match outcome {
         Ok(asset) => match save_attachment(path, &asset.bytes) {
             Ok(()) => "Attachment saved.".to_owned(),
@@ -11577,7 +11715,13 @@ async fn refresh_with_overlay(
                                 && (next.value.preparing
                                     || next.value.freshness
                                         == crate::usage::Freshness::Unavailable)
-                                && (!prior.value.preparing || next.value.rows.is_empty())
+                                && (next.value.rows.is_empty()
+                                    || !prior.value.preparing
+                                        && !matches!(
+                                            query.view,
+                                            crate::usage::View::Hourly
+                                                | crate::usage::View::Monthly
+                                        ))
                                 && (!prior.value.rows.is_empty()
                                     || prior.value.ledger.is_some()) =>
                         {
@@ -11594,6 +11738,9 @@ async fn refresh_with_overlay(
                             }
                             prior.value.preparing = updating;
                             prior.value.status = next.value.status.take();
+                            if next.value.ledger.is_some() {
+                                prior.value.features = std::mem::take(&mut next.value.features);
+                            }
                             prior.value.guidance_clear = None;
                             state.usage_clear_confirm = None;
                         }
@@ -17416,6 +17563,34 @@ mod workspace_page_tests {
     }
 
     #[test]
+    fn recall_receipt_versions_refresh_only_the_selected_session_on_live_and_index() {
+        for (kind, supported) in [
+            ("session.recall.recorded", true),
+            ("session.recall.recorded.1", true),
+            ("session.recall.recorded.2", true),
+            ("session.recall.recorded.3", false),
+            ("session.recall.recorded.2.1", false),
+            ("session.cue.detected.2", false),
+            ("session.lifecycle.recorded.2", false),
+        ] {
+            for event in [
+                json!({"type":kind,"data":{"sessionID":"ses_owner"}}),
+                json!({"kind":"INDEX_NOTICE_SESSION_STATE","session_id":"ses_owner","event_type":kind}),
+                json!({"kind":"INDEX_NOTICE_SESSION_LIFECYCLE","session_id":"ses_owner","event_type":kind}),
+            ] {
+                for selected in [Some("ses_owner"), Some("ses_other"), None] {
+                    assert_eq!(
+                        invalidation(Some(&event), selected).transcript_history,
+                        supported && selected == Some("ses_owner"),
+                        "{kind} via {} for {selected:?}",
+                        event["kind"]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn transcript_log_refresh_is_selected_session_only_and_ignores_stream_fragments() {
         let event = |kind, id| json!({"type":kind,"data":{"sessionID":id}});
         for kind in [
@@ -18008,6 +18183,276 @@ mod workspace_page_tests {
             }],
         });
         state
+    }
+
+    #[test]
+    fn generated_image_saves_only_the_matching_original_and_keeps_it_after_a_failed_export() {
+        use crate::ui_state_tests::{image_call, image_result, image_state, webp_fixture};
+        let (digest, bytes) = webp_fixture();
+        let snapshot = Snapshot::default();
+        update(&snapshot, |state| {
+            *state = image_state(json!([image_call(image_result(&digest, bytes.len()))]));
+            state.attachment = Some(ui::AttachmentExport {
+                message_id: "msg_art".into(),
+                digest: digest.clone(),
+                pending: true,
+                notice: String::new(),
+            });
+        });
+        let workspace = Workspace::default();
+        workspace
+            .connect(
+                4,
+                workspace_support::Script::new(|_| panic!("unexpected request")),
+            )
+            .unwrap();
+        let mut view = View {
+            selected: Some("ses_art".into()),
+            attachment_request: 1,
+            ..Default::default()
+        };
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-desktop-original-{}.webp",
+            std::process::id()
+        ));
+        let mut finish = |data| {
+            finish_attachment(
+                &workspace,
+                &snapshot,
+                &mut view,
+                (1, 4, "ses_art", &path),
+                Ok(crate::client::AttachmentAsset {
+                    mime: "image/webp".into(),
+                    bytes: data,
+                }),
+            )
+        };
+        update(&snapshot, |state| {
+            state.chat.transcript_refresh_error = Some("stale".into())
+        });
+        finish(bytes.clone());
+        assert!(!path.exists());
+        update(&snapshot, |state| {
+            state.chat.transcript_refresh_error = None
+        });
+        finish(vec![0; bytes.len()]);
+        assert!(!path.exists());
+        finish(bytes.clone());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        finish(bytes.clone());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(
+            lock(&snapshot)
+                .attachment
+                .as_ref()
+                .unwrap()
+                .notice
+                .contains("already exists")
+        );
+        std::fs::remove_file(path).unwrap();
+        assert!(preview_declaration(&lock(&snapshot), 4, "msg_art", &digest).is_some());
+    }
+
+    #[test]
+    fn generated_image_preview_admits_only_confirmed_scoped_outputs_including_code_mode() {
+        use crate::ui_state_tests::{image_call, image_result, image_state};
+        let first = "a".repeat(64);
+        let second = "b".repeat(64);
+        let nested = json!({"type":"tool", "id":"code", "name":"execute", "executed":false, "state":{
+            "status":"error", "input":{}, "structured":{"toolCalls":[
+                {"id":"inner", "index":0, "name":"image_gen", "tool":"image_gen", "status":"completed",
+                    "structured":{"image":image_result(&second, 121)}},
+                {"id":"failed", "index":1, "name":"image_gen", "tool":"image_gen", "status":"error",
+                    "structured":{"image":image_result(&"c".repeat(64), 122)}}
+            ]}
+        }});
+        let mut state = image_state(json!([
+            image_call(image_result(&first, 20 * 1024 * 1024)),
+            nested
+        ]));
+        let lookup =
+            |state: &ui::State, digest: &str| preview_declaration(state, 4, "msg_art", digest);
+        assert_eq!(
+            lookup(&state, &first),
+            Some(("image/webp".into(), 20 * 1024 * 1024))
+        );
+        assert_eq!(lookup(&state, &second), Some(("image/webp".into(), 121)));
+        assert_eq!(lookup(&state, &"c".repeat(64)), None);
+        let mut unexpected = nested.clone();
+        unexpected["state"]["status"] = json!("unknown");
+        assert_eq!(lookup(&image_state(json!([unexpected])), &second), None);
+        assert_eq!(preview_declaration(&state, 3, "msg_art", &first), None);
+        assert_eq!(preview_declaration(&state, 4, "msg_other", &first), None);
+        state.chat.selected_session = Some("ses_other".into());
+        assert_eq!(lookup(&state, &first), None);
+        state.chat.selected_session = Some("ses_art".into());
+        state.chat.transcript_refresh_error = Some("stale".into());
+        assert_eq!(lookup(&state, &first), None);
+        state.chat.transcript_refresh_error = None;
+        state.chat.transcript_pages.as_mut().unwrap().page.messages = Default::default();
+        assert_eq!(lookup(&state, &first), None);
+    }
+
+    #[test]
+    fn generated_image_corrupt_or_forged_receipts_never_authorize_a_read() {
+        use crate::ui_state_tests::{image_call, image_result, image_state};
+        let digest = "a".repeat(64);
+        let receipt = image_call(image_result(&digest, 120));
+        for (key, value) in [
+            ("/executed", json!(true)),
+            ("/executed", Value::Null),
+            ("/state/status", json!("running")),
+            (
+                "/state/structured/image/uri",
+                json!("https://example.invalid/private"),
+            ),
+            (
+                "/state/structured/image/uri",
+                json!("data:image/webp;base64,AAA="),
+            ),
+            ("/state/structured/image/provider", json!("other")),
+            ("/state/structured/image/operation", json!("unknown")),
+            ("/state/structured/image/width", json!(8193)),
+            ("/state/structured/image/height", json!(0)),
+            ("/state/structured/image/transparent", json!(1)),
+            ("/state/structured/export", json!("pending")),
+            ("/state/structured/image/file/name", json!("image.png")),
+            (
+                "/state/structured/image/file/name",
+                json!("../private.webp"),
+            ),
+            ("/state/structured/image/file/mime", json!("image/svg+xml")),
+            ("/state/structured/image/file/content/type", json!("url")),
+            (
+                "/state/structured/image/file/content/digest",
+                json!("b".repeat(64)),
+            ),
+            (
+                "/state/structured/image/file/content/path",
+                json!("../private"),
+            ),
+            ("/state/structured/image/file/content/bytes", json!(0)),
+            (
+                "/state/structured/image/file/content/bytes",
+                json!(20 * 1024 * 1024 + 1),
+            ),
+        ] {
+            let mut invalid = receipt.clone();
+            *invalid.pointer_mut(key).unwrap() = value;
+            let state = image_state(json!([invalid]));
+            assert_eq!(
+                preview_declaration(&state, 4, "msg_art", &digest),
+                None,
+                "{key}"
+            );
+            let ui::Read::Ready(rows) = &state.chat.transcript else {
+                unreachable!()
+            };
+            assert!(!crate::view::transcript_body(&rows.value[0], false).contains("private"));
+        }
+    }
+
+    #[test]
+    fn generated_image_cache_bounds_count_and_bytes_and_keeps_evicted_receipts() {
+        use crate::ui_state_tests::{image_call, image_result, image_state};
+        let digests = ["a", "b", "c", "d", "e", "f"].map(|letter| letter.repeat(64));
+        let images = digests
+            .iter()
+            .enumerate()
+            .map(|(index, digest)| {
+                let mut image = image_call(image_result(
+                    digest,
+                    if index == 5 { 20 * 1024 * 1024 } else { 120 },
+                ));
+                image["id"] = json!(format!("image-{index}"));
+                image
+            })
+            .collect::<Vec<_>>();
+        let mut state = image_state(json!(images));
+        for (index, digest) in digests.iter().enumerate() {
+            state.chat.prepare_image(4, "ses_art", "msg_art", digest);
+            state.chat.image_previews.push(ui::ImagePreview {
+                revision: 4,
+                session_id: "ses_art".into(),
+                message_id: "msg_art".into(),
+                digest: digest.clone(),
+                status: ui::ImageStatus::Loading,
+            });
+            assert_eq!(
+                state.chat.image_previews.len(),
+                if index == 5 { 1 } else { (index + 1).min(4) }
+            );
+            assert_eq!(state.chat.image_previews.last().unwrap().digest, *digest);
+        }
+        assert!(ui::generated_image(&state, 4, "msg_art", &digests[0]).is_some());
+    }
+
+    #[test]
+    fn generated_image_original_is_static_dimension_checked_and_retryable() {
+        use crate::ui_state_tests::{image_call, image_result, image_state, webp_fixture};
+        let (digest, bytes) = webp_fixture();
+        let workspace = Workspace::default();
+        workspace
+            .connect(
+                4,
+                workspace_support::Script::new(|_| panic!("unexpected request")),
+            )
+            .unwrap();
+        let mut view = View {
+            selected: Some("ses_art".into()),
+            image_request: 1,
+            ..Default::default()
+        };
+        let snapshot = Snapshot::default();
+        let finish = |view: &mut View, width, asset| {
+            let mut image = image_result(&digest, bytes.len());
+            image["width"] = json!(width);
+            update(&snapshot, |state| {
+                *state = image_state(json!([image_call(image)]));
+                state.chat.image_previews.push(ui::ImagePreview {
+                    revision: 4,
+                    session_id: "ses_art".into(),
+                    message_id: "msg_art".into(),
+                    digest: digest.clone(),
+                    status: ui::ImageStatus::Loading,
+                });
+            });
+            finish_image(
+                &workspace,
+                &snapshot,
+                view,
+                (1, 4),
+                ("ses_art".into(), "msg_art".into(), digest.clone()),
+                ("image/webp".into(), bytes.len() as u64),
+                asset,
+            );
+            lock(&snapshot)
+                .chat
+                .image_previews
+                .first()
+                .map(|p| p.status.clone())
+        };
+        let asset = || {
+            Ok(crate::client::AttachmentAsset {
+                mime: "image/webp".into(),
+                bytes: bytes.clone(),
+            })
+        };
+        assert!(matches!(
+            finish(&mut view, 2, Err(WorkspaceError::Read("Unavailable"))),
+            Some(ui::ImageStatus::Failed(_))
+        ));
+        assert!(matches!(
+            finish(&mut view, 3, asset()),
+            Some(ui::ImageStatus::Failed(_))
+        ));
+        assert_eq!(
+            finish(&mut view, 2, asset()),
+            Some(ui::ImageStatus::Ready {
+                mime: "image/webp".into(),
+                bytes: bytes.clone().into()
+            })
+        );
     }
 
     #[test]
@@ -20008,6 +20453,91 @@ mod workspace_page_tests {
         );
         assert!(report.value.status.is_some());
         assert!(report.value.guidance_clear.is_none());
+    }
+
+    #[compio::test]
+    async fn calendar_reports_publish_new_primary_rows_while_the_peak_is_preparing() {
+        use crate::usage::{Freshness, View as UsageView, present};
+        use workspace_support::{assert_request_data, operation, success};
+
+        fn hour(label: &str, requests: u64) -> Value {
+            let mut metrics = json!({
+                "logical":requests,"physical":requests,"helpers":0,"continued":0,"fallback":0,
+                "tokens":{"input":requests,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}
+            });
+            let total = metrics.clone();
+            metrics["key"] = json!(format!("{label}:00.000Z"));
+            metrics["label"] = json!(format!("{label} UTC"));
+            json!({"scope":"backend","group":"hour","rowCount":1,"rows":[metrics],"total":total})
+        }
+
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "usage.dashboard");
+                assert_request_data(
+                    &request,
+                    json!({"payload":{
+                        "breakdown":{"group":"hour","offset":0,"limit":100,"sort":"key","order":"asc"},
+                        "daily":{"group":"hour","offset":0,"limit":1,"sort":"steps","order":"desc"}
+                    }}),
+                );
+                let mut value = dashboard_response(&request);
+                value.as_object_mut().unwrap().remove("daily");
+                value["breakdown"] = hour("2026-12-25T13:00", 2);
+                Ok(success(request, json!({"data":value})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        update(&snapshot, |state| {
+            state.page = ui::Page::Usage;
+            state.usage_query.view = UsageView::Hourly;
+            let prior = hour("2026-12-24T02:00", 1);
+            let value = present(
+                &state.usage_query,
+                &json!({"status":"ready","asOf":4,"revision":"prior","daily":prior,"breakdown":prior}),
+                6,
+            );
+            assert_eq!(value.freshness, Freshness::Snapshot(4));
+            state.usage = ui::Read::Ready(ui::AtRevision { revision: 2, value });
+        });
+        refresh_with_usage(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    page: true,
+                    ..Reads::default()
+                },
+                selected: None,
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Usage,
+            },
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(client.calls().len(), 1);
+        let state = lock(&snapshot);
+        let ui::Read::Ready(report) = &state.usage else {
+            panic!("lost the current hour")
+        };
+        assert_eq!(report.value.bars[0].label, "2026-12-25T13:00 UTC");
+        assert_eq!(report.value.bars[0].requests, 2);
+        assert_eq!(report.value.freshness, Freshness::Partial);
+        assert!(report.value.preparing);
     }
 
     #[compio::test]

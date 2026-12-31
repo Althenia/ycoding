@@ -1,10 +1,12 @@
 use super::{Error, SearchHit, Service, State, format::tokens, recall::Generation};
 use crate::resources::discovery;
 use crate::resources::recall::{
+    SearchControl,
     candidate::{Candidate, Method, MethodScore, Query as RecallQuery, Reason},
     document::Kind,
     evidence::{whole_tag, words as terms},
     hybrid::Calibration,
+    router::{Intent, SHORTLIST, strict_lookup},
 };
 use icu_properties::{
     CodePointMapData,
@@ -65,6 +67,7 @@ pub(super) fn rank(
     state: &State,
     generation: &Generation,
     query: &Query<'_>,
+    control: SearchControl<'_>,
 ) -> Result<Vec<SearchHit>, Error> {
     if generation.records.is_empty() {
         return Ok(Vec::new());
@@ -111,64 +114,101 @@ pub(super) fn rank(
         }
     };
     let now = service.now();
+    if !control.active() {
+        return Err(Error::Unavailable);
+    }
+    let delivered = query
+        .delivered
+        .iter()
+        .filter_map(|(_, revision)| revision.strip_prefix("sha256:"))
+        .collect::<BTreeSet<_>>();
+    let warned = generation
+        .warnings
+        .iter()
+        .map(|w| w.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let allowed = |id: &str| {
+        generation.records.get(id).is_some_and(|record| {
+            let summary = &record.concept.summary;
+            !warned.contains(id)
+                && summary.meta.status.current()
+                && !summary.meta.stale(now)
+                && summary.meta.superseded_by.is_none()
+                && !delivered.contains(summary.digest.as_str())
+        })
+    };
     for piece in query.pieces {
+        if !control.active() {
+            return Err(Error::Unavailable);
+        }
         let started = Instant::now();
         let settings = RecallQuery {
             text: piece.trim().to_owned(),
             limit: if query.automatic {
-                generation.records.len().min(1000)
+                query.limit.saturating_mul(4).clamp(50, 1000)
             } else {
                 query.limit
             },
             ..request.clone()
         };
-        let result = if query.automatic {
-            retriever.search_with(
+        let (result, excluded, plan) = if query.automatic {
+            retriever.search_filtered(
                 &settings,
                 &Calibration {
-                    pool: generation.records.len().clamp(50, 1000),
+                    pool: settings.limit,
                     ..Default::default()
                 },
+                Some(&allowed),
+                control,
             )
         } else {
-            retriever.search_with(
+            retriever.search_filtered(
                 &settings,
                 &Calibration {
                     bm25_floor: 0.0,
                     ..Default::default()
                 },
+                None,
+                control,
             )
-        };
+        }
+        .ok_or(Error::Unavailable)?;
         let route = if query.automatic {
             crate::observability::retrieval::Route::MemoryAuto
         } else {
             crate::observability::retrieval::Route::MemoryRanked
         };
         crate::observability::retrieval::ranked(started, route, &result);
+        crate::observability::retrieval::routing(plan);
         if !query.automatic {
             ranked = result.candidates;
             break;
         }
         let words = terms(piece);
+        let distinct = evidence.distinct_terms(&words, allowed);
         let explicit = exact(generation, piece);
-        let single_code = piece.split_whitespace().count() == 1
-            && (piece.contains("::")
-                || piece.contains(['/', '\\'])
-                || piece.rsplit_once('.').is_some_and(|(_, ext)| {
-                    matches!(ext, "ts" | "rs" | "js" | "py" | "cpp" | "tsx" | "go")
-                }));
+        let single_code = strict_lookup(piece);
+        let explicit_allowed = explicit.iter().any(|(id, _)| allowed(id));
         let certain = result.candidates.iter().any(|c| {
             matches!(
                 c.reason,
                 Reason::ExactId | Reason::ExactTitle | Reason::ExactIdentifier
             )
         });
+        for candidate in excluded {
+            if !warned.contains(candidate.id.as_str()) {
+                keep(candidate);
+            }
+        }
         for candidate in result.candidates {
+            if !control.active() {
+                return Err(Error::Unavailable);
+            }
             let direct = matches!(
                 candidate.reason,
                 Reason::ExactId | Reason::ExactTitle | Reason::ExactIdentifier
             );
-            if (single_code || certain || !explicit.is_empty()) && !direct {
+            if (single_code || certain || explicit_allowed) && !direct {
                 continue;
             }
             let semantic = matches!(candidate.method, Method::Semantic | Method::Rrf)
@@ -178,20 +218,23 @@ pub(super) fn rank(
             if direct
                 || semantic
                 || whole_tag(candidate.reason, &words)
-                || evidence.strong(&candidate.id, &words)
+                || evidence.strong_for(&candidate.id, &words, &distinct)
             {
                 keep(candidate);
             }
         }
-        let names = if single_code || certain || !explicit.is_empty() {
+        let names = if single_code || certain || explicit_allowed {
             Vec::new()
         } else {
-            evidence.named(piece)
+            evidence.named_for(piece, &distinct)
         };
         for (id, reason) in explicit
             .into_iter()
             .chain(names.into_iter().map(|id| (id.into(), Reason::ExactTag)))
         {
+            if !control.active() {
+                return Err(Error::Unavailable);
+            }
             let Some(record) = generation.records.get(&id) else {
                 continue;
             };
@@ -202,6 +245,10 @@ pub(super) fn rank(
                 content_hash: record.entry.hash.clone(),
                 bytes: 0,
                 aliases: Vec::new(),
+                winning_chunk: None,
+                decision: Some(ycoding_schema::recall::Decision::Exact),
+                activation_rank: None,
+                unranked_cosine: None,
                 method: Method::Exact,
                 scores: vec![MethodScore {
                     method: Method::Exact,
@@ -214,11 +261,6 @@ pub(super) fn rank(
     }
     if query.automatic {
         ranked = candidates.into_values().collect();
-        let delivered = query
-            .delivered
-            .iter()
-            .filter_map(|(_, revision)| revision.strip_prefix("sha256:"))
-            .collect::<BTreeSet<_>>();
         ranked.sort_by(|a, b| tier(a).cmp(&tier(b)).then_with(|| a.order(b)));
         let mut stale = Vec::new();
         let mut duplicate = Vec::new();
@@ -229,11 +271,7 @@ pub(super) fn rank(
                 return false;
             };
             let summary = &record.concept.summary;
-            if generation
-                .warnings
-                .iter()
-                .any(|warning| warning.id == candidate.id)
-            {
+            if warned.contains(candidate.id.as_str()) {
                 return false;
             }
             if !summary.meta.status.current()
@@ -272,13 +310,28 @@ pub(super) fn rank(
                 .take(spare),
         );
     }
+    let anchor = ranked
+        .first()
+        .filter(|first| {
+            query.automatic
+                && state.scope == super::Scope::Repository
+                && Intent::classify(query.text) == Intent::Relationship
+                && allowed(&first.id)
+        })
+        .and_then(|first| generation.records.get(&first.id));
     let mut out = Vec::new();
-    for candidate in ranked {
+    for (position, candidate) in ranked.into_iter().enumerate() {
+        if !control.active() {
+            return Err(Error::Unavailable);
+        }
         let Some(record) = generation.records.get(&candidate.id) else {
             continue;
         };
         if candidate.content_hash != record.entry.hash {
             continue;
+        }
+        if !generation.current(&state.root, &candidate.id) {
+            return Err(Error::StaleContent);
         }
         let mut summary = record.concept.summary.clone();
         summary.signals.stale = summary.meta.stale(now);
@@ -300,11 +353,17 @@ pub(super) fn rank(
             .into_iter()
             .find_map(|method| candidate.score(method))
             .map_or(0.0, |score| score.score);
+        let linked_to_first = anchor.is_some_and(|first| {
+            (1..SHORTLIST).contains(&position)
+                && allowed(&candidate.id)
+                && (first.edges.contains(&candidate.id) || record.edges.contains(&first.entry.id))
+        });
         out.push(SearchHit {
             summary,
             score,
             snippet,
             automatic: query.automatic.then_some(candidate),
+            linked_to_first,
         });
         if !query.automatic && out.len() >= query.limit {
             break;
@@ -450,5 +509,108 @@ fn code_point_end(units: &[u16], index: usize) -> usize {
         index - 1
     } else {
         index
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use crate::resources::memory::{Limits, Options, Repository, Scope, document_snapshot};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    struct Snapshot(PathBuf);
+
+    impl Drop for Snapshot {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn relationship_context_marks_only_existing_eligible_repository_hits() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/okf")
+            .canonicalize()
+            .unwrap();
+        let scratch = std::env::temp_dir().join(crate::platform::identifier("okf-edges-").unwrap());
+        fs::create_dir(&scratch).unwrap();
+        let root = Snapshot(scratch.canonicalize().unwrap());
+        let directory = root.0.join("workspace");
+        let common_directory = directory.join(".git");
+        fs::create_dir_all(&common_directory).unwrap();
+        let service = Service::new(Options {
+            directory: directory.clone(),
+            home: root.0.clone(),
+            data: root.0.join("data"),
+            repository: Some(Repository {
+                directory: directory.clone(),
+                common_directory,
+                worktrees: vec![directory],
+            }),
+            limits: Limits::default(),
+        })
+        .unwrap();
+        let docs = document_snapshot(&source, Limits::default(), service.now()).unwrap();
+        let doc = |id: &str| docs.iter().find(|doc| doc.id == id).unwrap();
+        let text = &doc("cue-recall").fields.body;
+        let section = &text[text.find("## Related Concepts").unwrap()..];
+        let request = section.split("\n[^").next().unwrap().trim();
+        assert_eq!(Intent::classify(request), Intent::Relationship);
+        let repo = service.status(Scope::Repository).unwrap();
+        let shared = service.status(Scope::Knowledge).unwrap();
+        for state in [&repo, &shared] {
+            fs::create_dir_all(&state.root).unwrap();
+            for path in docs
+                .iter()
+                .map(|d| d.source.path.as_str())
+                .chain(["index.md"])
+            {
+                fs::copy(source.join(path), state.root.join(path)).unwrap();
+            }
+        }
+        let first = service
+            .prompt_candidates(&repo, request, SHORTLIST, &[])
+            .unwrap();
+        let anchor = doc(&first.hits[0].summary.id);
+        assert!(!first.hits[0].linked_to_first);
+        let link = first
+            .hits
+            .iter()
+            .find(|hit| hit.linked_to_first)
+            .expect("expected a prepared link between matching OKF concepts");
+        assert!(
+            anchor.fields.relationships.contains(&link.summary.id)
+                || doc(&link.summary.id)
+                    .fields
+                    .relationships
+                    .contains(&anchor.id)
+        );
+        let denied = [(
+            link.summary.id.clone(),
+            format!("sha256:{}", link.summary.digest),
+        )];
+        let filtered = service
+            .prompt_candidates(&repo, request, SHORTLIST, &denied)
+            .unwrap();
+        assert!(
+            filtered
+                .hits
+                .iter()
+                .all(|hit| hit.summary.id != link.summary.id || !hit.linked_to_first)
+        );
+        let one = service
+            .prompt_candidates(&repo, &anchor.id, SHORTLIST, &[])
+            .unwrap();
+        assert_eq!(one.hits.len(), 1);
+        assert_eq!(one.hits[0].summary.id, anchor.id);
+        assert!(!one.hits[0].linked_to_first);
+        let other = service
+            .prompt_candidates(&shared, request, SHORTLIST, &[])
+            .unwrap();
+        assert!(!other.hits.is_empty());
+        assert!(other.hits.iter().all(|hit| !hit.linked_to_first));
     }
 }

@@ -33,6 +33,54 @@ fn resources_declare_one_durable_external_invocation_authority() {
 }
 
 #[test]
+fn projection_tracks_external_holds_from_admission_through_deletion() {
+    let store = store();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let _observation = store.observe_projections(move |_, keys, _, _| {
+        sender.send(keys.to_vec()).unwrap();
+        true
+    });
+    let mut invocation = resources::ExternalInvocation {
+        id: "a".repeat(64).into(),
+        source: doc("{}"),
+        target_session_id: Some("s".into()),
+        name: "read".into(),
+        request_digest: "b".repeat(64).into(),
+        state: "admitted".into(),
+        cancel_requested: 0,
+        nested: doc("[]"),
+        outcome: None,
+        time_created: 1,
+        time_updated: 1,
+    };
+    let key = (
+        resources::ExternalInvocationTable::NAME,
+        resources::ExternalInvocationTable::primary_key(&invocation),
+    );
+    for state in ["admitted", "dispatched", "outcome_unknown", "completed"] {
+        invocation.state = state.into();
+        invocation.time_updated += 1;
+        let row = invocation.clone();
+        store
+            .submit(move |tx| resources::ExternalInvocationTable::put(tx, &row))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(
+            receiver.try_recv().is_ok_and(|keys| keys.contains(&key)),
+            "missing {state} projection"
+        );
+    }
+    let id = key.1.clone();
+    store
+        .submit(move |tx| tx.delete::<resources::ExternalInvocationTable>(&id))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(receiver.try_recv().is_ok_and(|keys| keys.contains(&key)));
+}
+
+#[test]
 fn delivery_uses_the_writer_canonical_metadata() {
     let store = Store::disposable(Options::core(), ANALYTICS, Metadata::new([3; 16], 7)).unwrap();
     store

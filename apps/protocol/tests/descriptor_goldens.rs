@@ -53,3 +53,52 @@ fn digest_bearing_negatives_keep_specific_rejection_reasons() {
         assert_eq!(result.unwrap_err(), WireError(reason), "{name}");
     }
 }
+
+#[test]
+fn prepared_features_and_partial_charges_extend_the_current_usage_contract() {
+    use ycoding_protocol::domain_json::message;
+    for (name, field, tag, required) in [
+        ("UsageDashboard_Ready", "features", 11, false),
+        ("UsageAccounting_Cost", "partialRequests", 6, false),
+        ("FeatureValue_Report", "rows", 8, true),
+        ("FeatureValue_Row", "receipt", 7, true),
+        ("FeatureValue_Row", "cacheReadTokens", 46, false),
+        ("FeatureValue_Row", "cacheWriteTokens", 47, false),
+        ("FeatureValue_Arm", "observations", 2, true),
+        ("FeatureValue_Point", "from", 1, true),
+    ] {
+        let subject = message(&format!("ycoding.v5.{name}")).expect("published message");
+        let found = subject
+            .fields
+            .iter()
+            .find(|v| v.name == field)
+            .unwrap_or_else(|| panic!("missing {name}.{field}"));
+        assert_eq!(
+            (found.tag, found.required),
+            (tag, required),
+            "{name}.{field}"
+        );
+    }
+}
+
+#[test]
+fn step_settlements_preserve_cost_coverage_on_the_wire() {
+    use ycoding_protocol::domain_json::message;
+    let mut missing = Vec::new();
+    for name in ["SessionLogItemValue31_data", "SessionLogItemValue32_data"] {
+        let settlement = message(&format!("ycoding.v5.{name}")).expect("Step settlement");
+        let price = settlement.fields.iter().find(|v| v.name == "cost").unwrap();
+        assert_eq!(price.tag, 4);
+        if !settlement
+            .fields
+            .iter()
+            .any(|v| v.name == "costReported" && v.tag == 12 && !v.required)
+        {
+            missing.push(name);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "wire loses Step price coverage: {missing:?}"
+    );
+}

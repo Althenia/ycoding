@@ -17,6 +17,7 @@ Not here: the bridge contract and tool name mapping (`../downstream/`), the MCP 
 | `process.rs` | `Process::spawn` in its own process group; group-wide shutdown |
 | `client.rs` | JSON-RPC peer: incoming notifications and requests, prompt responses, cancellation |
 | `language.rs` | `Conversation`, prompt pump, tool-result resume, `permission_call`, update handling |
+| `images.rs`, `images/tests.rs` | [Image-only ACP](../../../../../docs/acp-agent-backends-plan.md#image-only-antigravity-acp). One isolated prompt, no MCP bridge, no permission grants. Stage only selected images after entitlement, bind copy paths and roles to the native call and verify the separate original before cleanup. |
 | `conformance.rs` | In-process fake-agent tests for the prompt loop (`#[cfg(test)]`, mounted from `language.rs`) |
 
 ## Rules

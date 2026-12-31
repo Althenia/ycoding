@@ -54,6 +54,16 @@ fn palette_pairs(table: &[(Color, u32)]) -> Vec<(Color, Color)> {
         result.push((chrome::SELECTED, lift(12)));
     }
     for (role, parent) in [
+        (chrome::PROMPT, chrome::SHEET),
+        (chrome::PROMPT_LABEL, chrome::INFO),
+        (chrome::PROMPT_TEXT, chrome::TEXT),
+        (chrome::PROMPT_TIME, chrome::SUBDUED),
+        (chrome::PROMPT_DOT, chrome::LABEL),
+        (chrome::PROMPT_EDGE, chrome::INFO),
+        (chrome::PROMPT_HOVER, chrome::RAISED),
+        (chrome::PROMPT_SELECTED, chrome::SELECTED),
+        (chrome::BODY, chrome::TEXT),
+        (chrome::EDGE, chrome::BORDER),
         (chrome::ACTIVE, chrome::INFO),
         (chrome::ON_ACCENT, chrome::CHROME),
         (chrome::TRACE, chrome::SUCCESS),
@@ -243,6 +253,16 @@ pub(crate) fn apply_light(frame: &mut Frame, name: &str) {
 }
 
 const DAYLIGHT: &[(Color, u32)] = &[
+    (chrome::PROMPT, 0xedf3fb),
+    (chrome::PROMPT_LABEL, 0x234e7c),
+    (chrome::PROMPT_TEXT, 0x191927),
+    (chrome::PROMPT_TIME, 0x455977),
+    (chrome::PROMPT_DOT, 0x5a6d85),
+    (chrome::PROMPT_EDGE, 0x416f9f),
+    (chrome::PROMPT_HOVER, 0xe5ecf6),
+    (chrome::PROMPT_SELECTED, 0xd7e5f7),
+    (chrome::BODY, 0x313348),
+    (chrome::EDGE, 0x8f94a9),
     (chrome::BACKGROUND, 0xf3f3f9),
     (chrome::CHROME, 0xfcfbff),
     (chrome::SHEET, 0xffffff),
@@ -300,6 +320,16 @@ const DAYLIGHT: &[(Color, u32)] = &[
 ];
 
 const CONTRAST: &[(Color, u32)] = &[
+    (chrome::PROMPT, 0x121725),
+    (chrome::PROMPT_LABEL, 0xc4e1ff),
+    (chrome::PROMPT_TEXT, 0xffffff),
+    (chrome::PROMPT_TIME, 0xe0e6f5),
+    (chrome::PROMPT_DOT, 0xadd4ff),
+    (chrome::PROMPT_EDGE, 0xacd4ff),
+    (chrome::PROMPT_HOVER, 0x1a2337),
+    (chrome::PROMPT_SELECTED, 0x213853),
+    (chrome::BODY, 0xffffff),
+    (chrome::EDGE, 0xa0a4bd),
     (chrome::BACKGROUND, 0x000000),
     (chrome::CHROME, 0x08080b),
     (chrome::SHEET, 0x15151b),
@@ -357,6 +387,16 @@ const CONTRAST: &[(Color, u32)] = &[
 ];
 
 const MONOCHROME: &[(Color, u32)] = &[
+    (chrome::PROMPT, 0x242424),
+    (chrome::PROMPT_LABEL, 0xffffff),
+    (chrome::PROMPT_TEXT, 0xffffff),
+    (chrome::PROMPT_TIME, 0xeeeeee),
+    (chrome::PROMPT_DOT, 0xbcbcbc),
+    (chrome::PROMPT_EDGE, 0xeeeeee),
+    (chrome::PROMPT_HOVER, 0x323232),
+    (chrome::PROMPT_SELECTED, 0x383838),
+    (chrome::BODY, 0xeeeeee),
+    (chrome::EDGE, 0x858585),
     (chrome::BACKGROUND, 0x111111),
     (chrome::CHROME, 0x191919),
     (chrome::SHEET, 0x242424),
@@ -3398,7 +3438,16 @@ mod tests {
             ("ridge", chrome::RIDGE),
             ("peak", chrome::PEAK),
             ("sky", chrome::SKY),
-            ("prompt", crate::message::PROMPT),
+            ("prompt", chrome::PROMPT),
+            ("prompt-label", chrome::PROMPT_LABEL),
+            ("prompt-text", chrome::PROMPT_TEXT),
+            ("prompt-time", chrome::PROMPT_TIME),
+            ("prompt-dot", chrome::PROMPT_DOT),
+            ("prompt-edge", chrome::PROMPT_EDGE),
+            ("prompt-hover", chrome::PROMPT_HOVER),
+            ("prompt-selected", chrome::PROMPT_SELECTED),
+            ("body", chrome::BODY),
+            ("edge", chrome::EDGE),
             ("sheet", crate::dialog::PANEL),
             ("active", crate::dialog::FOCUSED),
             ("on-active", crate::dialog::FOCUSED_TEXT),
@@ -3439,6 +3488,15 @@ mod tests {
         };
         for suffix in ["", "-dark", "-contrast", "-mono"] {
             let get = |name: &str| token(&format!("{name}{suffix}"));
+            for plane in ["prompt", "prompt-selected", "prompt-hover"] {
+                for ink in ["prompt-label", "prompt-text", "prompt-time"] {
+                    assert!(
+                        contrast(get(ink), get(plane)) >= 4.5,
+                        "{ink}{suffix} on {plane}"
+                    );
+                }
+                assert!(contrast(get("prompt-edge"), get(plane)) >= 3.0);
+            }
             for ink in ["ink", "ink-muted", "info"] {
                 assert!(contrast(get(ink), get("prompt")) >= 4.5);
             }

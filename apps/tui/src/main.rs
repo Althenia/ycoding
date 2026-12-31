@@ -107,6 +107,7 @@ mod ui;
 mod undo;
 mod updates;
 mod usage;
+mod video;
 mod view;
 mod voice;
 mod whole;

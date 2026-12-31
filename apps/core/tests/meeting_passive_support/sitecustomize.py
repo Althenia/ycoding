@@ -7,8 +7,6 @@ from pathlib import Path
 def configure():
     import asyncio
     import json
-    from contextlib import asynccontextmanager
-    from types import SimpleNamespace
 
     def offline(event, args):
         if event == "subprocess.Popen":
@@ -49,39 +47,18 @@ def configure():
             await super().close()
             record("closed", self.closes)
 
-    class SilentScreen:
-        async def get(self, *, model):
-            assert model == "gemini-4-live"
-            return SimpleNamespace(name=model, supported_actions=["bidiGenerateContent"])
-
-        @asynccontextmanager
-        async def connect(self, *, model, config):
-            assert model == "gemini-4-live" and config["response_modalities"] == ["AUDIO"]
-            record("provider", model)
-            yield self
-
-        async def receive(self):
-            yield await asyncio.Future()
-
-        async def send_realtime_input(self, **kwargs):
-            raise AssertionError("No frames or audio supplied on this screen")
-
     class SyntheticProvider(Client):
-        def __init__(self):
-            super().__init__()
-            screen = SilentScreen()
-            self.aio = SimpleNamespace(models=screen, live=screen)
-
-        def connect(self):
-            socket = super().connect()
+        def connect(self, *, extra_query, max_retries):
+            socket = super().connect(extra_query=extra_query, max_retries=max_retries)
             record("provider", len(self.sockets))
-            start = socket.session.start
+            append = socket.input_audio_buffer.append
 
-            async def acknowledged(*, session):
-                await start(session=session)
-                socket.transcript("ไม่บังคับ data_date")
+            async def provisional(*, audio):
+                await append(audio=audio)
+                socket.transcript("data_date")
 
-            socket.session.start = acknowledged
+            socket.input_audio_buffer.append = provisional
+            socket.completion = "ไม่บังคับ data_date"
             return socket
 
     def configured():

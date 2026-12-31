@@ -200,7 +200,7 @@ async fn labelled_prompts_recall_what_fits_and_stay_quiet_otherwise() {
         let ranked = skill::ranked_implicit_async(skills.clone(), prompt.to_owned(), None).await;
         let chosen = ranked
             .first()
-            .map(|(index, _, _, _)| skills[*index].0.id.as_str().unwrap().to_owned());
+            .map(|(index, _)| skills[*index].0.id.as_str().unwrap().to_owned());
         let (skill, memory) = (entry["skill"].as_str(), entry["memory"].as_str());
         let tail = prompt.chars().rev().take(80).collect::<String>();
         let tail = tail.chars().rev().collect::<String>();

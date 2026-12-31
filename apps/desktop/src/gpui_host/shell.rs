@@ -1379,7 +1379,7 @@ impl Desktop {
             (palette.warning_tonal, palette.warning_graphic)
         });
         let full_right =
-            96. + if session.is_some() && width >= 1200. {
+            120. + if session.is_some() && width >= 1200. {
                 140.
             } else {
                 0.
@@ -1388,13 +1388,11 @@ impl Desktop {
             } else {
                 0.
             } + if session.is_some() && self.atelier_workspace() {
-                104.
+                128.
             } else {
                 0.
             };
-        let compact_bell = tight
-            || connected
-                && (!wide_shortcuts || layout.right_max.is_some_and(|max| max < full_right));
+        let compact_bell = !wide_shortcuts || layout.right_max.is_some_and(|max| max < full_right);
         let bell = gpui_view::action_button_with_body(
             "atelier-bell".into(),
             div()
@@ -1402,13 +1400,23 @@ impl Desktop {
                 .items_center()
                 .gap_2()
                 .text_size(px(tokens::LABEL.size))
-                .child(status_dot_colored(
-                    dot,
-                    animate
-                        && connected
-                        && !attention
-                        && session.is_some_and(|row| row.status_known && row.running),
-                ))
+                .child(if compact_bell && !connected {
+                    let glyph =
+                        if failed || matches!(state.connection.phase, ui::ConnectionPhase::Idle) {
+                            Icon::CloudOff
+                        } else {
+                            Icon::Refresh
+                        };
+                    icon(glyph, tokens::ICON_DENSE, activity_ink).into_any_element()
+                } else {
+                    status_dot_colored(
+                        dot,
+                        animate
+                            && connected
+                            && !attention
+                            && session.is_some_and(|row| row.status_known && row.running),
+                    )
+                })
                 .when(!compact_bell, |bell| {
                     bell.child(
                         div()
@@ -1435,6 +1443,12 @@ impl Desktop {
         .h(px(tokens::CONTROL_DENSE))
         .px_1p5()
         .py_0()
+        .when(compact_bell, |bell| {
+            bell.w(px(tokens::CONTROL_DENSE))
+                .px_0()
+                .justify_center()
+                .tooltip(icons::hint(&activity, palette))
+        })
         .rounded(px(tokens::RADIUS_CONTROL))
         .when_some(connection_well, |bell, (well, edge)| {
             bell.bg(rgb(well)).border_color(rgb(edge))
@@ -1485,8 +1499,10 @@ impl Desktop {
                 mono()
                     .scene_probe("top-bar-cost")
                     .flex_none()
+                    .max_w_full()
                     .px_1()
                     .text_size(px(13.))
+                    .line_height(px(tokens::LABEL.line))
                     .text_color(rgb(palette.secondary_ink))
                     .child(spend.label())
             });
@@ -1572,8 +1588,22 @@ impl Desktop {
                         ),
                         _ => bell.into_any_element(),
                     })
-                    .children(cost.filter(|_| width >= 1200.))
-                    .children(execution.filter(|_| width >= 1200.))
+                    .when(
+                        width >= 1200. && (cost.is_some() || execution.is_some()),
+                        |side| {
+                            side.child(
+                                div()
+                                    .flex()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_x(px(shortcut_gap))
+                                    .children(cost)
+                                    .children(execution),
+                            )
+                        },
+                    )
                     .when_some(shortcuts, |side, buttons| side.children(buttons))
                     .when(session.is_some() && self.atelier_workspace(), |side| {
                         side.child(self.panel_controls(width, palette))
@@ -2511,6 +2541,9 @@ impl Desktop {
                     .when_some(badge, |row, value| {
                         row.child(
                             div()
+                                .when(cfg!(feature = "visual-fixture"), |badge| {
+                                    badge.scene_probe(&format!("{}-{value}", target.id()))
+                                })
                                 .px(px(if narrow { 3. } else { 6. }))
                                 .py(px(1.))
                                 .rounded(px(6.))

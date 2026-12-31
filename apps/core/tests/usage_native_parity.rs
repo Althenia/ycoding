@@ -224,6 +224,157 @@ fn native_usage_publishes_backend_facts_with_a_bounded_source_read() {
 }
 
 #[test]
+fn native_usage_coverage_absence_is_snapshot_local_and_mixed_rows_keep_partial_prices() {
+    use std::ops::Bound::Unbounded;
+    use ycoding_store::{
+        Decimal,
+        resources::RequestMeasurement,
+        usage_cells::{self, CellTable},
+    };
+
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([6; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    let mut cache = fact(2, None, Some(0.0), None);
+    cache.agent = "cache".into();
+    cache.tokens = Document::new(
+        parse_json(r#"{"input":10,"output":20,"reasoning":5,"cache":{"read":3,"write":0}}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let initial = cache.clone();
+    client
+        .submit(move |tx| {
+            UsageAnalyticsRequestTable::insert(tx, &fact(1, None, None, None))?;
+            UsageAnalyticsRequestTable::insert(tx, &initial)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    while !usage_cells::maintain(&client).unwrap() {}
+    assert_eq!(usage_cells::consume(&client).unwrap().position.behind(), 0);
+
+    let held = client.snapshot().unwrap();
+    let before = held
+        .read_statement(8)
+        .scan::<CellTable>(Unbounded, Unbounded, 7)
+        .unwrap();
+    assert_eq!(before.len(), 6);
+    for cell in &before {
+        assert_eq!(&cell.counts[18..20], &[0, 0]);
+        assert!(cell.amounts[11].is_zero());
+        assert_eq!(cell.partial_cost_requests, 0);
+    }
+
+    cache.cache_read_reported = Some(1);
+    cache.cache_write_reported = Some(1);
+    let mut partial = fact(3, None, None, None);
+    partial.agent = "partial".into();
+    partial.attempts = 2;
+    partial.tokens = RequestMeasurement {
+        version: 2,
+        reported_attempts: 2,
+        priced_attempts: 1,
+        known_cost: Some(0.125),
+        exposures: Vec::new(),
+    }
+    .attach(partial.tokens);
+    client
+        .submit(move |tx| {
+            UsageAnalyticsRequestTable::put(tx, &cache)?;
+            UsageAnalyticsRequestTable::insert(tx, &partial)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(usage_cells::consume(&client).unwrap().position.behind(), 0);
+
+    let fresh = client.snapshot().unwrap();
+    let plain = before
+        .iter()
+        .find(|cell| cell.dimensions.agent.as_str() == Some("build"))
+        .unwrap();
+    assert_eq!(
+        fresh.get::<CellTable>(&plain.key()).unwrap().as_ref(),
+        Some(plain)
+    );
+    let after = fresh.scan::<CellTable>(Unbounded, Unbounded, 10).unwrap();
+    assert_eq!(after.len(), 9);
+    for span in [1, 60_000, 900_000] {
+        for (agent, writes, aligned, input, partial) in [
+            ("build", 0, 0, 0, 0),
+            ("cache", 1, 1, 13, 0),
+            ("partial", 0, 0, 0, 1),
+        ] {
+            let cell = after
+                .iter()
+                .find(|cell| cell.span == span && cell.dimensions.agent.as_str() == Some(agent))
+                .unwrap();
+            assert_eq!(&cell.counts[18..20], &[writes, aligned]);
+            assert_eq!(cell.amounts[11], Decimal::from_i64(input));
+            assert_eq!(cell.partial_cost_requests, partial);
+            assert_eq!(
+                fresh.get::<CellTable>(&cell.key()).unwrap().as_ref(),
+                Some(cell)
+            );
+        }
+    }
+    assert_eq!(
+        held.read_statement(7)
+            .scan::<CellTable>(Unbounded, Unbounded, 7)
+            .unwrap(),
+        before
+    );
+    drop(held);
+    drop(fresh);
+    assert_eq!(client.active_snapshots(), 0);
+
+    let _reports = report_support::start(client.clone());
+    let sessions = Service::new(client.clone());
+    let views = ycoding_core::usage_view::Service::new(sessions.clone(), None);
+    prepared_support::publish(&client, &views);
+    let input = provider_request::ReportInput::decode(&parse_json(r#"{"group":"agent"}"#).unwrap())
+        .unwrap();
+    demand_support::prepare(&client, None, std::slice::from_ref(&input)).unwrap();
+    let report = sessions.usage_report_all(&input).unwrap();
+    assert_eq!(report.rows.len(), 3);
+    let row = |agent| {
+        &report
+            .rows
+            .iter()
+            .find(|row| row.key.as_str() == Some(agent))
+            .unwrap()
+            .metrics
+    };
+    let cache = row("cache");
+    assert_eq!(cache.cache_write_reported, Some(true));
+    assert_eq!(cache.tokens.cache.write.get(), 0.0);
+    assert_eq!(
+        cache.cache_reported_input.map(|value| value.get()),
+        Some(13.0)
+    );
+    assert_eq!(cache.cost.map(|cost| cost.get()), Some(0.0));
+    let plain = row("build");
+    assert_eq!(plain.cache_write_reported, Some(false));
+    assert!(plain.cache_reported_input.is_none());
+    assert!(plain.cost.is_none());
+    let partial = row("partial");
+    assert_eq!(partial.physical.get(), 2);
+    assert_eq!(partial.cost.map(|cost| cost.get()), Some(0.125));
+    let coverage = partial.cost_coverage.as_ref().unwrap();
+    assert_eq!(coverage.priced_requests.get(), 0);
+    assert_eq!(coverage.unpriced_requests.get(), 1);
+    assert_eq!(report.total.logical.get(), 3);
+    assert_eq!(report.total.cost.map(|cost| cost.get()), Some(0.125));
+    assert_eq!(report.total.cache_write_reported, Some(false));
+    assert!(report.total.cache_reported_input.is_none());
+}
+
+#[test]
 fn known_costs_outcomes_speed_percentiles_and_concurrency_are_exact() {
     let store = Store::disposable(
         Options::core(),

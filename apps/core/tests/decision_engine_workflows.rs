@@ -30,13 +30,14 @@ use ycoding_core::{
         memory::{Limits, Options as MemoryOptions, Repository, Scope, Service as MemoryService},
         model,
         recall::event::{
-            Delivery, Event, Failure, Kind, Lesson, LessonFuture, Lessons, NormalizedError,
+            Assignment, Delivery, Event, Lesson, LessonFuture, LessonScope, Lessons,
+            NormalizedError, Transport,
         },
         tool_output_store::Store as ToolOutputs,
     },
     session::{
         autonomy::{DecisionMode, State as AutonomyState},
-        recall::{Context as RecallContext, Step, Window},
+        recall::{Context as RecallContext, Window},
         store::Service as SessionStore,
     },
     tools::{
@@ -61,8 +62,11 @@ use ycoding_store::{
 };
 
 pub mod filesystem_fixture;
+#[path = "session_flow_support/mod.rs"]
+pub mod flow;
 #[path = "session_support/mod.rs"]
 mod support;
+pub mod tool_fixture;
 
 enum Reply {
     Stream(String),
@@ -174,6 +178,14 @@ impl World {
         replies: Vec<Reply>,
         draw: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Self {
+        Self::in_store(replies, draw, support::store()).await
+    }
+
+    async fn in_store(
+        replies: Vec<Reply>,
+        draw: impl Fn(&str) -> bool + Send + Sync + 'static,
+        store: Store,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let provider = Arc::new(Provider {
@@ -198,7 +210,6 @@ impl World {
             })
         };
 
-        let store = support::store();
         store
             .submit(|tx| {
                 tx.put::<ProjectTable>(&Project {
@@ -498,18 +509,11 @@ async fn recall_is_ranked_only_when_similar_matches_compete_for_the_budget() {
     assert_eq!(world.calls(), 3);
 }
 
-async fn recalled(
-    world: &World,
-    id: &str,
-    read: &str,
-    automatic_budget: usize,
-    during: Option<fn(&std::path::Path, &Mutex<permission::Ruleset>)>,
-) -> (Vec<String>, Vec<(String, Option<Rejection>)>) {
-    let root = filesystem_fixture::Fixture::new();
+fn repository_memory(root: &filesystem_fixture::Fixture) -> Arc<MemoryService> {
     let path = root.0.clone();
     let git = path.join(".git");
     std::fs::create_dir(&git).unwrap();
-    let memory = Arc::new(
+    Arc::new(
         MemoryService::new(MemoryOptions {
             home: path.clone(),
             data: path.join("data"),
@@ -522,7 +526,36 @@ async fn recalled(
             limits: Limits::default(),
         })
         .unwrap(),
-    );
+    )
+}
+
+async fn recalled(
+    world: &World,
+    id: &str,
+    read: &str,
+    automatic_budget: usize,
+    during: Option<fn(&std::path::Path, &Mutex<permission::Ruleset>)>,
+) -> (Vec<String>, Vec<(String, Option<Rejection>)>) {
+    let root = filesystem_fixture::Fixture::new();
+    recalled_from(
+        world,
+        id,
+        read,
+        automatic_budget,
+        during,
+        repository_memory(&root),
+    )
+    .await
+}
+
+async fn recalled_from(
+    world: &World,
+    id: &str,
+    read: &str,
+    automatic_budget: usize,
+    during: Option<fn(&std::path::Path, &Mutex<permission::Ruleset>)>,
+    memory: Arc<MemoryService>,
+) -> (Vec<String>, Vec<(String, Option<Rejection>)>) {
     let filler = "The operator confirms every planned step before the next window opens. ";
     for name in ["alpha", "bravo", "gamma"] {
         let body = format!(
@@ -754,120 +787,264 @@ async fn a_memory_changed_or_forbidden_while_the_ranking_runs_is_never_shown() {
 
 struct Saved {
     lessons: Vec<Lesson>,
-    delivered: Mutex<Vec<(String, bool)>>,
+    assigned: Mutex<Vec<Assignment>>,
+    transitions: Mutex<Vec<Transport>>,
+    withheld: bool,
 }
 
 impl Lessons for Saved {
-    fn candidates<'a>(&'a self, _: &'a Event) -> LessonFuture<'a, Vec<Lesson>> {
+    fn eligible<'a>(
+        &'a self,
+        scope: LessonScope<'a>,
+        event: &'a Event,
+    ) -> LessonFuture<'a, Vec<Lesson>> {
+        assert_eq!(scope.family, &event.session);
+        assert_eq!(scope.session, &event.session);
+        assert_eq!(event.tool, "flaky");
         Box::pin(async move { self.lessons.clone() })
     }
 
-    fn delivered<'a>(&'a self, _: &'a Event, deliveries: &'a [Delivery]) -> LessonFuture<'a, ()> {
+    fn assign<'a>(
+        &'a self,
+        _: LessonScope<'a>,
+        _: &'a Event,
+        fitting: &'a [Delivery],
+    ) -> LessonFuture<'a, Vec<Assignment>> {
         Box::pin(async move {
-            self.delivered.lock().unwrap().extend(
-                deliveries
-                    .iter()
-                    .map(|delivery| (delivery.id.clone(), delivery.withheld)),
-            );
+            assert!(fitting.iter().all(|entry| !entry.withheld));
+            let rows = fitting
+                .iter()
+                .map(|entry| Assignment {
+                    id: entry.id.clone(),
+                    revision: entry.revision.clone(),
+                    withheld: self.withheld,
+                    trial: format!("trial-{}", entry.id),
+                })
+                .collect::<Vec<_>>();
+            self.assigned.lock().unwrap().extend_from_slice(&rows);
+            rows
         })
+    }
+
+    fn restore<'a>(
+        &'a self,
+        _: LessonScope<'a>,
+        id: &'a str,
+        revision: &'a str,
+    ) -> LessonFuture<'a, Option<(Lesson, Assignment)>> {
+        Box::pin(async move {
+            let assigned = self
+                .assigned
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|entry| entry.id == id && entry.revision == revision)?
+                .clone();
+            let mut lesson = self
+                .lessons
+                .iter()
+                .find(|entry| entry.id == id && entry.revision == revision)?
+                .clone();
+            lesson.withheld = assigned.withheld;
+            Some((lesson, assigned))
+        })
+    }
+
+    fn transition<'a>(
+        &'a self,
+        rows: &'a [Assignment],
+        _: &'a str,
+        state: Transport,
+    ) -> LessonFuture<'a, bool> {
+        Box::pin(async move {
+            assert_eq!(rows, self.assigned.lock().unwrap().as_slice());
+            self.transitions.lock().unwrap().push(state);
+            true
+        })
+    }
+}
+
+impl ycoding_core::harness::Events for Saved {
+    fn emit(&self, _: ycoding_core::harness::Event) {
+        panic!("a failure without recovery cannot teach a lesson")
+    }
+}
+
+impl ycoding_core::harness::Reflector for Saved {
+    fn request(&self, _: &str, _: &ycoding_core::harness::Trigger) -> String {
+        panic!("no contrast")
+    }
+    fn reflect<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: &'a str,
+        _: String,
+    ) -> ycoding_core::harness::Pending<'a, Option<ycoding_core::harness::engine::Reflection>> {
+        panic!("no contrast")
     }
 }
 
 #[compio::test]
 async fn a_failed_command_receives_the_best_ranked_lessons_and_withheld_ones_stay_withheld() {
-    let world = World::new(vec![ranked(&["3", "0", "2"], 0.9)]).await;
-    let session = world.session("ses_lessons");
-    let failure = "error: linker `cobalt-ld` not found";
-    let error = NormalizedError::of(failure).unwrap();
-    let saved = Saved {
-        lessons: ["first", "second", "third", "fourth"]
-            .into_iter()
-            .map(|id| Lesson {
-                id: id.into(),
-                revision: "1".into(),
-                title: format!("Lesson {id}"),
-                text: format!("Guidance {id}."),
-                tool: Some("shell".into()),
-                error: Some(error.clone()),
-                path: None,
-                withheld: id == "second",
-            })
-            .collect(),
-        delivered: Mutex::default(),
+    use ycoding_core::{
+        harness::{Engine, Ledger},
+        resources::config::{Configuration, LoadOptions},
+        session::{
+            run_coordinator::Coordinator,
+            runner::{Local, WallClock, harness_hooks::Hooks},
+        },
+        tools::registry::Failure,
     };
-    let recall = RecallContext {
-        memory: Arc::new(
-            MemoryService::new(MemoryOptions {
-                home: std::env::temp_dir(),
-                data: std::env::temp_dir(),
-                directory: std::env::temp_dir(),
-                repository: None,
-                limits: Limits::default(),
-            })
-            .unwrap(),
-        ),
-        permissions: Permissions::new(
-            Authority {
-                store: world.store.client(),
-                agents: Arc::new(|_| Some(("test".into(), Vec::new()))),
-            },
-            ProjectId::new("project").unwrap(),
-            Arc::new(|_| Ok(())),
-        ),
-        ranking: Some(world.engine.clone()),
-    };
-    let mut request = ycoding_ai::llm::Request::new(ycoding_ai::llm::Model {
-        id: "fixture".into(),
-        provider: ycoding_schema::provider::Id("fixture".into()),
-        route: Arc::new(ycoding_ai::route::Route::openai_chat()),
-        defaults: Default::default(),
-        tool_schema: None,
-        supports_temperature: true,
-    });
-    let events = [Event {
-        session: session.clone(),
-        agent: "test".into(),
-        call: "call_one".into(),
-        tool: "shell".into(),
-        kind: Kind::ToolFailure,
-        paths: Vec::new(),
-        failure: Some(Failure {
-            text: failure.into(),
-            error,
-        }),
-    }];
-    let appended = recall
-        .append_events(
-            &session,
-            &"test".into(),
-            &mut request,
-            Step {
-                events: &events,
-                budget: 768,
-                delivered: Vec::new(),
-                lessons: Some(&saved),
-                shown: Default::default(),
-            },
+    const ERROR: &str = "error: linker `cobalt-ld` not found";
+    for withheld in [false, true] {
+        let root = filesystem_fixture::Fixture::new();
+        let db = flow::Root::new();
+        let world = World::in_store(
+            vec![ranked(&["2", "0", "1"], 0.9)],
+            |_| true,
+            flow::file_store(&db),
         )
         .await;
-    assert!(appended.injected);
-    let ycoding_ai::llm::Part::Text(text) = &request.messages[0].content[0] else {
-        panic!("expected one reference message");
-    };
-    let text = text.text.to_utf8().unwrap();
-    assert!(text.contains("Guidance fourth."));
-    for hidden in ["first", "second", "third"] {
-        assert!(!text.contains(&format!("Guidance {hidden}.")), "{text}");
-    }
-    assert_eq!(
-        *saved.delivered.lock().unwrap(),
-        [("fourth".to_owned(), false), ("second".to_owned(), true)]
-    );
-    assert_eq!(world.calls(), 1);
-    let sent = world.provider.seen.lock().unwrap()[0].to_string();
-    assert!(sent.contains("Guidance third."), "{sent}");
-    for hidden in ["withheld", "Lesson second", "Guidance second"] {
-        assert!(!sent.contains(hidden), "{sent}");
+        let client = world.store.client();
+        let directory = root.0.to_str().unwrap();
+        let mut row = flow::record("ses_one");
+        row.directory = directory.into();
+        client
+            .submit(move |tx| SessionTable::put(tx, &row))
+            .unwrap()
+            .await
+            .unwrap();
+        let session = SessionId::new("ses_one").unwrap();
+        let memory = repository_memory(&root);
+        let configuration = Configuration::load(LoadOptions {
+            roots: Roots::development(&root.0).unwrap(),
+            directory: root.0.clone(),
+            project: false,
+            file: None,
+            content: Some(r#"{"harness":{"enabled":true}}"#.into()),
+            env: Default::default(),
+        })
+        .unwrap();
+        assert!(configuration.diagnostics.is_empty());
+        let mut agent = agent::empty("build".into());
+        agent.permissions = permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap();
+        let rules = agent.permissions.clone();
+        let recall = RecallContext {
+            permissions: Permissions::new(
+                Authority {
+                    store: client.clone(),
+                    agents: Arc::new(move |_| Some(("build".into(), rules.clone()))),
+                },
+                ProjectId::new("prj_one").unwrap(),
+                Arc::new(|_| Ok(())),
+            ),
+            memory: memory.clone(),
+            ranking: Some(world.engine.clone()),
+        };
+        let saved = Arc::new(Saved {
+            lessons: ["first", "second", "third", "fourth"]
+                .into_iter()
+                .map(|id| Lesson {
+                    id: id.into(),
+                    revision: "1".into(),
+                    title: format!("Lesson {id}"),
+                    text: format!("Guidance {id}. {}", "Review build inputs. ".repeat(80)),
+                    tool: Some("flaky".into()),
+                    error: NormalizedError::of(ERROR),
+                    path: None,
+                    withheld: id == "second",
+                })
+                .collect(),
+            assigned: Mutex::default(),
+            transitions: Mutex::default(),
+            withheld,
+        });
+        let tools = flow::registry();
+        let fixture = tool_fixture::ToolFixture::new();
+        let failed = DynamicTool::new(
+            "Run build",
+            parse_json(r#"{"type":"object"}"#).unwrap(),
+            None,
+            None,
+            |_, _| Box::pin(async { Err(Failure::message(ERROR)) }),
+        );
+        let _registration = tools
+            .register(
+                vec![
+                    ("flaky".into(), Arc::new(failed)),
+                    (
+                        "memory".into(),
+                        Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                            service: memory,
+                            sessions: None,
+                            policy: fixture.policy.clone(),
+                        }),
+                    ),
+                ],
+                Options::direct(),
+            )
+            .unwrap();
+        let (endpoint, requests, mut server) =
+            flow::server(vec![flow::tool_reply("flaky", "{}"), flow::TEXT]).await;
+        let mut services = flow::services(
+            &client,
+            flow::make_catalog(&endpoint),
+            vec![agent],
+            tools,
+            Arc::new(WallClock),
+            directory,
+            None,
+        );
+        services.configuration = Some(Arc::new(configuration));
+        let sessions = services.store.clone();
+        let local = Local::new(services).with_recall(recall);
+        let mut hooks = Hooks::new(Engine::new(
+            Arc::new(Ledger::new(root.0.join("harness"))),
+            saved.clone(),
+            saved.clone(),
+        ));
+        hooks.lessons = Some(saved.clone());
+        assert!(local.install_harness(hooks));
+        flow::admit(&sessions, "ses_one", "build", "Run the build", "steer").await;
+        let coordinator = Coordinator::new(Arc::new(local));
+        ycoding_core::exec::timeout(
+            std::time::Duration::from_secs(15),
+            coordinator.run(&session),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+        let first = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+        let text = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+        assert!(!first.contains("Guidance fourth."));
+        assert_eq!(
+            text.matches("Guidance fourth.").count(),
+            usize::from(!withheld)
+        );
+        for hidden in ["first", "second", "third"] {
+            assert!(!text.contains(&format!("Guidance {hidden}.")));
+        }
+        let assignments = saved.assigned.lock().unwrap();
+        assert_eq!(assignments.len(), 1);
+        assert_eq!(assignments[0].id, "fourth");
+        assert_eq!(assignments[0].withheld, withheld);
+        assert!(
+            saved
+                .transitions
+                .lock()
+                .unwrap()
+                .contains(&Transport::Confirmed)
+        );
+        assert_eq!(world.calls(), 1);
+        let sent = world.provider.seen.lock().unwrap()[0].to_string();
+        for shown in ["first", "third", "fourth"] {
+            assert!(sent.contains(&format!("Guidance {shown}.")));
+        }
+        for hidden in ["withheld", "Lesson second", "Guidance second"] {
+            assert!(!sent.contains(hidden));
+        }
+        fixture.cleanup();
     }
 }
 
@@ -1122,7 +1299,10 @@ async fn a_memory_the_ranking_left_out_counts_when_it_is_read_later() {
     .await;
     let _ = recalled(&world, "ses_unlabelled", "allow", 768, None).await;
     validate_ranking(&world, true);
-    let (shown, _) = recalled(&world, "ses_memory_feedback", "allow", 768, None).await;
+    let session = "ses_memory_feedback";
+    let root = filesystem_fixture::Fixture::new();
+    let memory = repository_memory(&root);
+    let (shown, _) = recalled_from(&world, session, "allow", 768, None, memory.clone()).await;
     assert_eq!(shown, ["gamma", "alpha"]);
     let needed = || world.feedback.rows()[0].ranked.needed;
     searched(
@@ -1139,6 +1319,101 @@ async fn a_memory_the_ranking_left_out_counts_when_it_is_read_later() {
         &world,
         "ses_memory_feedback",
         &["return await tools.memory({ action: 'read', id: 'ops/bravo' })"],
+    )
+    .await;
+    assert_eq!(
+        needed(),
+        0,
+        "an unanchored tool named memory is not a read receipt"
+    );
+    let registry = Registry::new(
+        Arc::new(ToolOutputs::new(&Roots::development(&root.0).unwrap())),
+        None,
+        Default::default(),
+        Arc::new(|a, b| a.cmp(b)),
+    );
+    registry.set_search_ranking(world.engine.clone());
+    let authority = Authority {
+        store: world.store.client(),
+        agents: Arc::new(move |_| {
+            Some((
+                "test".into(),
+                vec![permission::Rule {
+                    action: "*".into(),
+                    resource: "*".into(),
+                    effect: permission::Effect("allow".into()),
+                }],
+            ))
+        }),
+    };
+    let policy = Arc::new(ycoding_core::tools::context::policy::LeafPolicy {
+        permissions: Permissions::new(
+            authority.clone(),
+            ProjectId::new("project").unwrap(),
+            Arc::new(|_| Ok(())),
+        ),
+        guardrails: ycoding_core::process::guardrails::Guardrails::new(
+            authority,
+            ycoding_core::process::guardrails::Settings {
+                workdir: root.0.to_string_lossy().as_ref().into(),
+                custom: Arc::new(Vec::new),
+                enabled: true,
+                limits: Default::default(),
+            },
+            Arc::new(|_| Ok(())),
+        ),
+    });
+    let _memory = registry
+        .register(
+            vec![(
+                "memory".into(),
+                Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                    service: memory,
+                    sessions: None,
+                    policy,
+                }),
+            )],
+            Options::direct(),
+        )
+        .unwrap();
+    let tools = registry.materialize(&[]);
+    let invoke = async |code: &str, call: &str| {
+        let mut context = ToolContext::new(session, "test", "msg_search", call).unwrap();
+        context.attribution = ycoding_core::session::usage_attribution::Attribution::Anchored(
+            ycoding_schema::usage_anchor::Ref {
+                session_id: context.session_id.clone(),
+                input_id: session_message::Id::new("msg_prompt").unwrap(),
+            },
+        );
+        let settled = tools
+            .invoke(
+                "execute",
+                parse_json(&json!({"code":code}).to_string()).unwrap(),
+                context,
+            )
+            .await
+            .unwrap();
+        assert!(settled.error.is_none());
+        let outcome: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+            &settled.output.unwrap().structured,
+        ))
+        .unwrap();
+        assert_eq!(outcome["toolCalls"][0]["status"], "completed");
+    };
+    invoke(
+        "return await tools.memory({ action: 'read', id: 'ops/gamma' })",
+        "call_shown",
+    )
+    .await;
+    invoke(
+        "return await tools.memory({ action: 'search', query: 'ops/bravo' })",
+        "call_search",
+    )
+    .await;
+    assert_eq!(needed(), 0);
+    invoke(
+        "return await tools.memory({ action: 'read', id: 'ops/bravo' })",
+        "call_omitted",
     )
     .await;
     assert_eq!(needed(), 1);
@@ -1323,4 +1598,268 @@ async fn a_child_model_comparison_records_which_model_each_order_would_have_left
             );
         }
     }
+}
+
+#[compio::test]
+async fn a_withdrawn_or_replaced_reference_cannot_train_either_recall_order() {
+    for denied in [true, false] {
+        let world = World::new(vec![ranked(&["2", "0", "1"], 0.9)]).await;
+        let change: fn(&std::path::Path, &Mutex<permission::Ruleset>) = if denied {
+            |_, rules| {
+                *rules.lock().unwrap() = permission::Ruleset::decode(
+                    &parse_json(r#"[{"action":"memory_read","resource":"*","effect":"deny"}]"#)
+                        .unwrap(),
+                )
+                .unwrap();
+            }
+        } else {
+            |root, _| {
+                std::fs::write(
+                    root.join("ops/gamma.md"),
+                    "---\ntype: Reference\n---\nA different topic.",
+                )
+                .unwrap()
+            }
+        };
+        let (shown, _) = recalled(&world, "ses_withdrawn", "allow", 768, Some(change)).await;
+        if denied {
+            assert!(shown.is_empty())
+        } else {
+            assert_eq!(shown, ["alpha", "bravo"])
+        }
+        assert_eq!(world.calls(), 1);
+        let row = world.feedback.rows().pop().unwrap();
+        assert_eq!(
+            row.unknown, 0,
+            "an unusable comparison is not an unlabelled contest"
+        );
+        assert!(
+            !world
+                .feedback
+                .needed("ses_withdrawn", decision::workflows::RECALL, "ops/gamma")
+        );
+        assert_eq!(world.feedback.rows()[0].policy, Policy::Trial);
+    }
+}
+
+#[compio::test]
+async fn a_prompt_scopes_omitted_reads_use_and_verified_outcomes_independently() {
+    use ycoding_core::session::usage_attribution::Attribution;
+    use ycoding_store::session::{NewEvent, append};
+    let world = World::new(vec![ranked(&["2", "0", "1"], 0.9)]).await;
+    let session = "ses_local_outcome";
+    let owner = world.session(session);
+    let root = filesystem_fixture::Fixture::new();
+    let registry = Registry::new(
+        Arc::new(ToolOutputs::new(&Roots::development(&root.0).unwrap())),
+        None,
+        Default::default(),
+        Arc::new(|a, b| a.cmp(b)),
+    );
+    registry.set_search_ranking(world.engine.clone());
+    let memory = Arc::new(
+        MemoryService::new(MemoryOptions {
+            directory: root.0.clone(),
+            home: root.0.clone(),
+            data: root.0.join("data"),
+            repository: Some(Repository {
+                directory: root.0.clone(),
+                common_directory: root.0.join(".git"),
+                worktrees: vec![root.0.clone()],
+            }),
+            limits: Limits::default(),
+        })
+        .unwrap(),
+    );
+    std::fs::create_dir(root.0.join(".git")).unwrap();
+    for name in ["alpha", "bravo", "gamma"] {
+        let body = format!(
+            "vermillion readings, then kestrel readings, then basalt readings. {}Marker {name}.",
+            "The operator confirms every planned step before the next window opens. ".repeat(10)
+        );
+        memory.write(Scope::Repository,&format!("ops/{name}"),&format!("---\ntype: Reference\ntitle: Vermillion, kestrel and basalt {name}\ndescription: Vermillion kestrel basalt readings\ntags: [vermillion, kestrel, basalt]\n---\n{body}\n"),None,false).await.unwrap();
+    }
+    for index in 0..24 {
+        memory
+            .write(
+                Scope::Repository,
+                &format!("other/note{index}"),
+                &format!("---\ntype: Reference\n---\nGarden diary entry {index} about tulips.\n"),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let authority = Authority {
+        store: world.store.client(),
+        agents: Arc::new(move |_| {
+            Some((
+                "test".into(),
+                vec![permission::Rule {
+                    action: "*".into(),
+                    resource: "*".into(),
+                    effect: permission::Effect("allow".into()),
+                }],
+            ))
+        }),
+    };
+    let policy = Arc::new(ycoding_core::tools::context::policy::LeafPolicy {
+        permissions: Permissions::new(
+            authority.clone(),
+            ProjectId::new("project").unwrap(),
+            Arc::new(|_| Ok(())),
+        ),
+        guardrails: ycoding_core::process::guardrails::Guardrails::new(
+            authority,
+            ycoding_core::process::guardrails::Settings {
+                workdir: root.0.to_string_lossy().as_ref().into(),
+                custom: Arc::new(Vec::new),
+                enabled: true,
+                limits: Default::default(),
+            },
+            Arc::new(|_| Ok(())),
+        ),
+    });
+    let recall = RecallContext {
+        memory: memory.clone(),
+        permissions: policy.permissions.clone(),
+        ranking: Some(world.engine.clone()),
+    };
+    let _memory = registry
+        .register(
+            vec![(
+                "memory".into(),
+                Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                    service: memory.clone(),
+                    sessions: None,
+                    policy,
+                }),
+            )],
+            Options::direct(),
+        )
+        .unwrap();
+    let tools = registry.materialize(&[]);
+    let prompt = "Which kestrel values belong with basalt when vermillion is reported tomorrow";
+    let mut request = ycoding_ai::llm::Request::new(ycoding_ai::llm::Model {
+        id: "fixture".into(),
+        provider: ycoding_schema::provider::Id("fixture".into()),
+        route: Arc::new(ycoding_ai::route::Route::openai_chat()),
+        defaults: Default::default(),
+        tool_schema: None,
+        supports_temperature: true,
+    });
+    request
+        .messages
+        .push(ycoding_ai::llm::Message::user(prompt));
+    request.tools = tools.definitions.clone();
+    let user = |id: &str, text: &str| {
+        session_message::Info::decode(
+            &parse_json(
+                &json!({"type":"user","id":id,"time":{"created":1,"consumed":2},"text":text})
+                    .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let input = user("msg_prompt", prompt);
+    let window = Window {
+        input_limit: 100_000,
+        automatic_budget: 768,
+    };
+    let appended = recall
+        .append(
+            &owner,
+            &"test".into(),
+            std::slice::from_ref(&input),
+            &mut request,
+            window,
+            &[],
+        )
+        .await;
+    assert!(appended.injected);
+    assert_eq!(
+        appended
+            .items
+            .iter()
+            .filter(|item| item.rejection.is_none())
+            .map(|item| item.id.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["ops/alpha", "ops/bravo"]
+    );
+    assert_eq!(world.feedback.rows()[0].unknown, 1);
+    let read = async |name: &str, input: &str| {
+        let mut context = ToolContext::new(session, "test", "msg_read", "call_read").unwrap();
+        context.attribution = Attribution::Anchored(ycoding_schema::usage_anchor::Ref {
+            session_id: context.session_id.clone(),
+            input_id: session_message::Id::new(input).unwrap(),
+        });
+        let result = tools
+            .invoke(
+                "memory",
+                parse_json(&json!({"action":"read","id":format!("ops/{name}")}).to_string())
+                    .unwrap(),
+                context,
+            )
+            .await
+            .unwrap();
+        assert!(result.error.is_none());
+    };
+    read("gamma", "msg_unrelated").await;
+    assert_eq!(
+        world.feedback.rows()[0].usual.needed,
+        0,
+        "unrelated prompts cannot label a comparison"
+    );
+    let receipt = |input: &str| {
+        let input = input.to_owned();
+        world.store.submit(move |tx|append(tx,&NewEvent{id:format!("evt_{input}").into(),aggregate_id:session.into(),created:10,type_:"session.work.completed.1".into(),data:parse_json(&json!({"sessionID":session,"inputID":input,"assistantMessageID":"msg_work"}).to_string()).unwrap()},None).map(|_|())).unwrap().wait().unwrap();
+        assert!(
+            world
+                .store
+                .client()
+                .drain_observers(std::time::Duration::from_secs(5))
+        );
+    };
+    receipt("msg_unrelated");
+    let signals =
+        || serde_json::to_value(world.feedback.rows().pop().unwrap()).unwrap()["recall"].clone();
+    assert_eq!(signals()["verified"], 0);
+    for _ in 0..2 {
+        read("alpha", "msg_prompt").await;
+    }
+    assert_eq!(signals()["used"], 1);
+    assert_eq!(
+        world.feedback.rows()[0].ranked.sessions,
+        0,
+        "opening a shown item does not mean an omission"
+    );
+    for _ in 0..2 {
+        read("gamma", "msg_prompt").await;
+    }
+    assert_eq!(world.feedback.rows()[0].usual.needed, 1);
+    assert_eq!(signals()["omitted_read"], 1);
+    receipt("msg_prompt");
+    assert_eq!(signals()["verified"], 1);
+    assert_eq!(signals()["corrected"], 0);
+    let text = "wrong ops/alpha; continue with unrelated work";
+    request.messages.push(ycoding_ai::llm::Message::user(text));
+    for _ in 0..2 {
+        let empty = recall
+            .append(
+                &owner,
+                &"test".into(),
+                &[input.clone(), user("msg_fix", text)],
+                &mut request,
+                window,
+                &[],
+            )
+            .await;
+        assert!(!empty.injected);
+    }
+    assert_eq!(signals()["corrected"], 1);
+    assert_eq!(world.feedback.rows()[0].ranked.sessions, 1);
+    assert_eq!(world.feedback.rows()[0].policy, Policy::Trial);
+    assert_eq!(world.calls(), 1);
 }

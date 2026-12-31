@@ -135,7 +135,7 @@ pub fn convert(
                                         {
                                             ycoding_schema::ObjectEncoder::new().field("answers", answers).finish()
                                         } else {
-                                            JsonValue::Object(state.structured.clone())
+                                            model_structured(&tool.name, &state.structured)
                                         },
                                         content: state
                                             .content
@@ -170,7 +170,7 @@ pub fn convert(
                                             (Some(true), Some(result)) => result.clone(),
                                             _ => ycoding_schema::ObjectEncoder::new()
                                                 .field("error", &state.error)
-                                                .field("structured", &state.structured)
+                                                .field("structured", &model_structured(&tool.name, &state.structured))
                                                 .field("content", &state.content)
                                                 .finish(),
                                         },
@@ -213,6 +213,27 @@ pub fn convert(
             }
         }
     }).collect()
+}
+
+fn model_structured(name: &LosslessString, structured: &JsonObject) -> JsonValue {
+    if name.as_str() != Some("execute") {
+        return JsonValue::Object(structured.clone());
+    }
+    let mut output = JsonObject::new();
+    for (key, value) in structured.iter() {
+        let value = match (key.as_str(), value) {
+            (Some("toolCalls"), JsonValue::Array(calls)) => JsonValue::Array(
+                calls
+                    .iter()
+                    .filter(|call| !crate::session::readable::history_call(call))
+                    .cloned()
+                    .collect(),
+            ),
+            _ => value.clone(),
+        };
+        output.insert(key.clone(), value);
+    }
+    JsonValue::Object(output)
 }
 
 fn merged(public: Option<&JsonObject>, item: Option<&JsonValue>) -> Option<JsonObject> {
@@ -381,6 +402,69 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn nested_history_audit_is_not_a_second_provider_result() {
+        use crate::resources::downstream::{IsolatedWorkspace, ToolResultPayload};
+        use ycoding_ai::llm::Part;
+        use ycoding_schema::stringify_json;
+
+        let workspace = IsolatedWorkspace::new("ycoding-history-replay-").unwrap();
+        let attachments =
+            crate::resources::attachment_store::Store::new(workspace.path().to_owned()).unwrap();
+        let replay = Replay {
+            model: ycoding_schema::model::Ref::decode(
+                &parse_json(r#"{"providerID":"openai","id":"test"}"#).unwrap(),
+            )
+            .unwrap(),
+            metadata_key: "openai".into(),
+            accounts: Default::default(),
+            states: Default::default(),
+            cache_shared_context: false,
+        };
+        for status in ["completed", "error"] {
+            let mut state = serde_json::json!({
+                "status":status,"input":{},"content":[{"type":"text","text":"selected-result"}],
+                "structured":{"toolCalls":[
+                    {"tool":"session_control","name":"session_control","status":"completed","input":{"action":"history","search":"private-query"},"structured":{"action":"history","text":"unselected-evidence"}},
+                    {"tool":"session_control","name":"session_control","status":"completed","input":{"action":"get"},"structured":{"title":"kept-title"}},
+                    {"tool":"read","name":"read","status":"completed","structured":{"value":"kept-receipt"}}
+                ]}
+            });
+            if status == "error" {
+                state["error"] =
+                    serde_json::json!({"type":"tool.execution","message":"failed program"});
+            }
+            let assistant = serde_json::json!({
+                "type":"assistant","id":"msg_history","agent":"test","model":{"providerID":"openai","id":"test"},
+                "time":{"created":1,"completed":2},"finish":"stop",
+                "content":[{"type":"tool","id":"call_program","name":"execute","state":state,"time":{"created":1,"ran":1}}]
+            });
+            let message =
+                session_message::Info::decode(&parse_json(&assistant.to_string()).unwrap())
+                    .unwrap();
+            let original = message.clone();
+            let messages = convert(std::slice::from_ref(&message), &attachments, &replay, None);
+            let result = messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .find_map(|part| match part {
+                    Part::ToolResult(result) => Some(result),
+                    _ => None,
+                })
+                .unwrap();
+            let wire =
+                stringify_json(&ToolResultPayload::from_llm_tool_result(result).encode_wire());
+            assert!(
+                wire.contains("selected-result")
+                    && wire.contains("kept-title")
+                    && wire.contains("kept-receipt")
+            );
+            assert!(!wire.contains("private-query") && !wire.contains("unselected-evidence"));
+            assert_eq!(wire.contains("failed program"), status == "error");
+            assert_eq!(message, original);
+        }
     }
 
     #[test]

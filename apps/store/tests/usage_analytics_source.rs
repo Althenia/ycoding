@@ -139,6 +139,36 @@ fn the_fact_source_exposes_normalized_columns_and_none_of_the_private_fields() {
 }
 
 #[test]
+fn both_request_mirrors_declare_the_bounded_attempt_measurement() {
+    use analytics::ColumnType::{Double, Integer, Text};
+
+    for name in ["session_provider_request", "usage_analytics_request"] {
+        let source = reports::SOURCES
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap();
+        for (key, kind) in [
+            ("measurement_version", Integer),
+            ("reported_attempts", Integer),
+            ("priced_attempts", Integer),
+            ("known_cost", Double),
+            ("exposures", Text),
+        ] {
+            let mut columns = source.columns.iter().filter(|column| column.name == key);
+            let column = columns
+                .next()
+                .unwrap_or_else(|| panic!("missing {name}.{key}"));
+            assert_eq!(
+                std::mem::discriminant(&column.kind),
+                std::mem::discriminant(&kind),
+                "{name}.{key}"
+            );
+            assert!(columns.next().is_none(), "duplicate {name}.{key}");
+        }
+    }
+}
+
+#[test]
 fn the_fact_source_exposes_the_recorded_session_update_time() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let source = reports::SOURCES

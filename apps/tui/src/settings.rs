@@ -247,6 +247,23 @@ impl Settings {
         self.value["terminal"]["braille"] != false
     }
 
+    pub(crate) fn landscape(&self, name: &str) -> bool {
+        self.value["landscape"][name] != false
+    }
+
+    pub(crate) fn update_landscape(&mut self, edits: &[(&str, bool)]) -> Result<(), String> {
+        let paths = edits
+            .iter()
+            .map(|(name, _)| ["landscape", *name])
+            .collect::<Vec<_>>();
+        let changes = paths
+            .iter()
+            .zip(edits)
+            .map(|(path, (_, on))| (path.as_slice(), Value::Bool(*on)))
+            .collect::<Vec<_>>();
+        self.update_fields(&changes)
+    }
+
     pub(crate) fn animations(&self) -> bool {
         self.value["animations"] != false
     }

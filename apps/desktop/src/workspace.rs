@@ -1790,6 +1790,7 @@ impl Workspace {
                 }
                 "assistant" => {
                     let mut parts = Vec::new();
+                    let mut images = Vec::new();
                     let mut text_parts = Vec::new();
                     let completed = message["time"]["completed"].as_u64();
                     let error = message.get("error").filter(|error| !error.is_null());
@@ -1814,6 +1815,23 @@ impl Workspace {
                             }
                             "tool" => {
                                 let state = field(item, "state")?;
+                                let name = text(item, "name")?;
+                                let time_obj = item.get("time").or_else(|| state.get("time"));
+                                let time = crate::ui::ToolTime {
+                                    created: time_obj.and_then(|t| t["created"].as_u64()),
+                                    ran: time_obj.and_then(|t| t["ran"].as_u64()),
+                                    completed: time_obj.and_then(|t| t["completed"].as_u64()),
+                                };
+                                let video = crate::video::project(item, name, time, &mut parts);
+                                if video && image_calls(&state["structured"]).next().is_none() {
+                                    continue;
+                                }
+                                if let Some(projected) =
+                                    project_image_tool(item, name, time, &mut images)
+                                {
+                                    parts.push(projected);
+                                    continue;
+                                }
                                 let mut content = Vec::new();
                                 if let Some(items) = state.get("content") {
                                     for value in array(items)? {
@@ -1837,18 +1855,6 @@ impl Workspace {
                                     .get("executed")
                                     .or_else(|| state.get("executed"))
                                     .and_then(Value::as_bool);
-                                let time_obj = item.get("time").or_else(|| state.get("time"));
-                                let time = crate::ui::ToolTime {
-                                    created: time_obj
-                                        .and_then(|t| t.get("created"))
-                                        .and_then(Value::as_u64),
-                                    ran: time_obj
-                                        .and_then(|t| t.get("ran"))
-                                        .and_then(Value::as_u64),
-                                    completed: time_obj
-                                        .and_then(|t| t.get("completed"))
-                                        .and_then(Value::as_u64),
-                                };
                                 let structured = state
                                     .get("structured")
                                     .filter(|value| {
@@ -1897,7 +1903,6 @@ impl Workspace {
                                     }
                                     _ => None,
                                 });
-                                let name = text(item, "name")?;
                                 parts.push(MessagePart::Tool {
                                     id: text(item, "id")?.into(),
                                     name: name.into(),
@@ -1938,7 +1943,8 @@ impl Workspace {
                             completed,
                         });
                     }
-                    let silent = !shortened
+                    let silent = images.is_empty()
+                        && !shortened
                         && error.is_none()
                         && matches!(
                             message.get("finish").and_then(Value::as_str),
@@ -1946,12 +1952,16 @@ impl Workspace {
                         )
                         && text_parts.iter().all(|text| text.trim().is_empty())
                         && parts.iter().all(|part| {
-                            !matches!(part, MessagePart::Tool { status, .. }
+                            !matches!(part, MessagePart::Video(_))
+                                && !matches!(part, MessagePart::Tool { name, .. } if name == "video_gen")
+                                && part.image_outcome() != Some(crate::ui::SAVED_ORIGINAL)
+                                && !matches!(part, MessagePart::Tool { status, .. }
                                 if !matches!(status.as_str(), "completed" | "error" | "failed"))
                         });
                     if silent {
                         parts.push(MessagePart::Unanswered);
                     }
+                    parts.extend(images.into_iter().map(MessagePart::GeneratedImage));
                     if parts.is_empty() {
                         continue;
                     }
@@ -2013,6 +2023,7 @@ impl Workspace {
                     .and_then(crate::ui::Rating::parse),
             });
         }
+        crate::video::deduplicate(&mut messages);
         Ok(messages)
     }
 
@@ -2562,7 +2573,17 @@ impl Workspace {
                 "Enter a message with a valid draft ID.",
             ));
         }
-        let (mut files, mut agents) = crate::slash::prompt_mentions(&draft.text, &draft.picks)
+        if matches!(draft.target, DraftTarget::New { .. })
+            && draft
+                .picks
+                .iter()
+                .any(|pick| matches!(pick, crate::slash::MentionPick::Image { .. }))
+        {
+            return Err(WorkspaceError::NotSent(
+                "Use this image in its original Session.",
+            ));
+        }
+        let (mut files, mut agents) = draft_mentions(&draft.text, &draft.picks, &draft.session_id)
             .map_err(WorkspaceError::NotSent)?;
         if let Some(restored) = progress
             .desktop
@@ -5255,6 +5276,256 @@ pub(crate) fn not_confirmed(_: WorkspaceError) -> WorkspaceError {
     WorkspaceError::NotConfirmed("The backend returned invalid workspace data.")
 }
 
+pub(crate) fn image_calls(value: &Value) -> impl Iterator<Item = &Value> {
+    value["toolCalls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|call| call["name"] == "image_gen" || call["tool"] == "image_gen")
+}
+
+fn generated_result(tool: &str, result: &Value) -> Option<crate::ui::GeneratedImage> {
+    let image = &result["image"];
+    let file = &image["file"];
+    let content = &file["content"];
+    let digest = content["digest"].as_str()?;
+    let bytes = content["bytes"].as_u64()?;
+    let width = u32::try_from(image["width"].as_u64()?).ok()?;
+    let height = u32::try_from(image["height"].as_u64()?).ok()?;
+    let name = file["name"].as_str()?;
+    if result["error"] == true
+        || content["type"] != "managed"
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || image["uri"]
+            .as_str()?
+            .strip_prefix("ycoding-attachment://sha256/")?
+            != digest
+        || content["path"] != format!("attachments/sha256/{}/{digest}", &digest[..2])
+        || !(1..=crate::ui::DraftImage::MAX_BYTES as u64).contains(&bytes)
+        || !(1..=8192).contains(&width)
+        || !(1..=8192).contains(&height)
+        || width * height > 4096 * 4096
+        || name.trim() != name
+        || name.len() > 255
+        || name.starts_with('.')
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let (_, extension) = name.rsplit_once('.')?;
+    let transparent = image["transparent"].as_bool()?;
+    let mime = match (
+        file["mime"].as_str()?,
+        extension.to_ascii_lowercase().as_str(),
+    ) {
+        ("image/png", "png") => "image/png",
+        ("image/jpeg", "jpg" | "jpeg") if !transparent => "image/jpeg",
+        ("image/webp", "webp") => "image/webp",
+        _ => return None,
+    };
+    let provider = image_route(image)?;
+    let operation = match image["operation"].as_str()? {
+        "generate" => "Generated",
+        "edit" => "Edited",
+        _ => return None,
+    };
+    let alpha = if transparent { " · Transparent" } else { "" };
+    let saved = match result.get("export") {
+        None => "",
+        Some(value) if value == "saved" => " · Saved",
+        Some(value) if value == "failed" => " · Save failed",
+        _ => return None,
+    };
+    Some(crate::ui::GeneratedImage {
+        tool: tool.into(),
+        digest: digest.into(),
+        mime,
+        bytes,
+        width,
+        height,
+        label: format!("{operation} · {provider} · {width} × {height}{alpha}{saved}"),
+    })
+}
+
+fn image_route(source: &Value) -> Option<&'static str> {
+    match source["provider"].as_str()? {
+        "gpt_image" => Some("GPT Image · ChatGPT"),
+        "nano_banana" => Some("Nano Banana · Antigravity"),
+        _ => None,
+    }
+}
+
+fn image_failure(state: &Value) -> &'static str {
+    let error = &state["error"];
+    let code = error["type"]
+        .as_str()
+        .or_else(|| state["structured"]["code"].as_str())
+        .unwrap_or_default();
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let interrupted = "Image interrupted · Check the result before trying again";
+    match code.rsplit('.').next().unwrap_or_default() {
+        "cancelled" | "canceled" => "Cancelled",
+        "aborted" if error["message"] == "Step interrupted" => "Cancelled",
+        "interrupted" | "aborted" | "stalled" => interrupted,
+        _ if message.contains("interrupted")
+            || message.contains("timed out")
+            || message.contains("timeout") =>
+        {
+            interrupted
+        }
+        c if matches!(c, "quota" | "rate_limit")
+            || message.contains("quota")
+            || message.contains("rate limit")
+            || message.contains("rate_limit") =>
+        {
+            crate::ui::IMAGE_LIMIT
+        }
+        c if c == "authentication"
+            || message.contains("authentication")
+            || message.contains("sign in") =>
+        {
+            "Sign in again to create an image"
+        }
+        c if c == "subscription" || message.contains("subscription") => {
+            "Image generation unavailable on this subscription"
+        }
+        c if c == "refusal"
+            || message.contains("refused")
+            || message.contains("refusal")
+            || message.contains("denied")
+            || message.contains("permission") =>
+        {
+            "Image request refused"
+        }
+        c if c == "malformed_response"
+            || message.contains("invalid image response")
+            || message.contains("malformed_response") =>
+        {
+            "Invalid image response"
+        }
+        _ => "Image failed",
+    }
+}
+
+fn project_image_tool(
+    item: &Value,
+    name: &str,
+    time: crate::ui::ToolTime,
+    images: &mut Vec<crate::ui::GeneratedImage>,
+) -> Option<MessagePart> {
+    let state = &item["state"];
+    let structured = &state["structured"];
+    let direct = name == "image_gen";
+    if !direct && name != "execute" {
+        return None;
+    }
+    let mut calls = image_calls(structured).peekable();
+    let nested = calls.peek().is_some();
+    if !direct
+        && !nested
+        && state["status"] != "streaming"
+        && !state["input"]["code"].as_str().is_some_and(|code| {
+            code.contains("image_gen") || code.contains("ycoding-attachment://")
+        })
+    {
+        return None;
+    }
+    let id = item["id"].as_str().unwrap_or_default();
+    let executed = item["executed"].as_bool();
+    let native = executed == Some(false) && !id.is_empty();
+    let status = state["status"]
+        .as_str()
+        .filter(|value| matches!(*value, "streaming" | "pending" | "running" | "completed"))
+        .unwrap_or("error");
+    let mut content = Vec::new();
+    let mut append = |call: &Value, valid: bool| {
+        let running = matches!(
+            call["status"].as_str(),
+            Some("running" | "streaming" | "pending")
+        );
+        let saving = call["input"]["operation"] == "save";
+        if native
+            && valid
+            && call["status"] == "completed"
+            && call["error"].is_null()
+            && !saving
+            && let Some(image) = generated_result(id, &call["structured"])
+        {
+            content.push(image.label.clone());
+            images.push(image);
+        } else if running && matches!(status, "running" | "streaming" | "pending") {
+            let action = match call["input"]["operation"].as_str() {
+                Some("edit") => "Editing image…",
+                Some("save") => "Saving image…",
+                _ => "Creating image…",
+            };
+            content.push(match image_route(&call["input"]) {
+                Some(route) => format!("{action} · {route}"),
+                None => action.into(),
+            });
+        } else if call["status"] == "completed"
+            && call["error"].is_null()
+            && saving
+            && call["structured"].get("image").is_none()
+            && call["structured"].get("error").is_none()
+            && call["structured"]["export"] == "saved"
+            && native
+            && valid
+        {
+            content.push(crate::ui::SAVED_ORIGINAL.into());
+        } else if call["status"] == "error" || call["structured"]["error"] == true {
+            content.push(image_failure(call).into());
+        } else {
+            content.push("Image unavailable".into());
+        }
+    };
+    if direct {
+        append(state, true);
+    } else {
+        for call in calls {
+            let valid = matches!(
+                state["status"].as_str(),
+                Some("running" | "completed" | "error")
+            ) && call["name"] == "image_gen"
+                && call["tool"] == "image_gen"
+                && call["id"].as_str().is_some_and(|id| !id.is_empty())
+                && call["index"].as_u64().is_some()
+                && call
+                    .get("executed")
+                    .is_none_or(|executed| *executed == false);
+            append(call, valid);
+        }
+    }
+    let error = (status == "error").then(|| crate::ui::ToolError {
+        kind: None,
+        message: if direct {
+            image_failure(state)
+        } else {
+            "Code Mode failed"
+        }
+        .into(),
+    });
+    Some(MessagePart::Tool {
+        id: id.into(),
+        name: if nested { "image_gen" } else { name }.into(),
+        status: status.into(),
+        input: String::new(),
+        content,
+        executed,
+        time,
+        structured: None,
+        result: None,
+        error,
+    })
+}
+
 pub(crate) fn display_tool_input(name: &str, input: &Value) -> String {
     let mut display = sanitize(input);
     if matches!(name, "shell" | "bash")
@@ -5396,6 +5667,50 @@ pub(crate) fn sanitize(value: &Value) -> Value {
         ),
         value => value.clone(),
     }
+}
+
+pub(crate) fn draft_mentions(
+    text: &str,
+    picks: &[crate::slash::MentionPick],
+    session_id: &str,
+) -> Result<crate::slash::PromptMentions, &'static str> {
+    let (mut files, agents) = crate::slash::prompt_mentions(text, picks)?;
+    for pick in picks {
+        let crate::slash::MentionPick::Image {
+            display,
+            digest,
+            session,
+            extension,
+            ..
+        } = pick
+        else {
+            continue;
+        };
+        let invalid = "Reopen the selected image or remove its marker before sending.";
+        let number = display
+            .strip_prefix("[Image ")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|n| n.parse::<usize>().ok())
+            .ok_or(invalid)?;
+        if session != session_id
+            || text.trim_start().starts_with('/')
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || !matches!(extension.as_str(), "jpg" | "png" | "webp")
+            || number == 0
+            || *display != format!("[Image {number}]")
+        {
+            return Err(invalid);
+        }
+        let mention = image_mention(text, display).ok_or(invalid)?;
+        if files.iter().any(|file| file["mention"] == mention) {
+            return Err(invalid);
+        }
+        files.push(json!({"uri":format!("ycoding-attachment://sha256/{digest}"), "name":format!("Image {number}.{extension}"), "mention":mention}));
+    }
+    Ok((files, agents))
 }
 
 fn image_marker_name(marker: &str) -> String {

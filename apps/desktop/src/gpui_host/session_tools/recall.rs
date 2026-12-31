@@ -558,13 +558,7 @@ pub(super) fn render(
         }
     }
 
-    body.child(div().flex().child(buttons.action_id(
-        "recall-view-context".into(),
-        "View context",
-        true,
-        Event::ViewContext,
-    )))
-    .into_any_element()
+    body.into_any_element()
 }
 
 #[cfg(test)]
@@ -883,6 +877,38 @@ mod tests {
             position: None,
         });
         state
+    }
+
+    #[test]
+    fn recall_receipt_versions_keep_provenance_and_passage_identity_in_the_copy() {
+        let records = [1, 2].map(|version| crate::ui_state_tests::recall_receipt("ses_1", version));
+        let state = state_with_history(Read::Ready(crate::workspace::transcript_notices(&records)));
+        let RecallState::Ready { entries, .. } = collect_recall(&state, &RecallPage::Newest) else {
+            panic!("missing canonical Recall history");
+        };
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            assert_eq!(entry.turn_message_id.as_deref(), Some("u1"));
+            let copied = format_copy_text(&entry, false);
+            assert!(copied.contains("source: facts/writer @ r3"));
+            assert!(copied.contains("relevance: bm25 1.5 · semantic 0.25 · rrf 0.03 · rank 1"));
+            assert!(!copied.contains("SECRET REASONING TEXT"));
+            for (label, value) in [
+                ("source ranks", "bm25 4 · semantic 1"),
+                ("decision", "fused"),
+                ("passage", "bytes 24..79"),
+                ("chunk", "e".repeat(64).as_str()),
+                ("digest", "a".repeat(64).as_str()),
+            ] {
+                let prefix = format!("{label}: ");
+                let actual = copied.lines().find_map(|line| line.strip_prefix(&prefix));
+                assert_eq!(
+                    actual,
+                    (entry.id == "evt_recall_2").then_some(value),
+                    "{label}"
+                );
+            }
+        }
     }
 
     #[test]

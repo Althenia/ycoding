@@ -800,6 +800,7 @@ message session_family_activity_Result_dataItem {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
   required bool executing = 2;
   optional session_family_activity_Result_dataItem_activity activity = 3;
+  optional LosslessString executionID = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
 }
 
 message session_family_activity_Result_dataItem_activity {

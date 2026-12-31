@@ -253,6 +253,12 @@ impl Line {
                 .map(|slice| {
                     use crate::graphics::Picture;
                     shared.charge(slice.label.as_bytes())
+                        + slice.generated.as_ref().map_or(0, |image| {
+                            shared.charge(image.session.as_bytes())
+                                + shared.charge(image.message.as_bytes())
+                                + shared.charge(image.digest.as_bytes())
+                                + shared.charge(image.name.as_bytes())
+                        })
                         + match &slice.picture {
                             Picture::Ready(image) | Picture::Overlay(image) => {
                                 shared.charge(image.bytes())

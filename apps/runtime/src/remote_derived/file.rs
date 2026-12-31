@@ -1,6 +1,6 @@
 use super::target;
 use crate::{
-    convert,
+    Core, convert,
     dispatch::{Failure, Invocation},
 };
 use std::{
@@ -11,6 +11,24 @@ use std::{
 use ycoding_protocol::v5;
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(super) fn video_root(core: &Core) -> Option<PathBuf> {
+    core.roots
+        .as_ref()
+        .map(|roots| ycoding_core::tools::builtin::video_gen::storage_root(&roots.data))
+}
+
+pub(super) fn check_public_path(video: Option<&Path>, path: &Path) -> io::Result<()> {
+    let Some(video) = video else { return Ok(()) };
+    if path.starts_with(video)
+        || video.canonicalize().is_ok_and(|root| {
+            path.starts_with(&root) || path.canonicalize().is_ok_and(|real| real.starts_with(root))
+        })
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
 
 pub async fn open(
     invocation: Invocation,
@@ -112,17 +130,21 @@ pub async fn read(
         .as_lossless()
         .to_utf8()
         .map_err(|_| target::error(1, "Invalid Session directory"))?;
+    let video = video_root(invocation.core()?);
     let outside = match outside_path(Path::new(&directory), Path::new(&path)) {
         Some(candidate) => {
             let requested_parent = candidate
                 .parent()
                 .ok_or_else(|| target::error(1, "Invalid file path"))?
                 .to_path_buf();
-            let file =
-                ycoding_core::exec::spawn_read_blocking(move || std::fs::canonicalize(candidate))
-                    .await
-                    .map_err(|_| target::error(10, "File read worker failed"))?
-                    .map_err(|_| target::error(7, "File not found"))?;
+            let storage = video.clone();
+            let file = ycoding_core::exec::spawn_read_blocking(move || {
+                check_public_path(storage.as_deref(), &candidate)
+                    .map_err(|_| target::error(12, "File access denied"))?;
+                std::fs::canonicalize(candidate).map_err(|_| target::error(7, "File not found"))
+            })
+            .await
+            .map_err(|_| target::error(10, "File read worker failed"))??;
             let parent = file
                 .parent()
                 .ok_or_else(|| target::error(1, "Invalid file path"))?;
@@ -139,9 +161,15 @@ pub async fn read(
         }
         None => None,
     };
-    let data = ycoding_core::exec::spawn_read_blocking(move || match outside {
-        Some(file) => read_outside(&file),
-        None => read_file(Path::new(&directory), Path::new(&path)),
+    let data = ycoding_core::exec::spawn_read_blocking(move || {
+        let directory = Path::new(&directory);
+        if let Some(file) = outside {
+            check_public_path(video.as_deref(), &file)?;
+            return read_outside(&file);
+        }
+        let relative = relative_file(directory, Path::new(&path))?;
+        check_public_path(video.as_deref(), &directory.join(relative))?;
+        read_file(directory, relative)
     })
     .await
     .map_err(|_| target::error(10, "File read worker failed"))?

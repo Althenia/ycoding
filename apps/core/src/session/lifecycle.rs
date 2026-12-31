@@ -79,6 +79,23 @@ pub(crate) fn control_fields(
         .field("defer", &modes.deferred))
 }
 
+pub(super) fn workspace_removal(
+    id: &session::Id,
+    event_id: LosslessString,
+    created: i64,
+) -> NewEvent {
+    NewEvent {
+        id: event_id,
+        aggregate_id: id.as_lossless().clone(),
+        created,
+        type_: "session.archived.2".into(),
+        data: ObjectEncoder::new()
+            .field("sessionID", id)
+            .field("removed", &true)
+            .finish(),
+    }
+}
+
 impl Service {
     pub async fn change(&self, id: &session::Id, change: Change) -> Result<bool, Error> {
         self.change_when(id, change, |_| true).await
@@ -126,7 +143,8 @@ impl Service {
                 let (type_, data) = match &change {
                     Change::Archive if row.time_archived.is_none() => ("session.archived.2", None),
                     Change::RemoveFromWorkspace if row.time_removed.is_none() => {
-                        ("session.archived.2", None)
+                        append(tx, &workspace_removal(&id, event_id, created))?;
+                        return Ok(true);
                     }
                     Change::Unarchive
                         if row.time_archived.is_some() || row.time_removed.is_some() =>
@@ -153,9 +171,6 @@ impl Service {
                         data: match data {
                             Some(title) => encoder.field("title", title).finish(),
                             None => match &change {
-                                Change::RemoveFromWorkspace => {
-                                    encoder.field("removed", &true).finish()
-                                }
                                 Change::Daybreak(daybreak) => {
                                     encoder.optional("daybreak", daybreak).finish()
                                 }

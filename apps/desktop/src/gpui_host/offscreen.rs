@@ -2,7 +2,7 @@ use gpui::{
     App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, PromptButton, PromptHandle, PromptLevel,
     PromptResponse, Render, RenderablePromptHandle, Role, StatefulInteractiveElement, Styled,
-    Window, WindowOptions, WindowingRequest, div, rgb,
+    Window, WindowOptions, WindowingRequest, div, prelude::FluentBuilder as _, rgb,
 };
 use objc2::{
     class, msg_send,
@@ -21,6 +21,9 @@ const FRAME: Duration = Duration::from_millis(33);
 
 pub(super) struct Offscreen;
 impl gpui::Global for Offscreen {}
+
+pub(super) struct AnswerProbe(pub(super) fn(gpui::Div, usize) -> gpui::Div);
+impl gpui::Global for AnswerProbe {}
 
 pub(super) fn options() -> WindowOptions {
     WindowOptions {
@@ -75,6 +78,9 @@ impl Render for Confirm {
             .children(self.detail.clone())
             .children(self.answers.iter().enumerate().map(|(index, label)| {
                 div()
+                    .when_some(cx.try_global::<AnswerProbe>(), |button, probe| {
+                        (probe.0)(button, index)
+                    })
                     .id(("offscreen-confirm", index))
                     .role(Role::Button)
                     .aria_label(label.clone())

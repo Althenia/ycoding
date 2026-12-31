@@ -81,7 +81,9 @@ fn t01_f1_and_question_away_from_text_open_keys_pane_and_invoke_actions() {
     assert_eq!(app.visible_destination(), Some("help"));
     let shown = render_text(&app, size);
     assert!(
-        shown.contains("Keyboard guide") && shown.contains("Keyboard shortcuts"),
+        shown.contains("Keyboard guide")
+            && shown.contains("All screens")
+            && shown.contains("Toggle sidebar"),
         "{shown}"
     );
     assert!(
@@ -89,6 +91,12 @@ fn t01_f1_and_question_away_from_text_open_keys_pane_and_invoke_actions() {
             && shown.contains("Esc")
             && shown.contains("Return"),
         "{shown}"
+    );
+    assert!(matches!(app.edit(Key::End, size), Action::None));
+    let last = render_text(&app, size);
+    assert!(
+        last.contains("Keyboard shortcuts") && last.contains("Terminal graphics"),
+        "{last}"
     );
     assert!(matches!(
         app.edit(Key::Function(1, false), size),
@@ -232,9 +240,17 @@ fn t05_scrap_edits_persists_per_workspace_and_returns_to_session() {
     assert!(matches!(app.run(Command::Scrap), Action::None));
     assert!(matches!(app.modal, Modal::Scrap));
     let empty_screen = render_text(&app, size);
-    let top_bar = session_screen.lines().next().unwrap();
-    assert!(!top_bar.trim().is_empty());
-    assert_eq!(empty_screen.lines().next(), Some(top_bar));
+    let top_bar = session_screen.lines().nth(1).unwrap();
+    assert!(session_screen.lines().next().unwrap().trim().is_empty());
+    assert!(top_bar.contains("Terminal parity") && top_bar.contains("F2  Menu"));
+    assert!(empty_screen.lines().next().unwrap().trim().is_empty());
+    let scrap_bar = empty_screen.lines().nth(1).unwrap();
+    assert!(
+        scrap_bar.trim_start().starts_with("▚▞ / Debug log  ")
+            && scrap_bar.trim_end().ends_with("F2  Menu"),
+        "{scrap_bar}"
+    );
+    assert_eq!(session_screen.lines().nth(2), empty_screen.lines().nth(2));
     assert!(empty_screen.contains("Scrap"), "{empty_screen}");
     assert!(
         empty_screen.contains("/workspace/ycoding-v3"),
@@ -254,6 +270,7 @@ fn t05_scrap_edits_persists_per_workspace_and_returns_to_session() {
     assert!(matches!(app.modal, Modal::None));
     assert_eq!(app.id.as_deref(), Some("ses_v3_shell"));
     assert_eq!(app.draft.text(), "active draft");
+    assert_eq!(render_text(&app, size).lines().nth(1), Some(top_bar));
 
     let reloaded = Settings::read(Some(settings_file.clone()));
     assert_eq!(
@@ -347,6 +364,147 @@ fn t04_monitor_lifecycle_tracks_due_and_clears_on_disconnect() {
 }
 
 #[test]
+fn runtime_diagnostics_keep_visible_columns_while_samples_arrive() {
+    use crate::services::{self, Request, Response};
+
+    for size in [(168, 48), (80, 24)] {
+        let mut app = v3_session_app();
+        app.set_terminal_width(size.0);
+        app.services
+            .monitor
+            .record_from_monitoring(&json!({}), Some(415.0));
+        let Action::Service(requests) = app.show_destination("status") else {
+            panic!("Status should request a monitoring sample");
+        };
+        let sample = app.services.monitoring_pending.expect("initial sample");
+        let anchors = |app: &App, reading: &str, incident: &str, inventory: &str| {
+            assert_eq!(app.workbench_id(), "status");
+            let rows = crate::testing::grid(&view::frame(app, size)).rows();
+            let position = |label: &str, text: &str| {
+                let (y, row) = rows
+                    .iter()
+                    .enumerate()
+                    .skip(4)
+                    .take(size.1 - 8)
+                    .find(|(_, row)| row.contains(label))
+                    .unwrap_or_else(|| panic!("missing {label} at {size:?}"));
+                let (before, _) = row
+                    .split_once(text)
+                    .unwrap_or_else(|| panic!("missing {text} on {label} at {size:?}: {row}"));
+                (terminal::cell_width(before), y)
+            };
+            position("round trip · last", reading);
+            let mut fixed = vec![
+                position("Last 60 seconds", "▌"),
+                position("Transport", "Transport"),
+                position("Transport", "not reported"),
+                position("Projection delay", "not reported"),
+            ];
+            if size.0 == 168 {
+                position("Last interruption", incident);
+                position("Plugins", inventory);
+                fixed.extend([
+                    position("Reconnect", "↵ Reconnect"),
+                    position("Reconnect", "Close this connection and open a new one"),
+                    position("Diagnostic preferences", "↵ Open"),
+                    position("YCoding", "Connected"),
+                ]);
+            }
+            fixed
+        };
+        let initial = anchors(&app, "415 ms", "not reported", "Loading plugin inventory");
+        let plugins = requests
+            .iter()
+            .find_map(|request| match request {
+                Request::Plugins(serial) => Some(*serial),
+                _ => None,
+            })
+            .expect("plugin inventory request");
+        let inventory = services::decode_plugins(&json!([
+            {"id":"example.lint", "kind":"extension", "tools":["lint.check"]}
+        ]))
+        .unwrap();
+        assert!(services::settle(&mut app, Response::Plugins(plugins, Ok(inventory))).is_none());
+        assert_eq!(
+            anchors(&app, "415 ms", "not reported", "1 loaded · 1 tool"),
+            initial
+        );
+        let report = json!({
+            "scope":"machine", "live":{"state":"healthy", "observedAtMs":7000},
+            "historical":{"availability":"fresh",
+                "rows":[{"metric":"transcript_snapshot_serialize_micros", "unit":"microseconds", "samples":3}],
+                "incidents":[{"metric":"rpc_read_micros", "outcome":"failed", "atMs":5000}]}
+        });
+        assert!(
+            services::settle(
+                &mut app,
+                Response::Monitoring(sample, Ok(report), Some(143.0))
+            )
+            .is_none()
+        );
+        let populated = anchors(
+            &app,
+            "143 ms",
+            "rpc_read_micros failed · 1970-01-01T00:00:05.000Z",
+            "1 loaded · 1 tool",
+        );
+        assert_eq!(
+            populated, initial,
+            "columns moved on settlement at {size:?}"
+        );
+        app.services.monitoring_refresh_at = Some(Instant::now());
+        let Some(Request::Monitoring(refresh)) = services::monitor_due(&mut app) else {
+            panic!("expected a refresh");
+        };
+        assert_ne!(sample, refresh);
+        assert!(services::monitor_due(&mut app).is_none());
+        let fresh = json!({"scope":"machine", "live":{"state":"healthy", "observedAtMs":9000},
+            "historical":{"availability":"fresh", "rows":[], "incidents":[]}});
+        assert!(
+            services::settle(
+                &mut app,
+                Response::Monitoring(refresh, Ok(fresh), Some(21.0))
+            )
+            .is_none()
+        );
+        let updated = anchors(&app, "21 ms", "not reported", "1 loaded · 1 tool");
+        assert_eq!(updated, initial, "columns moved on refresh at {size:?}");
+    }
+}
+
+#[test]
+fn debug_page_keeps_its_selection_when_a_status_reply_arrives() {
+    for size in [(168, 48), (80, 24)] {
+        let mut app = v3_session_app();
+        app.set_terminal_width(size.0);
+        assert!(matches!(app.show_destination("status"), Action::Service(_)));
+        let serial = app.services.monitoring_pending.unwrap();
+        assert!(
+            matches!(app.show_destination("debug"), Action::Service(reads) if reads.is_empty())
+        );
+        assert!(matches!(app.edit(Key::Down, size), Action::None));
+        let debug = |app: &App| {
+            assert_eq!(app.workbench_id(), "debug");
+            let grid = crate::testing::grid(&view::frame(app, size));
+            assert!(grid.rows().iter().any(|row| row.contains("▌    Event log")));
+            let (x, y, width, height) = atelier::page_geometry(size);
+            (y..y + height)
+                .map(|i| grid.row(i)[x..x + width].to_vec())
+                .collect::<Vec<_>>()
+        };
+        let before = debug(&app);
+        let reply = crate::services::Response::Monitoring(
+            serial,
+            Ok(json!({"live":{"state":"healthy"}})),
+            Some(12.0),
+        );
+        assert!(crate::services::settle(&mut app, reply).is_none());
+        assert_eq!(app.services.monitor.round_trip_line().0, "12.0 ms");
+        assert_eq!(debug(&app), before);
+    }
+}
+
+#[test]
 fn the_runtime_monitor_shows_its_samples_and_opens_diagnostics() {
     let mut app = v3_session_app();
     let size = (100, 30);
@@ -402,14 +560,29 @@ fn breakpoints_and_footer_expose_keys_context_and_graphics_toggle() {
             spots.iter().any(|spot| spot.intent == Intent::KeysPane),
             "missing KeysPane hotspot at {size:?}"
         );
-        if size.0 >= 100 {
-            assert!(
-                spots
-                    .iter()
-                    .any(|spot| spot.intent == Intent::ToggleGraphics),
-                "missing ToggleGraphics hotspot at {size:?}"
-            );
-        }
+        assert!(
+            !spots
+                .iter()
+                .any(|spot| spot.intent == Intent::ToggleGraphics)
+        );
+        let guide = spots
+            .iter()
+            .find(|spot| spot.intent == Intent::KeysPane)
+            .unwrap();
+        assert_eq!(guide.row, 1);
+        assert!(lines[1].text.ends_with("F1 Keys"));
+        assert!(matches!(
+            app.edit(Key::Function(1, false), size),
+            Action::None
+        ));
+        assert!(matches!(app.edit(Key::End, size), Action::None));
+        let shown = render_text(&app, size);
+        let graphics = shown
+            .lines()
+            .find(|line| line.contains("Terminal graphics"))
+            .expect("graphics in Keys");
+        assert!(graphics.contains("kitty"), "{size:?}: {graphics}");
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
     }
 
     let (_, wide_spots) = atelier::footer(&app, (140, 42), None);
@@ -437,7 +610,29 @@ fn breakpoints_and_footer_expose_keys_context_and_graphics_toggle() {
         app.perform_intent(Intent::KeysPane, (140, 42)),
         Action::None
     ));
-    assert!(matches!(app.modal, Modal::Keys(_)));
+    assert_eq!(app.visible_destination(), Some("help"));
+    app.edit(Key::End, (140, 42));
+    let guide = render_text(&app, (140, 42));
+    let (row, col) = guide
+        .lines()
+        .enumerate()
+        .find_map(|(y, line)| {
+            Some((
+                y,
+                crate::terminal::cell_width(line.split_once("Terminal graphics")?.0),
+            ))
+        })
+        .expect("graphics in the guide");
+    assert!(matches!(
+        app.edit(Key::MouseDown { row, col }, (140, 42)),
+        Action::None
+    ));
+    assert!(matches!(
+        app.edit(Key::Click { row, col }, (140, 42)),
+        Action::None
+    ));
+    assert_eq!(app.settings.graphics_mode(), "kitty");
+    assert!(matches!(app.modal, Modal::None));
 }
 
 #[test]
@@ -472,13 +667,18 @@ fn narrow_footer_drops_idle_approval_before_keys_and_keeps_active_mixed_mode() {
         "default manual 80x24 footer dropped KeysPane: {manual_text:?}"
     );
     assert!(
-        manual_spots
+        !manual_spots
             .iter()
-            .any(|spot| spot.intent == Intent::ToggleGraphics),
-        "default manual 80x24 footer dropped ToggleGraphics: {manual_text:?}"
+            .any(|spot| spot.intent == Intent::ToggleGraphics)
+            && manual_spots
+                .iter()
+                .any(|spot| spot.intent == Intent::Run(Command::Approval)),
+        "manual approval must remain actionable, graphics belongs in Keys: {manual_text:?}"
     );
     assert!(
-        !manual_text.contains("Approval: Always Ask"),
+        manual_text.contains("Approval: Always Ask")
+            && manual_text.contains("Sandboxed")
+            && manual_text.contains("F1 Keys"),
         "{manual_text:?}"
     );
 
@@ -603,6 +803,21 @@ fn saved_neon_session_app() -> App {
     app
 }
 
+fn check_model(app: &App, size: (usize, usize)) {
+    let frame = view::frame(app, size);
+    let line = &frame.lines[size.1 - 6].text;
+    let (prefix, _) = line
+        .split_once("Gemini 4 Neon · low ▾")
+        .unwrap_or_else(|| panic!("model and variant at {size:?}: {line}"));
+    let col = crate::terminal::cell_width(prefix);
+    let hits = view::hotspots(app, size);
+    assert_eq!(
+        atelier::at(&hits, size.1 - 6, col),
+        Some(&Intent::Run(Command::Models))
+    );
+    assert!(!frame.lines[size.1 - 3].text.contains("Gemini"));
+}
+
 #[test]
 fn restored_session_status_fits_beside_the_index_without_losing_safety_or_telemetry() {
     let mut app = saved_neon_session_app();
@@ -613,14 +828,19 @@ fn restored_session_status_fits_beside_the_index_without_losing_safety_or_teleme
     for size in [(140, 40), (168, 48)] {
         let rows = crate::testing::grid(&view::frame(&app, size)).rows();
         let status = &rows[size.1 - 3];
-        for item in ["Gemini 4 Neon", "Approval: Auto", "Sandboxed", "defer off"] {
+        check_model(&app, size);
+        for item in ["Approval: Auto", "Sandboxed", "F1 Keys"] {
             assert!(status.contains(item), "missing {item}: {status}");
         }
-        assert!(rows[0].contains("● ready"), "{}", rows[0]);
         assert!(
-            rows[0].contains("Last reported") && rows[0].contains("42,000"),
-            "{}",
-            rows[0]
+            !rows[0].contains("ready")
+                && !rows[0].contains("Last reported")
+                && !status.contains("defer")
+        );
+        let usage = super::sheet_tests::current_usage(&app, size);
+        assert!(
+            usage.contains("Last reported: 42,000 tokens") && usage.contains("Defer off"),
+            "{usage}"
         );
     }
     for model in [
@@ -630,6 +850,8 @@ fn restored_session_status_fits_beside_the_index_without_losing_safety_or_teleme
         app.diagnostics.as_mut().unwrap()["model"] = model;
         let rows = crate::testing::grid(&view::frame(&app, (140, 40))).rows();
         assert!(!rows[0].contains("Last reported") && !rows[0].contains("42,000"));
+        let usage = super::sheet_tests::current_usage(&app, (140, 40));
+        assert!(!usage.contains("Last reported") && !usage.contains("42,000"));
     }
 }
 
@@ -639,31 +861,44 @@ fn dock_footer_preserves_defer_and_controls_for_long_saved_neon_model_at_140x40(
     let (lines, spots) = atelier::footer(&app, (140, 40), None);
     let row = &lines[1].text;
     assert_eq!(crate::terminal::cell_width(row), 140, "{row:?}");
-    for expected in [
-        "Default agent",
-        "Antigravity/Gemini 4 Neon low",
-        "Approval: Auto",
-        "Sandboxed",
-        "Goal off",
-        "defer off",
-        "gfx:kitty",
-        "usage",
-        "commands",
-        "F1 keys",
-    ] {
+    for expected in ["Default agent", "Approval: Auto", "Sandboxed", "F1 Keys"] {
         assert!(row.contains(expected), "missing {expected:?} in {row:?}");
     }
+    assert!(
+        lines
+            .iter()
+            .enumerate()
+            .all(|(index, line)| index == 1 || line.text.trim().is_empty())
+    );
     for intent in [
+        Intent::Run(Command::Agents),
         Intent::Run(Command::Approval),
-        Intent::Run(Command::GoalToggle),
-        Intent::Run(Command::Defer),
-        Intent::ToggleGraphics,
+        Intent::Run(Command::Sandbox),
         Intent::KeysPane,
     ] {
         assert!(
             spots.iter().any(|spot| spot.intent == intent),
-            "missing hotspot {intent:?} in {row:?}"
+            "missing {intent:?} in {row:?}"
         );
+    }
+    for intent in [
+        Intent::Run(Command::GoalToggle),
+        Intent::Run(Command::Defer),
+        Intent::ToggleGraphics,
+        Intent::Run(Command::Models),
+    ] {
+        assert!(!spots.iter().any(|spot| spot.intent == intent));
+    }
+    check_model(&app, (140, 40));
+    assert!(render_text(&app, (140, 40)).contains("Antigravity/Gemini 4 Neon · low ▾"));
+    let usage = super::sheet_tests::current_usage(&app, (140, 40));
+    assert!(
+        usage.contains("Goal not reported · Defer off · Graphics kitty"),
+        "{usage}"
+    );
+    let commands = crate::palette::options(&app).1;
+    for command in [Command::Usage, Command::GoalToggle, Command::Defer] {
+        assert!(commands.contains(&command), "{command:?}");
     }
 
     app.diagnostics = Some(json!({
@@ -674,28 +909,31 @@ fn dock_footer_preserves_defer_and_controls_for_long_saved_neon_model_at_140x40(
     let telem_row = &telem_lines[1].text;
     assert_eq!(crate::terminal::cell_width(telem_row), 140, "{telem_row:?}");
     for expected in [
-        "Gemini 4 Neon",
         "Approval: Auto",
         "Sandboxed",
-        "ctx 33%",
-        "cache 62%",
-        "Goal off",
-        "defer off",
-        "gfx:kitty",
-        "commands",
-        "F1 keys",
+        "Context ━━━─────── 33%",
+        "F1 Keys",
     ] {
         assert!(
             telem_row.contains(expected),
             "missing {expected:?} in {telem_row:?}"
         );
     }
+    for obsolete in ["cache", "defer", "gfx:", "commands", "Goal ", "Gemini"] {
+        assert!(!telem_row.contains(obsolete));
+    }
+    let usage = super::sheet_tests::current_usage(&app, (140, 40));
+    assert!(
+        usage.contains("Context 33% · Step cache 62%")
+            && usage.contains("Defer off · Graphics kitty"),
+        "{usage}"
+    );
     assert!(
         telem_spots
             .iter()
-            .any(|spot| spot.intent == Intent::Run(Command::Defer)),
-        "missing Defer hotspot with telemetry at 140x40: {telem_row:?}"
+            .any(|spot| spot.intent == Intent::Run(Command::Context))
     );
+    check_model(&app, (140, 40));
     assert!(
         telem_spots
             .iter()
@@ -711,8 +949,12 @@ fn compact_80x24_footer_preserves_keys_and_mandatory_safety_with_long_model_labe
     let auto_row = &auto_lines[1].text;
     assert_eq!(crate::terminal::cell_width(auto_row), 80, "{auto_row:?}");
     assert!(auto_row.contains("Approval: Auto"), "{auto_row:?}");
-    assert!(auto_row.contains("commands"), "{auto_row:?}");
-    assert!(auto_row.contains("F1 keys"), "{auto_row:?}");
+    assert!(
+        !auto_row.contains("commands") && auto_row.contains("Sandboxed"),
+        "{auto_row:?}"
+    );
+    check_model(&app, (80, 24));
+    assert!(auto_row.contains("F1 Keys"), "{auto_row:?}");
     assert!(
         auto_spots
             .iter()
@@ -720,10 +962,10 @@ fn compact_80x24_footer_preserves_keys_and_mandatory_safety_with_long_model_labe
         "missing KeysPane in 80x24 Auto Neon footer: {auto_row:?}"
     );
     assert!(
-        auto_spots
+        !auto_spots
             .iter()
             .any(|spot| spot.intent == Intent::Run(Command::Models)),
-        "missing Models hotspot in 80x24 Auto Neon footer: {auto_row:?}"
+        "duplicate Models hotspot on the footer: {auto_row:?}"
     );
 
     app.autonomy["effective"]["execution"] = json!("full_access");
@@ -736,17 +978,17 @@ fn compact_80x24_footer_preserves_keys_and_mandatory_safety_with_long_model_labe
     for expected in [
         "Approval: Auto",
         "Full Access",
-        "ctx 12%",
-        "commands",
-        "F1 keys",
+        "Context ━───────── 12%",
+        "F1 Keys",
     ] {
         assert!(
             full_row.contains(expected),
             "missing {expected:?} in 80x24 Full Access footer: {full_row:?}"
         );
     }
+    check_model(&app, (80, 24));
     for intent in [
-        Intent::Run(Command::Models),
+        Intent::Run(Command::Agents),
         Intent::Run(Command::Approval),
         Intent::Run(Command::Sandbox),
         Intent::Run(Command::Context),
@@ -768,7 +1010,12 @@ fn compact_80x24_footer_preserves_keys_and_mandatory_safety_with_long_model_labe
     let (mixed_lines, mixed_spots) = atelier::footer(&app, (80, 24), None);
     let mixed_row = &mixed_lines[1].text;
     assert_eq!(crate::terminal::cell_width(mixed_row), 80, "{mixed_row:?}");
-    for expected in ["Approval: Mixed", "Full Access", "commands", "F1 keys"] {
+    for expected in [
+        "Approval: Mixed",
+        "Full Access",
+        "Context ━━━━━━━━━─ 85%",
+        "F1 Keys",
+    ] {
         assert!(
             mixed_row.contains(expected),
             "missing {expected:?} in 80x24 Mixed Full Access footer: {mixed_row:?}"
@@ -784,17 +1031,24 @@ fn compact_80x24_footer_preserves_keys_and_mandatory_safety_with_long_model_labe
     let (mid_lines, mid_spots) = atelier::footer(&app, (100, 30), None);
     let mid_row = &mid_lines[1].text;
     assert_eq!(crate::terminal::cell_width(mid_row), 100, "{mid_row:?}");
-    for expected in ["Approval: Mixed", "Full Access", "gfx:kitty", "F1 keys"] {
+    for expected in [
+        "Approval: Mixed",
+        "Full Access",
+        "Context ━━━━━━━━━─ 85%",
+        "F1 Keys",
+    ] {
         assert!(
             mid_row.contains(expected),
             "missing {expected:?} in 100x30 footer: {mid_row:?}"
         );
     }
     assert!(
-        mid_spots
+        !mid_spots
             .iter()
-            .any(|spot| spot.intent == Intent::ToggleGraphics),
-        "missing ToggleGraphics in 100x30 footer: {mid_row:?}"
+            .any(|spot| spot.intent == Intent::ToggleGraphics)
+            && super::sheet_tests::current_usage(&app, (100, 30))
+                .contains("Goal on · Defer on · Graphics kitty"),
+        "missing details in Usage or duplicate graphics item at 100x30: {mid_row:?}"
     );
     assert!(
         mid_spots.iter().any(|spot| spot.intent == Intent::KeysPane),
@@ -867,6 +1121,8 @@ fn a_bound_r_runs_any_command_and_closes_diff_behind_its_help() {
         app.apply_settings(crate::settings::Settings::with(
             serde_json::json!({"keybinds": {command: "g"}}),
         ));
+        assert!(matches!(app.edit(Key::Char('i'), size), Action::None));
+        assert!(view::frame(&app, size).cursor.is_some());
         for letter in "note".chars() {
             app.edit(Key::Char(letter), size);
         }

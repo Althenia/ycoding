@@ -52,14 +52,7 @@ pub fn order<T>(candidates: &mut [(Candidate, T)]) {
     let mut ranks = BTreeMap::new();
     for (candidate, _) in candidates.iter_mut() {
         let rank = ranks.entry(candidate.method).or_insert(0usize);
-        let method = candidate.method;
-        if let Some(score) = candidate
-            .scores
-            .iter_mut()
-            .find(|score| score.method == method)
-        {
-            score.rank = *rank;
-        }
+        candidate.activation_rank = Some(*rank);
         *rank += 1;
     }
 }
@@ -84,13 +77,26 @@ fn kind(kind: Kind) -> recall::Kind {
 
 fn scores(candidate: &Candidate) -> Option<recall::Scores> {
     let value = |method| candidate.score(method).map(|score| score.score);
+    let source_rank = |method| {
+        let rank = candidate.contribution(method)?.rank;
+        ycoding_schema::schema::PositiveInt::new(i64::try_from(rank).ok()?).ok()
+    };
     let scores = recall::Scores {
         bm25: value(Method::Bm25),
-        semantic: value(Method::Semantic),
+        semantic: value(Method::Semantic).or_else(|| candidate.unranked_cosine.map(f64::from)),
+        bm25_rank: source_rank(Method::Bm25),
+        semantic_rank: source_rank(Method::Semantic),
+        exact_rank: source_rank(Method::Exact),
+        chunk: candidate
+            .winning_chunk
+            .as_deref()
+            .and_then(|id| recall::Digest::new(id).ok()),
+        decision: candidate.decision,
         rrf: value(Method::Rrf),
         rank: candidate
             .score(candidate.method)
             .and_then(|score| NonNegativeInt::new(score.rank as i64).ok()),
+        ..Default::default()
     };
     (scores.bm25.is_some()
         || scores.semantic.is_some()
@@ -145,6 +151,10 @@ pub fn candidate(id: &str, method: Method, reason: Reason, score: f64, content: 
         reason,
         bytes: content.len(),
         aliases: Vec::new(),
+        winning_chunk: None,
+        activation_rank: None,
+        decision: None,
+        unranked_cosine: None,
     }
 }
 
@@ -379,7 +389,7 @@ pub fn recorded(recording: Recording<'_>, now: i64) -> Result<(String, NewEvent)
         .finish();
     Ok((
         key.clone(),
-        event("session.recall.recorded.1", recording.session, now, data)?,
+        event("session.recall.recorded.2", recording.session, now, data)?,
     ))
 }
 
@@ -585,6 +595,7 @@ pub fn memory_item(
             semantic: None,
             rrf: None,
             rank: NonNegativeInt::new(rank as i64).ok(),
+            ..Default::default()
         }),
         reason: reason.into(),
         rejection: None,
@@ -623,9 +634,17 @@ mod tests {
     }
 
     fn decoded(event: &NewEvent, sequence: i64) -> session_event::PublicDurableEvent {
+        let (kind, version) = event.type_.as_str().unwrap().rsplit_once('.').unwrap();
+        assert_eq!(
+            version,
+            if kind == "session.recall.recorded" {
+                "2"
+            } else {
+                "1"
+            }
+        );
         let envelope = parse_json(&format!(
-            r#"{{"id":"evt_a","created":1,"type":"{}","durable":{{"aggregateID":"ses_a","seq":{sequence},"version":1}},"data":{}}}"#,
-            event.type_.as_str().unwrap().trim_end_matches(".1"),
+            r#"{{"id":"evt_a","created":1,"type":"{kind}","durable":{{"aggregateID":"ses_a","seq":{sequence},"version":{version}}},"data":{}}}"#,
             ycoding_schema::stringify_json(&event.data)
         ))
         .unwrap();
@@ -649,6 +668,28 @@ mod tests {
             .map(|(c, _)| c.score(c.method).unwrap().rank)
             .collect::<Vec<_>>();
         assert_eq!(ranks, [0, 0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn activation_preserves_both_rank_spaces_for_a_single_list() {
+        use ycoding_schema::DomainEncode;
+        let mut original = candidate("alpha", Method::Bm25, Reason::Lexical, 5.0, "alpha");
+        original.scores[0].rank = 4;
+        let mut items = vec![(original, ())];
+        order(&mut items);
+        order(&mut items);
+        assert_eq!(items[0].0.contribution(Method::Bm25).unwrap().rank, 4);
+        let ranked = item(&items[0].0, source("alpha", "alpha"), None, 12);
+        let receipt = ranked.scores.unwrap().encode();
+        assert_eq!(
+            crate::session::autonomy::verification::field(&receipt, "rank"),
+            Some(&JsonValue::Number(0.0))
+        );
+        assert_eq!(
+            crate::session::autonomy::verification::field(&receipt, "bm25Rank"),
+            Some(&JsonValue::Number(4.0))
+        );
+        assert!(crate::session::autonomy::verification::field(&receipt, "semanticRank").is_none());
     }
 
     #[test]

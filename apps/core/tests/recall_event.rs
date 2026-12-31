@@ -284,3 +284,180 @@ async fn time_alone_expires_event_matches_and_changes_the_continuation_key() {
     assert!(memory.event_at(&state, &event).unwrap().is_empty());
     assert_ne!(memory.revision_at(&state).unwrap(), before);
 }
+
+#[compio::test]
+async fn a_managed_write_reconciles_an_empty_collection_before_the_next_consumer() {
+    let root = filesystem_fixture::Fixture::new();
+    let memory = repository(&root.0);
+    let scope = Scope::Repository;
+    let state = memory.status(scope).unwrap();
+    let empty = memory.revision_at(&state).unwrap();
+    let cold = memory.retrieval_work(scope);
+    let saved = memory
+        .write(
+            scope,
+            "lease",
+            "---\ntype: Fact\ntitle: Cobalt lease\n---\nOne writer owns the cobalt lease.\n",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let wait = async |syncs| {
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(8), async {
+            while memory.retrieval_work(scope).syncs <= syncs {
+                ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the projection must advance with no intervening lookup");
+        memory.retrieval_work(scope)
+    };
+    let added = wait(cold.syncs).await;
+    assert_eq!(added.parsed, 1);
+    assert_ne!(memory.revision_at(&state).unwrap(), empty);
+    let deleted = memory.delete(scope, "lease", &saved.digest).await.unwrap();
+    let removed = wait(added.syncs).await;
+    assert_eq!(memory.revision_at(&state).unwrap(), empty);
+    memory
+        .restore(scope, &deleted.trash_id, &saved.digest)
+        .await
+        .unwrap();
+    let restored = wait(removed.syncs).await;
+    assert_eq!(
+        memory.recall_at(&state, "Cobalt lease").unwrap().hits[0]
+            .summary
+            .digest,
+        saved.digest
+    );
+    assert_eq!(memory.retrieval_work(scope).syncs, restored.syncs);
+}
+
+#[test]
+fn a_reconciliation_keeps_the_writer_fence_and_hands_off_a_revoked_owner() {
+    use std::{
+        fs,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::{Duration, Instant},
+    };
+    let fixture = filesystem_fixture::Fixture::new();
+    let common = fixture.0.join("common");
+    let paths = [fixture.0.join("first"), fixture.0.join("second")];
+    for path in [&common, &paths[0], &paths[1]] {
+        fs::create_dir(path).unwrap();
+    }
+    let limit = Duration::from_secs(10);
+    let pause = Arc::new(AtomicBool::new(false));
+    let (entered, owner) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let release = Arc::new(Mutex::new(release));
+    let services = [0usize, 1].map(|index| {
+        let pause = pause.clone();
+        let entered = entered.clone();
+        let release = release.clone();
+        Service::with_clock(
+            Options {
+                directory: paths[index].clone(),
+                home: fixture.0.clone(),
+                data: fixture.0.join("data"),
+                repository: Some(Repository {
+                    directory: paths[index].clone(),
+                    common_directory: common.clone(),
+                    worktrees: paths.to_vec(),
+                }),
+                limits: Limits::default(),
+            },
+            Box::new(move || {
+                if pause.swap(false, Ordering::AcqRel) {
+                    entered.send(index).unwrap();
+                    release.lock().unwrap().recv_timeout(limit).unwrap();
+                }
+                chrono::Utc::now()
+            }),
+        )
+        .unwrap()
+    });
+    let scope = Scope::Repository;
+    let states = services
+        .each_ref()
+        .map(|service| service.status(scope).unwrap());
+    let root = &states[0].root;
+    fs::create_dir_all(root.join(".locks")).unwrap();
+    let writer = fs::File::create(root.join(".locks/collection.lock")).unwrap();
+    let target = root.join("lease.md");
+    fs::write(&target, "---\ntype: Fact\n---\nBronze lease.\n").unwrap();
+    let old = services[0].revision_at(&states[0]).unwrap();
+    assert_eq!(services[1].revision_at(&states[1]).unwrap(), old);
+    let before = services[0].retrieval_work(scope);
+    pause.store(true, Ordering::Release);
+    fs::write(&target, "---\ntype: Fact\n---\nCobalt writer lease.\n").unwrap();
+    let revoked = owner.recv_timeout(limit).unwrap();
+    let lock = writer.try_lock();
+    services[revoked]
+        .configure(Limits {
+            enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+    resume.send(()).unwrap();
+    assert!(
+        matches!(lock, Err(fs::TryLockError::WouldBlock)),
+        "writer acquired during reconciliation: {lock:?}"
+    );
+    let survivor = 1 - revoked;
+    let memory = &services[survivor];
+    let wait_for_edit = |projected| {
+        let started = Instant::now();
+        while memory.retrieval_work(scope).projected <= projected {
+            assert!(
+                started.elapsed() < limit,
+                "the surviving worktree lost the edit after {projected} projections"
+            );
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        memory.retrieval_work(scope).projected
+    };
+    let changed = wait_for_edit(before.projected);
+    assert_eq!(memory.retrieval_work(scope).syncs, before.syncs + 1);
+    assert_ne!(memory.revision_at(&states[survivor]).unwrap(), old);
+    assert_eq!(
+        memory.recall_at(&states[survivor], "cobalt").unwrap().hits[0]
+            .summary
+            .id,
+        "lease"
+    );
+    writer.try_lock().unwrap();
+    drop(writer);
+    let replacement = fixture.0.join("replacement");
+    fs::create_dir(&replacement).unwrap();
+    fs::write(
+        replacement.join("lease.md"),
+        "---\ntype: Fact\n---\nSilver lease.\n",
+    )
+    .unwrap();
+    fs::rename(root, fixture.0.join("previous")).unwrap();
+    fs::rename(replacement, root).unwrap();
+    let replaced = wait_for_edit(changed);
+    fs::write(target, "---\ntype: Fact\n---\nPlatinum lease.\n").unwrap();
+    wait_for_edit(replaced);
+    assert_eq!(
+        memory
+            .recall_at(&states[survivor], "platinum")
+            .unwrap()
+            .hits[0]
+            .summary
+            .id,
+        "lease"
+    );
+    assert!(
+        memory
+            .recall_at(&states[survivor], "cobalt")
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+}

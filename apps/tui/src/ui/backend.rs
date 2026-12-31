@@ -51,6 +51,7 @@ pub(crate) struct Core {
     out: Box<dyn io::Write + Send>,
     frame: Vec<u8>,
     shown: Option<Canvas>,
+    presented: std::sync::Weak<Scene>,
     repaint: bool,
     cursor: Option<(u16, u16)>,
     placed: Option<Option<(u16, u16)>>,
@@ -83,6 +84,7 @@ impl Core {
             out,
             frame: Vec::new(),
             shown: None,
+            presented: std::sync::Weak::new(),
             repaint: true,
             cursor: None,
             placed: None,
@@ -313,8 +315,14 @@ impl Core {
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        if !self.active {
+        if !self.active
+            || self.presented.upgrade().is_some_and(|scene| {
+                scene.frame.width != usize::from(self.geometry.cols)
+                    || scene.frame.lines.len() != usize::from(self.geometry.rows)
+            })
+        {
             self.frame.clear();
+            self.repaint = true;
             return Ok(());
         }
         if self.repaint
@@ -335,6 +343,33 @@ impl Core {
             self.frame = images;
             self.placed = None;
         }
+        self.flush()
+    }
+
+    fn landscape(&mut self, scene: &Arc<Scene>, patch: &crate::intro::Patch) -> io::Result<()> {
+        if !self.active
+            || self.repaint
+            || !self.frame.is_empty()
+            || !self.presented.ptr_eq(&Arc::downgrade(scene))
+            || patch.screen()
+                != (
+                    usize::from(self.geometry.cols),
+                    usize::from(self.geometry.rows),
+                )
+        {
+            return Ok(());
+        }
+        if let Some(canvas) = &mut self.shown {
+            ansi::landscape(canvas, patch, self.depth, &mut self.frame);
+            if !self.frame.is_empty() {
+                self.placed = None;
+                return self.flush();
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         if self.placed != Some(self.cursor) {
             match self.cursor {
                 Some((col, row)) => {
@@ -529,8 +564,10 @@ pub(crate) struct Overlay {
 }
 
 impl Overlay {
-    pub fn place_cursor(&self, cursor: Option<(u16, u16)>) {
-        lock(&self.core).cursor = cursor;
+    pub fn place_cursor(&self, scene: &Arc<Scene>, cursor: Option<(u16, u16)>) {
+        let mut core = lock(&self.core);
+        core.presented = Arc::downgrade(scene);
+        core.cursor = cursor;
     }
 }
 
@@ -542,6 +579,7 @@ pub(crate) struct Event {
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 pub(crate) struct Terminal {
+    landscape: Option<crate::intro::Animation>,
     paint_at: Option<Instant>,
     stream_after: Option<Instant>,
     stream_pending: bool,
@@ -607,6 +645,7 @@ impl Terminal {
                 .await
         });
         let mut terminal = Self {
+            landscape: None,
             paint_at: Some(Instant::now()),
             stream_after: None,
             stream_pending: false,
@@ -658,21 +697,39 @@ impl Terminal {
 
     pub async fn event(&mut self, maintenance: Option<Instant>) -> io::Result<Event> {
         let deadline = self.paint_at.into_iter().chain(maintenance).min();
-        select_biased! {
-            result = (&mut self.renderer).fuse() => Err(match result {
-                Ok(Err(error)) => error,
-                _ => io::Error::other("the terminal renderer stopped"),
-            }),
-            keys = self.input.recv().fuse() => {
-                let mut keys = keys.map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input closed"))??;
-                while keys.len() < 64 && let Ok(next) = self.input.try_recv() {
-                    keys.extend(next?);
-                }
-                self.paint_at = Some(Instant::now());
-                Ok(Event { keys, tick: maintenance.is_some_and(|at| Instant::now() >= at) })
-            },
-            _ = wait_until(deadline).fuse() => Ok(Event { tick: maintenance.is_some_and(|at| Instant::now() >= at), keys: Vec::new() }),
+        loop {
+            let next = deadline
+                .into_iter()
+                .chain(self.landscape.as_ref().map(|art| art.next))
+                .min();
+            return select_biased! {
+                result = (&mut self.renderer).fuse() => Err(match result {
+                    Ok(Err(error)) => error,
+                    _ => io::Error::other("the terminal renderer stopped"),
+                }),
+                keys = self.input.recv().fuse() => {
+                    let mut keys = keys.map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input closed"))??;
+                    while keys.len() < 64 && let Ok(next) = self.input.try_recv() {
+                        keys.extend(next?);
+                    }
+                    self.paint_at = Some(Instant::now());
+                    Ok(Event { keys, tick: maintenance.is_some_and(|at| Instant::now() >= at) })
+                },
+                _ = wait_until(next).fuse() => {
+                    let now=Instant::now();
+                    if deadline.is_none_or(|at|at>now) && let Some(art)=self.landscape.as_mut(){
+                        let patch=art.tick(now);
+                        lock(&self.core).landscape(&self.scenes.borrow(),&patch)?;
+                        continue;
+                    }
+                    Ok(Event { tick: maintenance.is_some_and(|at| now >= at), keys: Vec::new() })
+                },
+            };
         }
+    }
+
+    pub(crate) fn landscape(&mut self, art: Option<crate::intro::Animation>) {
+        self.landscape = art;
     }
 
     pub fn request_paint(&mut self, at: Instant) {
@@ -753,6 +810,7 @@ impl Terminal {
     }
 
     pub fn suspend<T>(&mut self, run: impl FnOnce() -> T) -> io::Result<T> {
+        self.landscape = None;
         lock(&self.core).release();
         let result = run();
         lock(&self.core).acquire()?;
@@ -1042,6 +1100,7 @@ mod tests {
         let (keys, input) = async_channel::unbounded();
         let (scenes, _latest) = see::sync::channel(Arc::new(Scene::default()));
         let mut term = Terminal {
+            landscape: None,
             paint_at: None,
             stream_after: None,
             stream_pending: false,
@@ -1079,6 +1138,7 @@ mod tests {
         let (keys, input) = async_channel::unbounded();
         let (scenes, latest) = see::sync::channel(Arc::new(Scene::default()));
         let mut term = Terminal {
+            landscape: None,
             paint_at: None,
             stream_after: None,
             stream_pending: false,
@@ -1150,6 +1210,7 @@ mod tests {
         let (keys, input) = async_channel::unbounded();
         let (scenes, latest) = see::sync::channel(Arc::new(Scene::default()));
         let mut term = Terminal {
+            landscape: None,
             paint_at: Some(Instant::now()),
             stream_after: None,
             stream_pending: false,
@@ -1244,7 +1305,7 @@ mod tests {
         let frame = crate::view::frame(&app, (110, 24));
         let row = |canvas: &Canvas| crate::testing::Grid::from_canvas(canvas).rows().remove(1);
         let fallback = row(&render_with(&frame, &images));
-        assert!(fallback.starts_with("  ▚▞ / New session"), "{fallback}");
+        assert!(fallback.starts_with("  ▚▞  YCoding"), "{fallback}");
         assert!(queue.is_empty());
         core.set_graphics(Capability::Kitty);
         assert_eq!(row(&render_with(&frame, &images)), fallback);
@@ -1263,11 +1324,24 @@ mod tests {
         }
         let shown = row(&render_with(&frame, &images));
         assert_eq!(shown.matches(PLACEHOLDER).count(), 2, "{shown}");
-        let tall = crate::view::frame(&app, (160, 48));
         assert_eq!(
-            shown.split_once(" / ").unwrap().1,
-            fallback.split_once(" / ").unwrap().1
+            crate::terminal::cell_width(shown.split_once("YCoding").unwrap().0),
+            6
         );
+        assert_eq!(
+            shown.split_once("YCoding").unwrap().1,
+            fallback.split_once("YCoding").unwrap().1
+        );
+        let landing = crate::view::frame(&app, (160, 48));
+        let wordmark = row(&render_with(&landing, &images));
+        assert_eq!(
+            crate::terminal::cell_width(wordmark.split_once("YCoding").unwrap().0),
+            8
+        );
+        assert_eq!(wordmark.matches(PLACEHOLDER).count(), 2);
+        let mut workspace = app;
+        workspace.switch("ses_brand".into());
+        let tall = crate::view::frame(&workspace, (160, 48));
         let wide_text = crate::testing::grid(&tall).rows();
         assert!(wide_text[1].starts_with("  ▀█ █▀  YCoding"));
         for _ in 0..5 {
@@ -1419,6 +1493,70 @@ mod tests {
         let mut cleared = Vec::new();
         assert!(images.clear(&mut cleared));
         assert_eq!(graphics_commands(&cleared), ["a=d,d=I,i=1,q=2"]);
+    }
+
+    #[test]
+    fn resize_never_flushes_a_stale_scene_or_cursor_before_the_matching_repaint() {
+        use crate::terminal::{Ink, Line};
+        let (state, written) = core();
+        let core = Arc::new(Mutex::new(state));
+        let overlay = Arc::new(Overlay { core: core.clone() });
+        let mut backend = Backend { core: core.clone() };
+        let mut previous = None;
+        let mut paint = |(cols, rows), (width, height), label: &str| {
+            let scene = Arc::new(Scene {
+                frame: Frame {
+                    width,
+                    lines: vec![Line::new(label, Ink::Normal); height],
+                    cursor: Some((width as u16 - 1, height as u16 - 1)),
+                },
+            });
+            let mut element = element!(super::super::screen::Surface(
+                scene: Some(scene.clone()),
+                overlay: Some(overlay.clone()),
+            ));
+            let size = Geometry {
+                cols,
+                rows,
+                cell_width: 10,
+                cell_height: 21,
+            };
+            {
+                let mut state = lock(&core);
+                if state.geometry != size {
+                    state.repaint = true;
+                }
+                state.set_geometry(size);
+            }
+            backend.begin_frame().unwrap();
+            let canvas = element.render(Some(usize::from(cols)));
+            if previous.as_ref() != Some(&canvas) {
+                backend.write_canvas(previous.as_ref(), &canvas).unwrap();
+            }
+            previous = Some(canvas);
+            backend.end_frame().unwrap();
+            String::from_utf8(std::mem::take(&mut *written.lock().unwrap())).unwrap()
+        };
+        let first = paint((168, 48), (168, 48), "wide");
+        assert!(first.contains("\x1b[48;168H\x1b[?25h"));
+        let mixed = paint((80, 24), (168, 48), "wide");
+        assert!(
+            mixed.is_empty(),
+            "flushed a stale scene: {} rows, out-of-bounds cursor: {}",
+            mixed.matches("wide").count(),
+            mixed.contains("\x1b[48;168H")
+        );
+        let compact = paint((80, 24), (80, 24), "compact");
+        assert_eq!(compact.matches("compact").count(), 24);
+        assert!(compact.contains("\x1b[H\x1b[2J") && compact.contains("\x1b[24;80H\x1b[?25h"));
+        assert!(paint((80, 48), (80, 24), "compact").is_empty());
+        let taller = paint((80, 48), (80, 48), "tall");
+        assert_eq!(taller.matches("tall").count(), 48);
+        assert!(paint((60, 48), (80, 48), "tall").is_empty());
+        let narrow = paint((60, 48), (60, 48), "tall");
+        assert_eq!(narrow.matches("tall").count(), 48);
+        assert!(narrow.contains("\x1b[48;60H\x1b[?25h"));
+        assert!(paint((60, 48), (60, 48), "tall").is_empty());
     }
 
     #[test]

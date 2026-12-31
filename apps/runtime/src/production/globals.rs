@@ -64,6 +64,18 @@ pub(super) struct Globals {
 }
 
 impl Globals {
+    pub(super) async fn semantic(
+        client: Client,
+        production: &Production,
+    ) -> Result<Arc<ycoding_core::resources::recall::semantic::Semantic>, Failure> {
+        let data = production.configuration.roots.data.clone();
+        ycoding_core::exec::spawn_blocking(move || {
+            ycoding_core::tools::builtin::memory::Memory::start_semantic(&client, &data)
+        })
+        .await
+        .map_err(|_| unavailable("local embedding selection"))
+    }
+
     /// Each named Claude Code profile is an isolated `CLAUDE_CONFIG_DIR` below the
     /// runtime's data root; sign-in, status and adapter launches all use that directory.
     pub(super) fn claude_accounts(data: &std::path::Path) -> Result<auth::claude::Store, Failure> {
@@ -85,6 +97,10 @@ impl Globals {
         composition: Composition,
         accounts: auth::claude::Store,
     ) -> Result<Arc<Self>, Failure> {
+        let semantic = ycoding_core::tools::builtin::memory::Memory::start_semantic(
+            &client,
+            &production.configuration.roots.data,
+        );
         Self::start_with_catalog(
             client,
             production,
@@ -95,6 +111,7 @@ impl Globals {
             accounts,
             super::model_catalog(production.catalog.clone(), None)?,
             super::load_global_configuration(&production.configuration)?.as_ref(),
+            semantic,
         )
     }
 
@@ -109,6 +126,7 @@ impl Globals {
         accounts: auth::claude::Store,
         catalog: Arc<catalog::models_dev::Service>,
         global: &ycoding_core::resources::config::Configuration,
+        semantic: Arc<ycoding_core::resources::recall::semantic::Semantic>,
     ) -> Result<Arc<Self>, Failure> {
         catalog
             .event_source
@@ -239,12 +257,6 @@ impl Globals {
             ripgrep_binary::Service::new(roots.bin.clone())
                 .map_err(|_| unavailable("ripgrep acquisition"))?,
         );
-        let models_dir = roots.data.join("models");
-        let vectors_path = roots.data.join("recall").join("vectors.bin");
-        let semantic = ycoding_core::resources::recall::semantic::Semantic::new(
-            ycoding_core::resources::recall::semantic::Config::new(models_dir, Some(vectors_path)),
-        );
-        semantic.warm_if_provisioned();
         let clock: Arc<dyn ycoding_core::session::runner::Clock> =
             Arc::new(ycoding_core::session::runner::WallClock);
         let generation =

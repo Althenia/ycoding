@@ -484,6 +484,89 @@ async fn remote_forms_use_real_session_owner_not_form_id_or_global_sentinel() {
 }
 
 #[compio::test]
+async fn remote_pins_only_the_scoped_root_or_managed_child() {
+    let fixture = Fixture::new().await;
+    let side = format!("{}_side", fixture.root);
+    remote_derived_support::create(
+        &side,
+        &fixture.project,
+        &fixture.child_directory,
+        Some(&fixture.root),
+        "btw",
+    )
+    .await;
+    let read = async |id: &str| {
+        success::<v5::SessionGetResult>(
+            request(
+                fixture.environment(true),
+                "session.get",
+                session_scope(id),
+                v5::SessionGetRequest {
+                    params: v5::SessionGetRequestParams {
+                        session_id: text(id),
+                    },
+                },
+                false,
+            )
+            .await,
+        )
+        .data
+        .time
+    };
+    let pin = async |scope: &str, id: &str| {
+        request(
+            fixture.environment(true),
+            "session.pin",
+            session_scope(scope),
+            v5::SessionPinRequest {
+                params: v5::SessionPinRequestParams {
+                    session_id: text(id),
+                },
+            },
+            true,
+        )
+        .await
+    };
+    let unpin = async |scope: &str, id: &str| {
+        request(
+            fixture.environment(true),
+            "session.unpin",
+            session_scope(scope),
+            v5::SessionUnpinRequest {
+                params: v5::SessionUnpinRequestParams {
+                    session_id: text(id),
+                },
+            },
+            true,
+        )
+        .await
+    };
+    for id in [&fixture.root, &fixture.child] {
+        let original = read(id).await;
+        assert_eq!(original.pinned, None);
+        denied("session.pin", pin(&fixture.other, id).await);
+        assert_eq!(read(id).await, original);
+        success::<v5::SessionPinResult>(pin(id, id).await);
+        let pinned = read(id).await;
+        assert!(pinned.pinned.is_some());
+        assert_eq!(pinned.updated, original.updated);
+        success::<v5::SessionPinResult>(pin(id, id).await);
+        denied("session.unpin", unpin(&fixture.other, id).await);
+        assert_eq!(read(id).await, pinned);
+        success::<v5::SessionUnpinResult>(unpin(id, id).await);
+        success::<v5::SessionUnpinResult>(unpin(id, id).await);
+        assert_eq!(read(id).await, original);
+    }
+    for id in [side.as_str(), "ses_pin_missing"] {
+        denied("session.pin", pin(id, id).await);
+        denied("session.unpin", unpin(id, id).await);
+    }
+    assert_eq!(read(&side).await.pinned, None);
+    assert_eq!(read(&fixture.other).await.pinned, None);
+    fixture.close().await;
+}
+
+#[compio::test]
 async fn remote_deleted_unavailable_and_moved_placements_fail_closed() {
     let fixture = Fixture::new().await;
     let id = advertised(&fixture).await;

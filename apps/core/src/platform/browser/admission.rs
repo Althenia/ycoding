@@ -12,6 +12,13 @@ pub struct Admission {
 }
 
 impl Admission {
+    pub fn owns_resources(&self, session: &str) -> bool {
+        !self
+            .modes
+            .try_lock()
+            .is_ok_and(|modes| !modes.contains_key(session))
+    }
+
     pub fn current(&self, session: &str) -> Option<Mode> {
         self.modes
             .lock()

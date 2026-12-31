@@ -530,6 +530,23 @@ impl Editor {
         self.buffer.place(0);
     }
 
+    pub(crate) fn append_instruction(&mut self, text: &str) -> bool {
+        let visible = self.buffer.visible();
+        let separator = if visible.is_empty() { "" } else { "\n" };
+        let addition = format!("{separator}{text}");
+        if self.text().len().saturating_add(addition.len()) > 65_536 {
+            return false;
+        }
+        let before = self.before_edit();
+        let cursor = self.buffer.visible_cursor();
+        self.replace_range(visible.len(), visible.len(), &addition, false);
+        if self.selection.is_some() || cursor != visible.len() {
+            self.buffer.place(cursor);
+        }
+        self.after_edit(before);
+        true
+    }
+
     pub fn replace(&mut self, text: &str) {
         self.clear();
         self.replace_range(0, 0, text, false);

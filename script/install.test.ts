@@ -21,7 +21,7 @@ afterEach(async () => {
 })
 
 describe("combined installer", () => {
-  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.50", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
+  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.50", "0.5.0-alpha.60", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
     const f = await desktopFixture(version)
     const base = `https://github.com/Althenia/ycoding/releases/download/v${version}`
     const result = await f.run()
@@ -680,18 +680,20 @@ exit 0
     }
   })
 
-  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5"]
+  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6"]
   const previewPairs = previousBuilds.slice(1).flatMap((preview, index) =>
     previousBuilds.slice(0, index + 2).map((previous) => ({ previous, preview })),
   )
 
-  test.each(["Linux", "Darwin"])("0.5.0-alpha.5 refuses a fresh %s x64 install before any request or change", async (system) => {
-    const f = await setup({ system, machine: "x86_64", version: "0.5.0-alpha.5" })
+  test.each(["0.5.0-alpha.5", "0.5.0-alpha.6"].flatMap((version) =>
+    ["Linux", "Darwin"].map((system) => ({ version, system })),
+  ))("Mac-only preview %p refuses a fresh x64 install before any request or change", async (item) => {
+    const f = await setup({ system: item.system, machine: "x86_64", version: item.version })
     const result = await runInstaller(f)
     expect(await releaseRequests(f)).toEqual([])
     expect(await Bun.file(path.join(f.fixture, "curl-called")).exists()).toBe(false)
     expect(result.exitCode).toBe(1)
-    expect(result.stderr).toContain("YCoding 0.5.0-alpha.5 is available only for Apple Silicon")
+    expect(result.stderr).toContain(`YCoding ${item.version} is available only for Apple Silicon`)
     expect(await readdir(f.home)).toEqual([".zshrc"])
     expect(await readFile(path.join(f.home, ".zshrc"), "utf8")).toBe("# existing profile\n")
   })
@@ -743,8 +745,11 @@ exit 0
     await kept()
   })
 
-  test.each(["fresh", ...previousBuilds])("0.5.0-alpha.5 installs only the named Mac CLI and runtime from %s with --cli-only", async (previous) => {
-    const version = "0.5.0-alpha.5"
+  test.each(previousBuilds.slice(4).flatMap((version) =>
+    ["fresh", ...previousBuilds.slice(0, previousBuilds.indexOf(version) + 1)].map((previous) => ({ version, previous })),
+  ))("Mac-only preview %p installs only the named Mac CLI and runtime with --cli-only", async (item) => {
+    const version = item.version
+    const previous = item.previous
     const f = await desktopFixture(version)
     if (previous !== "fresh") await installedAs(f.install, previous)
     const kept = previous === "fresh" ? undefined : await protectedFiles(f.home)
@@ -2887,7 +2892,7 @@ describe("Linux x64 releases", () => {
     expect(await releaseRequests(fixture)).toEqual([])
   })
 
-  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.4.10", "0.5.0-alpha.40", "0.5.0-alpha.50", "0.5.0-rc.1", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
+  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.4.10", "0.5.0-alpha.40", "0.5.0-alpha.50", "0.5.0-alpha.60", "0.5.0-rc.1", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version })
     const files = { "ycoding-native": nativeExecutable, "ycoding-runtime": "#!/bin/sh\nexit 0\n", "ycoding-chrome-host": "#!/bin/sh\nexit 1\n" }
     for (const [name, content] of Object.entries(files)) await writeExecutable(path.join(fixture.fixture, name), content)

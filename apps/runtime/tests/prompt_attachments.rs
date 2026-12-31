@@ -230,6 +230,422 @@ fn oversized_png() -> Vec<u8> {
     image
 }
 
+mod generated_reuse {
+    use super::*;
+    use ycoding_core::{
+        ycoding_schema::{ObjectEncoder, prompt::FileAttachment},
+        ycoding_store::session::NewEvent,
+    };
+
+    const IMAGE: &[u8] = include_bytes!("../../core/src/resources/image/small.png");
+
+    async fn publish_image(fixture: &Fixture) -> FileAttachment {
+        let data = fixture.platform.config.roots().data.clone();
+        let content = ycoding_core::exec::spawn_blocking(move || {
+            attachment_store::Store::new(data)
+                .unwrap()
+                .import(IMAGE)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let file = FileAttachment {
+            content,
+            mime: "image/png".into(),
+            name: Some("crane.png".into()),
+            description: Some("Saved original".into()),
+            mention: None,
+        };
+        let uri = attachment_store::managed_uri(&file.content);
+        let image = ObjectEncoder::new()
+            .field("uri", uri.as_str())
+            .field("file", &file)
+            .field("provider", "gpt_image")
+            .field("operation", "generate")
+            .field("width", &8.0)
+            .field("height", &6.0)
+            .field("transparent", &true)
+            .finish();
+        let message = format!("msg_image_{}", fixture.root);
+        let event = || {
+            ObjectEncoder::new()
+                .field("sessionID", fixture.root.as_str())
+                .field("assistantMessageID", message.as_str())
+        };
+        let call = || event().field("callID", "create");
+        for (index, (kind, data)) in [
+            (
+                "session.step.started.1",
+                event()
+                    .field("agent", "build")
+                    .field(
+                        "model",
+                        &parse_json(r#"{"providerID":"fixture","id":"code"}"#).unwrap(),
+                    )
+                    .finish(),
+            ),
+            (
+                "session.tool.input.started.1",
+                call().field("name", "image_gen").finish(),
+            ),
+            (
+                "session.tool.called.1",
+                call()
+                    .field(
+                        "input",
+                        &parse_json(r#"{"operation":"generate","prompt":"Fold a crane"}"#).unwrap(),
+                    )
+                    .field("executed", &false)
+                    .finish(),
+            ),
+            (
+                "session.tool.success.1",
+                call()
+                    .field("executed", &false)
+                    .field(
+                        "structured",
+                        &ObjectEncoder::new().field("image", &image).finish(),
+                    )
+                    .field("content", &parse_json("[]").unwrap())
+                    .finish(),
+            ),
+            (
+                "session.step.ended.1",
+                event()
+                    .field("finish", "tool-calls")
+                    .field("cost", &0.0)
+                    .field(
+                        "tokens",
+                        &parse_json(
+                            r#"{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#,
+                        )
+                        .unwrap(),
+                    )
+                    .finish(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            world()
+                .core
+                .sessions
+                .publish(NewEvent {
+                    id: format!("evt_image_{}_{index}", fixture.root).into(),
+                    aggregate_id: fixture.root.as_str().into(),
+                    created: now(),
+                    type_: kind.into(),
+                    data,
+                })
+                .await
+                .unwrap();
+        }
+        file
+    }
+
+    async fn reopened_uri(environment: &Arc<Environment>, owner: &str) -> String {
+        let settled = standard()
+            .unwrap()
+            .invoke_remote(
+                environment.clone(),
+                "after-reload".into(),
+                &peer(),
+                request(
+                    "session.snapshot",
+                    owner,
+                    v5::SessionSnapshotRequest {
+                        params: v5::SessionSnapshotRequestParams {
+                            session_id: text(owner),
+                        },
+                        query: v5::SessionSnapshotQuery::default(),
+                    }
+                    .encode_to_vec(),
+                ),
+            )
+            .await;
+        let page: v5::SessionSnapshotResult = match settled {
+            Some(Settled::Bulk(bulk)) => decode_strict(&bulk.body).unwrap(),
+            inline => success(inline),
+        };
+        let assistant = page
+            .data
+            .messages
+            .items
+            .iter()
+            .find_map(|message| match &message.kind {
+                Some(v5::session_message_info::Kind::Value8(assistant)) => Some(assistant),
+                _ => None,
+            })
+            .expect("reloaded assistant");
+        let Some(v5::session_message_assistant_content_item::Kind::Value3(tool)) =
+            &assistant.content.items[0].kind
+        else {
+            panic!("image generation tool")
+        };
+        assert_eq!(units(&tool.name), "image_gen");
+        let Some(v5::session_message_assistant_tool_state::Kind::Value3(completed)) =
+            &tool.state.kind
+        else {
+            panic!("settled generation")
+        };
+        let entry = completed
+            .structured
+            .entries
+            .iter()
+            .find(|entry| units(&entry.key) == "image")
+            .unwrap();
+        let Some(v5::value::Kind::Object(image)) = &entry.value.kind else {
+            panic!("image receipt")
+        };
+        let uri = image
+            .entries
+            .iter()
+            .find(|entry| units(&entry.key) == "uri")
+            .unwrap();
+        let Some(v5::value::Kind::String(uri)) = &uri.value.kind else {
+            panic!("managed URI")
+        };
+        units(uri)
+    }
+
+    fn selected(owner: &str, id: &str, uri: &str) -> v5::Request {
+        let mut body: v5::SessionPromptRequest = decode_strict(&prompt(owner, id, &[uri])).unwrap();
+        let input = &mut body.payload.files.as_mut().unwrap().items[0];
+        input.name = Some(text("forged.jpeg"));
+        input.description = Some(text("untrusted metadata"));
+        input.mention = Some(v5::PromptMention {
+            start: 0.0,
+            end: 3.0,
+            text: text("see"),
+        });
+        request("session.prompt", owner, body.encode_to_vec())
+    }
+
+    async fn assert_not_admitted(owner: &str, id: &str) {
+        let session = session::Id::new(owner).unwrap();
+        let id = ycoding_core::ycoding_schema::session_message::Id::new(id).unwrap();
+        ycoding_core::exec::spawn_blocking(move || {
+            let sessions = &world().core.sessions;
+            assert!(sessions.admission(&session, &id, "user").unwrap().is_none());
+            assert!(sessions.pending(&id).unwrap().is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn assert_original(
+        environment: &Arc<Environment>,
+        owner: &str,
+        id: &str,
+        file: &FileAttachment,
+    ) {
+        let projected = pending(environment, owner, id).await;
+        let [stored] = projected.data.files.unwrap().items.try_into().unwrap();
+        assert_eq!(units(&stored.mime), "image/png");
+        assert_eq!(stored.name, Some(text("crane.png")));
+        assert_eq!(stored.description, Some(text("Saved original")));
+        assert!(stored.mention.is_none());
+        assert_eq!(stored.content.bytes, IMAGE.len() as u64);
+        assert_eq!(
+            units(&stored.content.path),
+            file.content.path.as_str().unwrap()
+        );
+        let digest = units(&stored.content.digest);
+        assert_eq!(digest, file.content.digest.0.as_str().unwrap());
+        assert_eq!(read(environment, owner, &digest).await, IMAGE);
+    }
+
+    #[compio::test]
+    async fn local_selection_uses_the_generated_descriptor_not_client_metadata() {
+        let fixture = Fixture::new().await;
+        let file = publish_image(&fixture).await;
+        let environment = fixture.environment(true);
+        let owner = &fixture.root;
+        let digest = file.content.digest.0.as_str().unwrap();
+        assert_eq!(read(&environment, owner, digest).await, IMAGE);
+        let id = "msg_reuse_local";
+        let uri = attachment_store::managed_uri(&file.content);
+        let admitted: v5::SessionPromptResult = success(
+            standard()
+                .unwrap()
+                .invoke(
+                    environment.clone(),
+                    "local".into(),
+                    selected(owner, id, &uri),
+                )
+                .await,
+        );
+        assert_eq!(units(&admitted.data.id), id);
+        assert_original(&environment, owner, id, &file).await;
+        fixture.close().await;
+    }
+
+    #[compio::test]
+    async fn remote_selection_after_reload_uses_the_original_without_upload() {
+        let fixture = Fixture::new().await;
+        let file = publish_image(&fixture).await;
+        let owner = &fixture.root;
+        let uri = reopened_uri(&fixture.environment(true), owner).await;
+        assert_eq!(uri, attachment_store::managed_uri(&file.content));
+        let environment = fixture.environment(true);
+        let id = "msg_reuse_remote";
+        let dispatcher = standard().unwrap();
+        let admitted: v5::SessionPromptResult = success(
+            dispatcher
+                .invoke_remote(
+                    environment.clone(),
+                    "reconnected".into(),
+                    &peer(),
+                    selected(owner, id, &uri),
+                )
+                .await,
+        );
+        assert_eq!(units(&admitted.data.id), id);
+        assert_original(&environment, owner, id, &file).await;
+        let repeated: v5::SessionPromptResult = success(
+            dispatcher
+                .invoke_remote(
+                    fixture.environment(true),
+                    "another-connection".into(),
+                    &peer(),
+                    selected(owner, id, "data:,changed"),
+                )
+                .await,
+        );
+        assert_eq!(repeated, admitted);
+        assert_eq!(environment.uploads.retained(), (0, 0));
+        assert_original(&environment, owner, id, &file).await;
+        fixture.close().await;
+    }
+
+    #[compio::test]
+    async fn local_raw_reuse_in_a_peer_session_never_confers_remote_image_ownership() {
+        let fixture = Fixture::new().await;
+        let file = publish_image(&fixture).await;
+        let environment = fixture.environment(true);
+        let dispatcher = standard().unwrap();
+        let other = &fixture.other;
+        let uri = attachment_store::managed_uri(&file.content);
+        let id = "msg_reuse_ordinary";
+        let _: v5::SessionPromptResult = success(
+            dispatcher
+                .invoke(
+                    environment.clone(),
+                    "local".into(),
+                    request("session.prompt", other, prompt(other, id, &[&uri])),
+                )
+                .await,
+        );
+        let projected = pending(&environment, other, id).await;
+        assert_eq!(
+            files(&projected),
+            [(
+                file.content.digest.0.to_utf8().unwrap(),
+                "image/png".into(),
+                None
+            )]
+        );
+        let stored = &projected.data.files.as_ref().unwrap().items[0];
+        assert!(stored.mention.is_none() && stored.description.is_none());
+        let changed = format!("{uri}?name=crane.png");
+        for (id, session, value) in [
+            ("msg_reuse_denied", other, &uri),
+            ("msg_reuse_changed", &fixture.root, &changed),
+        ] {
+            let error: v5::InvalidRequestError = failure(
+                dispatcher
+                    .invoke_remote(
+                        environment.clone(),
+                        "remote".into(),
+                        &peer(),
+                        selected(session, id, value),
+                    )
+                    .await,
+            );
+            assert_eq!(
+                units(&error.message),
+                "Attachment is outside the Session Location and current catalog"
+            );
+            assert!(error.field.is_none());
+            assert_not_admitted(session, id).await;
+        }
+        fixture.close().await;
+    }
+
+    #[compio::test]
+    async fn corrupt_generated_bytes_cannot_fall_back_to_a_prior_admission() {
+        let fixture = Fixture::new().await;
+        let file = publish_image(&fixture).await;
+        let environment = fixture.environment(true);
+        let dispatcher = standard().unwrap();
+        let owner = &fixture.root;
+        let uri = attachment_store::managed_uri(&file.content);
+        let _: v5::SessionPromptResult = success(
+            dispatcher
+                .invoke(
+                    environment.clone(),
+                    "local".into(),
+                    selected(owner, "msg_prior_image", &uri),
+                )
+                .await,
+        );
+        let data = fixture.platform.config.roots().data.clone();
+        let content = file.content.clone();
+        let store = ycoding_core::exec::spawn_blocking(move || {
+            let store = attachment_store::Store::new(data).unwrap();
+            let path = store.absolute_path(&content).unwrap();
+            let mut damaged = IMAGE.to_vec();
+            damaged[12] ^= 1;
+            fs::remove_file(&path).unwrap();
+            fs::write(path, damaged).unwrap();
+            store
+        })
+        .await
+        .unwrap();
+        let id = "msg_reuse_after_repair";
+        let local = dispatcher
+            .invoke(
+                environment.clone(),
+                "local".into(),
+                selected(owner, id, &uri),
+            )
+            .await;
+        let remote = dispatcher
+            .invoke_remote(
+                environment.clone(),
+                "remote".into(),
+                &peer(),
+                selected(owner, id, &uri),
+            )
+            .await;
+        for result in [local, remote] {
+            let error: v5::InvalidRequestError = failure(result);
+            assert_eq!(error.field, Some(text("files")));
+            assert_eq!(
+                units(&error.message),
+                "Managed attachment failed integrity verification"
+            );
+        }
+        assert_not_admitted(owner, id).await;
+        let repaired = ycoding_core::exec::spawn_blocking(move || store.import(IMAGE).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(repaired, file.content);
+        let _: v5::SessionPromptResult = success(
+            dispatcher
+                .invoke_remote(
+                    environment.clone(),
+                    "remote".into(),
+                    &peer(),
+                    selected(owner, id, &uri),
+                )
+                .await,
+        );
+        assert_original(&environment, owner, id, &file).await;
+        fixture.close().await;
+    }
+}
+
 #[compio::test]
 async fn recorded_evidence_is_ordinary_prompt_text_across_remote_admission_and_local_reconciliation()
  {

@@ -979,6 +979,8 @@ fn maintain_usage(
     let mut capacity_blocked = false;
     let mut retry_at = None;
     let mut views = None;
+    let mut announced = None;
+    let mut publication_retry = Duration::from_millis(250);
     loop {
         if wake.stopped.load(Ordering::Acquire) {
             break;
@@ -1058,6 +1060,7 @@ fn maintain_usage(
             }
             Err(error) => Err(error),
         };
+        let unfinished = matches!(result, Ok(false));
         match result {
             Ok(false) => {
                 capacity_blocked = false;
@@ -1088,9 +1091,22 @@ fn maintain_usage(
                 retry_at = None;
                 wake.notify_presentations();
                 wake.notify_quota();
+                let publication = source.views.last_publication();
+                if publication != announced {
+                    announced = publication;
+                    wake.usage_published.send_modify(|_| {});
+                }
             }
         }
         let wait_timeout = next_usage_wait(crate::ids::now_millis(), needs_retry, None);
+        let wait_timeout = if unfinished {
+            let wait = wait_timeout.min(publication_retry);
+            publication_retry = (publication_retry * 2).min(Duration::from_secs(30));
+            wait
+        } else {
+            publication_retry = Duration::from_millis(250);
+            wait_timeout
+        };
         if matches!(
             incoming.recv_timeout(wait_timeout),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)

@@ -120,7 +120,9 @@ impl PriceCoverage {
     }
 
     pub fn label(self) -> String {
-        if self.priced == 0 {
+        if self.total == 1 && self.priced == 0 {
+            "No price for this request.".into()
+        } else if self.priced == 0 {
             format!("No prices for these {} requests.", grouped(self.total))
         } else {
             format!(
@@ -249,6 +251,13 @@ mod tests {
                 .map(PriceCoverage::label)
                 .as_deref(),
             Some("927 of 4,022 requests priced")
+        );
+        let one = json!({"costCoverage":{"pricedRequests":0,"unpricedRequests":1}});
+        assert_eq!(
+            PriceCoverage::read(&one)
+                .map(PriceCoverage::label)
+                .as_deref(),
+            Some("No price for this request.")
         );
         let none = json!({"costCoverage":{"pricedRequests":0,"unpricedRequests":12}});
         assert_eq!(

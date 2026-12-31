@@ -169,6 +169,26 @@ pub(crate) fn activity(part: &Value) -> String {
         Some("reasoning") => "Thinking".into(),
         Some("text") => "Writing the answer".into(),
         Some("tool") => {
+            if let Some(summary) = crate::video::summary(part) {
+                return summary.lines().next().unwrap_or("Video").into();
+            }
+            if crate::attachment::image_tool(part) {
+                if let Some(route) = crate::attachment::image_route(&part["state"]) {
+                    return route.to_owned();
+                }
+                return crate::attachment::image_calls(part, "", "")
+                    .find(|call| call.state["status"] == "running")
+                    .map_or_else(
+                        || {
+                            if part["name"] == "execute" {
+                                "Code Mode".into()
+                            } else {
+                                "Preparing image".into()
+                            }
+                        },
+                        |call| call.label(),
+                    );
+            }
             let name = field(part, "name").unwrap_or("tool");
             let input = &part["state"]["input"];
             let verb = match display(name) {
@@ -543,6 +563,11 @@ fn event(message: &Value, ordinal: usize, part: &Value, children: &[Child]) -> O
                 _ => EventKind::Tool,
             };
             let label = match (kind, target(input)) {
+                _ if crate::attachment::image_tool(part) || crate::video::tool(part) => {
+                    crate::attachment::media_summary(part)
+                        .unwrap_or_default()
+                        .replace('\n', " · ")
+                }
                 (EventKind::Subagent, _) => child.map_or_else(String::new, |at| {
                     let child = &children[at];
                     if child.description.is_empty() {

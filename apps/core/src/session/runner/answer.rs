@@ -46,9 +46,9 @@ pub enum AnswerAssessment {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TestCounts {
-    passed: usize,
-    skipped: usize,
+pub(super) struct TestCounts {
+    pub(super) passed: usize,
+    pub(super) skipped: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -631,7 +631,7 @@ fn file_name(file: &str) -> bool {
         })
 }
 
-fn output(call: &JsonValue) -> Option<&str> {
+pub(super) fn output(call: &JsonValue) -> Option<&str> {
     if verification::field(verification::field(call, "structured")?, "truncated")
         == Some(&JsonValue::Bool(true))
     {
@@ -647,11 +647,15 @@ fn output(call: &JsonValue) -> Option<&str> {
 }
 
 fn test_counts(call: &JsonValue) -> Option<TestCounts> {
+    parse_counts(output(call)?)
+}
+
+pub(super) fn parse_counts(output: &str) -> Option<TestCounts> {
     let mut counts = TestCounts::default();
     let mut found = false;
     let mut bun_pass = None;
     let mut bun_skipped = 0usize;
-    for line in output(call)?.lines().map(str::trim) {
+    for line in output.lines().map(str::trim) {
         if let Some(result) = line.strip_prefix("test result: ") {
             let (passed, rest) = result
                 .strip_prefix("ok. ")?

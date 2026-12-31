@@ -59,13 +59,18 @@ impl Measured {
     }
 
     /// The output limit `request` can be sent with now, everything added to it since the gate included.
-    pub fn output_limit(&self, request: &llm::Request) -> Result<Option<f64>, ycoding_ai::Error> {
+    pub fn output_limit(
+        &self,
+        request: &llm::Request,
+    ) -> Result<(Option<f64>, usize), ycoding_ai::Error> {
         let added = compaction_gate::estimated_provider_input_tokens(request) - self.estimate;
         let pressure = self
             .pressure
             .saturating_add(context_pressure::scale_tokens(added, self.token_ratio));
         if pressure < self.cap {
-            return request.fitted_output_tokens(pressure);
+            let headroom = self.cap.saturating_sub(pressure).saturating_sub(1);
+            let room = (headroom as f64 / self.token_ratio.max(1.0)) as usize;
+            return Ok((request.fitted_output_tokens(pressure)?, room));
         }
         let mut failure = ycoding_ai::Error::new(
             ycoding_ai::provider_error::Reason::InvalidRequest,
@@ -88,6 +93,7 @@ pub(super) struct GateInput<'a> {
     pub selection: &'a model::Ref,
     pub context_window: i64,
     pub request: &'a llm::Request,
+    pub reserved_context: i64,
     pub history: &'a [session_message::Info],
     pub output_limit: i64,
     pub force: bool,
@@ -203,7 +209,12 @@ impl Local {
                     capabilities,
                 ),
             };
-        let pressure = sample.pressure;
+        let pressure = sample
+            .pressure
+            .saturating_add(context_pressure::scale_tokens(
+                input.reserved_context,
+                sample.token_ratio,
+            ));
         let cap = input_cap(input.request, &capabilities);
         if cap <= 0 {
             return Ok(Gate::Exceeded(no_room_error(input.request, cap)));

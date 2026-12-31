@@ -1438,7 +1438,7 @@ mod tests {
     use super::*;
     use crate::{
         launch::Selection,
-        testing::{compare, encode, fixture},
+        testing::{encode, fixture},
         view,
     };
 
@@ -1516,11 +1516,7 @@ mod tests {
 
     fn check(name: &str, app: &App, size: (usize, usize)) -> Option<String> {
         let name = format!("history-{name}-{}x{}", size.0, size.1);
-        compare(
-            &name,
-            &fixture(&format!("{name}.panel")),
-            &render(app, size),
-        )
+        crate::testing::shell::check(&name, &render(app, size))
     }
 
     #[test]

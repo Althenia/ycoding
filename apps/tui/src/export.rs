@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
 };
 use ycoding_client::{Client, JsonValue};
-use ycoding_schema::{LosslessString, stringify_json};
+use ycoding_schema::{LosslessString, ObjectEncoder, stringify_json};
 
 /// The most text a copy may put on the clipboard.
 const CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
@@ -85,7 +85,7 @@ async fn write(
             }
             Step::Message(message) => message,
         };
-        let Some(body) = body(&message, format) else {
+        let Some(body) = body(message, format) else {
             return Ok(());
         };
         change(Change::Add(between(format, count)))?;
@@ -125,11 +125,32 @@ fn between(format: Format, count: usize) -> &'static str {
     }
 }
 
-fn body(message: &JsonValue, format: Format) -> Option<String> {
-    match format {
-        Format::Json => Some(pretty(message, 2)),
-        Format::Markdown { thinking, .. } => section(&wire::readable(message), thinking),
+fn body(mut message: JsonValue, format: Format) -> Option<String> {
+    if let Format::Markdown { thinking, .. } = format {
+        return section(&wire::readable(&message), thinking);
     }
+    if let JsonValue::Object(fields) = &mut message
+        && let Some(JsonValue::Array(parts)) = fields.get_mut(&"content".into())
+    {
+        for part in parts {
+            if let JsonValue::Object(fields) = &*part
+                && let Some(JsonValue::String(name)) = fields.get(&"name".into())
+                && matches!(name.as_str(), Some("image_gen" | "video_gen" | "execute"))
+                && fields.get(&"type".into()) == Some(&JsonValue::String("tool".into()))
+                && let Some(summary) = crate::attachment::media_summary(&wire::readable(part))
+            {
+                let state = ObjectEncoder::new()
+                    .field("output", summary.as_str())
+                    .finish();
+                *part = ObjectEncoder::new()
+                    .field("type", "tool")
+                    .field("name", name)
+                    .field("state", &state)
+                    .finish();
+            }
+        }
+    }
+    Some(pretty(&message, 2))
 }
 
 fn tail(format: Format, count: usize) -> &'static str {
@@ -190,6 +211,14 @@ pub(crate) struct Partial {
 
 impl Partial {
     pub(crate) fn new(prefix: &str, extension: &str) -> io::Result<Self> {
+        Self::in_folder(&std::env::temp_dir(), prefix, extension)
+    }
+
+    pub(crate) fn in_folder(
+        folder: &std::path::Path,
+        prefix: &str,
+        extension: &str,
+    ) -> io::Result<Self> {
         let random = crate::launch::random_hex()?;
         let name = format!(
             "{prefix}-{}-{}-{}-{}-{}.{extension}",
@@ -199,10 +228,9 @@ impl Partial {
             &random[16..20],
             &random[20..32]
         );
-        let folder = std::env::temp_dir();
         let part = folder.join(format!(".{name}.part"));
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -217,8 +245,12 @@ impl Partial {
 
     pub(crate) fn finish(self) -> io::Result<String> {
         self.open.sync_all()?;
+        Ok(self.publish()?.to_string_lossy().into_owned())
+    }
+
+    pub(crate) fn publish(self) -> io::Result<PathBuf> {
         std::fs::hard_link(&self.part, &self.path)?;
-        Ok(self.path.to_string_lossy().into_owned())
+        Ok(self.path.clone())
     }
 }
 
@@ -262,6 +294,11 @@ fn section(message: &Value, thinking: bool) -> Option<String> {
 }
 
 fn part(item: &Value, thinking: bool) -> Option<String> {
+    if item["type"] == "tool"
+        && let Some(summary) = crate::attachment::media_summary(item)
+    {
+        return Some(summary);
+    }
     match item["type"].as_str().unwrap_or_default() {
         "text" => Some(text(&item["text"])),
         "reasoning" => thinking.then(|| format!("_Thinking:_\n\n{}", text(&item["text"]))),
@@ -337,7 +374,7 @@ mod tests {
         let mut count = 0;
         for body in messages
             .iter()
-            .filter_map(|message| body(&value(message), format))
+            .filter_map(|message| body(value(message), format))
         {
             out += between(format, count);
             out += &body;
@@ -394,14 +431,69 @@ mod tests {
     }
 
     #[test]
+    fn generated_video_exports_do_not_copy_private_inputs_payloads_or_nested_code() {
+        let direct = json!({"type":"tool","name":"video_gen","id":"private-call","executed":false,
+            "state":{"status":"error","input":{"prompt":"private-prompt"},
+            "error":{"message":"private-signed-url"}}});
+        let nested = json!({"type":"tool","name":"execute","id":"private-run","executed":false,
+            "state":{"status":"running","input":{"code":"tools.video_gen(private-script)"},
+            "content":[{"type":"text","text":"private-output"}],
+            "structured":{"toolCalls":[{"name":"video_gen","tool":"video_gen","status":"running",
+                "input":{"prompt":"private-script"}}]}}});
+        let reply = json!({"id":"m","type":"assistant","content":[{"type":"text","text":"Your clip"},direct,nested]});
+        for format in [
+            Format::Markdown {
+                thinking: false,
+                offset: 0,
+            },
+            Format::Json,
+        ] {
+            let text = written(&json!({}), std::slice::from_ref(&reply), format);
+            assert!(text.contains("Your clip") && text.contains("Video"));
+            assert!(!text.contains("private-"));
+        }
+    }
+
+    #[test]
+    fn generated_image_exports_keep_unrelated_text_without_private_tool_payloads() {
+        let direct = json!({"type":"tool","name":"image_gen","id":"private-call","executed":false,
+            "state":{"status":"error","input":{"prompt":"private-input"},
+            "error":{"message":"quota private-output"}}});
+        let execute = json!({"type":"tool","name":"execute","id":"private-run","executed":false,
+            "state":{"status":"running","input":{"code":"tools.image_gen(private-script)"},
+            "structured":{"toolCalls":[{"name":"image_gen","tool":"image_gen","status":"running",
+                "input":{"provider":"nano_banana","prompt":"private-nested"}}]}}});
+        let reply = json!({"id":"a","type":"assistant","content":[{"type":"text","text":"Your drawing"},direct,execute]});
+        for format in [
+            Format::Markdown {
+                thinking: false,
+                offset: 0,
+            },
+            Format::Json,
+        ] {
+            let text = written(&json!({}), std::slice::from_ref(&reply), format);
+            assert!(
+                text.contains("Your drawing")
+                    && text.contains("quota")
+                    && text.contains("Nano Banana")
+            );
+            assert!(!text.contains("private-"));
+            if matches!(format, Format::Json) {
+                let message = &serde_json::from_str::<Value>(&text).unwrap()["messages"][0];
+                assert_eq!(message["content"][0], reply["content"][0]);
+            }
+        }
+    }
+
+    #[test]
     fn json_keeps_text_that_is_not_valid_unicode() {
         let message = ycoding_schema::parse_json(r#"{"type":"user","text":"a \udfff b"}"#).unwrap();
-        let text = body(&message, Format::Json).unwrap();
+        let text = body(message.clone(), Format::Json).unwrap();
         assert_eq!(ycoding_schema::parse_json(&text).unwrap(), message);
         let quiet = Format::Markdown {
             thinking: false,
             offset: 0,
         };
-        assert_eq!(body(&message, quiet).unwrap(), "## User\n\na \u{fffd} b");
+        assert_eq!(body(message, quiet).unwrap(), "## User\n\na \u{fffd} b");
     }
 }

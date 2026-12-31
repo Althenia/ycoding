@@ -65,13 +65,16 @@ pub(crate) struct Geometry {
     repair: Vec<terminal::Line>,
     title: Option<usize>,
     art: usize,
+    sky_top: usize,
+    exposed: usize,
     recents: usize,
     pub tray: std::ops::Range<usize>,
 }
 
 pub(crate) fn geometry(app: &App, size: (usize, usize)) -> Geometry {
+    let _layout = atelier::layout_scope(app, size);
     let (x, y, w, h) = atelier::page_geometry(size);
-    let width = w.min(94);
+    let width = w.min(110);
     let left = x + (w - width) / 2;
     let mut repair = app
         .repair_notice
@@ -83,26 +86,38 @@ pub(crate) fn geometry(app: &App, size: (usize, usize)) -> Geometry {
     let y = y + repair.len();
     let tray = crate::view::tray_rows(app, h.saturating_sub(rows + 1));
     let remaining = h.saturating_sub(rows + tray);
-    let heading = if remaining >= 3 { 3 } else { 0 };
+    let heading = if remaining >= 14 {
+        4
+    } else if remaining >= 3 {
+        3
+    } else {
+        0
+    };
     let headroom = usize::from(remaining > 6);
     let usable = h - headroom;
     let recent_room = remaining.saturating_sub(heading + headroom);
     let art = if app.settings.braille_wires() && width >= 20 && recent_room >= 6 {
-        (usable * 32 / 100)
-            .clamp(4, 13)
-            .min(recent_room.saturating_sub(2))
+        ((width * 13 + 55) / 110)
+            .clamp(4, 14)
+            .min(recent_room.saturating_sub(3))
     } else {
         0
     };
-    let recent = (recent_room - art).min(if recent_room >= art + 7 { 7 } else { 4 });
-    let height = art + heading + tray + rows + recent;
+    let recent = (recent_room - art).min(7);
+    let exposed = (art as f64 * crate::intro::Fold::Home.value(app)).round() as usize;
+    let extent = if art > 0 { exposed.max(1) } else { 0 };
+    let gap = usize::from(art > 0 && recent_room > art + recent);
+    let height = extent + gap + heading + tray + rows + recent;
     let first = y + headroom + usable.saturating_sub(height) / 2;
-    let top = first + art + heading + tray;
+    let title = first + extent + gap;
+    let top = title + heading + tray;
     Geometry {
         composer: ComposerBox::new(left, top, width, rows),
         repair,
-        title: (heading > 0).then_some(first + art),
+        title: (heading > 0).then_some(title),
+        sky_top: first,
         art,
+        exposed,
         recents: top + rows + usize::from(recent >= 4),
         tray: top - tray..top,
     }
@@ -127,12 +142,15 @@ pub(crate) fn frame(
     size: (usize, usize),
     entries: &[crate::slash::Entry],
 ) -> (Frame, Vec<Hotspot>) {
+    let _layout = atelier::layout_scope(app, size);
     let (x, y, width, height) = atelier::page_geometry(size);
     let Geometry {
         composer,
         repair,
         title,
         art,
+        sky_top,
+        exposed,
         recents,
         tray,
     } = geometry(app, size);
@@ -140,7 +158,16 @@ pub(crate) fn frame(
     let mut hits = Vec::new();
     if let Some(row) = title.map(|t| t - y) {
         if art > 0 {
-            crate::intro::draw(&mut canvas, composer.x - x, row - art, composer.width, art);
+            let top = sky_top - y;
+            crate::intro::Landscape {
+                left: composer.x - x,
+                top,
+                width: composer.width,
+                height: art,
+                rows: exposed,
+                small: false,
+            }
+            .draw(app, &mut canvas, &mut hits, size, (x, y));
         }
         centered(&mut canvas, row, "Start a conversation", TEXT, true);
         let label = match crate::drafting::home_copy_name(app) {
@@ -149,7 +176,7 @@ pub(crate) fn frame(
         };
         let range = centered(
             &mut canvas,
-            row + 1,
+            row + if composer.y - y >= row + 4 { 2 } else { 1 },
             if label.is_empty() {
                 "Choose a workspace"
             } else {
@@ -160,7 +187,7 @@ pub(crate) fn frame(
         );
         if !range.is_empty() {
             hits.push(Hotspot {
-                row: row + 1,
+                row: row + if composer.y - y >= row + 4 { 2 } else { 1 },
                 cols: range,
                 intent: Intent::Destination("spaces"),
             });

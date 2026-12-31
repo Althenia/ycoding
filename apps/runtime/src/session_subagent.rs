@@ -2,15 +2,52 @@ use crate::{
     convert, cursor,
     dispatch::{Failure, Invocation},
 };
-use ycoding_core::session::orchestration::Error;
+use ycoding_core::session::orchestration::{Error, Service, retirement};
 use ycoding_core::ycoding_schema::{
     domain::Json,
     session, session_message,
-    session_orchestration::{ListAnchor, QuestionId},
+    session_orchestration::{ListAnchor, QuestionId, Task},
 };
 use ycoding_protocol::v5;
 
 const DEFAULT_LIMIT: usize = 10;
+
+fn local_retirement(invocation: &Invocation) -> bool {
+    !invocation.remote
+        && !invocation.older_peer
+        && invocation.mcp.is_none()
+        && invocation.external.is_none()
+}
+
+fn project_task(
+    task: &Task,
+    detail: &retirement::Detail,
+    preview: bool,
+) -> Result<v5::SessionOrchestrationTask, Failure> {
+    let mut wire = convert::task(task).map_err(|_| unrepresentable())?;
+    wire.run = Some(detail.run);
+    wire.retirement = preview.then(|| v5::SessionSubagentRetirement {
+        eligible: detail.protected.is_none(),
+        reason: detail.protected.map(convert::text),
+    });
+    Ok(wire)
+}
+
+pub(crate) async fn task_reply(
+    orchestration: &Service,
+    task: &Task,
+    preview_for: Option<&Invocation>,
+) -> Result<v5::SessionOrchestrationTask, Failure> {
+    let preview = preview_for.is_some_and(local_retirement);
+    let details = orchestration
+        .list_details(&task.parent_id, std::slice::from_ref(task), preview)
+        .await
+        .map_err(failure)?;
+    let [detail] = details.as_slice() else {
+        return Err(unrepresentable());
+    };
+    project_task(task, detail, preview)
+}
 
 pub async fn list(
     invocation: Invocation,
@@ -29,7 +66,7 @@ pub async fn list(
                 .and_then(|value| cursor::decode_subagent(&parent, &value))
         })
         .transpose()?;
-    let orchestration = core.orchestration.clone();
+    let orchestration = &core.orchestration;
     let limit = request
         .query
         .limit
@@ -40,14 +77,16 @@ pub async fn list(
         .map_err(failure)?;
     let count = |value: ycoding_core::ycoding_schema::schema::NonNegativeInt| value.get() as u64;
     let link = |anchor: &ListAnchor| convert::text(&cursor::encode_subagent(&parent, anchor));
+    let preview = local_retirement(&invocation);
+    let details = orchestration
+        .list_details(&parent, &page.data, preview)
+        .await
+        .map_err(failure)?;
     let items = page
         .data
         .iter()
-        .map(|task| {
-            let mut wire = convert::task(task).map_err(|_| unrepresentable())?;
-            wire.run = Some(orchestration.run_of(&task.session_id).map_err(failure)?);
-            Ok(wire)
-        })
+        .zip(&details)
+        .map(|(task, detail)| project_task(task, detail, preview))
         .collect::<Result<_, Failure>>()?;
     Ok(v5::SessionSubagentListResult {
         data: v5::SessionOrchestrationPage {
@@ -62,6 +101,67 @@ pub async fn list(
                 previous: page.previous.as_ref().map(link),
                 next: page.next.as_ref().map(link),
             },
+        },
+    })
+}
+
+pub async fn remove_finished(
+    invocation: Invocation,
+    request: v5::SessionSubagentRemoveFinishedRequest,
+) -> Result<v5::SessionSubagentRemoveFinishedResult, Failure> {
+    use retirement::Outcome;
+    use v5::SessionSubagentRemovalStatus as Status;
+
+    if !local_retirement(&invocation) {
+        return Err(Failure::Forbidden(
+            "Removing finished agents requires a matching local client".into(),
+        ));
+    }
+    let parent = invocation.session(&request.params.session_id)?;
+    let command = convert::domain(&request.params.command_id)?;
+    let targets = request
+        .payload
+        .targets
+        .iter()
+        .map(|target| {
+            Ok(retirement::Target {
+                child_id: convert::identifier(&target.child_id)?,
+                revision: target.revision,
+                run: target.run,
+            })
+        })
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let receipt = invocation
+        .core()?
+        .orchestration
+        .remove_finished(&parent, &command, targets, request.payload.receipt_only)
+        .await
+        .map_err(failure)?;
+    let results = request
+        .payload
+        .targets
+        .into_iter()
+        .zip(receipt.outcomes)
+        .map(|(target, outcome)| {
+            let (status, reason) = match outcome {
+                Outcome::Removed => (Status::Removed, None),
+                Outcome::AlreadyRemoved => (Status::AlreadyRemoved, None),
+                Outcome::Refused(reason) => (Status::Refused, Some(convert::text(reason))),
+            };
+            v5::SessionSubagentRemovalOutcome {
+                child_id: target.child_id,
+                revision: target.revision,
+                run: target.run,
+                status: status as i32,
+                reason,
+            }
+        })
+        .collect();
+    Ok(v5::SessionSubagentRemoveFinishedResult {
+        data: v5::SessionSubagentRemovalReceipt {
+            command_id: request.params.command_id,
+            replayed: receipt.replayed,
+            results,
         },
     })
 }
@@ -96,7 +196,7 @@ pub async fn message(
         .await
         .map_err(failure)?;
     Ok(v5::SessionSubagentMessageResult {
-        data: numbered(&core.orchestration, &task)?,
+        data: task_reply(&core.orchestration, &task, None).await?,
     })
 }
 
@@ -133,7 +233,7 @@ pub async fn answer(
         .await
         .map_err(failure)?;
     Ok(v5::SessionSubagentAnswerResult {
-        data: numbered(&core.orchestration, &task)?,
+        data: task_reply(&core.orchestration, &task, None).await?,
     })
 }
 
@@ -150,7 +250,7 @@ pub async fn cancel(
         .await
         .map_err(failure)?;
     Ok(v5::SessionSubagentCancelResult {
-        data: numbered(&core.orchestration, &task)?,
+        data: task_reply(&core.orchestration, &task, None).await?,
     })
 }
 
@@ -167,17 +267,8 @@ pub async fn resume(
         .await
         .map_err(failure)?;
     Ok(v5::SessionSubagentResumeResult {
-        data: numbered(&core.orchestration, &task)?,
+        data: task_reply(&core.orchestration, &task, None).await?,
     })
-}
-
-pub(crate) fn numbered(
-    orchestration: &ycoding_core::session::orchestration::Service,
-    task: &ycoding_core::ycoding_schema::session_orchestration::Task,
-) -> Result<v5::SessionOrchestrationTask, Failure> {
-    let mut wire = convert::task(task).map_err(|_| unrepresentable())?;
-    wire.run = Some(orchestration.run_of(&task.session_id).map_err(failure)?);
-    Ok(wire)
 }
 
 pub(crate) fn failure(error: Error) -> Failure {

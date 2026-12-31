@@ -5,6 +5,1186 @@ use std::{
 };
 use ycoding_runtime::launch::{HarnessOperation, LaunchError, Parsed, parse_launch};
 
+mod refinement {
+    use super::tree;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::{Command, Output},
+    };
+    use ycoding_core::ycoding_schema::{JsonObject, JsonValue, parse_json};
+    use ycoding_runtime::launch::{EXIT_FAILURE, EXIT_USAGE};
+
+    const MANIFEST: &str = "apps/core/Cargo.toml";
+
+    pub(super) struct Home(pub(super) PathBuf);
+
+    impl Home {
+        pub(super) fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "ycoding-refinement-{name}-{}-{}",
+                std::process::id(),
+                super::now_ms()
+            ));
+            fs::create_dir(&root).unwrap();
+            fs::create_dir_all(root.join(".ycoding/config")).unwrap();
+            fs::create_dir_all(root.join(".cache/rosetta")).unwrap();
+            Self(root)
+        }
+
+        pub(super) fn settings(&self, text: &str) {
+            fs::write(self.0.join(".ycoding/config/ycoding.jsonc"), text).unwrap();
+        }
+
+        pub(super) fn command(&self, args: &[&str]) -> Command {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ycoding-runtime"));
+            command
+                .current_dir(root)
+                .env_clear()
+                .env("HOME", &self.0)
+                .env("TMPDIR", &self.0)
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("YCODING_DISABLE_MODELS_FETCH", "1")
+                .env("YCODING_CONFIG_PROJECT_DISABLE", "1")
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .args(["harness"])
+                .args(args);
+            command
+        }
+
+        pub(super) fn read_only(&self, command: &mut Command) -> Output {
+            let state = || {
+                tree(&self.0)
+                    .into_iter()
+                    .filter(|(path, _)| !path.starts_with(self.0.join(".cache/rosetta")))
+                    .map(|(path, contents)| {
+                        let permissions = path.symlink_metadata().unwrap().permissions();
+                        (path, contents, permissions)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = state();
+            let output = command.output().unwrap();
+            assert_eq!(
+                state(),
+                before,
+                "inspection or refused trial changed runtime files"
+            );
+            output
+        }
+
+        fn preview(&self, content: &str) -> JsonObject {
+            let output = self.read_only(
+                self.command(&["preview", MANIFEST])
+                    .env("YCODING_CONFIG_CONTENT", content),
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stderr.is_empty());
+            let body = String::from_utf8(output.stdout).unwrap();
+            for private in [
+                MANIFEST,
+                "ycoding-core",
+                "Package ",
+                "htr_",
+                "ses_",
+                "heldOutAnswer",
+            ] {
+                assert!(!body.contains(private), "preview revealed {private}");
+            }
+            let JsonValue::Object(preview) = parse_json(&body).unwrap() else {
+                panic!("missing preview")
+            };
+            assert_eq!(
+                preview.get(&"kind".into()),
+                Some(&JsonValue::String("preview".into()))
+            );
+            preview
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn controls_are_discoverable_and_inspection_never_boots_a_runtime() {
+        let home = Home::new("controls");
+        let usage = home.read_only(&mut home.command(&["--help"]));
+        assert!(usage.status.success());
+        let usage = String::from_utf8(usage.stdout).unwrap();
+        for name in [
+            "preview",
+            "start",
+            "cancel",
+            "results",
+            "revert",
+            "status",
+            "restore",
+            "rollback",
+            "discover",
+            "learning",
+            "revert-learning",
+        ] {
+            assert!(
+                usage.contains(&format!("ycoding-runtime harness {name}")),
+                "missing {name}"
+            );
+        }
+        let status = home.read_only(&mut home.command(&["status"]));
+        assert!(status.status.success());
+        let status = String::from_utf8(status.stdout).unwrap();
+        for label in [
+            "no harness lessons are stored",
+            "helper decisions",
+            "refinement trials",
+            "Learning",
+            "insufficient evidence",
+            "rollback",
+        ] {
+            assert!(status.contains(label), "missing {label}");
+        }
+        for _ in 0..2 {
+            let history = home.read_only(&mut home.command(&["learning"]));
+            assert!(history.status.success());
+            let JsonValue::Object(history) =
+                parse_json(std::str::from_utf8(&history.stdout).unwrap()).unwrap()
+            else {
+                panic!("expected a scoped Learning report")
+            };
+            assert_eq!(
+                history.get(&"cycles".into()),
+                Some(&JsonValue::Array(Vec::new()))
+            );
+            assert_eq!(
+                history.get(&"improvementEstablished".into()),
+                Some(&JsonValue::Bool(false))
+            );
+            let discovery = home.read_only(&mut home.command(&[
+                "discover",
+                "apps/core/Cargo.toml",
+                "docs/okf/memory.md",
+                "docs/okf/harness.md",
+                "docs/okf/product-direction.md",
+            ]));
+            assert_eq!(discovery.status.code(), Some(i32::from(EXIT_FAILURE)));
+            assert!(String::from_utf8_lossy(&discovery.stderr).contains("disabled"));
+            let results = home.read_only(&mut home.command(&["results"]));
+            assert!(results.status.success());
+            assert_eq!(
+                parse_json(std::str::from_utf8(&results.stdout).unwrap()).unwrap(),
+                JsonValue::Array(Vec::new())
+            );
+        }
+    }
+
+    #[test]
+    fn absent_legacy_and_disabled_settings_cannot_start_trials_or_create_a_session() {
+        let home = Home::new("disabled");
+        for settings in [
+            "{}",
+            r#"{"harness":{"enabled":true,"mode":"adaptive"}}"#,
+            r#"{"harness":{"enabled":false,"mode":"parallel","trials":true}}"#,
+            r#"{"harness":{"enabled":true,"mode":"disabled","trials":true}}"#,
+        ] {
+            home.settings(settings);
+            let override_ = r#"{"harness":{"enabled":true,"mode":"parallel","trials":true}}"#;
+            let preview = home.preview(override_);
+            assert_eq!(
+                preview.get(&"eligible".into()),
+                Some(&JsonValue::Bool(false))
+            );
+            assert_eq!(
+                preview.get(&"stop".into()),
+                Some(&JsonValue::String("disabled".into()))
+            );
+            let refused = home.read_only(
+                home.command(&["start", MANIFEST])
+                    .env("YCODING_CONFIG_CONTENT", override_),
+            );
+            assert_eq!(refused.status.code(), Some(i32::from(EXIT_FAILURE)));
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("disabled"));
+            assert!(refused.stdout.is_empty());
+        }
+    }
+
+    #[test]
+    fn trial_opt_in_must_come_from_the_operator_file_not_an_override_or_link() {
+        let home = Home::new("authority");
+        let enabled = r#"{"harness":{"enabled":true,"trials":true,"mode":"parallel"}}"#;
+        let external = home.0.join("extra.jsonc");
+        fs::write(&external, enabled).unwrap();
+        let result = home.read_only(
+            home.command(&["start", MANIFEST])
+                .env("YCODING_CONFIG", &external),
+        );
+        assert_eq!(result.status.code(), Some(i32::from(EXIT_FAILURE)));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("disabled"));
+        let config = home.0.join(".ycoding/config/ycoding.jsonc");
+        fs::hard_link(&external, &config).unwrap();
+        let preview = home.preview(enabled);
+        assert_eq!(
+            preview.get(&"stop".into()),
+            Some(&JsonValue::String("disabled".into()))
+        );
+        fs::remove_file(&config).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&external, &config).unwrap();
+            let preview = home.preview(enabled);
+            assert_eq!(
+                preview.get(&"stop".into()),
+                Some(&JsonValue::String("disabled".into()))
+            );
+            fs::remove_file(&config).unwrap();
+        }
+        home.settings(enabled);
+        let preview = home.preview(r#"{"harness":{"mode":"sequential"}}"#);
+        assert_eq!(
+            preview.get(&"stop".into()),
+            Some(&JsonValue::String("invalid_limits".into()))
+        );
+        let preview = home.preview(r#"{"harness":{"ceiling":{"agents":["review"],"skills":["review"],"scripts":["review"],"plugins":["review"]}}}"#);
+        assert_eq!(
+            preview.get(&"eligible".into()),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(
+            preview.get(&"reviewOnly".into()),
+            Some(&JsonValue::Array(
+                ["agents", "skills", "scripts", "plugins"]
+                    .into_iter()
+                    .map(|name| JsonValue::String(name.into()))
+                    .collect()
+            ))
+        );
+    }
+
+    #[test]
+    fn reloading_a_global_path_as_an_override_cannot_undo_revocation() {
+        let home = Home::new("revocation");
+        let initial = home.0.join(".ycoding/config/ycoding.json");
+        fs::write(&initial, r#"{"harness":{"trials":true,"mode":"parallel"}}"#).unwrap();
+        for revoked in [
+            r#"{"harness":{"trials":false}}"#,
+            r#"{"harness":{"mode":"disabled"}}"#,
+        ] {
+            home.settings(revoked);
+            let result = home.read_only(
+                home.command(&["start", MANIFEST])
+                    .env("YCODING_CONFIG", &initial),
+            );
+            assert_eq!(result.status.code(), Some(i32::from(EXIT_FAILURE)));
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("disabled"));
+        }
+    }
+
+    #[test]
+    fn trials_never_choose_adaptive_learning_without_an_explicit_mode() {
+        let home = Home::new("default-mode");
+        for (settings, expected) in [
+            (r#"{"harness":{"trials":true}}"#, "sequential"),
+            (
+                r#"{"harness":{"trials":true,"mode":"adaptive"}}"#,
+                "adaptive",
+            ),
+        ] {
+            home.settings(settings);
+            let preview = home.preview("{}");
+            assert_eq!(
+                preview.get(&"eligible".into()),
+                Some(&JsonValue::Bool(true))
+            );
+            let Some(JsonValue::Object(limits)) = preview.get(&"limits".into()) else {
+                panic!("missing effective limits")
+            };
+            assert_eq!(
+                limits.get(&"mode".into()),
+                Some(&JsonValue::String(expected.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn preview_prepares_the_committed_task_and_reports_only_effective_narrowed_limits() {
+        let home = Home::new("limits");
+        home.settings(r#"{"harness":{"enabled":true,"trials":true,"mode":"parallel","steps":3,"max_depth":3,"max_concurrency":7,"max_tokens":24000,"max_latency_ms":10000,"min_signals":1,"recall_limit":1,"max_attempts":7,"max_cost_microusd":250000,"ceiling":{"max_items":1,"max_item_bytes":240}}}"#);
+        let preview = home.preview(r#"{"harness":{"steps":2,"max_depth":9,"max_tokens":48000,"max_latency_ms":8000,"min_signals":0,"recall_limit":8,"max_cost_microusd":500000,"ceiling":{"max_items":2,"max_item_bytes":200}}}"#);
+        assert_eq!(
+            preview.get(&"eligible".into()),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(preview.get(&"stop".into()), Some(&JsonValue::Null));
+        let Some(JsonValue::Object(limits)) = preview.get(&"limits".into()) else {
+            panic!("missing effective limits")
+        };
+        assert_eq!(
+            limits.get(&"mode".into()),
+            Some(&JsonValue::String("parallel".into()))
+        );
+        for (name, value) in [
+            ("steps", 2),
+            ("maxDepth", 3),
+            ("maxConcurrency", 2),
+            ("maxTokens", 24000),
+            ("maxLatencyMs", 8000),
+            ("minSignals", 1),
+            ("recallLimit", 1),
+            ("maxAttempts", 7),
+            ("maxCostMicrousd", 250000),
+            ("maxItems", 1),
+            ("maxItemBytes", 200),
+        ] {
+            assert_eq!(
+                limits.get(&name.into()),
+                Some(&JsonValue::Number(f64::from(value))),
+                "{name}"
+            );
+        }
+        for (override_, stop) in [
+            (r#"{"harness":{"trials":false}}"#, "disabled"),
+            (r#"{"harness":{"enabled":false}}"#, "disabled"),
+            (r#"{"harness":{"mode":"disabled"}}"#, "disabled"),
+            (r#"{"harness":{"max_tokens":1}}"#, "token_limit"),
+            (r#"{"harness":{"max_attempts":1}}"#, "attempt_limit"),
+            (
+                r#"{"harness":{"min_signals":9999}}"#,
+                "insufficient_signals",
+            ),
+            (r#"{"harness":{"max_tokens":0}}"#, "invalid_limits"),
+            (r#"{"harness":{"trials":"yes"}}"#, "invalid_limits"),
+            (
+                r#"{"harness":{"ceiling":{"scripts":[" "]}}}"#,
+                "invalid_limits",
+            ),
+        ] {
+            let preview = home.preview(override_);
+            assert_eq!(
+                preview.get(&"eligible".into()),
+                Some(&JsonValue::Bool(false))
+            );
+            assert_eq!(
+                preview.get(&"stop".into()),
+                Some(&JsonValue::String(stop.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_inputs_are_usage_errors_not_task_or_service_requests() {
+        let home = Home::new("validation");
+        for args in [
+            &["preview"][..],
+            &["preview", "/private-detail/Cargo.toml"],
+            &["start", "../private-detail/Cargo.toml"],
+            &["start", "apps//Cargo.toml"],
+            &["preview", "apps/./Cargo.toml"],
+            &["start", "https://private-detail/Cargo.toml"],
+            &["start", "Cargo.lock"],
+            &["start", MANIFEST, "--service"],
+            &[
+                "start",
+                MANIFEST,
+                "--plugin-parent-fd",
+                "3",
+                "--plugin-parent-cleanup-fd",
+                "4",
+            ],
+            &["results", "../private-detail"],
+            &["cancel"],
+            &["cancel", "htr_short"],
+            &["cancel", "ses_0123456789abcdef0123456789"],
+            &["revert", "../private-detail", "x"],
+        ] {
+            let output = home.read_only(&mut home.command(args));
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(EXIT_USAGE)),
+                "{args:?}"
+            );
+            assert!(output.stdout.is_empty());
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("private-detail"));
+        }
+    }
+}
+
+#[test]
+fn native_trial_start_requires_an_idle_store_and_explicit_available_model() {
+    use std::ops::Bound::Unbounded;
+    use ycoding_core::{
+        resources::config::Roots,
+        ycoding_store::{
+            Metadata, Options, Store, native, resources::RequestTable, session::SessionTable,
+        },
+    };
+    let home = refinement::Home::new("start");
+    let roots = Roots::runtime(&home.0, &home.0, &Default::default()).unwrap();
+    roots.initialize().unwrap();
+    let database = roots.data.join("ycoding-local.redb");
+    let catalog = native::catalog(native::DatabaseKind::Core);
+    let uuid = ycoding_core::meeting::store::uuid()
+        .unwrap()
+        .replace('-', "");
+    let id = std::array::from_fn(|i| u8::from_str_radix(&uuid[i * 2..i * 2 + 2], 16).unwrap());
+    Store::initialize(&database, Options::core(), catalog, Metadata::new(id, 1))
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    let lease = fs::File::create_new(roots.data.join("runtime-local.lock")).unwrap();
+    let start = || home.command(&["start", "apps/core/Cargo.toml"]);
+    home.settings(r#"{"harness":{"enabled":true,"trials":true,"mode":"sequential"}}"#);
+    lease.try_lock().unwrap();
+    let busy = home.read_only(&mut start());
+    assert_eq!(busy.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("busy"));
+    lease.unlock().unwrap();
+    for configured in [
+        r#"{"harness":{"enabled":true,"trials":true,"mode":"sequential"}}"#,
+        r#"{"harness":{"enabled":true,"trials":true,"mode":"sequential"},"model":{"providerID":"openai","model":"gpt-4o","profile":"unavailable"}}"#,
+    ] {
+        home.settings(configured);
+        let before = tree(&roots.config);
+        let result = start().output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("model_unavailable"));
+        assert_eq!(tree(&roots.config), before);
+        assert!(!roots.data.join("refinement-v1").exists());
+        lease.try_lock().unwrap();
+        let store = Store::open(&database, Options::core(), catalog).unwrap();
+        let snapshot = store.client().snapshot().unwrap();
+        assert!(
+            snapshot
+                .scan::<SessionTable>(Unbounded, Unbounded, 1)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            snapshot
+                .scan::<RequestTable>(Unbounded, Unbounded, 1)
+                .unwrap()
+                .is_empty()
+        );
+        drop(snapshot);
+        store.shutdown().unwrap();
+        lease.unlock().unwrap();
+    }
+}
+
+#[test]
+fn local_discovery_reports_source_checks_without_claiming_model_attempts() {
+    use ycoding_core::{
+        session::refinement::{Limits, Mode, Task, discover},
+        tools::code_mode::Cancellation,
+        ycoding_schema::{JsonValue, parse_json},
+    };
+    let home = refinement::Home::new("source-checks");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    let data = home.0.join(".ycoding/data");
+    fs::create_dir(&data).unwrap();
+    let task = Task::prepare(root, Path::new("apps/core/Cargo.toml")).unwrap();
+    let history = discover(
+        &task,
+        &data,
+        [
+            "docs/okf/harness.md",
+            "docs/okf/product-direction.md",
+            "docs/okf/provider-usage.md",
+        ],
+        Limits {
+            mode: Mode::Adaptive,
+            max_attempts: 12,
+            ..Limits::default()
+        },
+        &Cancellation::default(),
+    )
+    .unwrap();
+    let cycle = history.active().unwrap();
+    assert_eq!(cycle.probes, 7);
+    let result = home.read_only(&mut home.command(&["results", &cycle.attempt]));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let JsonValue::Object(row) = parse_json(std::str::from_utf8(&result.stdout).unwrap()).unwrap()
+    else {
+        panic!("missing source receipt")
+    };
+    assert_eq!(
+        row.get(&"sourceChecks".into()),
+        Some(&JsonValue::Number(7.0))
+    );
+    for key in ["attempts", "tokens", "costMicrousd"] {
+        assert_eq!(row.get(&key.into()), Some(&JsonValue::Number(0.0)), "{key}");
+    }
+    assert_eq!(
+        row.get(&"improvementEstablished".into()),
+        Some(&JsonValue::Bool(false))
+    );
+    assert!(row.get(&"repository".into()).is_none());
+    let status = home.read_only(&mut home.command(&["status"]));
+    assert!(status.status.success());
+    let report = String::from_utf8(status.stdout).unwrap();
+    let line = report
+        .lines()
+        .find(|line| line.contains(&cycle.attempt))
+        .unwrap();
+    assert!(line.contains("7 local source checks"), "{line}");
+    assert!(line.contains("0 recorded model attempts"), "{line}");
+    assert!(!line.contains("no verified checks"));
+}
+
+#[test]
+fn native_trial_cli_cancels_only_the_reserved_owner_and_recovers_without_dispatch() {
+    use ycoding_core::{
+        session::refinement::{Limits, Mode, Stop, Task},
+        tools::code_mode::Cancellation,
+        ycoding_schema::{JsonValue, parse_json},
+    };
+    let home = refinement::Home::new("receipt");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    let task = Task::prepare(root, Path::new("apps/core/Cargo.toml")).unwrap();
+    let data = home.0.join(".ycoding/data");
+    fs::create_dir(&data).unwrap();
+    let reserve = || {
+        task.reserve(
+            &data,
+            Limits {
+                mode: Mode::Sequential,
+                ..Limits::default()
+            },
+            &Cancellation::default(),
+        )
+        .unwrap()
+    };
+    let ticket = reserve();
+    let id = ticket.id().to_owned();
+    let inspect = |id: &str| {
+        let result = home.read_only(&mut home.command(&["results", id]));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let JsonValue::Object(row) =
+            parse_json(std::str::from_utf8(&result.stdout).unwrap()).unwrap()
+        else {
+            panic!("missing single result")
+        };
+        assert_eq!(row.get(&"id".into()), Some(&JsonValue::String(id.into())));
+        assert_eq!(row.get(&"attempts".into()), Some(&JsonValue::Number(0.0)));
+        for key in ["tokens", "costMicrousd"] {
+            assert_eq!(row.get(&key.into()), Some(&JsonValue::Null), "{key}");
+        }
+        assert_eq!(
+            row.get(&"probes".into()),
+            Some(&JsonValue::Array(Vec::new()))
+        );
+        assert!(!row.iter().any(|(key, _)| matches!(
+            key.as_str(),
+            Some("ownerKey" | "repository" | "sessionID" | "input" | "answer")
+        )));
+        row
+    };
+    let first = inspect(&id);
+    assert_eq!(first.get(&"finishedMs".into()), Some(&JsonValue::Null));
+    let Some(JsonValue::Object(comparison)) = first.get(&"comparison".into()) else {
+        panic!("missing a scoped comparison for a reservation")
+    };
+    assert_eq!(
+        comparison.get(&"basis".into()),
+        Some(&JsonValue::String("paired_holdout".into()))
+    );
+    assert_eq!(
+        comparison.get(&"physical".into()),
+        Some(&JsonValue::Number(0.0))
+    );
+    assert_eq!(
+        comparison.get(&"pending".into()),
+        Some(&JsonValue::Number(1.0))
+    );
+    assert!(comparison.get(&"verified".into()).is_none());
+    assert!(comparison.get(&"effect".into()).is_none());
+    let state = home.read_only(&mut home.command(&["status"]));
+    assert!(state.status.success());
+    let state = String::from_utf8(state.stdout).unwrap();
+    assert!(state.contains(&id) && state.contains("running"));
+    assert!(state.contains("paired_holdout") && state.contains("missing_distinct_pair"));
+    assert!(state.contains("unreported tokens") && state.contains("estimated µUSD unreported"));
+    let stale = home.read_only(&mut home.command(&["revert", "unrecorded", "prior"]));
+    assert_eq!(stale.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
+    let unrelated = home.read_only(home.command(&["cancel", &id]).current_dir(&home.0));
+    assert!(!unrelated.status.success());
+    ticket.checkpoint().unwrap();
+    for _ in 0..2 {
+        let cancelled = home.command(&["cancel", &id]).output().unwrap();
+        assert!(cancelled.status.success());
+        assert_eq!(ticket.checkpoint(), Err(Stop::Cancelled));
+        assert_eq!(
+            inspect(&id).get(&"cancellationRequested".into()),
+            Some(&JsonValue::Bool(true))
+        );
+        let state = home.read_only(&mut home.command(&["status"]));
+        assert!(state.status.success());
+        assert!(String::from_utf8_lossy(&state.stdout).contains("cancellation requested"));
+    }
+    drop(ticket);
+    assert_eq!(
+        inspect(&id).get(&"stop".into()),
+        Some(&JsonValue::String("cancelled".into()))
+    );
+    let next = reserve();
+    assert_ne!(next.id(), id);
+    let stale = home.read_only(&mut home.command(&["cancel", &id]));
+    assert!(!stale.status.success());
+    next.checkpoint().unwrap();
+    let interrupted = next.id().to_owned();
+    drop(next);
+    assert_eq!(
+        inspect(&interrupted).get(&"stop".into()),
+        Some(&JsonValue::String("interrupted".into()))
+    );
+    assert!(!data.join("repositories").exists());
+}
+
+#[path = "support/launcher.rs"]
+mod launcher;
+
+mod trial_recovery {
+    use super::{launcher, now_ms};
+    use std::{fs, io::Read, ops::Bound::Unbounded, path::Path, time::Duration};
+    use ycoding_client::{Client, Endpoint, Scope, from_json, to_json};
+    use ycoding_core::{
+        exec,
+        meeting::store::uuid,
+        platform::{git, project_identity},
+        resources::{agent, config::Roots},
+        session::{lifecycle::Change, refinement, store::Service},
+        ycoding_schema::{
+            JsonPath, ObjectDecoder, ObjectEncoder, event, identifier::Generator, location, model,
+            parse_json, permission, provider, schema::AbsolutePath, session,
+        },
+        ycoding_store::{
+            Metadata, Options, Store, native,
+            project::Project,
+            resources::RequestTable,
+            session::{NewEvent, PendingTable, SessionTable},
+        },
+    };
+
+    const MANIFEST: &str = "apps/core/Cargo.toml";
+    const TITLE: &str = "Harness² local refinement";
+    const RENAMED: &str = "Review rebuild order";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Entry {
+        Startup,
+        Start,
+        Busy,
+        Renamed,
+    }
+
+    fn entropy<const N: usize>() -> [u8; N] {
+        let hex = uuid().unwrap().replace('-', "");
+        std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+    }
+
+    async fn first_read(endpoint: Endpoint, pid: u32, id: &session::Id) -> session::Info {
+        let client = Client::connect(endpoint).await.unwrap();
+        assert_eq!(client.pid(), pid);
+        let params = ObjectEncoder::new().field("sessionID", id).finish();
+        let reply = client
+            .call(
+                "session.get",
+                Scope::Session(id.as_lossless().to_utf8().unwrap()),
+                from_json(ObjectEncoder::new().field("params", &params).finish()),
+            )
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        ObjectDecoder::new(&to_json(reply).unwrap(), &JsonPath::default())
+            .unwrap()
+            .field("data")
+            .unwrap()
+    }
+
+    fn creation(root: &Path) -> (Project, NewEvent) {
+        let repo = project_identity::resolve(&git::Service::new(1024 * 1024), root).unwrap();
+        let location = location::Ref {
+            directory: AbsolutePath::new(repo.directory.to_str().unwrap()).unwrap(),
+            workspace_id: None,
+        };
+        let created = now_ms() as i64;
+        let project = Project {
+            id: repo.id.into(),
+            worktree: location.directory.as_lossless().clone(),
+            vcs: repo.vcs.map(|vcs| vcs.kind.as_str().into()),
+            name: None,
+            icon_url: None,
+            icon_url_override: None,
+            icon_color: None,
+            time_created: created,
+            time_updated: created,
+            time_initialized: None,
+            sandboxes: Vec::new(),
+            commands: None,
+        };
+        let mut generator = Generator::default();
+        let id = session::Id::create(&mut generator, created as f64, entropy()).unwrap();
+        let model = model::Ref {
+            id: "gpt-6-astra".into(),
+            provider_id: provider::Id("openai".into()),
+            variant: None,
+            profile: None,
+        };
+        let ceiling = vec![permission::Rule {
+            action: "*".into(),
+            resource: "*".into(),
+            effect: permission::Effect("deny".into()),
+        }];
+        let event = NewEvent {
+            id: event::Id::create(&mut generator, created as f64, entropy())
+                .unwrap()
+                .into_lossless(),
+            aggregate_id: id.as_lossless().clone(),
+            created,
+            type_: "session.created.2".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", &id)
+                .field("projectID", &project.id)
+                .field("scope", &session::Scope::Bound)
+                .field("location", &location)
+                .field("agent", agent::DEFAULT_ID)
+                .field("model", &model)
+                .field("permissionCeiling", &ceiling)
+                .field("title", TITLE)
+                .field("created", &(created as f64))
+                .finish(),
+        };
+        (project, event)
+    }
+
+    fn exercise(entry: Entry) {
+        let path = std::env::temp_dir().join(uuid().unwrap());
+        fs::create_dir(&path).unwrap();
+        let directory = launcher::Directory(path);
+        let roots = Roots::development(&directory.0).unwrap();
+        roots.initialize().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let task = refinement::Task::prepare(root, Path::new(MANIFEST)).unwrap();
+        let database = roots.data.join("ycoding-local.redb");
+        let lease = fs::File::create_new(roots.data.join("runtime-local.lock")).unwrap();
+        lease.try_lock().unwrap();
+        let catalog = native::catalog(native::DatabaseKind::Core);
+        let db = Store::initialize(
+            &database,
+            Options::core(),
+            catalog,
+            Metadata::new(entropy(), 1),
+        )
+        .unwrap();
+        let store = Service::for_refinement(db.client());
+        let driver = exec::build_runtime().unwrap();
+        let (project, event) = creation(root);
+        let id = session::Id::new(event.aggregate_id.clone()).unwrap();
+        driver
+            .block_on(store.record_project(project, None))
+            .unwrap();
+        let owner = driver
+            .block_on(refinement::begin_owner(&roots.data, &store, &task, &event))
+            .unwrap();
+        let created = driver.block_on(store.create(event)).unwrap();
+        assert!(
+            created.id == id && created.time.archived.is_none() && created.time.removed.is_none()
+        );
+        if entry == Entry::Renamed {
+            assert!(
+                driver
+                    .block_on(store.change(&id, Change::Rename(RENAMED.into())))
+                    .unwrap()
+            );
+        }
+        let before = store.log(&id, None, 3).unwrap();
+        drop(store);
+        db.shutdown().unwrap();
+        lease.unlock().unwrap();
+        let held = (entry == Entry::Busy).then_some(owner);
+        let mut command = directory.command("", "local");
+        command
+            .current_dir(root)
+            .env("CFFIXED_USER_HOME", directory.0.join("home"))
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("YCODING_DISABLE_AUTOUPDATE", "1")
+            .env("YCODING_DISABLE_UPDATE_CHECK", "1");
+        let observed = if entry == Entry::Start {
+            fs::write(
+                roots.config.join("ycoding.jsonc"),
+                r#"{"harness":{"enabled":true,"trials":true,"mode":"sequential"}}"#,
+            )
+            .unwrap();
+            let mut child = launcher::Runtime::spawn(command, &["harness", "start", MANIFEST]);
+            assert_eq!(child.wait().code(), Some(1));
+            let mut error = String::new();
+            child
+                .child
+                .stderr
+                .take()
+                .unwrap()
+                .take(8192)
+                .read_to_string(&mut error)
+                .unwrap();
+            assert!(error.contains("model_unavailable"));
+            None
+        } else {
+            let password = uuid().unwrap();
+            command.env("YCODING_PASSWORD", &password);
+            let mut child = launcher::Runtime::spawn(
+                command,
+                &["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"],
+            );
+            let url = launcher::string(&parse_json(&child.ready()).unwrap(), "url");
+            assert!(url.starts_with("http://127.0.0.1:"));
+            let endpoint = Endpoint::explicit(&url, Some(password)).unwrap();
+            let info = driver
+                .block_on(exec::timeout(
+                    Duration::from_secs(20),
+                    first_read(endpoint, child.child.id(), &id),
+                ))
+                .unwrap();
+            drop(child.child.stdin.take());
+            assert!(child.wait().success());
+            Some(info)
+        };
+        drop(held);
+        lease.try_lock().unwrap();
+        let db = Store::open(&database, Options::core(), catalog).unwrap();
+        let store = Service::for_refinement(db.client());
+        let info = store.get(&id).unwrap().unwrap();
+        assert!(
+            observed.is_none_or(|live| live == info),
+            "first Session read disagrees with the closed store"
+        );
+        let log = store.log(&id, None, 4).unwrap();
+        if matches!(entry, Entry::Busy | Entry::Renamed) {
+            assert!(info.time.archived.is_none() && info.time.removed.is_none() && log == before);
+            let (cause, title) = if entry == Entry::Busy {
+                ("cause=busy", TITLE)
+            } else {
+                ("cause=scope", RENAMED)
+            };
+            assert_eq!(info.title.as_str(), Some(title));
+            let records = fs::read_to_string(roots.log.join("ycoding-local.log")).unwrap();
+            assert!(
+                records
+                    .lines()
+                    .any(|line| line.contains("stage=refinement_recovery") && line.contains(cause)),
+                "missing deferred recovery: {cause}"
+            );
+        } else {
+            assert!(
+                info.time.archived.is_some() && info.time.removed.is_some(),
+                "abandoned trial still in workspace"
+            );
+            assert_eq!(log.events.len(), 2);
+            assert!(log.events.starts_with(&before.events));
+            assert_eq!(
+                log.events[1].event.0.event_type.as_str(),
+                Some("session.archived")
+            );
+        }
+        let snapshot = db.client().snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .scan::<SessionTable>(Unbounded, Unbounded, 2)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            snapshot
+                .scan::<PendingTable>(Unbounded, Unbounded, 1)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            snapshot
+                .scan::<RequestTable>(Unbounded, Unbounded, 1)
+                .unwrap()
+                .is_empty()
+        );
+        drop(snapshot);
+        drop(store);
+        db.shutdown().unwrap();
+        assert!(
+            refinement::results(&roots.data, task.repository())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn startup_retires_abandoned_owner_before_serving() {
+        exercise(Entry::Startup);
+    }
+
+    #[test]
+    fn start_retires_abandoned_owner_before_model_preflight() {
+        exercise(Entry::Start);
+    }
+
+    #[test]
+    fn startup_serves_while_trial_owner_is_busy() {
+        exercise(Entry::Busy);
+    }
+
+    #[test]
+    fn startup_serves_without_retiring_changed_owner() {
+        exercise(Entry::Renamed);
+    }
+
+    #[test]
+    fn discover_refuses_queued_input_before_reservation_with_a_free_lease() {
+        use ycoding_client::Location;
+        use ycoding_core::ycoding_schema::{
+            JsonValue, schema::NonNegativeInt, session_delivery::Delivery, session_message,
+            session_pending,
+        };
+
+        const INPUT: &str = "Keep this prompt queued until I resume it.";
+        let path = std::env::temp_dir().join(uuid().unwrap());
+        fs::create_dir(&path).unwrap();
+        let directory = launcher::Directory(path);
+        let roots = Roots::development(&directory.0).unwrap();
+        let project = directory.0.join("project");
+        fs::create_dir(&project).unwrap();
+        assert_eq!(
+            launcher::runtime_binary(),
+            Path::new(env!("CARGO_BIN_EXE_ycoding-runtime"))
+        );
+        let command = || {
+            let mut command = directory.command(env!("CARGO_PKG_VERSION"), "local");
+            command
+                .env("CFFIXED_USER_HOME", directory.0.join("home"))
+                .env("YCODING_DISABLE_AUTOUPDATE", "1")
+                .env("YCODING_DISABLE_UPDATE_CHECK", "1")
+                .env("GIT_OPTIONAL_LOCKS", "0");
+            command
+        };
+        let password = uuid().unwrap();
+        let mut serve = command();
+        serve
+            .current_dir(&project)
+            .env("YCODING_PASSWORD", &password);
+        let mut runtime = launcher::Runtime::spawn(
+            serve,
+            &["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"],
+        );
+        let url = launcher::string(&parse_json(&runtime.ready()).unwrap(), "url");
+        assert!(url.starts_with("http://127.0.0.1:"));
+        let endpoint = Endpoint::explicit(&url, Some(password)).unwrap();
+        let (id, input, admitted) = exec::build_runtime()
+            .unwrap()
+            .block_on(exec::timeout(Duration::from_secs(30), async {
+                let client = Client::connect(endpoint).await.unwrap();
+                assert_eq!(client.pid(), runtime.child.id());
+                let call = async |name: &str, scope: Scope, body: JsonValue| -> JsonValue {
+                    let result = client.call(name, scope, from_json(body)).await.unwrap();
+                    ObjectDecoder::new(&to_json(result).unwrap(), &JsonPath::default())
+                        .unwrap()
+                        .field("data")
+                        .unwrap()
+                };
+                let created = call(
+                    "session.create",
+                    Scope::Location(Location {
+                        directory: project.to_str().unwrap().into(),
+                        workspace_id: None,
+                    }),
+                    parse_json(r#"{"payload":{"title":"Queued discovery control"}}"#).unwrap(),
+                )
+                .await;
+                let owner = launcher::string(&created, "id");
+                let params = ObjectEncoder::new()
+                    .field("sessionID", owner.as_str())
+                    .finish();
+                let payload = ObjectEncoder::new()
+                    .field("text", INPUT)
+                    .field("delivery", "queue")
+                    .field("resume", &false)
+                    .finish();
+                let receipt = call(
+                    "session.prompt",
+                    Scope::Session(owner.clone()),
+                    ObjectEncoder::new()
+                        .field("params", &params)
+                        .field("payload", &payload)
+                        .finish(),
+                )
+                .await;
+                assert_eq!(launcher::string(&receipt, "sessionID"), owner);
+                assert_eq!(launcher::string(&receipt, "delivery"), "queue");
+                assert_eq!(launcher::string(&receipt, "type"), "user");
+                let input = session_message::Id::new(launcher::string(&receipt, "id")).unwrap();
+                let admitted = ObjectDecoder::new(&receipt, &JsonPath::default())
+                    .unwrap()
+                    .field::<NonNegativeInt>("admittedSeq")
+                    .unwrap()
+                    .get();
+                let active =
+                    call("session.active", Scope::Machine, parse_json("{}").unwrap()).await;
+                assert!(matches!(active, JsonValue::Object(rows) if rows.is_empty()));
+                client.shutdown().await.unwrap();
+                (session::Id::new(owner).unwrap(), input, admitted)
+            }))
+            .unwrap();
+        drop(runtime.child.stdin.take());
+        assert!(runtime.wait().success());
+        drop(runtime);
+
+        let database = roots.data.join("ycoding-local.redb");
+        let lease = fs::OpenOptions::new()
+            .write(true)
+            .open(roots.data.join("runtime-local.lock"))
+            .unwrap();
+        let inspect = || {
+            lease.try_lock().expect("the runtime lease must be free");
+            let db = Store::open(
+                &database,
+                Options::core(),
+                native::catalog(native::DatabaseKind::Core),
+            )
+            .unwrap();
+            let store = Service::for_refinement(db.client());
+            let index = store.index_snapshot().unwrap();
+            assert_eq!(index.len(), 1);
+            assert!(index.activity.running.is_empty());
+            assert!(index.status.active_tasks.is_empty());
+            assert!(index.status.active_goal_sessions.is_empty());
+            assert!(index.status.durable_waiting.is_empty());
+            assert_eq!(index.status.pending_sessions.len(), 1);
+            assert!(index.status.pending_sessions.contains(id.as_lossless()));
+            let pending = store.pending(&input).unwrap().unwrap();
+            let session_pending::LegacyInfo::User(user) = pending.info().unwrap() else {
+                panic!("lost queued user input")
+            };
+            assert_eq!(user.session_id, id);
+            assert_eq!(user.id, input);
+            assert_eq!(user.delivery, Delivery::Queue);
+            assert_eq!(user.data.text.as_str(), Some(INPUT));
+            let receipt = store.admission(&id, &input, "user").unwrap().unwrap();
+            assert_eq!(pending.admitted_seq, admitted);
+            assert_eq!(receipt.admitted_seq, admitted);
+            assert!(store.message(&input).unwrap().is_none());
+            let log = store.log(&id, None, 16).unwrap();
+            assert_eq!(log.events.last().map(|entry| entry.seq), log.watermark);
+            assert!(log.events.iter().any(|e| e.seq == admitted
+                && e.event.0.event_type.as_str() == Some("session.input.admitted")));
+            assert!(!log.events.iter().any(|e| matches!(
+                e.event.0.event_type.as_str(),
+                Some(
+                    "session.input.promoted"
+                        | "session.input.consumed"
+                        | "session.execution.started"
+                        | "session.step.started"
+                )
+            )));
+            let snapshot = db.client().snapshot().unwrap();
+            assert_eq!(
+                snapshot
+                    .scan::<PendingTable>(Unbounded, Unbounded, 2)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(
+                snapshot
+                    .scan::<RequestTable>(Unbounded, Unbounded, 1)
+                    .unwrap()
+                    .is_empty()
+            );
+            let info = store.get(&id).unwrap().unwrap();
+            drop((snapshot, index, store));
+            db.shutdown().unwrap();
+            lease.unlock().unwrap();
+            (info, log, pending, receipt)
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let task = refinement::Task::prepare(root, Path::new(MANIFEST)).unwrap();
+        fs::write(
+            roots.config.join("ycoding.jsonc"),
+            r#"{"harness":{"enabled":true,"trials":true,"mode":"adaptive","max_attempts":12}}"#,
+        )
+        .unwrap();
+        let before = inspect();
+        let budget = roots.data.join("refinement-v1");
+        assert!(!budget.try_exists().unwrap());
+        for _ in 0..2 {
+            let result = command()
+                .current_dir(root)
+                .args([
+                    "harness",
+                    "discover",
+                    MANIFEST,
+                    "docs/okf/harness.md",
+                    "docs/okf/product-direction.md",
+                    "docs/okf/provider-usage.md",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(inspect(), before, "discovery changed the queued Session");
+            assert_eq!(
+                result.status.code(),
+                Some(i32::from(ycoding_runtime::launch::EXIT_FAILURE))
+            );
+            assert!(result.stdout.is_empty());
+            assert_eq!(
+                std::str::from_utf8(&result.stderr).unwrap().trim(),
+                "Harness trial: busy"
+            );
+            assert!(
+                !budget.try_exists().unwrap(),
+                "busy discovery entered the reservation path"
+            );
+            assert!(
+                refinement::results(&roots.data, task.repository())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                refinement::learning(&roots.data, task.repository())
+                    .unwrap()
+                    .cycles
+                    .is_empty()
+            );
+        }
+    }
+}
+
 fn now_ms() -> u128 {
     std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()
 }

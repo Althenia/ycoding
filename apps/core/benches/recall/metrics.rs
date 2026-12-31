@@ -97,6 +97,9 @@ impl Tally {
             "retrieval_coverage": rate(self.covered, self.positives),
             "relevant_coverage": rate(self.relevant_covered, self.positives),
             "negatives": self.negatives,
+            "negative_false_positives": false_positives,
+            "positive_abstentions": self.positives - self.covered,
+            "top_match_correct": self.correct_top_match,
             "abstention": [self.abstained, self.negatives],
             "false_positive_rate": rate(false_positives, self.negatives),
             "correct_rejection_rate": rate(self.abstained, self.negatives),
@@ -104,8 +107,29 @@ impl Tally {
             "activation_coverage": rate(fired, self.queries),
             "activation_precision": rate(self.correct_top_match, fired),
             "activation_accuracy": rate(self.correct_top_match + self.abstained, self.queries),
+            "wilson_95": {
+                "precision_at_1": wilson(self.correct_top_match, self.positives),
+                "false_positive_rate": wilson(false_positives, self.negatives),
+                "positive_abstention_rate": wilson(self.positives - self.covered, self.positives),
+            },
         })
     }
+}
+
+pub fn wilson(successes: usize, total: usize) -> Option<[f64; 2]> {
+    if total == 0 {
+        return None;
+    }
+    let n = total as f64;
+    let p = successes as f64 / n;
+    let z = 1.959963984540054;
+    let correction = z * z / n;
+    let center = (p + correction / 2.0) / (1.0 + correction);
+    let margin = z * ((p * (1.0 - p) + correction / 4.0) / n).sqrt() / (1.0 + correction);
+    Some([
+        round((center - margin).max(0.0)),
+        round((center + margin).min(1.0)),
+    ])
 }
 
 fn round(value: f64) -> f64 {
@@ -138,17 +162,55 @@ pub fn summarize<'a>(rows: impl Iterator<Item = (&'a Query, &'a Vec<String>)>) -
 pub struct Usage {
     pub cpu_ms: u128,
     pub peak_rss_bytes: u64,
+    pub cpu_us: u128,
+    pub read_blocks: Option<u64>,
+    pub written_blocks: Option<u64>,
 }
 
 pub fn usage() -> Usage {
+    measured_usage().expect("process resource accounting unavailable")
+}
+
+#[cfg(unix)]
+pub fn measured_usage() -> Option<Usage> {
     let mut raw: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut raw) };
-    let ms = |t: libc::timeval| t.tv_sec as u128 * 1000 + t.tv_usec as u128 / 1000;
-    let scale = if cfg!(target_os = "macos") { 1 } else { 1024 };
-    Usage {
-        cpu_ms: ms(raw.ru_utime) + ms(raw.ru_stime),
-        peak_rss_bytes: raw.ru_maxrss as u64 * scale,
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut raw) } != 0 {
+        return None;
     }
+    let us = |t: libc::timeval| t.tv_sec as u128 * 1_000_000 + t.tv_usec as u128;
+    let cpu_us = us(raw.ru_utime) + us(raw.ru_stime);
+    let scale = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    Some(Usage {
+        cpu_us,
+        cpu_ms: cpu_us / 1_000,
+        peak_rss_bytes: u64::try_from(raw.ru_maxrss).ok()?.checked_mul(scale)?,
+        read_blocks: u64::try_from(raw.ru_inblock).ok(),
+        written_blocks: u64::try_from(raw.ru_oublock).ok(),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn measured_usage() -> Option<Usage> {
+    None
+}
+
+pub fn measured_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    let mut bytes = 0u64;
+    for entry in std::fs::read_dir(path)? {
+        let path = entry?.path();
+        let info = std::fs::symlink_metadata(&path)?;
+        let size = if info.is_dir() {
+            measured_bytes(&path)?
+        } else if info.is_file() {
+            info.len()
+        } else {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        };
+        bytes = bytes
+            .checked_add(size)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+    }
+    Ok(bytes)
 }
 
 pub fn directory_bytes(path: &std::path::Path) -> u64 {

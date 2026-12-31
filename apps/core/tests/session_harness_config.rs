@@ -15,6 +15,25 @@ fn absent_configuration_leaves_the_harness_off() {
 }
 
 #[test]
+fn a_strategy_or_limits_alone_never_opt_in_to_learning() {
+    for document in [
+        "{}",
+        r#"{"mode":"adaptive"}"#,
+        r#"{"mode":"parallel"}"#,
+        r#"{"mode":"sequential"}"#,
+        r#"{"max_depth":2}"#,
+        r#"{"trials":true}"#,
+        r#"{"trials":false}"#,
+    ] {
+        let config = layers(&[document]);
+        assert!(
+            !resolve(config.iter()).unwrap().unwrap().active(),
+            "{document}"
+        );
+    }
+}
+
+#[test]
 fn explicit_switch_controls_the_harness_independently_of_mode() {
     let values = layers(&[
         r#"{"enabled":false,"mode":"parallel"}"#,
@@ -38,7 +57,7 @@ fn settings_removed_with_the_task_loop_are_accepted_and_change_nothing() {
         resolve(values.iter()).unwrap().unwrap(),
         Resolved::default()
     );
-    assert!(Resolved::default().active());
+    assert!(!Resolved::default().active());
     let decoded = decode_document(
         r#"{"harness":{"mode":"adaptive","steps":3,"max_concurrency":4,"max_depth":2,"max_tokens":9,"max_latency_ms":9,"min_signals":0,"recall_limit":1,"ceiling":{"skills":["a"],"max_items":8}}}"#,
         "fixture.jsonc",

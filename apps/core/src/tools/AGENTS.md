@@ -5,7 +5,7 @@
 ## Owns
 
 - The `Tool` trait and `Registry` (`registry/`), tool-call materialization and output storage (`materialization/`), external tool invocations (`external.rs`).
-- Built-in tools and their definitions (`builtin/`): `shell`, `edit`, `patch`, `read`, `webfetch`, `websearch`, `memory`, `subagent*`, `project`, `goal`, `session_control`, `question`, `todowrite`, `task_complete`, `skill`, `worktree`, `lsp`, `interaction`. The separate `browser` and `computer` adapters are not registered in the production agent catalog.
+- Built-in tools and their definitions (`builtin/`): `shell`, `edit`, `patch`, `read`, `webfetch`, `websearch`, `memory`, `subagent*`, `project`, `goal`, `session_control`, `question`, `todowrite`, `task_complete`, `skill`, `worktree`, `lsp`, `interaction`, `image_gen`, `video_gen`. The separate `browser` and `computer` adapters are not registered in the production agent catalog.
 - Code Mode, an in-process interpreter exposing the Session's tools through `execute` (`code_mode/`), and the policy services (`policy/`, see its [guide](./policy/AGENTS.md)).
 
 It does not own shell, filesystem, PTY or browser effects (`../platform`), guardrail classification (`../process`) or Session execution (`../session`); the runner records `session.tool.success` or `session.tool.failed`.
@@ -18,6 +18,8 @@ It does not own shell, filesystem, PTY or browser effects (`../platform`), guard
 | `context/` | `Context` for a call and `LeafPolicy` (`assert`, `reserve`, `admit`). |
 | `builtin/*.rs`, `*.tool.json` | One module per tool; a `.tool.json` file is the model-visible definition loaded with `include_str!`. `websearch.rs` builds its definition in Rust. |
 | `builtin/antigravity*` | Antigravity CLI (`acp`) catalog, subscription checks, and launch settings. |
+| `builtin/image_gen/` | Select a subscription, authorize ordered sources, verify and deliver one managed original. Saving never starts a provider. |
+| `builtin/video_gen/` | Session jobs, Flow transfers, verification, private artifact reads, recovery and retirement. Persist submission intent before Generate. Never resubmit on resume. |
 | `code_mode/` | Parser, evaluator, standard library, OpenAPI tools, RegExp bridge. |
 | `materialization/`, `external.rs` | Before and after hooks, oversized output storage, external invocations. |
 

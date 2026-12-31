@@ -9,7 +9,7 @@ use crate::{
         projector::{self, random_event_id},
         prompt_cache::sha256,
         review::{self, DeliveryError, RecoveryResolution},
-        review_fold,
+        review_fold, store,
         usage_attribution::{self, Attribution},
     },
     skip,
@@ -28,6 +28,42 @@ use ycoding_store::{
 };
 
 const TASKS: &str = "managed task recovery";
+const RECOVERY_BATCH: usize = 128;
+
+pub(super) fn registered_tasks(
+    sessions: &store::Service,
+    include_pending: bool,
+) -> Result<Vec<Task>, ycoding_store::Error> {
+    let index = sessions.index_snapshot()?;
+    let status = &index.status;
+    let pending = status
+        .pending_sessions
+        .iter()
+        .filter(|id| !status.active_tasks.contains_key(*id) && index.tasks.get(id).is_some());
+    let mut ids = status
+        .active_tasks
+        .keys()
+        .chain(include_pending.then_some(pending).into_iter().flatten());
+    let mut rows = Vec::new();
+    loop {
+        let batch = ids.by_ref().take(RECOVERY_BATCH).collect::<Vec<_>>();
+        if batch.is_empty() {
+            break;
+        }
+        let snapshot = sessions.client.snapshot()?;
+        for id in batch {
+            if let Some(row) = skip::get::<TaskTable>(&snapshot, &key(id), TASKS)?
+                && index
+                    .tasks
+                    .get(id)
+                    .is_some_and(|task| task.revision.get() == row.revision)
+            {
+                rows.push(row);
+            }
+        }
+    }
+    Ok(rows)
+}
 
 pub(super) fn skip_failed<T>(
     session: &LosslessString,
@@ -125,19 +161,16 @@ impl Service {
     }
 
     async fn active_tasks(&self) -> Result<Vec<Task>, Error> {
-        let client = self.sessions.client.clone();
+        let sessions = self.sessions.clone();
         Ok(
             crate::exec::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
-                let mut rows = skip::all::<TaskTable>(&client.snapshot()?, TASKS)?
-                    .into_iter()
-                    .filter(|row| {
-                        matches!(
-                            row.state.as_str(),
-                            Some("starting" | "running" | "waiting" | "cancelling")
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                rows.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+                let mut rows = registered_tasks(&sessions, false)?;
+                rows.retain(|row| {
+                    matches!(
+                        row.state.as_str(),
+                        Some("starting" | "running" | "waiting" | "cancelling")
+                    )
+                });
                 Ok(rows)
             })
             .await
@@ -657,10 +690,10 @@ impl Service {
     }
 
     pub async fn recover(&self) -> Result<usize, Error> {
-        let client = self.sessions.client.clone();
+        let sessions = self.sessions.clone();
         let rows =
             crate::exec::spawn_blocking(move || -> Result<Vec<Task>, ycoding_store::Error> {
-                let mut rows = skip::all::<TaskTable>(&client.snapshot()?, TASKS)?;
+                let mut rows = registered_tasks(&sessions, true)?;
                 rows.sort_by(|left, right| {
                     (left.time_created, &left.session_id)
                         .cmp(&(right.time_created, &right.session_id))

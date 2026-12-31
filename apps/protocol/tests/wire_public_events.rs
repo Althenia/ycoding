@@ -200,3 +200,16 @@ fn raw_upload_corpus_preserves_octets_offsets_and_byte_bounds() {
         WireError("count constraint")
     );
 }
+
+#[test]
+fn recall_source_ranks_and_passage_coordinates_are_not_unknown_fields() {
+    let control = [0x20, 0];
+    assert_eq!(
+        decode_strict::<v5::RecallScores>(&control).unwrap().rank,
+        Some(0)
+    );
+    let ranked = [0x20, 0, 0x28, 4, 0x30, 1, 0x38, 3, 0x40, 24, 0x48, 79];
+    let decoded = decode_strict::<v5::RecallScores>(&ranked).expect("ranked passage coordinates");
+    assert_eq!(decoded.encode_to_vec(), ranked);
+    assert!(decode_strict::<v5::RecallScores>(&[0x28, 0]).is_err());
+}

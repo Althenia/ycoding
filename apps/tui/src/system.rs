@@ -102,6 +102,30 @@ pub(crate) fn title(app: &App, command: Command) -> Option<String> {
         Command::ThemeLock if app.settings.theme_mode().is_some() => "Unlock theme mode".into(),
         Command::ThemeLock => "Lock theme mode".into(),
         Command::TerminalTitle => toggle(app.settings.terminal_title(), "terminal title"),
+        Command::LandscapeMotion => if app.settings.landscape("motion") {
+            "Pause landscapes"
+        } else {
+            "Resume landscapes"
+        }
+        .into(),
+        Command::WorkspaceIndex => if app.landscape_home() {
+            "Return to Chat with sidebar"
+        } else if app.settings.landscape("index") {
+            "Collapse workspace sidebar"
+        } else {
+            "Expand workspace sidebar"
+        }
+        .into(),
+        Command::Landscape => if app.landscape_home() && app.settings.landscape("home")
+            || !app.landscape_home()
+                && app.settings.landscape("sidebar")
+                && app.settings.landscape("index")
+        {
+            "Fold landscape"
+        } else {
+            "Show landscape"
+        }
+        .into(),
         Command::Animations => toggle(app.settings.animations(), "animations"),
         Command::FileContext => toggle(app.settings.file_context(), "file context"),
         Command::DiffWrap => toggle(app.settings.diff_wrap(), "diff wrapping"),

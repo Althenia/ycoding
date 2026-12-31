@@ -689,6 +689,7 @@ impl Shared {
     pub(super) async fn provider_attempt(
         self: &Arc<Self>,
         attempt: v6::ProviderAttempt,
+        on_enqueue: Option<process::OnEnqueue>,
     ) -> Result<
         (
             u64,
@@ -704,6 +705,7 @@ impl Shared {
         self.send_request(Request::Provider {
             id: request,
             attempt,
+            on_enqueue,
             reply,
         })
         .await?;
@@ -734,6 +736,7 @@ impl Shared {
     pub(super) async fn language(
         self: &Arc<Self>,
         attempt: v6::LanguageAttempt,
+        on_enqueue: Option<process::OnEnqueue>,
     ) -> Result<ycoding_ai::route::LanguageParts, Failed> {
         if !self.trusted {
             return Err(Error::Unauthorized.into());
@@ -747,6 +750,7 @@ impl Shared {
         let (ready, started) = oneshot::channel();
         self.send_request(Request::Language {
             attempt: v6::LanguageAttempt { request, ..attempt },
+            on_enqueue,
             ready,
             parts,
             credits: credits.clone(),
@@ -1997,6 +2001,7 @@ pub(super) enum Request {
     Provider {
         id: u64,
         attempt: v6::ProviderAttempt,
+        on_enqueue: Option<process::OnEnqueue>,
         reply: oneshot::Sender<Result<Vec<ycoding_schema::JsonValue>, Error>>,
     },
     ProviderCancel(u64),
@@ -2006,6 +2011,7 @@ pub(super) enum Request {
     },
     Language {
         attempt: v6::LanguageAttempt,
+        on_enqueue: Option<process::OnEnqueue>,
         ready: oneshot::Sender<Result<(), Failed>>,
         parts: mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
         credits: Arc<maitake_sync::Semaphore>,
@@ -2343,17 +2349,31 @@ impl Owner {
         Ok(())
     }
     async fn send(&self, body: v6::host_frame::Body) -> Result<(), Error> {
+        self.send_observed(body, None).await
+    }
+    async fn send_observed(
+        &self,
+        body: v6::host_frame::Body,
+        on_enqueue: Option<process::OnEnqueue>,
+    ) -> Result<(), Error> {
         let frame = v6::HostFrame {
             generation: self.generation.clone(),
             body: Some(body),
         };
         if let Some(parent) = &self.parent {
-            return parent.send(frame).await;
+            parent.send(frame).await?;
+            if let Some(enqueued) = on_enqueue {
+                enqueued();
+            }
+            return Ok(());
         }
         let bytes = wire::encode(&frame)?;
         timeout(
             self.options.write,
-            self.process.as_ref().ok_or(Error::Stopped)?.write(bytes),
+            self.process
+                .as_ref()
+                .ok_or(Error::Stopped)?
+                .write_observed(bytes, on_enqueue),
         )
         .await
         .map_err(|_| Error::UnknownOutcome)?
@@ -2904,7 +2924,12 @@ impl Owner {
                             break error;
                         }
                     }
-                    Ok(Request::Provider { id, attempt, reply }) => {
+                    Ok(Request::Provider {
+                        id,
+                        attempt,
+                        on_enqueue,
+                        reply,
+                    }) => {
                         if stopping.is_some() || !self.shared.accepting.load(Ordering::Acquire) {
                             let _ = reply.send(Err(Error::Stopped));
                             continue;
@@ -2921,10 +2946,13 @@ impl Owner {
                             },
                         );
                         if let Err(error) = self
-                            .send(v6::host_frame::Body::Provider(v6::ProviderRequest {
-                                request: id,
-                                attempt,
-                            }))
+                            .send_observed(
+                                v6::host_frame::Body::Provider(v6::ProviderRequest {
+                                    request: id,
+                                    attempt,
+                                }),
+                                on_enqueue,
+                            )
                             .await
                         {
                             break error;
@@ -2952,6 +2980,7 @@ impl Owner {
                     }
                     Ok(Request::Language {
                         attempt,
+                        on_enqueue,
                         ready,
                         parts,
                         credits,
@@ -2983,7 +3012,10 @@ impl Owner {
                         pending.grant(request, &self.shared).await;
                         self.languages.insert(request, pending);
                         if let Err(error) = self
-                            .send(v6::host_frame::Body::LanguageAttempt(attempt))
+                            .send_observed(
+                                v6::host_frame::Body::LanguageAttempt(attempt),
+                                on_enqueue,
+                            )
                             .await
                         {
                             break error;
@@ -3553,6 +3585,298 @@ impl Owner {
     }
 }
 
+#[cfg(all(test, unix))]
+mod telemetry_dispatch {
+    use super::*;
+    use crate::{
+        extension::{language, provider},
+        session::recall::replay::telemetry_exposure::Workspace,
+        tools::policy::helper::telemetry_helpers::{models, resolved},
+    };
+    use futures_util::future::{Either, join, poll_fn, select, select_all};
+    use std::{future::Future, task::Poll};
+    use ycoding_ai::{
+        llm,
+        route::{Executor, Handoff, Inclusion, Transport},
+    };
+
+    async fn capture(
+        workspace: &Workspace,
+        language: bool,
+        mut command: process::Command,
+    ) -> (Owner, mpsc::Receiver<RequestItem>, llm::Request) {
+        let directory = workspace.configuration.roots().home.clone();
+        let executable = command.program.clone().into();
+        let args = command.args.clone();
+        command.cwd = Some(directory.clone());
+        command.stdout = process::Output::Ignore;
+        let mut process = process::spawn(command).await.unwrap();
+        let generation = crate::platform::identifier("ext_").unwrap();
+        let package = "aisdk:@ai-sdk/openai";
+        let families = vec![FamilyGrant {
+            family: v6::CapabilityFamily::Providers,
+            scopes: vec![package.into()],
+            action: "extension.provider".into(),
+            resources: vec!["providers".into()],
+        }];
+        let (sender, receiver) = mpsc::unbounded();
+        let shared = Arc::new(Shared {
+            sender,
+            sender_budget: Arc::new(maitake_sync::Semaphore::new(REQUEST_CAPACITY)),
+            accepting: AtomicBool::new(true),
+            next: AtomicU64::new(1),
+            diagnostics: Default::default(),
+            control: Some(process.control()),
+            pid: process.pid(),
+            closed: watch::channel(false).0,
+            task: Default::default(),
+            families: families.clone(),
+            host: Host::default(),
+            policy: Arc::new(LeafPolicy {
+                permissions: workspace.recall.permissions.clone(),
+                guardrails: workspace.guardrails.clone(),
+            }),
+            subscriptions: Default::default(),
+            pending_events: Default::default(),
+            trusted: language,
+            parent: false,
+            parent_handle: None,
+            parent_services: Default::default(),
+            extra_declarations: Default::default(),
+            extra_domains: Default::default(),
+            registered_tools: Default::default(),
+            setup: watch::channel(None).0,
+            setup_started: AtomicBool::new(false),
+            integration_transforms: Default::default(),
+        });
+        let mut request = workspace.request();
+        let mut info = resolved(workspace, &models(workspace)).await.info;
+        info.package = Some(package.into());
+        if language {
+            request.model = language::dispatch_test_route(shared.clone(), &info);
+            assert!(matches!(
+                request.model.route.transport,
+                Transport::Language(_)
+            ));
+        } else {
+            provider::register_generation(&shared, &generation);
+            request.model = crate::resources::model::from_catalog_model(&info, None).unwrap();
+            provider::unregister_generation(&generation);
+            assert!(matches!(
+                request.model.route.transport,
+                Transport::Process(_)
+            ));
+            request.caller = Some(llm::Caller {
+                session_id: workspace.session.id.as_lossless().clone(),
+                agent: workspace.session.agent.clone().unwrap(),
+                message_id: crate::platform::identifier("msg_").unwrap().into(),
+            });
+        }
+        let owner = Owner {
+            output: process.take_output(),
+            process: Some(process),
+            parent: None,
+            decoder: Default::default(),
+            frames: Default::default(),
+            shared,
+            generation,
+            options: Options::default(),
+            setup_deadline: None,
+            registration: None,
+            active: Default::default(),
+            seen: Default::default(),
+            transforms: Default::default(),
+            hooks: vec![],
+            event_credits: Default::default(),
+            host_calls: Default::default(),
+            host_requests: Default::default(),
+            auth: Default::default(),
+            providers: Default::default(),
+            auth_registration: None,
+            plugin_calls: Default::default(),
+            last_plugin_request: 0,
+            last_host_request: 0,
+            seen_order: Default::default(),
+            resolves: Default::default(),
+            languages: Default::default(),
+            registry: None,
+            configuration: Configuration {
+                identity: workspace.session.id.as_lossless().to_utf8().unwrap(),
+                executable,
+                args,
+                directory,
+                grants: vec![],
+                families,
+                registration_order: 0,
+            },
+            extra_tools: Default::default(),
+            extra_auth: Default::default(),
+        };
+        (owner, receiver, request)
+    }
+
+    async fn check_dispatch(language: bool) {
+        let workspace = Workspace::new().await;
+        let (mut owner, receiver, mut request) = capture(
+            &workspace,
+            language,
+            process::Command::new("/usr/bin/tee", ["frames"]),
+        )
+        .await;
+        let control = owner.process.as_ref().unwrap().control();
+        let generation = owner.generation.clone();
+        let original = request.model.route.prepare(&request).unwrap();
+        request.messages[0].context_slot = Some(0);
+        let executor = Executor::default_http();
+        let queued = owner.shared.sender.clone();
+        let cancelled = Handoff::new(false, None);
+        {
+            let _full = owner
+                .shared
+                .sender_budget
+                .try_acquire_owned(REQUEST_CAPACITY)
+                .unwrap();
+            let blocked = std::pin::pin!(executor.stream_observed(&request, cancelled.clone()));
+            assert!(futures_util::poll!(blocked).is_pending());
+            assert!(queued.is_empty());
+        }
+        assert_eq!(cancelled.state().sends, 0);
+        let traces = (0..9)
+            .map(|_| Handoff::new(false, None))
+            .collect::<Vec<_>>();
+        let mut calls = traces
+            .iter()
+            .map(|trace| Box::pin(executor.stream_observed(&request, trace.clone())))
+            .collect::<Vec<_>>();
+        let driver = async {
+            poll_fn(|cx| {
+                assert!(calls[0].as_mut().poll(cx).is_pending());
+                if queued.is_empty() {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            assert_eq!(traces[0].state().sends, 0);
+            let mut supervisor = std::pin::pin!(owner.run(receiver));
+            assert!(futures_util::poll!(supervisor.as_mut()).is_pending());
+            assert!(queued.is_empty());
+            assert_eq!(
+                traces[0].state().sends,
+                0,
+                "process control is not the writer"
+            );
+            control.write(Vec::new()).await.unwrap();
+            let first_enqueue = traces[0].state().sends;
+            let Either::Left(((refusal, index, mut pending), supervisor)) =
+                select(select_all(calls), supervisor).await
+            else {
+                panic!("supervisor ended before capacity was reached");
+            };
+            let refusal = refusal.err().expect("ninth request must be rejected");
+            if language {
+                assert_eq!(
+                    refusal.reason,
+                    ycoding_ai::provider_error::Reason::InvalidProviderOutput
+                );
+            } else {
+                assert_eq!(refusal.transport_kind, Some("Capacity"));
+            }
+            let before = traces
+                .iter()
+                .map(|trace| trace.state().sends)
+                .collect::<Vec<_>>();
+            drop(pending.pop().unwrap());
+            control.close_input().await.unwrap();
+            assert!(control.exited().await.unwrap().success());
+            let drain = async {
+                for call in pending {
+                    let failure = call
+                        .await
+                        .err()
+                        .expect("the byte capture produces no response");
+                    assert_eq!(failure.transport_kind, Some("unknown-outcome"));
+                }
+            };
+            join(drain, supervisor).await;
+            (index, before, first_enqueue)
+        };
+        let (refused, before, first_enqueue) =
+            timeout(Duration::from_secs(10), driver).await.unwrap();
+        let bytes = crate::exec::fs::read(workspace.configuration.roots().home.join("frames"))
+            .await
+            .unwrap();
+        let mut bytes = bytes.as_slice();
+        let mut requests = BTreeSet::new();
+        while !bytes.is_empty() {
+            assert!(
+                bytes.len() >= 4,
+                "incomplete frame length: {} bytes",
+                bytes.len()
+            );
+            let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            assert!(
+                size <= bytes.len() - 4,
+                "frame needs {size} bytes but {} remain",
+                bytes.len() - 4
+            );
+            let frame: v6::HostFrame =
+                wire::decode(&bytes[4..4 + size], ".ycoding.extension.v6.HostFrame").unwrap();
+            bytes = &bytes[4 + size..];
+            assert_eq!(frame.generation, generation);
+            let (id, body) = match frame.body.unwrap() {
+                v6::host_frame::Body::Provider(value) if !language => {
+                    (value.request, value.attempt.body)
+                }
+                v6::host_frame::Body::LanguageAttempt(value) if language => {
+                    (value.request, value.body)
+                }
+                v6::host_frame::Body::LanguageCredit(value) if language => {
+                    assert!(requests.contains(&value.request));
+                    continue;
+                }
+                v6::host_frame::Body::LanguageCancel(value) if language => {
+                    assert!(requests.contains(&value.request));
+                    continue;
+                }
+                v6::host_frame::Body::ProviderCancel(value) if !language => {
+                    assert!(requests.contains(&value.request));
+                    continue;
+                }
+                _ => panic!("unexpected outbound frame"),
+            };
+            assert!(requests.insert(id));
+            assert!(wire::read_value(body).unwrap() == original.body);
+        }
+        assert_eq!(requests.len(), 8);
+        assert_eq!(cancelled.state().sends, 0);
+        assert_eq!(before[refused], 0);
+        assert_eq!(
+            first_enqueue, 1,
+            "writer admitted the frame before supervisor resumed"
+        );
+        for (index, trace) in traces.iter().enumerate() {
+            let state = trace.state();
+            assert!(!state.confirmed && !state.rejected);
+            assert_eq!(state.context.slot(0), Inclusion::Unknown);
+            assert!(!state.context.complete() && !state.context.admits_control());
+            assert_eq!(before[index], u32::from(index != refused));
+            assert_eq!(state.sends, before[index]);
+        }
+    }
+
+    #[compio::test]
+    async fn provider_enqueue_capacity_drop_and_unknown_outcome() {
+        check_dispatch(false).await;
+    }
+
+    #[compio::test]
+    async fn language_enqueue_capacity_drop_and_unknown_outcome() {
+        check_dispatch(true).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3709,6 +4033,7 @@ mod tests {
             Request::Provider {
                 id: 2,
                 attempt: v6::ProviderAttempt::default(),
+                on_enqueue: None,
                 reply: provider,
             },
         ] {

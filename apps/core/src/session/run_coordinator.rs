@@ -290,6 +290,29 @@ impl Coordinator {
             .contains_key(id)
     }
 
+    pub fn interruptible_generation(&self, id: &session::Id) -> Option<u64> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entries
+            .get(id)
+            .filter(|entry| !entry.stopping && !entry.settling)
+            .map(|entry| entry.generation)
+    }
+
+    pub(super) fn idle_for_retirement(&self, id: &session::Id, reserved: bool) -> bool {
+        self.0.state.try_lock().is_ok_and(|state| {
+            !state.closed
+                && !state.entries.contains_key(id)
+                && !state.deferred_wakes.contains(id)
+                && match state.transitions.get(id) {
+                    None => !reserved,
+                    Some(transition) => reserved && transition.users == 1 && !transition.doorbell,
+                }
+        })
+    }
+
     pub fn active(&self) -> Vec<session::Id> {
         self.0
             .state
@@ -436,6 +459,29 @@ impl Coordinator {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         stop(&mut state, id, reason);
+        Ok(())
+    }
+
+    pub(super) fn signal_execution(
+        &self,
+        id: &session::Id,
+        generation: u64,
+        on_stop: impl FnOnce(),
+    ) -> Outcome {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.closed
+            || !state.entries.get(id).is_some_and(|entry| {
+                entry.generation == generation && !entry.stopping && !entry.settling
+            })
+        {
+            return Err(Error::TurnConflict("The selected execution has changed"));
+        }
+        on_stop();
+        stop(&mut state, id, InterruptReason::User);
         Ok(())
     }
 
@@ -834,6 +880,7 @@ impl Coordinator {
         let reservation = Reservation {
             inner: Arc::downgrade(&self.0),
             id: id.clone(),
+            retired: false,
         };
         Ok(async move {
             TransitionGuard {
@@ -1666,6 +1713,13 @@ impl Owner {
 struct Reservation {
     inner: Weak<Inner>,
     id: session::Id,
+    retired: bool,
+}
+
+impl TransitionGuard {
+    pub(super) fn retire(mut self) {
+        self._reservation.retired = true;
+    }
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
@@ -1677,6 +1731,9 @@ impl Drop for Reservation {
             let Some(transition) = state.transitions.get_mut(&self.id) else {
                 return;
             };
+            if self.retired {
+                transition.doorbell = false;
+            }
             transition.users -= 1;
             if transition.users > 0 {
                 return;

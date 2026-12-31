@@ -168,7 +168,6 @@ pub(super) enum Event {
     RecallPage(recall::RecallPage),
     CopyText(String, &'static str),
     OpenSessionsLibrary,
-    ViewContext,
     OpenSession(String),
 }
 
@@ -1337,10 +1336,6 @@ impl Desktop {
             Event::CopyText(text, note) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(view::safe_text(&text)));
                 editor.notice = Some(note.into());
-            }
-            Event::ViewContext => {
-                self.close_tools(window, cx);
-                self.open_screen_destination(14, window, cx);
             }
             Event::OpenSessionsLibrary => {
                 self.close_tools(window, cx);

@@ -559,6 +559,92 @@ fn recall_cohorts_keep_empty_selections_and_restorations_distinct() {
 }
 
 #[test]
+fn media_telemetry_separates_routes_outcomes_credits_and_verified_results() {
+    for (label, unit) in [
+        ("media_flow_included_estimate_credits", "credits"),
+        ("media_flow_item_confirmed_credits", "credits"),
+        ("media_width_pixels", "pixels"),
+        ("media_height_pixels", "pixels"),
+        ("media_duration_ms", "milliseconds"),
+        ("media_bytes", "bytes"),
+        ("media_input_tokens", "tokens"),
+        ("media_output_tokens", "tokens"),
+        ("media_total_tokens", "tokens"),
+        ("media_results", "count"),
+        ("media_completed", "count"),
+        ("media_uncertain", "count"),
+        ("media_cancelled", "count"),
+        ("media_interrupted", "count"),
+        ("media_failure_access", "count"),
+        ("media_failure_quota", "count"),
+        ("media_failure_policy", "count"),
+        ("media_failure_provider", "count"),
+        ("media_failure_verification", "count"),
+        ("media_failure_storage", "count"),
+        ("media_failure_timeout", "count"),
+    ] {
+        let metric = Metric::parse(label).unwrap_or_else(|_| panic!("unknown metric: {label}"));
+        assert_eq!(metric.as_str(), label);
+        assert_eq!(metric.unit(), unit);
+        assert_eq!(metric.incident_class(), IncidentClass::Provider);
+    }
+    assert!(Metric::parse("media_private-marker").is_err());
+    let root = Root::new();
+    let now = 2 * DAY_MS;
+    let mut db = root.open("1.0", "", now - 100);
+    let estimate = Metric::parse("media_flow_included_estimate_credits").unwrap();
+    let confirmed = Metric::parse("media_flow_item_confirmed_credits").unwrap();
+    let results = Metric::parse("media_results").unwrap();
+    let interrupted = Metric::parse("media_interrupted").unwrap();
+    append(
+        &mut db,
+        [
+            sample(estimate, now - 90, 7, Outcome::Ok, 5),
+            sample(estimate, now - 80, 9, Outcome::Ok, 5),
+            sample(confirmed, now - 75, 0, Outcome::Ok, 5),
+            sample(estimate, now - 60, 2, Outcome::Ok, 12),
+            sample(results, now - 50, 1, Outcome::Ok, 1),
+            sample(results, now - 40, 1, Outcome::Ok, 4),
+            sample(interrupted, now - 30, 1, Outcome::Failed, 12),
+        ],
+    );
+    let report = db.report(now, 0).unwrap();
+    let observation = |metric, name| {
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.metric == metric && row.cohort == Some(name))
+            .unwrap();
+        (row.samples, row.failures, row.mean, row.last_observed_at_ms)
+    };
+    assert_eq!(report.rows.len(), 6);
+    assert_eq!(
+        observation(estimate, "flow_omni_flash_1_2_generate"),
+        (2, 0, 8.0, now - 80)
+    );
+    assert_eq!(
+        observation(confirmed, "flow_omni_flash_1_2_generate"),
+        (1, 0, 0.0, now - 75)
+    );
+    assert_eq!(
+        observation(estimate, "flow_veo_3_1_lite_reference"),
+        (1, 0, 2.0, now - 60)
+    );
+    assert_eq!(
+        observation(results, "gpt_image_generate"),
+        (1, 0, 1.0, now - 50)
+    );
+    assert_eq!(
+        observation(results, "nano_banana_edit"),
+        (1, 0, 1.0, now - 40)
+    );
+    assert_eq!(
+        observation(interrupted, "flow_veo_3_1_lite_reference"),
+        (1, 1, 1.0, now - 30)
+    );
+}
+
+#[test]
 fn settled_fallback_cancellations_are_distinct_from_provider_failures() {
     let root = Root::new();
     let now = 2 * DAY_MS;
@@ -784,6 +870,99 @@ fn controlled_cost_growth_accuracy() {
         row.mean,
         row.p50.unwrap(),
         row.p95.unwrap()
+    );
+}
+
+#[test]
+fn harness_evaluation_keeps_legacy_and_live_workload_labels_distinct() {
+    let source = include_str!("history.rs");
+    let grouping = source.split_once("END AS cohort").unwrap().0;
+    assert!(grouping.contains("metric = 'harness_evaluation'"));
+    let projection = source
+        .split_once("cohort: match (metric, workload, settlement.as_deref()) {")
+        .unwrap()
+        .1
+        .split_once("_ => super::recall::workload_label")
+        .unwrap()
+        .0;
+    for (workload, label) in [
+        (1, "native_dry_run"),
+        (2, "fixture"),
+        (3, "reflection"),
+        (4, "skip_capacity"),
+        (5, "skip_scope"),
+        (6, "skip_evidence"),
+        (7, "skip_trial"),
+        (8, "abstained"),
+        (9, "skip_limit"),
+    ] {
+        let arm = format!("(Metric::HarnessEvaluation, {workload}, _) => Some(\"{label}\")");
+        assert_eq!(projection.matches(&arm).count(), 1, "{workload}: {label}");
+    }
+    assert_eq!(projection.matches("Metric::HarnessEvaluation").count(), 9);
+}
+
+#[test]
+fn harness_projection_maps_registered_workloads_without_relabeling_other_metrics() {
+    let labels = [
+        "native_dry_run",
+        "fixture",
+        "reflection",
+        "skip_capacity",
+        "skip_scope",
+        "skip_evidence",
+        "skip_trial",
+        "abstained",
+        "skip_limit",
+    ];
+    for (index, label) in labels.iter().enumerate() {
+        let workload = index as u16 + 1;
+        let group = history::group(Metric::HarnessEvaluation, workload, None).unwrap();
+        assert_eq!(group.cohort, Some(*label), "workload {workload}");
+        assert_eq!(group.rpc, None);
+        for metric in [Metric::HarnessPrepareMicros, Metric::HarnessGuidanceBytes] {
+            assert_eq!(history::group(metric, workload, None).unwrap().cohort, None);
+        }
+    }
+    for workload in [0, 10, u16::MAX] {
+        let group = history::group(Metric::HarnessEvaluation, workload, None).unwrap();
+        assert_eq!((group.cohort, group.rpc), (None, None));
+    }
+}
+
+#[test]
+fn provider_measurement_v2_preserves_legacy_labels_and_has_an_unknown_group() {
+    for (index, route) in [
+        "openai_api",
+        "codex",
+        "anthropic_api",
+        "claude_code",
+        "gemini_api",
+        "antigravity",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(ProviderRoute::label(1 + index as u16 * 4), Some(*route));
+        for (group, suffix) in ["neither", "recall", "harness", "both", "unknown"]
+            .iter()
+            .enumerate()
+        {
+            let expected = format!("{route}_v2_{suffix}");
+            assert_eq!(
+                ProviderRoute::label(101 + index as u16 * 5 + group as u16),
+                Some(expected.as_str())
+            );
+        }
+    }
+    assert_eq!(ProviderRoute::label(131), None);
+    assert_eq!(
+        recall::workload_label(Metric::RecallContextTokens, 5),
+        Some("harness")
+    );
+    assert_eq!(
+        recall::workload_label(Metric::RecallContextTokens, 6),
+        Some("notice")
     );
 }
 
@@ -1025,4 +1204,32 @@ fn idle_operations_worker_does_not_rewrite_report_without_new_samples() {
         "idle worker should not republish reports without incoming samples"
     );
     drop(worker);
+}
+
+#[test]
+fn rpc_identity_is_distinct_for_both_transports_including_the_upper_v5_range() {
+    let mut seen = std::collections::BTreeSet::new();
+    for operation in 1..=8192 {
+        for remote in [false, true] {
+            let rpc = Rpc { operation, remote };
+            let key = rpc.encode().unwrap();
+            assert!(seen.insert(key));
+            assert_eq!(Rpc::decode(key), Some(rpc));
+            if operation <= 4096 {
+                assert_eq!(u32::from(key), operation + 4096 * u32::from(remote));
+            }
+        }
+    }
+    assert_eq!(Rpc::decode(0), None);
+    assert_eq!(Rpc::decode(16385), None);
+    for operation in [0, 8193, u32::MAX] {
+        assert_eq!(
+            Rpc {
+                operation,
+                remote: true
+            }
+            .encode(),
+            None
+        );
+    }
 }

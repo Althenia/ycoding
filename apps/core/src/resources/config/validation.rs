@@ -468,11 +468,14 @@ const ROOT: Shape = Shape::Object(&[
         "harness",
         Shape::Object(&[
             optional("enabled", Shape::Bool),
+            optional("trials", Shape::Bool),
             optional(
                 "mode",
                 Shape::Enum(&["adaptive", "parallel", "sequential", "disabled"]),
             ),
             optional("steps", POSITIVE),
+            optional("max_attempts", POSITIVE),
+            optional("max_cost_microusd", POSITIVE),
             optional("max_concurrency", POSITIVE),
             optional("max_depth", Shape::Int(1.0, 255.0)),
             optional("max_tokens", POSITIVE),

@@ -240,7 +240,7 @@ impl Desktop {
         layout.companion.open = companion;
         let mut frames = layout.frames(area);
         if let Some(frame) = &mut frames[1]
-            && (self.companion_full_changes() || self.companion_page())
+            && self.companion_full_changes()
         {
             *frame = Frame {
                 rect: model::Rect::of(area),

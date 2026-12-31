@@ -74,6 +74,7 @@ mod read_json;
 pub mod read_pipeline;
 pub mod readable;
 pub mod recall;
+pub mod refinement;
 pub mod removal;
 pub mod reply;
 pub mod retention;

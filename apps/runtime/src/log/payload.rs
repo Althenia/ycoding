@@ -1117,6 +1117,14 @@ pub(super) fn recall_items(json: J) -> R<v5::RecallItems> {
                             semantic: opt_number(scores, "semantic")?,
                             rrf: opt_number(scores, "rrf")?,
                             rank: opt_count(scores, "rank")?,
+                            bm25_rank: opt_count(scores, "bm25Rank")?,
+                            semantic_rank: opt_count(scores, "semanticRank")?,
+                            exact_rank: opt_count(scores, "exactRank")?,
+                            start_byte: opt_count(scores, "startByte")?,
+                            end_byte: opt_count(scores, "endByte")?,
+                            chunk: opt_text(scores, "chunk")?,
+                            digest: opt_text(scores, "digest")?,
+                            decision: opt_text(scores, "decision")?,
                         })
                     })
                     .transpose()?,

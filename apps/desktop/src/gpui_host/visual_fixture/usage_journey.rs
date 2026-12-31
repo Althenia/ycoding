@@ -69,32 +69,24 @@ impl Application for UsageFixture {
     fn shutdown(&self) {}
 }
 
-fn click(name: &str, window: &mut Window, cx: &mut App) -> Option<()> {
-    let [left, top, width, height] =
-        GEOMETRY.with(|geometry| geometry.borrow().as_ref()?.get(name).copied())?;
-    let (x, y) = (left + width / 2., top + height / 2.);
-    if matches!(name, "usage-clear" | "usage-confirm-clear") {
-        let position = gpui::point(px(x), px(y));
-        let scroll = cx.global::<UsageControls>().report.as_ref()?;
-        let bounds = scroll.bounds();
-        if !bounds.contains(&position) {
-            defer_input(
-                window,
-                cx,
-                [gpui::PlatformInput::Scroll(gpui::ScrollEvent {
-                    position: bounds.center(),
-                    delta: gpui::ScrollDelta::Pixels(gpui::point(
-                        px(0.),
-                        bounds.center().y - position.y,
-                    )),
-                    ..Default::default()
-                })],
-            );
-            return None;
-        }
-    }
-    click_at(window, cx, x, y);
-    Some(())
+fn reveal(name: &str, window: &Window, cx: &mut App) -> Result<bool, String> {
+    let viewport = if name == "session-library-rail-page-128" {
+        probe("session-library-navigation").ok_or("Missing Usage rail")?
+    } else {
+        let bounds = cx
+            .global::<UsageControls>()
+            .report
+            .as_ref()
+            .ok_or("Missing Usage report")?
+            .bounds();
+        [
+            f32::from(bounds.left()),
+            f32::from(bounds.top()),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        ]
+    };
+    paging::reveal(name, viewport, window, cx)
 }
 
 #[derive(Default)]
@@ -183,7 +175,7 @@ pub fn usage_journey(viewport: Option<&str>) -> Result<(), String> {
             }
         };
         cx.spawn(async move |cx| {
-            let mut phase = -1;
+            let mut phase = -2;
             for _ in 0..80 {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
                 let step = window.update(cx, |root, window, cx| -> Option<Result<(), String>> {
@@ -191,30 +183,53 @@ pub fn usage_journey(viewport: Option<&str>) -> Result<(), String> {
                     let f = &fixture.fixture;
                     let label = |object: &str, key: &str| f[object][key].as_str().expect("common fixture string");
                     let action_count = fixture.actions.borrow().len();
-                    match phase {
-                        -1 => click("toggle-switcher", window, cx)?,
-                        0 if desktop.atelier_switcher => click("navigation-Usage", window, cx)?,
-                        1 if desktop.state.page == Page::Usage => click("usage-Incidents", window, cx)?,
-                        2 if desktop.state.usage_query.view == View::Incidents => {
-                            if let Err(error) = type_native(window, cx, "From (UTC timestamp)", f["rangeFrom"].as_str()?)? { return Some(Err(error)); }
+                    let query = &desktop.state.usage_query;
+                    let mut field = None;
+                    let target = match phase {
+                        -2 => "toggle-switcher",
+                        -1 if desktop.atelier_switcher => "navigation-Usage",
+                        0 if desktop.state.page == Page::Usage => "session-library-rail-page-128",
+                        1 if query.view == View::Incidents && action_count == 1 => {
+                            if probe("usage-read-incident-report").is_some() {
+                                return Some(Err("Incident inputs visible before More".into()));
+                            }
+                            "usage-more"
                         }
-                        3 if action_count == 1 => click("usage-read-incident-report", window, cx)?,
+                        2 if query.view == View::Incidents => {
+                            field = Some(("From (UTC timestamp)", f["rangeFrom"].as_str()?));
+                            "usage-field-From (UTC timestamp)"
+                        }
+                        3 if action_count == 1 => "usage-read-incident-report",
                         4 if desktop.state.usage_query.incident_bounds.0 == f["reportQuery"]["from"].as_u64() => {
                             if !matches!(&desktop.state.usage, Read::Ready(report) if report.value.rows.is_empty() && report.value.status.is_some()) {
                                 return Some(Err("empty incident report did not render".into()));
                             }
-                            if let Err(error) = type_native(window, cx, "Provider ID", label("recentQuery", "provider"))? { return Some(Err(error)); }
+                            field = Some(("Provider ID", label("recentQuery", "provider")));
+                            "usage-field-Provider ID"
                         }
-                        5 => if let Err(error) = type_native(window, cx, "Model ID", label("recentQuery", "model"))? { return Some(Err(error)); },
-                        6 => if let Err(error) = type_native(window, cx, "Agent filter", label("recentQuery", "agent"))? { return Some(Err(error)); },
-                        7 if action_count == 2 => click("usage-read-recent-incidents", window, cx)?,
-                        8 if desktop.state.usage_query.incident_detail == Some(IncidentDetail::Recent) => {
-                            let Some(target) = desktop.state.usage_query.incident.as_ref() else { return Some(Err("recent has no target".into())); };
-                            if target.agent.as_deref() != f["recentQuery"]["agent"].as_str() { return Some(Err("native Agent field did not reach recent".into())); }
-                            click("usage-read-incident-guidance", window, cx)?;
+                        5 => {
+                            field = Some(("Model ID", label("recentQuery", "model")));
+                            "usage-field-Model ID"
                         }
-                        9 if desktop.state.usage_query.incident_detail == Some(IncidentDetail::Guidance) => click("usage-clear", window, cx)?,
-                        10 if desktop.state.usage_clear_confirm.is_some() => click("usage-confirm-clear", window, cx)?,
+                        6 => {
+                            field = Some(("Agent filter", label("recentQuery", "agent")));
+                            "usage-field-Agent filter"
+                        }
+                        7 if action_count == 2 => "usage-read-recent-incidents",
+                        8 if query.incident_detail == Some(IncidentDetail::Recent) => {
+                            let Some(target) = query.incident.as_ref() else { return Some(Err("recent has no target".into())); };
+                            if target.provider != label("recentQuery", "provider") || target.model != label("recentQuery", "model") || target.agent.as_deref() != f["recentQuery"]["agent"].as_str() {
+                                return Some(Err("native incident fields did not reach recent".into()));
+                            }
+                            "usage-read-incident-guidance"
+                        }
+                        9 if query.incident_detail == Some(IncidentDetail::Guidance) => {
+                            if !query.incident.as_ref().is_some_and(|target| target.provider == label("guidanceQuery", "provider") && target.model == label("guidanceQuery", "model") && target.agent.is_none()) {
+                                return Some(Err("wrong guidance target".into()));
+                            }
+                            "usage-clear"
+                        }
+                        10 if desktop.state.usage_clear_confirm.is_some() && !*fixture.cleared.borrow() => "usage-confirm-clear",
                         11 if *fixture.cleared.borrow() && matches!(&desktop.state.usage, Read::Ready(report) if report.value.guidance_clear.is_none()) => {
                             let actions = fixture.actions.borrow();
                             return Some(if matches!(actions.as_slice(), [Control::Select(View::Incidents), Control::ReadIncidentReport(_, _), Control::ReadIncidentDetail(IncidentDetail::Recent, _), Control::ReadIncidentDetail(IncidentDetail::Guidance, _), Control::AskClear(_), Control::ConfirmClear(_)]) {
@@ -222,6 +237,21 @@ pub fn usage_journey(viewport: Option<&str>) -> Result<(), String> {
                             } else { Err("unexpected AppKit Usage action sequence".into()) });
                         }
                         _ => return None,
+                    };
+                    let [x, y, w, h] = probe(target)?;
+                    if phase == 0 || phase >= 2 {
+                        match reveal(target, window, cx) {
+                            Ok(false) => return None,
+                            Err(error) => return Some(Err(error)),
+                            Ok(true) => {}
+                        }
+                    }
+                    if let Some((label, value)) = field {
+                        if let Err(error) = type_native(window, cx, label, value)? {
+                            return Some(Err(error));
+                        }
+                    } else {
+                        click_at(window, cx, x + w / 2., y + h / 2.);
                     }
                     phase += 1;
                     None

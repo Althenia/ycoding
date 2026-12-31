@@ -378,6 +378,7 @@ pub struct ViewerState {
 pub struct MediaSource {
     pub revision: u64,
     pub session_id: String,
+    pub(crate) video: Option<Box<crate::video::Selection>>,
     pub target: SaveTarget,
     pub size: u64,
     pub content_type: &'static str,
@@ -386,7 +387,25 @@ pub struct MediaSource {
 
 impl MediaSource {
     pub fn current(&self, state: &crate::ui::State) -> bool {
-        state.page == crate::ui::Page::Chat
+        if let Some(selection) = &self.video {
+            return selection.current(state).is_some_and(|held| {
+                held.source.as_ref() == Some(self)
+                    && held.job.original.as_ref().is_some_and(|clip| {
+                        clip.bytes == self.size && clip.artifact == self.target.artifact_id
+                    })
+                    && self.session_id == held.owner.session
+                    && self.revision == held.owner.revision
+                    && self.target.resolved_path == self.target.artifact_id
+                    && self.target.resource.is_none()
+                    && self
+                        .target
+                        .expected_revision
+                        .as_ref()
+                        .is_some_and(|r| !r.is_empty())
+            });
+        }
+        !self.target.artifact_id.starts_with("video:")
+            && state.page == crate::ui::Page::Chat
             && state.connection.revision() == Some(self.revision)
             && state.chat.selected_session.as_ref() == Some(&self.session_id)
             && state
@@ -437,6 +456,7 @@ impl ViewerState {
         (preview.size > 0).then(|| MediaSource {
             revision: self.revision,
             session_id: self.session_id.clone(),
+            video: None,
             target,
             size: preview.size,
             content_type,

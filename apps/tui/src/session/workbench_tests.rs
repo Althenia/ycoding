@@ -238,7 +238,9 @@ fn discard_one_draft_behind_an_inflight_send_leaves_it_and_the_following_draft_a
 
 #[test]
 fn the_index_and_work_area_share_the_handoff_grid_on_resize() {
-    let app = home();
+    let landing = home();
+    let mut app = opening();
+    local(&mut app, Key::Function(4, false), WIDE);
     for (size, x, end, index) in [
         (WIDE, 37, 164, 33),
         ((220, 56), 43, 216, 39),
@@ -251,10 +253,15 @@ fn the_index_and_work_area_share_the_handoff_grid_on_resize() {
         (WIDE, 37, 164, 33),
     ] {
         let grid = draw(&app, size);
+        let fresh = draw(&landing, size);
+        let pad = x - index;
+        at(&fresh, pad, 1, "▚▞  YCoding");
+        at(&fresh, pad, 2, &"─".repeat(end - pad));
+        assert!(!fresh.rows().iter().any(|line| line.contains("WORKSPACE")));
         let title = if index == 0 {
-            "▚▞ / New session"
+            "▚▞ / Board"
         } else {
-            "Workspace / New session"
+            "│◂  Workspace / Board"
         };
         at(&grid, x, 1, title);
         at(&grid, x, 2, &"─".repeat(end - x));
@@ -292,39 +299,54 @@ fn the_index_and_work_area_share_the_handoff_grid_on_resize() {
                 }
             );
         }
-        at(&grid, x, size.1 - 2, "↑↓  Move");
-        at(&grid, end - 8, size.1 - 2, "F3  Chat");
+        at(&grid, end - 7, size.1 - 3, "F1 Keys");
+        assert!(cells(&grid, x, size.1 - 2, end - x).trim().is_empty());
+        let mut guide = opening();
+        local(&mut guide, Key::Function(1, false), size);
+        let lines = draw(&guide, size).rows();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Chat") && line.contains("F3")),
+            "{size:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Use arrows and Enter"))
+        );
         assert!(!grid.rows().join("\n").contains("STARTER ACTIONS"));
     }
 }
 
 #[test]
 fn the_y_and_landscape_are_still_and_distinct_from_text_and_actions() {
-    let app = home();
+    let app = opening();
     let grid = draw(&app, WIDE);
-    at(&grid, 137, 1, "F1  Keys");
+    at(&grid, 157, 45, "F1 Keys");
     at(&grid, 149, 1, "F2  All screens");
     for (row, text) in [
-        (16, "Chat"),
-        (18, "Board"),
-        (20, "Timeline"),
-        (22, "Meetings"),
-        (25, "Sessions"),
-        (27, "Team & shells"),
-        (29, "Files & artifacts"),
-        (31, "Usage"),
-        (34, "Settings"),
+        (14, "Chat"),
+        (16, "Board"),
+        (18, "Timeline"),
+        (20, "Meetings"),
+        (23, "Sessions"),
+        (25, "Team & shells"),
+        (27, "Files & artifacts"),
+        (29, "Usage"),
+        (32, "Settings"),
     ] {
         at(&grid, 6, row, text);
     }
     for (col, row, expected) in [
         (2, 0, (103, 215, 164)),
-        (9, 1, (242, 242, 250)),
+        (9, 1, (115, 227, 189)),
         (25, 1, (115, 227, 189)),
-        (6, 18, (180, 182, 199)),
-        (3, 14, (152, 153, 172)),
-        (5, 4, (246, 195, 107)),
-        (28, 5, (156, 197, 232)),
+        (6, 16, (180, 182, 199)),
+        (3, 12, (152, 153, 172)),
+        (4, 4, (255, 197, 104)),
+        (27, 5, (173, 204, 240)),
+        (21, 5, (248, 244, 237)),
     ] {
         let (r, g, b) = expected;
         assert_eq!(
@@ -333,9 +355,18 @@ fn the_y_and_landscape_are_still_and_distinct_from_text_and_actions() {
             "{col},{row}"
         );
     }
-    at(&grid, 5, 4, "✦");
-    at(&grid, 28, 5, "✧");
-    at(&grid, 17, 5, "⢠⣾⣿⣿⣿⣿⣿⣷⡀");
+    for (x, y) in [(4, 4), (27, 5), (21, 5)] {
+        assert!(
+            grid.row(y)[x]
+                .symbol()
+                .chars()
+                .next()
+                .is_some_and(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch)),
+            "missing star or sun at {x}:{y}"
+        );
+    }
+    at(&grid, 21, 5, "⣿");
+    at(&grid, 30, 3, "⌃");
     let before = testing::encode(&view::frame(&app, WIDE), (0, 0, 33, 14));
     draw(&app, SMALL);
     let after = testing::encode(&view::frame(&app, WIDE), (0, 0, 33, 14));
@@ -406,7 +437,7 @@ fn a_miss_does_not_activate_the_first_screen_and_recovers_with_backspace() {
     at(&grid, 6, 8, "Provider quotas");
     assert_eq!(view::hotspots(&app, SMALL).len(), 1);
     local(&mut app, Key::Escape, SMALL);
-    at(&draw(&app, SMALL), 2, 1, "▚▞ / New session");
+    at(&draw(&app, SMALL), 2, 1, "▚▞  YCoding");
     assert!(app.draft.text().is_empty());
 }
 
@@ -417,17 +448,17 @@ fn the_same_open_session_owns_chat_board_timeline_and_their_back_path() {
     local(&mut app, Key::Char('i'), WIDE);
     type_text(&mut app, "Keep this", WIDE);
     local(&mut app, Key::Escape, WIDE);
-    for (key, name, selected) in [(4, "Board", 18), (5, "Timeline", 20)] {
+    for (key, name, selected) in [(4, "Board", 16), (5, "Timeline", 18)] {
         local(&mut app, Key::Function(key, false), WIDE);
         let grid = draw(&app, WIDE);
-        at(&grid, 37, 1, &format!("Workspace / {name}"));
+        at(&grid, 37, 1, &format!("│◂  Workspace / {name}"));
         at(&grid, 1, selected, "▌");
         assert_eq!(
             grid.row(selected)[6].bg,
             iocraft::Color::Rgb {
-                r: 42,
-                g: 43,
-                b: 56
+                r: 38,
+                g: 40,
+                b: 53
             }
         );
         assert_eq!(
@@ -443,9 +474,9 @@ fn the_same_open_session_owns_chat_board_timeline_and_their_back_path() {
         assert_eq!(app.draft.text(), "Keep this");
     }
     local(&mut app, Key::Escape, WIDE);
-    at(&draw(&app, WIDE), 37, 1, "Workspace / Board");
+    at(&draw(&app, WIDE), 37, 1, "│◂  Workspace / Board");
     local(&mut app, Key::Function(3, false), WIDE);
-    at(&draw(&app, WIDE), 1, 16, "▌");
+    at(&draw(&app, WIDE), 1, 14, "▌");
     local(&mut app, Key::Enter, WIDE);
     assert!(view::frame(&app, WIDE).cursor.is_some());
     assert_eq!(app.id, id);
@@ -512,8 +543,8 @@ fn a_replaced_row_or_changed_layer_cannot_inherit_a_press() {
 fn the_activity_cutoffs_resize_the_chat_not_the_draft_or_its_controls() {
     let mut app = opening();
     for (size, left, send, rail) in [
-        ((153, 38), 34, 145, None),
-        ((154, 37), 34, 146, None),
+        ((153, 38), 39, 140, None),
+        ((154, 37), 39, 140, None),
         ((154, 38), 34, 110, Some(118)),
         (WIDE, 37, 121, Some(129)),
         (SMALL, 2, 74, None),
@@ -575,7 +606,7 @@ fn the_activity_cutoffs_resize_the_chat_not_the_draft_or_its_controls() {
         json!({"theme":{"mode":"dark"},"session":{"sidebar":"hide"}}),
     ));
     let grid = draw(&app, WIDE);
-    at(&grid, 160, 40, "↵");
+    at(&grid, 149, 40, "↵");
     assert!(!grid.rows().iter().any(|s| s.contains("TEAM")));
     assert!(app.draft.text().is_empty());
 }
@@ -732,7 +763,7 @@ fn closing_commands_returns_to_the_shortcut_settings_that_opened_them() {
     local(&mut app, Key::Escape, WIDE);
     assert_eq!(draw(&app, WIDE).rows(), before);
     local(&mut app, Key::Escape, WIDE);
-    at(&draw(&app, WIDE), 1, 16, "▌");
+    at(&draw(&app, WIDE), 1, 14, "▌");
 }
 
 #[test]
@@ -792,10 +823,21 @@ fn a_compact_completion_never_paints_the_chrome_or_the_editor() {
         local(&mut app, Key::Down, SMALL);
         local(&mut app, Key::Ctrl('p'), SMALL);
         assert!(!app.finder_open());
+        assert!(app.slash.is_some());
         local(&mut app, Key::Escape, SMALL);
-        assert_eq!(view::frame(&app, SMALL).cursor, Some((x, y)));
+        assert!(app.slash.is_none() && app.completion.is_none());
+        assert!(app.editing_draft());
+        assert_eq!(app.draft.text(), "/");
+        assert_eq!(app.draft.cursor(), 1);
+        let dismissed = draw(&app, SMALL);
+        assert!(!dismissed.rows().join("\n").contains("/ COMMANDS"));
+        at(&dismissed, usize::from(x), usize::from(y), "/");
+        assert_eq!(view::frame(&app, SMALL).cursor, Some((x + 1, y)));
         local(&mut app, Key::Escape, SMALL);
+        assert!(!app.editing_draft());
         assert_eq!(view::frame(&app, SMALL).cursor, None);
+        assert_eq!(app.draft.text(), "/");
+        assert!(!app.has_unsent_submissions());
     }
 }
 
@@ -807,13 +849,13 @@ fn closing_commands_or_more_on_a_sheet_does_not_leave_the_sheet() {
     local(&mut app, Key::Char('/'), WIDE);
     assert!(draw(&app, WIDE).rows().join("\n").contains("Commands"));
     local(&mut app, Key::Escape, WIDE);
-    at(&draw(&app, WIDE), 37, 1, "Workspace / Board");
+    at(&draw(&app, WIDE), 37, 1, "│◂  Workspace / Board");
     local(&mut app, Key::Function(10, false), WIDE);
     assert!(draw(&app, WIDE).rows().join("\n").contains("More tools"));
     local(&mut app, Key::Escape, WIDE);
-    at(&draw(&app, WIDE), 37, 1, "Workspace / Board");
+    at(&draw(&app, WIDE), 37, 1, "│◂  Workspace / Board");
     local(&mut app, Key::Escape, WIDE);
-    at(&draw(&app, WIDE), 1, 16, "▌");
+    at(&draw(&app, WIDE), 1, 14, "▌");
 }
 
 #[test]
@@ -821,12 +863,9 @@ fn the_compact_composer_and_finder_use_the_cells_they_paint() {
     let mut app = opening();
     let grid = draw(&app, SMALL);
     at(&grid, 70, 1, "F2  Menu");
-    at(
-        &grid,
-        2,
-        22,
-        "i  Write   Tab  Actions   ↵  Compose   ^P  Commands",
-    );
+    at(&grid, 2, 16, "▌  ❯  Message YCoding…");
+    at(&grid, 71, 21, "F1 Keys");
+    assert!(cells(&grid, 0, 22, 80).trim().is_empty());
     tap(&mut app, 8, 16, SMALL);
     assert_eq!(view::frame(&app, SMALL).cursor, Some((8, 16)));
     type_text(&mut app, "hello", SMALL);
@@ -839,6 +878,11 @@ fn the_compact_composer_and_finder_use_the_cells_they_paint() {
     assert_eq!(view::frame(&app, SMALL).cursor, Some((11, 16)));
     local(&mut app, Key::Escape, SMALL);
     tap(&mut app, 2, 22, SMALL);
+    assert!(
+        view::frame(&app, SMALL).cursor.is_none(),
+        "retired control still hot"
+    );
+    tap(&mut app, 2, 16, SMALL);
     assert_eq!(app.draft.text(), "he!llo");
     assert!(view::frame(&app, SMALL).cursor.is_some());
 }
@@ -850,17 +894,17 @@ fn remapping_the_board_and_finder_moves_the_hints_and_the_dispatch_together() {
         json!({"keybinds":{"view_board":"f11", "command_list":"f12"}}),
     ));
     let grid = draw(&app, WIDE);
-    at(&grid, 27, 18, "F11");
+    at(&grid, 27, 16, "F11");
     at(&grid, 148, 1, "F12  All screens");
     local(&mut app, Key::Function(4, false), WIDE);
-    at(&draw(&app, WIDE), 1, 16, "▌");
+    at(&draw(&app, WIDE), 1, 14, "▌");
     local(&mut app, Key::Function(11, false), WIDE);
-    at(&draw(&app, WIDE), 1, 18, "▌");
+    at(&draw(&app, WIDE), 1, 16, "▌");
     local(&mut app, Key::Function(12, false), WIDE);
     at(&draw(&app, WIDE), 43, 9, "ALL SCREENS");
     local(&mut app, Key::Escape, WIDE);
-    tap(&mut app, 28, 18, WIDE);
-    at(&draw(&app, WIDE), 37, 1, "Workspace / Board");
+    tap(&mut app, 28, 16, WIDE);
+    at(&draw(&app, WIDE), 37, 1, "│◂  Workspace / Board");
     assert!(app.draft.text().is_empty());
 }
 
@@ -952,7 +996,7 @@ fn update_stays_actionable_alongside_full_access_and_an_unsent_draft() {
         let text = rows.join("\n");
         assert!(text.contains("Full Access"), "{text}");
         assert_eq!(text.matches(label).count(), 1, "{text}");
-        let row = size.1 - 2;
+        let row = if size.1 == 20 { 18 } else { size.1 - 3 };
         let lead = rows[row].split_once(label).unwrap().0;
         let col = terminal::cell_width(lead);
         tap(&mut app, col + label.len() - 1, row, size);
@@ -982,7 +1026,7 @@ fn the_guide_and_meetings_are_destinations_not_immediate_operations() {
             grid.rows()[1]
         );
         local(&mut app, Key::Escape, WIDE);
-        at(&draw(&app, WIDE), 1, 16, "▌");
+        at(&draw(&app, WIDE), 1, 14, "▌");
         assert_eq!(app.draft.text(), "keep");
         assert_eq!(app.id, id);
     }
@@ -1030,7 +1074,7 @@ fn no_session_means_finding_sensitive_destinations_cannot_take_an_action() {
             "{id} remained in finder"
         );
         local(&mut app, Key::Escape, WIDE);
-        at(&draw(&app, WIDE), 37, 1, "Workspace / New session");
+        at(&draw(&app, WIDE), 4, 1, "▚▞  YCoding");
         assert!(app.id.is_none());
         assert!(app.draft.text().is_empty());
     }
@@ -1065,11 +1109,90 @@ fn the_home_chat_shortcuts_require_an_explicit_session_and_cancel_without_effect
             );
             assert!(app.id.is_none());
             local(&mut app, Key::Escape, WIDE);
-            at(&draw(&app, WIDE), 37, 1, "Workspace / New session");
+            at(&draw(&app, WIDE), 4, 1, "▚▞  YCoding");
             assert!(app.id.is_none());
             assert_eq!(app.draft.text(), "park me");
         }
     }
+}
+
+#[compio::test]
+async fn home_list_coalesces_pending_reads_and_keeps_editor_focus() {
+    let (client, mut peer) = testing::peer().await;
+    let mut jobs = JoinSet::new();
+    let mut selected = opening();
+    selected.bind_connection(selected.location.clone(), client.source_epoch());
+    selected.online = true;
+    let now = Instant::now();
+    read_due_sessions(
+        &mut LiveState::initial(&selected),
+        &mut jobs,
+        &client,
+        &mut selected,
+        now,
+    );
+    assert!(
+        jobs.is_empty(),
+        "no Home scan on an explicit Session launch"
+    );
+
+    let mut app = home();
+    app.bind_connection(app.location.clone(), client.source_epoch());
+    app.online = true;
+    app.fresh = true;
+    let mut state = LiveState::initial(&app);
+    read_due_sessions(&mut state, &mut jobs, &client, &mut app, now);
+    assert_eq!(jobs.tasks.len(), 1, "one cold Home read before any input");
+    local(&mut app, Key::Char('i'), WIDE);
+    type_text(&mut app, "keep my draft", WIDE);
+    let caret = view::frame(&app, WIDE).cursor.expect("Home editor");
+    for (tick, size) in (1..).zip([WIDE, SMALL, WIDE]) {
+        let text = draw(&app, size).rows().join("\n");
+        assert!(text.contains("Loading recent Sessions…"));
+        assert!(text.contains("keep my draft"));
+        read_due_sessions(&mut state, &mut jobs, &client, &mut app, now + PACE * tick);
+    }
+    assert_eq!(jobs.tasks.len(), 1, "one pending Home read");
+    let root = json!({
+        "id":"ses_recent", "title":"Pine crossing", "projectID":"prj_home", "scope":"bound",
+        "location":{"directory":app.location.directory}, "time":{"created":1,"updated":1},
+        "cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}
+    });
+    let response = json!({"data":{"data":[root],"cursor":{"next":"older"}}});
+    let (op, input) = timeout(Duration::from_secs(3), peer.answer(response))
+        .await
+        .unwrap();
+    assert_eq!(op, "session.list");
+    assert_eq!(
+        input,
+        json!({"query":{
+            "directory":app.location.directory,"parentID":null,"background":"exclude","limit":50
+        }})
+    );
+    let Reply::List(generation, result) = timeout(Duration::from_secs(3), jobs.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected a Home list result")
+    };
+    assert_eq!(generation, state.location_gen);
+    state.listing = false;
+    app.settle_sessions(result);
+    for (tick, size) in (4..).zip([WIDE, SMALL, WIDE]) {
+        let text = draw(&app, size).rows().join("\n");
+        read_due_sessions(&mut state, &mut jobs, &client, &mut app, now + PACE * tick);
+        assert!(jobs.is_empty(), "a settled redraw requested another page");
+        assert_eq!(text.matches("Pine crossing").count(), 1);
+        assert!(!text.contains("Loading recent Sessions"));
+        assert!(text.contains("keep my draft"));
+        assert!(app.editing_draft() && app.id.is_none() && matches!(app.modal, Modal::None));
+    }
+    assert_eq!(view::frame(&app, WIDE).cursor, Some(caret));
+    assert_eq!(app.draft.text(), "keep my draft");
+    assert!(!app.has_unsent_submissions());
+    client.shutdown().await.unwrap();
 }
 
 #[test]
@@ -1081,13 +1204,14 @@ fn narrow_home_editing_and_resize_share_the_same_center_and_caret() {
         .iter()
         .position(|row| row.contains("Start a conversation"))
         .expect("Home heading");
-    at(&grid, 90, title, "Start a conversation");
-    at(&grid, 53, title + 4, "▌  ❯  Message YCoding…");
-    at(&grid, 56, title + 6, "+ Attach   ◉ Voice   ⋯ Tools");
+    assert_eq!(title, 23);
+    at(&grid, 74, title, "Start a conversation");
+    at(&grid, 29, title + 5, "▌  ❯  Message YCoding…");
+    at(&grid, 32, title + 7, "+ Attach   ◉ Voice   ⋯ Tools");
     local(&mut app, Key::Char('i'), WIDE);
     assert_eq!(
         view::frame(&app, WIDE).cursor,
-        Some((59, (title + 4) as u16))
+        Some((35, (title + 5) as u16))
     );
     type_text(&mut app, "hello", WIDE);
     for size in [SMALL, (79, 23), (49, 18), (42, 12), (24, 8), WIDE] {
@@ -1162,7 +1286,8 @@ fn tab_and_reverse_tab_select_one_composer_action_and_never_send_the_draft() {
 
 #[test]
 fn theme_switching_changes_role_colors_without_moving_the_controls() {
-    let mut app = home();
+    let mut app = opening();
+    let mut landing = home();
     for (mode, name, canvas, index, y, action) in [
         ("dark", "ycoding", 0x0d0e13, 0x121319, 0x67d7a4, 0x73e3bd),
         ("light", "ycoding", 0xf3f3f9, 0xfcfbff, 0x077c60, 0x06614a),
@@ -1184,6 +1309,13 @@ fn theme_switching_changes_role_colors_without_moving_the_controls() {
         app.apply_settings(Settings::with(
             json!({"theme":{"mode":mode,"name":name},"animations":false}),
         ));
+        landing.apply_settings(Settings::with(
+            json!({"theme":{"mode":mode,"name":name},"animations":false}),
+        ));
+        let brand = draw(&landing, WIDE);
+        at(&brand, 4, 1, "▚▞  YCoding");
+        assert_eq!(brand.row(1)[4].fg, rgb(y));
+        assert_eq!(brand.row(1)[8].fg, rgb(action));
         let grid = draw(&app, WIDE);
         at(&grid, 2, 0, "▄   ▄");
         at(&grid, 25, 1, "+ New");
@@ -1233,7 +1365,7 @@ fn effective_leader_hints_never_offer_exit_as_the_queue() {
     app.online = true;
     app.fresh = true;
     local(&mut app, Key::Ctrl('x'), WIDE);
-    let header = draw(&app, WIDE).rows().remove(0);
+    let header = draw(&app, WIDE).rows().remove(1);
     assert!(
         header.contains("Q Pending") && header.contains("q Exit"),
         "{header}"
@@ -1244,7 +1376,7 @@ fn effective_leader_hints_never_offer_exit_as_the_queue() {
         "session_queued_prompts":"<leader>k", "app_exit":"ctrl+d", "session_list":"none"
     }})));
     local(&mut app, Key::Ctrl('x'), WIDE);
-    let header = draw(&app, WIDE).rows().remove(0);
+    let header = draw(&app, WIDE).rows().remove(1);
     assert!(header.contains("k Pending"), "{header}");
     assert!(
         !header.contains("q Exit")
@@ -1259,7 +1391,7 @@ fn effective_leader_hints_never_offer_exit_as_the_queue() {
     assert!(matches!(app.modal, Modal::None));
     let mut landing = home();
     local(&mut landing, Key::Ctrl('x'), WIDE);
-    let header = draw(&landing, WIDE).rows().remove(0);
+    let header = draw(&landing, WIDE).rows().remove(1);
     assert!(
         !header.contains("Pending") && header.contains("q Exit"),
         "{header}"
@@ -1280,7 +1412,7 @@ fn the_leader_and_a_picker_filter_take_precedence_over_printable_shortcuts() {
     assert!(!grid.rows().iter().any(|line| line.contains("ALL SCREENS")));
     assert!(app.draft.text().is_empty());
     local(&mut app, Key::Escape, WIDE);
-    at(&draw(&app, WIDE), 37, 1, "Workspace / New session");
+    at(&draw(&app, WIDE), 4, 1, "▚▞  YCoding");
 }
 
 #[test]
@@ -1290,7 +1422,7 @@ fn a_disabled_mouse_cannot_open_a_control_or_move_the_editor() {
     draw(&app, WIDE);
     for (col, row) in [(150, 1), (6, 18), (44, 40), (123, 42)] {
         tap(&mut app, col, row, WIDE);
-        at(&draw(&app, WIDE), 1, 16, "▌");
+        at(&draw(&app, WIDE), 1, 14, "▌");
         assert!(view::frame(&app, WIDE).cursor.is_none());
     }
     local(&mut app, Key::Function(2, false), WIDE);
@@ -1701,7 +1833,7 @@ fn timeline_keeps_the_selected_attempt_when_an_earlier_event_arrives() {
         "{details}"
     );
     local(&mut app, Key::Escape, WIDE);
-    at(&draw(&app, WIDE), 37, 1, "Workspace / Timeline");
+    at(&draw(&app, WIDE), 37, 1, "│◂  Workspace / Timeline");
     assert_eq!(app.draft.text(), "kept 🪁");
     local(&mut app, Key::Escape, WIDE);
     assert!(matches!(app.sheets.view, crate::sheet::View::Focus));
@@ -1745,9 +1877,224 @@ fn chat_heads_left_align_and_hidden_reasoning_stays_private() {
             .position(|line| line.contains(value))
             .unwrap()
     };
-    at(&grid, 37, row("▰"), "▰  You");
+    at(&grid, 37, row("▏♙ You"), "▏♙ You");
     at(&grid, 40, row("Check the grammar"), "Check the grammar");
     at(&grid, 37, row("✦  YCoding"), "✦  YCoding");
     at(&grid, 40, row("Grammar checked"), "Grammar checked");
     assert!(row("Check the grammar") < row("Grammar checked"));
+}
+
+#[test]
+fn approved_shell_moves_details_but_keeps_the_composer_and_permissions_reachable() {
+    let mut app = work();
+    app.autonomy = json!({"effective":{"permissions":"auto","guardrails":"auto","answers":"auto","execution":"full_access"}});
+    app.transcript.info["model"] =
+        json!({"providerID":"test","id":"solver","variant":"high","profile":"west"});
+    app.diagnostics =
+        Some(json!({"context":{"percent":55.0},"cache":{"readReported":true,"hitRatio":0.42}}));
+    app.usage = Some(json!({"scope":"session","cost":31.56}));
+    for size in [SMALL, (110, 50), (150, 45), WIDE, (209, 51)] {
+        let grid = draw(&app, size);
+        let rows = grid.rows();
+        let start = if size.0 >= 119 {
+            (size.0 / 5).clamp(25, 39)
+        } else {
+            0
+        };
+        assert!(cells(&grid, start, 0, size.0 - start).trim().is_empty());
+        assert!(rows[1].contains("Compile grammar") && rows[1].contains("F2"));
+        let status = &rows[size.1 - 3];
+        for label in ["Approval: Auto", "Full Access", "55%", "F1 Keys"] {
+            assert!(status.contains(label), "{size:?}: {status}");
+        }
+        for noise in [
+            "gfx:",
+            "Goal ",
+            "defer off",
+            "commands",
+            "cache 42%",
+            "$31.56",
+            "Solver",
+            "working",
+            "ready",
+        ] {
+            assert!(!status.contains(noise), "{size:?}: {status}");
+        }
+        assert!(
+            cells(&grid, start, size.1 - 2, size.0 - start)
+                .trim()
+                .is_empty()
+        );
+        let tools = &rows[size.1 - 6];
+        for label in [
+            "Attach", "Voice", "Tools", "Meetings", "Solver", "high", "west",
+        ] {
+            assert!(tools.contains(label), "{size:?}: {tools}");
+        }
+        assert_eq!(rows.iter().filter(|s| s.contains("● Working")).count(), 1);
+        assert!(!rows[size.1 - 11].contains('$'));
+        let at = terminal::cell_width(status.split_once("F1 Keys").unwrap().0);
+        tap(&mut app, at, size.1 - 3, size);
+        assert_eq!(app.visible_destination(), Some("help"));
+        assert!(
+            draw(&app, size)
+                .rows()
+                .join("\n")
+                .contains("Keyboard guide")
+        );
+        local(&mut app, Key::Escape, size);
+        assert!(matches!(app.modal, Modal::None));
+    }
+}
+
+#[test]
+fn approved_team_routes_and_edit_focus_never_interrupt_or_apply_a_stale_press() {
+    let mut app = work();
+    local(&mut app, Key::Char('i'), WIDE);
+    type_text(&mut app, "blmthun?", WIDE);
+    local(&mut app, Key::Escape, WIDE);
+    assert_eq!(app.draft.text(), "blmthun?");
+    assert!(!app.editing_draft());
+    assert!(app.live_interrupt());
+    for way in 0..3 {
+        match way {
+            0 => local(&mut app, Key::Char('t'), WIDE),
+            1 => {
+                let spot = view::hotspots(&app, WIDE)
+                    .into_iter()
+                    .find(|s| {
+                        s.intent == crate::atelier::Intent::Destination("team") && s.cols.start == 1
+                    })
+                    .unwrap();
+                tap(&mut app, spot.cols.start + 5, spot.row, WIDE);
+            }
+            _ => {
+                local(&mut app, Key::Function(2, false), WIDE);
+                type_text(&mut app, "team", WIDE);
+                local(&mut app, Key::Enter, WIDE);
+            }
+        }
+        assert!(app.inspecting());
+        assert!(draw(&app, WIDE).rows().join("\n").contains("Finished"));
+        assert!(!app.live_interrupt());
+        assert!(view::hotspots(&app, WIDE).is_empty());
+        local(&mut app, Key::Escape, WIDE);
+        assert!(!app.inspecting());
+        assert_eq!(app.draft.text(), "blmthun?");
+        assert!(app.live_interrupt());
+    }
+    local(&mut app, Key::Function(4, false), WIDE);
+    assert!(!app.live_interrupt());
+    local(&mut app, Key::Escape, WIDE);
+    assert_eq!(app.sheets.view, crate::sheet::View::Focus);
+    assert!(matches!(
+        app.edit(Key::Escape, WIDE),
+        Action::Control(Identity::Interrupt(_), _, _)
+    ));
+}
+
+#[test]
+fn approved_landscape_preferences_reopen_and_compact_width_does_not_write_them() {
+    let file = std::env::temp_dir().join(format!("{}-cli.json", random_hex().unwrap()));
+    std::fs::write(
+        &file,
+        r#"{"animations":false,"landscape":{"home":false},"terminal":{"graphics":"text"}}"#,
+    )
+    .unwrap();
+    let mut app = work();
+    app.apply_settings(Settings::read(Some(file.clone())));
+    for key in ['l', 'm', 'b'] {
+        local(&mut app, Key::Char(key), WIDE);
+    }
+    let before = std::fs::read(&file).unwrap();
+    let mut reopened = work();
+    reopened.apply_settings(Settings::read(Some(file.clone())));
+    assert_eq!(
+        reopened.settings.snapshot()["landscape"],
+        json!({"index":false,"motion":false,"home":false,"sidebar":false})
+    );
+    assert_eq!(reopened.settings.graphics_mode(), "text");
+    draw(&reopened, SMALL);
+    at(&draw(&reopened, WIDE), 2, 1, "▚▞");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    local(&mut reopened, Key::Char('l'), WIDE);
+    assert_eq!(
+        Settings::read(Some(file.clone())).snapshot()["landscape"],
+        json!({"index":true,"motion":false,"home":false,"sidebar":true})
+    );
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn skills_back_restores_the_same_read_and_shortcut_recording_owns_function_keys() {
+    let mut app = crate::browse::sample();
+    app.online = true;
+    app.fresh = true;
+    let id = app.id.clone();
+    app.draft.insert("draft stays here");
+    app.sheets.parked = true;
+    let draft = app.draft.text();
+    assert!(matches!(
+        app.show_destination("sessionSkills"),
+        Action::Skills(_)
+    ));
+    local(&mut app, Key::Function(2, false), WIDE);
+    assert!(app.finder_open());
+    assert!(draw(&app, WIDE).rows().join("\n").contains("157 / 157"));
+    local(&mut app, Key::Escape, WIDE);
+    local(&mut app, Key::Function(3, false), WIDE);
+    assert_eq!(app.workbench_id(), "focus");
+    assert!(!crate::skills::dialog_open(&app));
+    crate::skills::settle(&mut app, vec![], vec![]);
+    local(&mut app, Key::Escape, WIDE);
+    assert_eq!(app.workbench_id(), "sessionSkills");
+    assert!(
+        !draw(&app, WIDE)
+            .rows()
+            .join("\n")
+            .contains("Loading session skills")
+    );
+    local(&mut app, Key::Escape, WIDE);
+    assert!(matches!(app.show_destination("binding"), Action::None));
+    local(&mut app, Key::Function(2, false), WIDE);
+    assert!(app.finder_open());
+    local(&mut app, Key::Escape, WIDE);
+    local(&mut app, Key::Enter, WIDE);
+    local(&mut app, Key::Function(3, false), WIDE);
+    assert_eq!(app.workbench_id(), "binding");
+    assert_eq!(app.id, id);
+    assert_eq!(app.draft.text(), draft);
+}
+
+#[test]
+fn side_chats_returns_to_the_same_draft_and_restores_its_page_on_back() {
+    let mut app = opening();
+    let id = app.id.clone();
+    local(&mut app, Key::Char('i'), WIDE);
+    type_text(&mut app, "Keep this draft", WIDE);
+    local(&mut app, Key::Escape, WIDE);
+    assert!(!app.editing_draft());
+    assert!(matches!(app.show_destination("side"), Action::None));
+    assert_eq!(app.workbench_id(), "side");
+    assert_eq!(
+        crate::composer::visible(&app),
+        Some(crate::composer::Tab::SideChats)
+    );
+    draw(&app, SMALL);
+    draw(&app, WIDE);
+    local(&mut app, Key::Function(3, false), WIDE);
+    assert_eq!(app.workbench_id(), "focus");
+    assert_eq!(crate::composer::visible(&app), None);
+    at(&draw(&app, WIDE), 1, 14, "▌");
+    local(&mut app, Key::Escape, WIDE);
+    assert_eq!(app.workbench_id(), "side");
+    assert_eq!(
+        crate::composer::visible(&app),
+        Some(crate::composer::Tab::SideChats)
+    );
+    local(&mut app, Key::Function(4, false), SMALL);
+    assert_eq!(app.workbench_id(), "board");
+    assert_eq!(crate::composer::visible(&app), None);
+    assert_eq!(app.id, id);
+    assert_eq!(app.draft.text(), "Keep this draft");
 }

@@ -25,8 +25,8 @@ use ycoding_ai::{
     Error as AiError,
     llm::{self, Event, Finish, FinishReason, Request, Usage},
     route::{
-        LanguageAttempt, LanguageFuture, LanguageParts, ProcessInput, Protocol, Route,
-        StreamParser, Transport,
+        Inclusion, LanguageAttempt, LanguageFuture, LanguageHandoff, LanguageParts, ProcessInput,
+        Protocol, Route, StreamParser, Transport,
     },
 };
 use ycoding_schema::{DomainEncode, JsonValue, ObjectEncoder, model};
@@ -521,6 +521,14 @@ struct AgentAttempt {
 
 impl LanguageAttempt for AgentAttempt {
     fn attempt(&self, input: ProcessInput) -> LanguageFuture<'_> {
+        self.attempt_observed(input, LanguageHandoff::default())
+    }
+
+    fn attempt_observed(
+        &self,
+        input: ProcessInput,
+        handoff: LanguageHandoff,
+    ) -> LanguageFuture<'_> {
         Box::pin(async move {
             if !matches!((&self.context, &input.caller), (Some(context), Some(caller))
                 if context.session_id.as_lossless() == &caller.session_id
@@ -539,7 +547,7 @@ impl LanguageAttempt for AgentAttempt {
                 None => SessionSlot::default(),
             };
             crate::exec::spawn(async move {
-                if let Err(error) = actor.run(input, &parts, slot).await {
+                if let Err(error) = actor.run(input, &parts, slot, handoff).await {
                     let _ = parts.send(Err(error)).await;
                 }
             })
@@ -555,6 +563,7 @@ impl AgentAttempt {
         input: ProcessInput,
         parts: &async_channel::Sender<Result<JsonValue, AiError>>,
         slot: SessionSlot,
+        handoff: LanguageHandoff,
     ) -> Result<(), AiError> {
         let mut cancelled = slot.cancelled.subscribe();
         let interrupted = || AiError::output("Claude Code session was interrupted");
@@ -577,6 +586,8 @@ impl AgentAttempt {
             .and_then(|body| body.remove("history"))
             .and_then(|history| history.as_array().cloned())
             .ok_or_else(incompatible)?;
+        let mut users =
+            vec![Inclusion::Sent; history.iter().filter(|item| item["role"] == "user").count()];
         let binding = {
             let mut cancel = std::pin::pin!(wait_cancelled(&mut cancelled).fuse());
             let mut closed = std::pin::pin!(parts.closed().fuse());
@@ -631,6 +642,9 @@ impl AgentAttempt {
                         .current_user_inputs
                         .iter()
                         .any(|index| *index >= first_new_user);
+                    let retained =
+                        first_new_user.saturating_sub(previous.native.observations.len());
+                    users[..retained].fill(Inclusion::Retained);
                     let new_prompt = || {
                         crate::resources::acp::awaits_reply(&history, &input.current_user_inputs)
                             .then(|| user_prompt(tail))
@@ -655,8 +669,14 @@ impl AgentAttempt {
                                 native.close(true).await;
                                 None
                             } else {
+                                if let Err(error) = handoff.validate().await {
+                                    native.close(true).await;
+                                    return Err(error);
+                                }
                                 match native.resume(tail, false).await {
                                     Ok(Some(observations)) => {
+                                        users[retained..].fill(Inclusion::Dropped);
+                                        handoff.dispatched(&users, false);
                                         native.observations.extend(observations);
                                         Some(native)
                                     }
@@ -671,7 +691,7 @@ impl AgentAttempt {
                                 }
                             }
                         } else if let Some(prompt) = new_prompt() {
-                            native.begin(prompt).await?;
+                            native.begin(prompt, &handoff, &users).await?;
                             Some(native)
                         } else {
                             native.close(false).await;
@@ -729,7 +749,7 @@ impl AgentAttempt {
                                 native
                                     .session
                                     .set_authorized_tools(native.tools.keys().cloned().collect());
-                                native.begin(prompt).await?;
+                                native.begin(prompt, &handoff, &users).await?;
                                 reused = Some(native);
                             } else {
                                 native.close(false).await;
@@ -774,7 +794,8 @@ impl AgentAttempt {
                 native.close(true).await;
                 return Err(credential_error());
             }
-            native.begin(prompt).await?;
+            users.fill(Inclusion::Sent);
+            native.begin(prompt, &handoff, &users).await?;
             native
         };
         let operation = async {
@@ -1044,7 +1065,13 @@ fn build_bridged_tools(envelope: &Value) -> Result<BridgedTools, AiError> {
 }
 
 impl Native {
-    async fn begin(&mut self, prompt: String) -> Result<(), AiError> {
+    async fn begin(
+        &mut self,
+        prompt: String,
+        handoff: &LanguageHandoff,
+        users: &[Inclusion],
+    ) -> Result<(), AiError> {
+        handoff.validate().await?;
         let prompt = if !self.observations.is_empty() {
             format!(
                 "YCoding observations since the previous prompt:\n{}\n\nCurrent user request:\n{prompt}",
@@ -1064,6 +1091,7 @@ impl Native {
             proposals: VecDeque::new(),
             awaiting: PendingBatch::default(),
         });
+        handoff.dispatched(users, true);
         Ok(())
     }
 

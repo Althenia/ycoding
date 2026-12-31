@@ -233,7 +233,8 @@ impl Event {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Reason {
     ToolError,
     Path,
@@ -253,26 +254,30 @@ pub struct Lesson {
 
 impl Lesson {
     pub fn matches(&self, event: &Event) -> Option<Hit> {
-        let same_path = self.path.as_ref().is_some_and(|path| {
-            event.paths.iter().any(|touched| {
-                touched == path
-                    || touched
-                        .strip_suffix(path.as_str())
-                        .is_some_and(|prefix| prefix.ends_with('/'))
-            })
-        });
+        let same_path = self.path.as_deref().is_some_and(|path| event.touches(path));
         let reason = match &self.error {
             Some(error) => {
                 let failed = event
                     .failure
                     .as_ref()
                     .is_some_and(|failure| failure.error == *error);
-                let tool = self.tool.as_ref().is_none_or(|tool| *tool == event.tool);
+                let tool = self.tool.as_deref() == Some(event.tool.as_str());
                 (failed && tool).then_some(Reason::ToolError)?
             }
             None => same_path.then_some(Reason::Path)?,
         };
         Some(Hit { reason, same_path })
+    }
+}
+
+impl Event {
+    pub fn touches(&self, path: &str) -> bool {
+        !path.is_empty()
+            && !path.contains(['\\', ':', '\0'])
+            && path
+                .split('/')
+                .all(|piece| !matches!(piece, "" | "." | ".."))
+            && self.paths.iter().any(|touched| touched == path)
     }
 }
 
@@ -290,13 +295,84 @@ pub struct Delivery {
     pub withheld: bool,
 }
 
+#[derive(Clone, Copy)]
+pub struct LessonScope<'a> {
+    pub repository: &'a str,
+    pub family: &'a session::Id,
+    pub session: &'a session::Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Assignment {
+    pub id: String,
+    pub revision: String,
+    pub withheld: bool,
+    pub trial: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    Aborted,
+    Superseded,
+    Rejected,
+    Dispatched,
+    Ambiguous,
+    Retried,
+    Confirmed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exclusion {
+    Duplicate,
+    OverBudget,
+    Limit,
+    Stale,
+}
+
 pub type LessonFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait Lessons: Send + Sync {
-    fn candidates<'a>(&'a self, event: &'a Event) -> LessonFuture<'a, Vec<Lesson>>;
-    fn delivered<'a>(
+    fn eligible<'a>(&'a self, _: LessonScope<'a>, _: &'a Event) -> LessonFuture<'a, Vec<Lesson>> {
+        Box::pin(std::future::ready(Vec::new()))
+    }
+    fn assign<'a>(
         &'a self,
-        event: &'a Event,
-        deliveries: &'a [Delivery],
-    ) -> LessonFuture<'a, ()>;
+        _: LessonScope<'a>,
+        _: &'a Event,
+        _: &'a [Delivery],
+    ) -> LessonFuture<'a, Vec<Assignment>> {
+        Box::pin(std::future::ready(Vec::new()))
+    }
+    fn restore<'a>(
+        &'a self,
+        _: LessonScope<'a>,
+        _: &'a str,
+        _: &'a str,
+    ) -> LessonFuture<'a, Option<(Lesson, Assignment)>> {
+        Box::pin(std::future::ready(None))
+    }
+    fn transition<'a>(
+        &'a self,
+        _: &'a [Assignment],
+        _: &'a str,
+        _: Transport,
+    ) -> LessonFuture<'a, bool> {
+        Box::pin(std::future::ready(false))
+    }
+    fn exclude<'a>(
+        &'a self,
+        _: LessonScope<'a>,
+        _: &'a Event,
+        _: Exclusion,
+    ) -> LessonFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+    fn candidates<'a>(&'a self, _: &'a Event) -> LessonFuture<'a, Vec<Lesson>> {
+        Box::pin(std::future::ready(Vec::new()))
+    }
+    fn delivered<'a>(&'a self, _: &'a Event, _: &'a [Delivery]) -> LessonFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }

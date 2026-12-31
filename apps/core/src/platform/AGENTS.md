@@ -22,6 +22,7 @@ It does not own tool definitions or permission checks (`../tools`), guardrail cl
 | `sandbox/` | OS confinement (macOS Seatbelt, Linux bubblewrap) selected by `ExecutionMode`. Full Access uses no YCoding sandbox. A one-command escalation in a Sandboxed Session retains the macOS agent automation restrictions. |
 | `browser/`, `computer/`, `interaction/`, `keep_awake/` | Selected-tab browser, native computer, Session Interaction (with the capability-routed live-control planner in `interaction/planner/` and shared steering admission in `interaction/admission.rs`), keep-awake. |
 | `patch.rs`, `diff.rs`, `repository_cache.rs`, `ripgrep_binary.rs`, `project_identity.rs` | Engines and shared data. |
+| `interaction/flow.rs` | Job-scoped Chrome lease and typed steps. Check Session, generation, job, revision and transfer identity. Stop and takeover take precedence over a late result. |
 
 ## Rules
 

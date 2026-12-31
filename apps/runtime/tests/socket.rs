@@ -824,6 +824,7 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "credential.refresh",
                 "credential.remove",
                 "credential.update",
+                "cue.profile",
                 "debug.location",
                 "debug.location.evict",
                 "decision.list",
@@ -1053,6 +1054,7 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "session.subagent.launch",
                 "session.subagent.list",
                 "session.subagent.message",
+                "session.subagent.removeFinished",
                 "session.subagent.resume",
                 "session.subagent.switchModel",
                 "session.switchAgent",
@@ -2020,6 +2022,7 @@ async fn shutdown_closes_open_connections_with_service_restart() {
 fn interrupt_request(session: &str) -> Vec<u8> {
     v5::SessionInterruptRequest {
         params: v5::SessionInterruptRequestParams {
+            expected_execution_id: None,
             signal_only: None,
             session_id: text(session),
         },

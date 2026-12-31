@@ -948,6 +948,14 @@ impl Desktop {
             .iter()
             .flat_map(|message| &message.parts)
             .filter_map(|part| {
+                if let ui::MessagePart::Video(card) = part {
+                    let job = crate::video::current_receipt(state, &card.job);
+                    return Some((
+                        job.stage.label(),
+                        job.stage.as_str(),
+                        crate::view::format_tool_duration(card.time),
+                    ));
+                }
                 let ui::MessagePart::Tool {
                     name,
                     status,
@@ -971,7 +979,7 @@ impl Desktop {
                 } else {
                     duration
                 };
-                Some((name, status, summary))
+                Some((part.image_outcome().unwrap_or(name), status, summary))
             })
             .enumerate()
             .map(|(index, (name, status, summary))| {

@@ -15,7 +15,7 @@ use crate::{
     },
 };
 use std::sync::Arc;
-use ycoding_ai::llm::ToolDefinition;
+use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{
     JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, schema::NonNegativeInt,
     session_message, stringify_json,
@@ -119,32 +119,13 @@ impl Tool for SessionControl {
                     .collect::<Vec<_>>();
                 response.field("todos", &items).finish()
             } else if let Some(earlier) = earlier {
-                let until = context.source.assistant();
-                let until = until.map(|source| source.message_id.clone());
-                let excerpt = self
-                    .sessions
-                    .earlier_async(id, until, earlier)
-                    .await
-                    .map_err(|error| match error {
-                        ycoding_store::Error::Domain { message, .. } => Failure::message(message),
-                        error => defect(error),
-                    })?;
-                let response = response
-                    .field("found", &excerpt.piece.is_some())
-                    .optional("before", &excerpt.before);
-                match excerpt.piece {
-                    None => response.finish(),
-                    Some(piece) => response
-                        .field("messageID", &piece.message)
-                        .field("role", &piece.role)
-                        .field("created", &(piece.created as f64))
-                        .optional("match", &piece.found.map(|at| at as f64))
-                        .field("offset", &(piece.part.offset() as f64))
-                        .optional("next", &piece.part.next().map(|at| at as f64))
-                        .field("total", &(piece.part.total as f64))
-                        .field("text", &LosslessString::from(piece.part.text))
-                        .finish(),
-                }
+                return Ok(ToolOutput {
+                    structured: self
+                        .sessions
+                        .model_lookup(&context, &self.policy, earlier)
+                        .await?,
+                    content: Vec::new(),
+                });
             } else if let Some(change) = change {
                 let committed = self
                     .sessions
@@ -202,10 +183,21 @@ fn earlier(input: &ObjectDecoder<'_>) -> Result<Earlier, Failure> {
     let before: Option<LosslessString> = input.optional("before").map_err(invalid)?;
     let offset: Option<NonNegativeInt> = input.optional("offset").map_err(invalid)?;
     match (search, message) {
-        (Some(search), None) if offset.is_none() && (1..=200).contains(&search.len()) => {
+        (Some(search), None)
+            if offset.is_none()
+                && (1..=200).contains(&search.len())
+                && before
+                    .as_ref()
+                    .is_none_or(|cursor| (1..=256).contains(&cursor.len())) =>
+        {
             Ok(Earlier::Search(
-                search.to_utf8().unwrap_or_default(),
-                before.map(|before| before.to_utf8().unwrap_or_default()),
+                search
+                    .to_utf8()
+                    .map_err(|_| Failure::message("Invalid history phrase"))?,
+                before
+                    .map(|before| before.to_utf8())
+                    .transpose()
+                    .map_err(|_| Failure::message("Invalid history cursor"))?,
             ))
         }
         (None, Some(message)) if before.is_none() => Ok(Earlier::At(

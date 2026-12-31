@@ -1179,6 +1179,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn recall_receipt_versions_disclose_only_recorded_components(cx: &mut TestAppContext) {
+        for version in [1, 2] {
+            let event = crate::ui_state_tests::recall_receipt("ses_fixture", version);
+            let (_, cx) = mount(cx, conversation(vec![], vec![event]));
+            cx.simulate_resize(size(px(600.), px(1000.)));
+            let source = "recall-detail-facts/writer @ r3";
+            assert!(cx.debug_bounds("recall-summary").is_some());
+            assert!(cx.debug_bounds(source).is_none());
+            cx.update(|window, cx| window.focus_next(cx));
+            press(cx, "enter");
+            assert!(cx.debug_bounds(source).is_some());
+            assert!(
+                cx.debug_bounds("recall-detail-bm25 1.5 · semantic 0.25 · rrf 0.03 · rank 1")
+                    .is_some()
+            );
+            for detail in [
+                "recall-detail-bm25 4 · semantic 1",
+                "recall-detail-fused",
+                "recall-detail-bytes 24..79",
+            ] {
+                assert_eq!(
+                    cx.debug_bounds(detail).is_some(),
+                    version == 2,
+                    "v{version}: {detail}"
+                );
+            }
+            press(cx, "space");
+            assert!(cx.debug_bounds(source).is_none());
+        }
+    }
+
+    #[gpui::test]
     fn recall_rows_give_a_tool_error_and_a_path_reason_in_plain_words(cx: &mut TestAppContext) {
         for (id, kind, subject, reason, title, cue_row, reason_row) in [
             (

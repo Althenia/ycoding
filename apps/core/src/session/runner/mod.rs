@@ -21,11 +21,14 @@ mod publication;
 mod publisher;
 pub mod react;
 mod stall;
+pub(crate) mod success;
 mod title;
 mod traffic;
 pub mod unfinished_ending;
 
+use super::recall::exposure::{Exposure, Kind as ContextKind, Plan as ContextPlan};
 use crate::resources::recall::candidate::{Method as RecallMethod, Reason as RecallReason};
+use crate::resources::recall::event::Transport as LessonTransport;
 use futures_util::FutureExt;
 pub use ingress::{CommandInput, IngressError, ShellInput};
 pub use notifier::mcp_notifier;
@@ -145,6 +148,8 @@ struct Work {
     latest_usage: Mutex<Option<llm::Usage>>,
     abandoned_usage: Mutex<AttemptUsage>,
     prior_route_usage: AttemptUsage,
+    exposure: Exposure,
+    active_charge: std::sync::atomic::AtomicBool,
     attempts: std::sync::atomic::AtomicU32,
     timing: Mutex<Timing>,
     meter: Mutex<Option<super::generation_meter::Meter>>,
@@ -187,6 +192,8 @@ impl Work {
             latest_usage: Mutex::new(None),
             abandoned_usage: Mutex::new(AttemptUsage::default()),
             prior_route_usage: AttemptUsage::default(),
+            exposure: Exposure::default(),
+            active_charge: std::sync::atomic::AtomicBool::new(false),
             attempts: std::sync::atomic::AtomicU32::new(attempts),
             timing: Mutex::new(Timing {
                 started: std::time::Instant::now(),
@@ -318,7 +325,7 @@ struct Inner {
     recall: Option<super::recall::Context>,
     harness: std::sync::OnceLock<harness_hooks::Hooks>,
     harness_runs: Mutex<BTreeMap<session::Id, ActiveHarnessRun>>,
-    harness_marks: Mutex<BTreeMap<session::Id, Option<i64>>>,
+    harness_marks: Mutex<harness_hooks::Checkpoints>,
     title: Option<Arc<super::title::Service>>,
     titles: Mutex<BTreeMap<session::Id, TitleTask>>,
     providers: Result<Option<model::ProviderContext>, model::Error>,
@@ -381,7 +388,8 @@ impl Drop for ToolMeasurement {
 
 struct HarnessRun {
     id: event::Id,
-    after: Option<Option<i64>>,
+    plan: Option<success::Plan>,
+    after: Option<i64>,
     phase: HarnessRunPhase,
 }
 
@@ -389,6 +397,7 @@ enum HarnessRunPhase {
     Before(ycoding_store::Receipt<()>),
     Open,
     After(ycoding_store::Receipt<()>),
+    Settled(Outcome),
 }
 pub(crate) struct CommandCue(pub(crate) Vec<String>);
 #[derive(Default)]
@@ -446,6 +455,49 @@ enum AttemptEnd {
 }
 
 impl Work {
+    async fn settle_handoff(&self, outcome: LessonTransport) {
+        use std::sync::atomic::Ordering;
+        let pending = self
+            .recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|recording| recording.tracked.pending.clone());
+        let Some(pending) = pending else {
+            return;
+        };
+        let first = self.attempts.load(Ordering::Relaxed).saturating_add(1);
+        let Some(sends) = self
+            .exposure
+            .settle(pending.id.as_lossless(), first, outcome)
+            .await
+        else {
+            return;
+        };
+        if sends == 0 {
+            return;
+        }
+        self.active_charge.store(true, Ordering::Release);
+        self.attempts.fetch_add(sends, Ordering::Relaxed);
+        if let Some((_, dispatched)) = self
+            .model_fallback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            *dispatched = true;
+        }
+        let mut earlier = self
+            .abandoned_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for offset in 0..sends - 1 {
+            pending.record_exposure(first + offset, super::recall::ContextEvidence::default());
+            *earlier = earlier.add(AttemptUsage::missing());
+        }
+        pending.record_exposure(first + sends - 1, self.exposure.evidence());
+    }
+
     fn request_usage(
         &self,
         current: Option<&llm::Usage>,
@@ -461,6 +513,14 @@ impl Work {
             .abandoned_usage
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if !self
+            .active_charge
+            .load(std::sync::atomic::Ordering::Acquire)
+            && current.is_none()
+            && latest.is_none()
+        {
+            return prior;
+        }
         prior.add(
             current
                 .or(latest.as_ref())
@@ -763,6 +823,7 @@ impl Local {
                 invocation_id,
                 current: Some(current),
                 invocation_settled: None,
+                history: Default::default(),
                 attribution: Attribution::Unset,
                 progress: None,
                 cancellation,
@@ -1309,7 +1370,7 @@ impl Local {
                 .join(" ");
             let implicit = candidates
                 .iter()
-                .map(|(info, metadata, _)| (*info, metadata))
+                .map(|(info, metadata, _)| ((*info).clone(), metadata.clone()))
                 .collect::<Vec<_>>();
             let mut ordered = Vec::new();
             for (index, (info, _, matched)) in candidates.iter().enumerate() {
@@ -1327,20 +1388,14 @@ impl Local {
                     ));
                 }
             }
-            for (index, method, reason, score) in
-                skill::ranked_implicit(&implicit, &query, resolver.semantic())
+            for (index, mut candidate) in
+                skill::ranked_implicit_async(implicit, query, resolver.semantic()).await
             {
                 if !ordered.iter().any(|(_, existing)| *existing == index) {
-                    ordered.push((
-                        super::activation::candidate(
-                            candidates[index].0.id.as_str().unwrap_or_default(),
-                            method,
-                            reason,
-                            score,
-                            &candidates[index].0.content.to_utf8().unwrap_or_default(),
-                        ),
-                        index,
-                    ));
+                    let content = candidates[index].0.content.to_utf8().unwrap_or_default();
+                    candidate.content_hash = super::prompt_cache::sha256(&content);
+                    candidate.bytes = content.len();
+                    ordered.push((candidate, index));
                 }
             }
             super::activation::order(&mut ordered);
@@ -1566,13 +1621,14 @@ impl Local {
     }
 
     async fn run(&self, request: DrainRequest) -> Outcome {
-        let Some(hooks) = self.0.harness.get().cloned() else {
+        if self.0.harness.get().is_none() {
             return Box::pin(self.run_steps(request)).await;
-        };
+        }
         let id = request.session_id.clone();
-        let Some(session) = self.0.services.store.get_async(&id).await? else {
+        let Some(_) = self.0.services.store.get_async(&id).await? else {
             return Box::pin(self.run_steps(request)).await;
         };
+        self.0.services.store.pipeline.checked.take(&id);
         let lifecycle = self.start_harness_run(&id)?;
         let before = {
             let mut lifecycle = lifecycle.lock().await;
@@ -1589,58 +1645,21 @@ impl Local {
         }
         let latest = self
             .read_session(&id, |store, id| {
-                Ok(super::history::latest_seq(&store.client.snapshot()?, id)?)
+                Ok(super::history::latest_seq(&store.client.snapshot()?, id)?.unwrap_or(-1))
             })
-            .await
-            .ok()
-            .flatten();
-        let after = self.harness_marks().get(&id).copied().unwrap_or(latest);
-        lifecycle.lock().await.after = Some(after);
+            .await;
+        if latest.is_err() {
+            self.harness_marks().take(&id);
+            tracing::warn!(reason = "checkpoint-read", "Harness history gap");
+        }
+        lifecycle.lock().await.after = latest.ok();
         let outcome = Box::pin(self.run_steps(request)).await;
-        let messages = match &outcome {
-            Ok(()) => self
-                .read_session(&id, move |store, id| {
-                    let entries =
-                        super::history::entries_after(&store.client.snapshot()?, id, after)?;
-                    Ok(entries
-                        .into_iter()
-                        .map(|entry| entry.message)
-                        .collect::<Vec<_>>())
-                })
-                .await
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
         let recorded = self.finish_harness_run(&id, &lifecycle, &outcome).await;
         self.remove_harness_run(&id);
-        if outcome.is_ok() {
-            let unanswered = messages
-                .iter()
-                .rev()
-                .find_map(|message| match message {
-                    session_message::Info::Assistant(assistant) => Some(assistant),
-                    _ => None,
-                })
-                .is_some_and(|assistant| assistant.error.is_some());
-            if unanswered {
-                self.harness_marks().insert(id, after);
-            } else {
-                self.harness_marks().remove(&id);
-                let agent = session
-                    .agent
-                    .as_ref()
-                    .and_then(|agent| agent.as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                if agent != super::analysis::AGENT {
-                    harness_hooks::learn(&hooks, id, agent, messages);
-                }
-            }
-        }
         recorded.and(outcome)
     }
 
-    fn harness_marks(&self) -> std::sync::MutexGuard<'_, BTreeMap<session::Id, Option<i64>>> {
+    fn harness_marks(&self) -> std::sync::MutexGuard<'_, harness_hooks::Checkpoints> {
         self.0
             .harness_marks
             .lock()
@@ -1669,6 +1688,7 @@ impl Local {
             .insert(Arc::new(maitake_sync::Mutex::new(HarnessRun {
                 id,
                 after: None,
+                plan: None,
                 phase: HarnessRunPhase::Before(receipt),
             })))
             .clone())
@@ -1689,32 +1709,75 @@ impl Local {
         outcome: &Outcome,
     ) -> Outcome {
         let mut run = active.lock().await;
-        if outcome.is_err()
-            && let Some(after) = run.after
-        {
-            self.harness_marks().entry(session.clone()).or_insert(after);
-        }
-        match &mut run.phase {
-            HarnessRunPhase::After(receipt) => return receipt.await.map_err(Into::into),
-            HarnessRunPhase::Before(receipt) => receipt.await?,
-            HarnessRunPhase::Open => {}
+        if let HarnessRunPhase::Before(receipt) = &mut run.phase {
+            if let Err(cause) = receipt.await {
+                let failure = Error::from(cause);
+                run.phase = HarnessRunPhase::Settled(Err(failure.clone()));
+                return Err(failure);
+            }
+            run.phase = HarnessRunPhase::Open;
         }
         let outcome = match outcome {
             Err(Error::Interrupted(_)) => RunOutcome::Interrupted,
             Err(_) => RunOutcome::Failed,
             Ok(()) => RunOutcome::Succeeded,
         };
-        run.phase = HarnessRunPhase::After(harness_events::record_lifecycle(
-            &self.0.services.store,
-            session,
-            &run.id,
-            self.0.services.clock.now(),
-            Some(outcome),
-        )?);
-        let HarnessRunPhase::After(receipt) = &mut run.phase else {
-            unreachable!("closing Harness run has an after receipt");
+        if matches!(run.phase, HarnessRunPhase::Open) {
+            run.phase = HarnessRunPhase::After(harness_events::record_lifecycle(
+                &self.0.services.store,
+                session,
+                &run.id,
+                self.0.services.clock.now(),
+                Some(outcome),
+            )?);
+        }
+        let recorded = match &mut run.phase {
+            HarnessRunPhase::Settled(result) => return result.clone(),
+            HarnessRunPhase::After(receipt) => receipt.await.map_err(Error::from),
+            _ => unreachable!("closing Harness run has an after receipt"),
         };
-        receipt.await.map_err(Into::into)
+        run.phase = HarnessRunPhase::Settled(recorded.clone());
+        recorded?;
+        let Some(start) = run.after.take() else {
+            return Ok(());
+        };
+        let plan = run.plan.take();
+        drop(run);
+        let previous = self.harness_marks().take(session);
+        let checkpoint = self
+            .read_session(session, move |store, id| {
+                harness_hooks::Checkpoint::scan(store, id, previous, start)
+            })
+            .await;
+        let Ok(Some(mut checkpoint)) = checkpoint else {
+            tracing::warn!(reason = "incomplete-window", "Harness history gap");
+            return Ok(());
+        };
+        if outcome != RunOutcome::Succeeded || checkpoint.unanswered() {
+            self.harness_marks().save(session, checkpoint);
+        } else if let (Some(hooks), Some(recall)) = (self.0.harness.get(), &self.0.recall) {
+            let success = checkpoint.success.take();
+            if let Some((family, agent, trigger)) = checkpoint
+                .scoped_trigger(&self.0.services, recall, session)
+                .await
+            {
+                hooks
+                    .engine
+                    .schedule(session.clone(), family, agent, trigger);
+            } else if let Some(detector) = success
+                && let Some(work) = detector
+                    .prepare(&self.0.services, recall, session, plan)
+                    .await
+            {
+                self.0
+                    .services
+                    .store
+                    .pipeline
+                    .checked
+                    .stage(session.clone(), work);
+            }
+        }
+        Ok(())
     }
 
     async fn run_steps(&self, request: DrainRequest) -> Outcome {
@@ -2159,7 +2222,7 @@ impl Local {
                     let (prepared, mut trace) = loop {
                         let mut trace = super::activation::Trace::new();
                         let revision = super::pending::edit_revision(&input);
-                        let prepared = match Box::pin(local.resolve_requested_skills(
+                        let resolution = Box::pin(local.resolve_requested_skills(
                             &session,
                             agent,
                             &ceiling,
@@ -2167,8 +2230,11 @@ impl Local {
                             &lifecycle,
                             &mut trace,
                         ))
-                        .await
-                        {
+                        .await;
+                        if let Some(reason) = request.cancellation.reason() {
+                            return Err(Error::Interrupted(reason));
+                        }
+                        let prepared = match resolution {
                             Ok(prepared) => prepared,
                             Err(failure) if revision.is_some() => {
                                 let Some(current) =
@@ -3093,7 +3159,6 @@ impl Local {
             let mut recall_slots = BTreeMap::new();
             let mut new_recall = None;
             let mut unprocessed = None;
-            let mut shown_lessons = std::collections::BTreeSet::new();
             let mut notice = None;
             let mut searched = std::collections::BTreeSet::new();
             if local.0.recall.is_some() {
@@ -3195,7 +3260,6 @@ impl Local {
                         if covered.is_some_and(|covered| covered >= *sequence) {
                             continue;
                         }
-                        shown_lessons.extend(selection.lessons());
                         searched.extend(selection.searched.clone());
                         if selection.is_empty() {
                             continue;
@@ -3333,6 +3397,7 @@ impl Local {
                     invocation_id: "session.tools".into(),
                     current: None,
                     invocation_settled: None,
+                    history: Default::default(),
                     attribution: Attribution::Unset,
                     progress: None,
                     cancellation: Default::default(),
@@ -3363,6 +3428,7 @@ impl Local {
                     invocation_id: "session.context".into(),
                     current: None,
                     invocation_settled: None,
+                    history: Default::default(),
                     attribution: Attribution::Unset,
                     progress: None,
                     cancellation: code_mode::Cancellation::default(),
@@ -3495,14 +3561,75 @@ impl Local {
                 local_skills.extend(super::skill_status::delivered_tools(&loaded, &results));
             }
             let replay_opportunity = !recall_slots.is_empty();
+            let memory_present = prepared
+                .tools
+                .iter()
+                .any(|tool| tool.name.as_str() == Some("memory"));
+            let memory_tool = memory_present && prepared.tool_choice != Some(llm::ToolChoice::None);
+            let lessons = local
+                .0
+                .harness
+                .get()
+                .and_then(|hooks| hooks.lessons.clone());
+            if memory_tool
+                && !analysis
+                && !recovery
+                && promoted_input_ids.len() == 1
+                && let Some(user) = loaded.iter().rev().find_map(|item| match item {
+                    session_message::Info::User(user)
+                        if user.id.as_lossless() == &promoted_input_ids[0] =>
+                    {
+                        Some(user)
+                    }
+                    _ => None,
+                })
+            {
+                Box::pin(success::admit(self, &session, &agent.id, &selection, user)).await;
+            }
+            let replay_lessons = recall_slots
+                .values()
+                .any(|(selection, _)| selection.has_lessons());
+            let inspection = new_recall
+                .as_ref()
+                .filter(|_| analysis)
+                .and_then(|input| services.analysis.as_ref()?.inspected(input))
+                .filter(|input| input.session == session.id);
+            let lesson_source = match (&local.0.recall, &lessons) {
+                (Some(recall), Some(lessons)) if analysis => match inspection.as_ref() {
+                    Some(read) => {
+                        super::recall::lessons::Source::inspected(
+                            recall,
+                            services,
+                            &session,
+                            read.clone(),
+                            lessons.clone(),
+                        )
+                        .await
+                    }
+                    None => None,
+                },
+                (Some(recall), Some(lessons))
+                    if (memory_present && replay_lessons)
+                        || (memory_tool && unprocessed.is_some()) =>
+                {
+                    super::recall::lessons::Source::open(
+                        recall,
+                        &services.store,
+                        services.configuration.as_ref(),
+                        &session,
+                        &agent.id,
+                        lessons.clone(),
+                    )
+                    .await
+                }
+                _ => None,
+            };
+            let mut plan = ContextPlan::new(lesson_source);
+            let mut shown_lessons = std::collections::BTreeSet::new();
             let mut replayed_blocks = BTreeMap::new();
             if let Some(recall) = &local.0.recall
                 && !recall_slots.is_empty()
             {
-                let memory_tool = prepared
-                    .tools
-                    .iter()
-                    .any(|tool| tool.name.as_str() == Some("memory"));
                 let delegation = super::recall::Delegation {
                     store: &services.store,
                     child: &session,
@@ -3522,7 +3649,7 @@ impl Local {
                         restorations.insert(
                             index,
                             (
-                                selection.resolve(recall, &delegation, memory_tool).await,
+                                selection.resolve(recall, &delegation, memory_present).await,
                                 latest,
                             ),
                         );
@@ -3536,26 +3663,61 @@ impl Local {
                         prepared.messages.push(message);
                         continue;
                     };
-                    let restored = selection.restore(recall, &delegation).await;
+                    let restored = if plan.source().is_some() {
+                        selection
+                            .restore_scoped(recall, &delegation, plan.source(), &mut shown_lessons)
+                            .await
+                    } else {
+                        selection.restore(recall, &delegation).await
+                    };
+                    plan.dropped(restored.dropped);
                     if restored.invalidated
                         && let Some(prompt) = latest
                     {
                         new_recall = Some(prompt);
                         continue;
                     }
-                    for block in restored.blocks {
+                    for mut block in restored.blocks {
+                        plan.replay(&mut block);
                         replayed_blocks.insert(prepared.messages.len(), block.memories);
                         prepared.messages.push(block.message);
                     }
                 }
             }
-            let (automatic_budget, omitted, mut recall_context) = super::recall::fit_automatic(
+            let last_assistant = prepared
+                .messages
+                .iter()
+                .rposition(|message| message.role == llm::Role::Assistant);
+            for (index, message) in prepared.messages.iter_mut().enumerate() {
+                if message.context_slot.is_some() {
+                    continue;
+                }
+                let kind = if message
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| automatic_skill_ids.contains(id))
+                {
+                    ContextKind::Skill
+                } else if message.context_only {
+                    ContextKind::Other
+                } else {
+                    continue;
+                };
+                plan.message(
+                    message,
+                    kind,
+                    last_assistant.is_some_and(|last| index < last),
+                );
+            }
+            let (automatic_budget, omitted, recall_context) = super::recall::fit_context(
                 &mut prepared,
                 &automatic_skill_ids,
                 &mut replayed_blocks,
                 input_limit,
+                &mut plan,
             );
-            let replayed = !replayed_blocks.is_empty();
+            let replayed = plan.replayed();
+            let mut reserved = plan.reserved_context();
             let replayed_memories = replayed_blocks.into_values().flatten().collect::<Vec<_>>();
             if !omitted.is_empty() {
                 let keep = |message: &session_message::Info| !matches!(message, session_message::Info::Skill(item) if omitted.contains(item.id.as_lossless()));
@@ -3564,8 +3726,11 @@ impl Local {
                     .retain(|_| keep(entries.next().expect("one lowered group per history entry")));
                 loaded.retain(keep);
             }
-            let mut automatic_budget =
-                recall_context.memory_budget(&prepared, input_limit, automatic_budget);
+            let mut automatic_budget = recall_context.memory_budget(
+                &prepared,
+                input_limit.saturating_sub(reserved),
+                automatic_budget,
+            );
             let mut event_memories = Vec::new();
             if !replayed_memories.is_empty()
                 && let Some(recall) = &local.0.recall
@@ -3597,7 +3762,7 @@ impl Local {
             if analysis {
                 notice = None;
                 unprocessed = new_recall.take().and_then(|input| {
-                    let paths = services.analysis.as_ref()?.inspected(&input)?;
+                    let paths = inspection?.paths;
                     let event = crate::resources::recall::event::Event {
                         session: session.id.clone(),
                         agent: super::analysis::AGENT.into(),
@@ -3612,19 +3777,15 @@ impl Local {
                 shown_lessons.clear();
             }
             let mut event_record = None;
+            let mut event_tokens = 0;
             let mut recalled_events = false;
             if let (Some(recall), Some((assistant, events)), Some(after)) =
                 (&local.0.recall, unprocessed, after)
             {
                 let started = std::time::Instant::now();
-                let lessons = local
-                    .0
-                    .harness
-                    .get()
-                    .and_then(|hooks| hooks.lessons.clone());
                 let event_budget = automatic_budget.min(super::recall::MEMORY_TOKEN_LIMIT);
                 let mut appended = recall
-                    .append_events(
+                    .append_scoped(
                         &session.id,
                         &agent.id,
                         &mut prepared,
@@ -3633,18 +3794,29 @@ impl Local {
                             budget: event_budget,
                             delivered: replayed_memories.clone(),
                             lessons: lessons.as_deref(),
-                            shown: shown_lessons,
+                            shown: plan.seen(),
                         },
+                        plan.source(),
                     )
                     .await;
                 recalled_events = appended.injected;
-                recall_context.fresh_memory += appended.context_tokens;
+                plan.appended(&mut prepared, &mut appended, ContextKind::Memory);
+                reserved = plan.reserved_context();
+                let opportunity = appended.opportunity;
+                event_tokens = appended.context_tokens;
                 automatic_budget = automatic_budget.saturating_sub(appended.context_tokens);
                 let items = std::mem::take(&mut appended.items);
                 event_memories.extend(
                     items
                         .iter()
-                        .filter(|item| item.stage == recall_schema::Stage::Injected)
+                        .filter(|item| {
+                            item.stage == recall_schema::Stage::Injected
+                                && !item
+                                    .source
+                                    .id
+                                    .as_str()
+                                    .is_some_and(|id| id.starts_with("harness:"))
+                        })
                         .map(|item| {
                             (
                                 item.id.to_utf8().unwrap_or_default(),
@@ -3707,7 +3879,7 @@ impl Local {
                 }
                 let selection =
                     super::recall::replay::Selection::capture(&session, after, &mut [appended]);
-                event_record = Some((assistant, selection, recordings, now, None));
+                event_record = Some((assistant, selection, recordings, now, opportunity));
             }
             let mut notice_record = None;
             let mut recalled_notice = false;
@@ -3737,7 +3909,7 @@ impl Local {
                                 history: &loaded,
                                 text,
                                 window: super::recall::Window {
-                                    input_limit,
+                                    input_limit: input_limit.saturating_sub(reserved),
                                     automatic_budget,
                                 },
                                 delivered: &delivered,
@@ -3746,7 +3918,7 @@ impl Local {
                         )
                         .await;
                     recalled_notice = appended.injected;
-                    recall_context.fresh_memory += appended.context_tokens;
+                    plan.appended(&mut prepared, &mut appended, ContextKind::Notice);
                     let opportunity = appended.opportunity;
                     let mut items = std::mem::take(&mut appended.items);
                     items
@@ -3815,7 +3987,7 @@ impl Local {
                                     if assistant.time.completed.is_some()
                             )
                         }) {
-                        let delegated = recall
+                        let mut delegated = recall
                             .restore_delegation(
                                 &mut prepared,
                                 super::recall::Delegation {
@@ -3825,18 +3997,19 @@ impl Local {
                                     resolver: services.skill_resolver.as_deref(),
                                     local_skills: &local_skills,
                                     configuration: services.configuration.as_deref(),
-                                    input_limit,
+                                    input_limit: input_limit.saturating_sub(reserved),
                                     automatic_budget: super::recall::AUTOMATIC_TOKEN_LIMIT
                                         .saturating_sub(
                                             recall_context.automatic_skill
                                                 + recall_context.replay
-                                                + recall_context.fresh_memory,
+                                                + event_tokens,
                                         ),
                                     memory_budget: automatic_remaining
                                         .min(super::recall::MEMORY_TOKEN_LIMIT),
                                 },
                             )
                             .await?;
+                        plan.appended(&mut prepared, &mut delegated, ContextKind::Delegation);
                         if delegated.injected {
                             delivered.extend(
                                 delegated
@@ -3854,7 +4027,6 @@ impl Local {
                                     }),
                             );
                         }
-                        recall_context.delegated = delegated.context_tokens;
                         automatic_remaining =
                             automatic_remaining.saturating_sub(delegated.context_tokens);
                         delegated
@@ -3868,13 +4040,13 @@ impl Local {
                             &loaded,
                             &mut prepared,
                             super::recall::Window {
-                                input_limit,
+                                input_limit: input_limit.saturating_sub(reserved),
                                 automatic_budget: automatic_remaining,
                             },
                             &delivered,
                         )
                         .await;
-                    recall_context.fresh_memory += appended.context_tokens;
+                    plan.appended(&mut prepared, &mut appended, ContextKind::Memory);
                     let opportunity = appended.opportunity;
                     for item in &mut appended.items {
                         if item.rejection == Some(recall_schema::Rejection::Duplicate)
@@ -3990,6 +4162,7 @@ impl Local {
                     selection: &selection,
                     context_window,
                     request: &prepared,
+                    reserved_context: reserved,
                     history: &loaded,
                     output_limit: resolved.info.limit.output.get(),
                     force: overflow == Some(Overflow::Pending),
@@ -3997,15 +4170,23 @@ impl Local {
                     downstream,
                     guard: step_guard.as_ref(),
                 }))
-                .await?;
+                .await;
+                let gate = match gate {
+                    Ok(gate) => gate,
+                    Err(error) => {
+                        plan.unsent(LessonTransport::Rejected).await;
+                        return Err(error);
+                    }
+                };
                 measured = match gate {
                     compaction::Gate::Proceed(measured) => {
-                        if limited_output && let Ok(limit) = measured.output_limit(&prepared) {
+                        if limited_output && let Ok((limit, _)) = measured.output_limit(&prepared) {
                             prepared.generation.max_tokens = limit;
                         }
                         measured
                     }
                     compaction::Gate::Restart if compaction_restarts < MAX_COMPACTION_RESTARTS => {
+                        plan.unsent(LessonTransport::Superseded).await;
                         compaction_restarts += 1;
                         reloading_compaction = true;
                         if overflow == Some(Overflow::Pending) {
@@ -4015,6 +4196,7 @@ impl Local {
                         continue;
                     }
                     compaction::Gate::Restart | compaction::Gate::Exceeded(_) => {
+                        plan.unsent(LessonTransport::Rejected).await;
                         let failure = match gate {
                             compaction::Gate::Exceeded(failure) => failure,
                             _ => error(
@@ -4048,6 +4230,7 @@ impl Local {
                 match package.fence().check(local, &session.id).await? {
                     project_context::Check::Current => {}
                     project_context::Check::Refresh => {
+                        plan.unsent(LessonTransport::Superseded).await;
                         if project_reprepares < MAX_PROJECT_REPREPARES {
                             project_reprepares += 1;
                             project_reprepare = Some(package.fence().clone());
@@ -4060,6 +4243,7 @@ impl Local {
                         return Err(failure);
                     }
                     project_context::Check::Rejected => {
+                        plan.unsent(LessonTransport::Rejected).await;
                         let failure = project_context::changed();
                         self.fail_restarted(local, &session.id, &mut restart, &failure)
                             .await;
@@ -4413,6 +4597,7 @@ impl Local {
                 continuation: continuation_plan,
                 project,
             };
+            prepared.id = Some(tracked.pending.id.as_lossless().clone());
             let mut work = Work::new(
                 assistant.clone(),
                 Attribution::explicit(tracked.pending.usage_anchor.clone()),
@@ -4434,6 +4619,7 @@ impl Local {
                 },
             );
             work.async_shells = async_shells;
+            work.exposure = Exposure::new(plan);
             work.measured = Some(measured);
             work.fallback_model = route.current.clone();
             work.prior_route_usage = prior_route_usage;
@@ -4497,7 +4683,6 @@ impl Local {
                     Opportunity::ReplayDropped.record();
                 }
             }
-            recall_context.record();
             let mut publisher = Arc::new(publisher);
             let result = Box::pin(local.attempt(
                 &prepared,
@@ -4595,7 +4780,7 @@ impl Local {
                     &prepared,
                     settlement,
                     local.is_subscription_selection(&selection, &saved),
-                    recalled,
+                    work.exposure.evidence(),
                     cost,
                 );
                 *work.usage.lock().unwrap_or_else(|error| error.into_inner()) = Some(
@@ -5281,7 +5466,7 @@ impl Local {
             None
         };
         if let Some(work) = work {
-            let _ = local.fail(session, &work, failure).await;
+            let _ = local.fail_abandoned(session, &work, failure).await;
         }
         self.remove(session);
     }
@@ -5310,7 +5495,7 @@ impl Local {
             .is_some_and(|analysis| analysis.contains(&publisher.session));
         loop {
             attempt += 1;
-            match Box::pin(self.physical(
+            let result = Box::pin(self.physical(
                 &current,
                 publisher,
                 tools.clone(),
@@ -5318,8 +5503,14 @@ impl Local {
                 work,
                 &mut consumption,
             ))
-            .await
-            {
+            .await;
+            let unsent = match &result {
+                Err(AttemptError::RefreshProject) => LessonTransport::Superseded,
+                Err(AttemptError::Local(Error::Interrupted(_))) => LessonTransport::Aborted,
+                _ => LessonTransport::Rejected,
+            };
+            work.settle_handoff(unsent).await;
+            match result {
                 Ok(()) => return Ok(AttemptEnd::Finished),
                 Err(AttemptError::RefreshProject) => {
                     if !publisher.evidence
@@ -5543,6 +5734,12 @@ impl Local {
     }
 
     fn account_abandoned_attempt(&self, work: &Work) {
+        if !work
+            .active_charge
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
         let recording = work
             .recording
             .lock()
@@ -5578,6 +5775,10 @@ impl Local {
         consumption: &mut Consumption<'_>,
     ) -> Result<(), AttemptError> {
         let services = &self.0.services;
+        let handoff = work.exposure.begin(
+            request,
+            work.continuation_used && !work.fallback.load(std::sync::atomic::Ordering::Relaxed),
+        );
         let (request_id, model, project) = work
             .recording
             .lock()
@@ -5619,8 +5820,6 @@ impl Local {
                 }
             }
         }
-        work.attempts
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         work.timing
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -5644,7 +5843,9 @@ impl Local {
         let mut meter = services.generation.start(
             publisher.session.clone(),
             request_id,
-            work.attempts.load(std::sync::atomic::Ordering::Relaxed),
+            work.attempts
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1),
             model,
             Arc::new(move || clock.nanos()),
         );
@@ -5656,9 +5857,9 @@ impl Local {
             outcome: super::generation_meter::Outcome::Cancelled,
         };
         let result = async {
-            let limit = match &work.measured {
+            let (limit, history_room) = match &work.measured {
                 Some(measured) => measured.output_limit(request).map_err(AttemptError::opening)?,
-                None => request.generation.max_tokens,
+                None => (request.generation.max_tokens, 0),
             };
             let fitted;
             let request = if limit == request.generation.max_tokens {
@@ -5669,15 +5870,7 @@ impl Local {
                 fitted = changed;
                 &fitted
             };
-            if let Some((_, dispatched)) = work
-                .model_fallback
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .as_mut()
-            {
-                *dispatched = true;
-            }
-            let opening = Box::pin(services.executor.stream(request));
+            let opening = Box::pin(services.executor.stream_observed(request, handoff));
             let mut async_shells = work.async_shells.clone();
             let provider_stalled = async || {
                 let stall = stall.as_ref().expect("goal stall enabled");
@@ -5907,6 +6100,7 @@ impl Local {
                             invocation_id: call.id.clone(),
                             current: None,
                             invocation_settled,
+                            history: crate::session::history::Access::for_step(history_room),
                             attribution,
                             cancellation: call_cancellation.clone(),
                             progress: Some(Arc::new(move |progress: Progress| {
@@ -6253,7 +6447,11 @@ impl Local {
         };
         let fields = provider_request::recorded_fields(
             &tracked.begin,
-            &tracked.pending,
+            &tracked
+                .pending
+                .clone()
+                .with_context(work.exposure.evidence())
+                .with_usage(totals),
             &provider_request::Completion {
                 outcome,
                 source: "step",
@@ -6270,7 +6468,8 @@ impl Local {
                 cache_read_reported: settlement.map(|_| totals.read_reported),
                 cache_write_reported: settlement.map(|_| totals.write_reported),
                 timing,
-                usage_reported: totals.usage_reported,
+                usage_reported: work.attempts.load(std::sync::atomic::Ordering::Relaxed) > 0
+                    && totals.usage_reported,
                 cost: totals.cost,
                 tokens: &tokens,
                 time: services.clock.now(),
@@ -6465,7 +6664,9 @@ impl Local {
             .get(input.session)
             .cloned();
         if let Some(work) = work {
-            local.fail(input.session, &work, &input.failure).await?;
+            local
+                .fail_abandoned(input.session, &work, &input.failure)
+                .await?;
         }
         self.remove(input.session);
         Err(input.failure)
@@ -6512,7 +6713,11 @@ impl Local {
                     "session.provider.request.recorded",
                     provider_request::recorded_fields(
                         &begin,
-                        &tracked.pending,
+                        &tracked
+                            .pending
+                            .clone()
+                            .with_context(work.exposure.evidence())
+                            .with_usage(totals),
                         &provider_request::Completion {
                             outcome: super::generation_meter::Outcome::Failed,
                             source: "step",
@@ -6583,6 +6788,39 @@ impl Local {
             .unwrap_or_else(|error| error.into_inner())
             .remove(id);
     }
+
+    async fn fail_abandoned(&self, id: &session::Id, work: &Arc<Work>, failure: &Error) -> Outcome {
+        let failed = self.fail(id, work, failure).await;
+        let recording = work
+            .recording
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(recording) = recording {
+            let outcome = if matches!(failure, Error::Interrupted(_)) {
+                super::generation_meter::Outcome::Cancelled
+            } else {
+                super::generation_meter::Outcome::Failed
+            };
+            let recorded = self
+                .record_request(
+                    &recording.tracked,
+                    &recording.agent,
+                    work,
+                    (None, outcome),
+                    &recording.costs,
+                    &recording.route_id,
+                    &recording.api_model_id,
+                    None,
+                )
+                .await;
+            if recorded.is_err() {
+                tracing::warn!(reason = "abandoned-request", "Provider accounting gap");
+            }
+        }
+        failed
+    }
+
     async fn fail(&self, id: &session::Id, work: &Work, failure: &Error) -> Outcome {
         let services = &self.0.services;
         let assistant_id = work.assistant.clone();
@@ -7004,6 +7242,7 @@ impl Local {
                     .remove(&id);
                 if let Some(work) = work {
                     work.cancellation.cancel();
+                    work.settle_handoff(LessonTransport::Aborted).await;
                     let mut tasks = work.tasks.lock().await;
                     tasks.abort_all();
                     let mut failure = outcome.clone().err().unwrap_or_else(|| {
@@ -7024,34 +7263,7 @@ impl Local {
                     {
                         failure = error;
                     }
-                    local.fail(&id, &work, &failure).await?;
-                    let recording = work
-                        .recording
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .take();
-                    if let Some(recording) = recording {
-                        // The interrupted Step stays the cause; recording its request is best effort.
-                        let _ = local
-                            .record_request(
-                                &recording.tracked,
-                                &recording.agent,
-                                &work,
-                                (
-                                    None,
-                                    if matches!(failure, Error::Interrupted(_)) {
-                                        super::generation_meter::Outcome::Cancelled
-                                    } else {
-                                        super::generation_meter::Outcome::Failed
-                                    },
-                                ),
-                                &recording.costs,
-                                &recording.route_id,
-                                &recording.api_model_id,
-                                None,
-                            )
-                            .await;
-                    }
+                    local.fail_abandoned(&id, &work, &failure).await?;
                 }
                 Ok(())
             };
@@ -7128,6 +7340,7 @@ impl Local {
     }
 
     pub async fn shutdown(&self) {
+        *self.harness_marks() = Default::default();
         let slots = {
             let mut active = self
                 .0
@@ -7142,6 +7355,7 @@ impl Local {
     }
 
     pub async fn prune_idle_acp(&self) {
+        self.harness_marks().prune();
         let evicted = {
             let mut slots = self
                 .0
@@ -7170,6 +7384,8 @@ impl Local {
     }
 
     pub async fn retire_session(&self, id: &session::Id) {
+        self.harness_marks().take(id);
+        self.0.services.store.pipeline.checked.take(id);
         let acp = self.release_acp_run(id, true);
         let cancel_acp = async {
             if let Some(run) = acp {
@@ -7582,7 +7798,11 @@ fn event(
         aggregate_id: id.as_lossless().clone(),
         created: now,
         type_: if kind == "session.provider.request.recorded" {
-            "session.provider.request.recorded.2".into()
+            if fields.get(&"measurementVersion".into()).is_some() {
+                "session.provider.request.recorded.3".into()
+            } else {
+                "session.provider.request.recorded.2".into()
+            }
         } else {
             format!("{kind}.1").into()
         },

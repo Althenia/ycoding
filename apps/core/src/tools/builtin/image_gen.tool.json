@@ -1,0 +1,43 @@
+{
+  "description": "Generate or edit one image with a subscription, or save a Session image without regenerating it. Use gpt_image for ChatGPT or nano_banana for the signed-in Antigravity CLI. Honor the user's explicit provider. Edits inherit the target's provider. Supply only the requested brief and explicitly selected images, in order. Send no secrets, URLs or encoded image bytes. Give exactly one target for edit, none for generate. Use attachmentURI from this Session or a permitted local path. Background is enforced only by GPT Image; size and style are prompt preferences. savePath writes a new file without overwriting. If export fails, use save with one target attachmentURI and a different savePath. Never repeat generation after an uncertain result.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "operation": {"type":"string", "enum":["generate","edit","save"]},
+      "provider": {"type":"string", "enum":["gpt_image","nano_banana"]},
+      "prompt": {"type":"string", "minLength":1, "description":"Required for generate and edit. At most 16 KiB of UTF-8 after trimming."},
+      "references": {
+        "type":"array", "maxItems":5,
+        "items": {
+          "type":"object",
+          "properties": {
+            "role":{"type":"string","enum":["target","reference"]},
+            "attachmentURI":{"type":"string","pattern":"^ycoding-attachment://sha256/[a-f0-9]{64}$"},
+            "path":{"type":"string","minLength":1}
+          },
+          "required":["role"], "oneOf":[{"required":["attachmentURI"]},{"required":["path"]}], "additionalProperties":false
+        }
+      },
+      "background":{"type":"string", "enum":["transparent","opaque"]},
+      "savePath":{"type":"string", "minLength":1, "description":"A new local file for the original bytes. Required for save."}
+    },
+    "required":["operation"], "additionalProperties":false
+  },
+  "outputSchema": {
+    "type":"object",
+    "properties": {
+      "image": {
+        "type":"object",
+        "properties": {
+          "uri":{"type":"string"}, "file":{"type":"object"},
+          "provider":{"type":"string","enum":["gpt_image","nano_banana"]},
+          "operation":{"type":"string","enum":["generate","edit"]},
+          "width":{"type":"integer"}, "height":{"type":"integer"}, "transparent":{"type":"boolean"}
+        },
+        "required":["uri","file","provider","operation","width","height","transparent"], "additionalProperties":false
+      },
+      "export":{"type":"string","enum":["saved","failed"]}
+    },
+    "anyOf":[{"required":["image"]},{"required":["export"]}], "additionalProperties":false
+  }
+}

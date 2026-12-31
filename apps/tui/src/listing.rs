@@ -217,6 +217,31 @@ fn viewport(spec: &Spec, layout: &Layout, size: (usize, usize)) -> usize {
         )
 }
 
+pub(crate) fn page_details(
+    items: &mut [Item],
+    size: (usize, usize),
+    offset: usize,
+    footer: bool,
+) -> (usize, usize) {
+    let (_, _, width, height) = dialog::page_geometry(size);
+    let rows = height.saturating_sub(3 + 1 + 3 * usize::from(footer) + items.len() + 1);
+    let Some(first) = items.first_mut() else {
+        return (0, 0);
+    };
+    let mut lines = first
+        .details
+        .iter()
+        .flat_map(|text| crate::rail::words(text, width.saturating_sub(10).max(1)))
+        .collect::<Vec<_>>();
+    let limit = lines.len().saturating_sub(rows + 1);
+    if limit > 0 {
+        lines.drain(1..1 + offset.min(limit));
+        lines.truncate(rows + 1);
+        first.details = lines;
+    }
+    (rows, limit)
+}
+
 fn top(spec: &Spec) -> usize {
     if spec.filter { LIST_TOP } else { 3 }
 }
@@ -289,13 +314,22 @@ impl List {
 }
 
 pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
+    panel_with_columns(spec, list, size, None)
+}
+
+pub(crate) fn panel_with_columns(
+    spec: &Spec,
+    list: &List,
+    size: (usize, usize),
+    columns: Option<(usize, usize)>,
+) -> Panel {
     let layout = layout(spec, &list.filter.text(), size);
     let view = viewport(spec, &layout, size);
     let (x, y, width, _) = geometry(spec, size);
     let y = if spec.page { y } else { 0 };
     let blank = || row(width, Vec::new());
     let content = width.saturating_sub(1);
-    let columns = grid(spec.items, content);
+    let columns = grid(spec.items, content, columns);
     let mut lines = vec![
         blank(),
         blank(),
@@ -445,13 +479,18 @@ struct Grid {
     right: usize,
 }
 
-fn grid(items: &[Item], content: usize) -> Grid {
+fn grid(items: &[Item], content: usize, columns: Option<(usize, usize)>) -> Grid {
     let right = content.saturating_sub(INSET_RIGHT);
-    let widest = |cells: &dyn Fn(&Item) -> usize| items.iter().map(cells).max().unwrap_or(0);
-    let label = widest(&|item| terminal::cell_width(&item.title)).min(right.saturating_sub(6) / 2);
-    let value = 6 + label + 3;
-    let values =
-        widest(&|item| terminal::cell_width(&item.footer)).min(right.saturating_sub(value) / 2);
+    let (label, values) = columns.unwrap_or_else(|| {
+        items.iter().fold((0, 0), |(label, values), item| {
+            (
+                label.max(terminal::cell_width(&item.title)),
+                values.max(terminal::cell_width(&item.footer)),
+            )
+        })
+    });
+    let value = 6 + label.min(right.saturating_sub(6) / 2) + 3;
+    let values = values.min(right.saturating_sub(value) / 2);
     let description = if values == 0 {
         value
     } else {

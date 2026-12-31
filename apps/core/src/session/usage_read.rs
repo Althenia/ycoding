@@ -662,21 +662,20 @@ fn apply_correction(
     cell: &mut Cell,
     correction: Option<&analytics::UsageCorrection>,
 ) -> Result<i64, Error> {
-    let corrections = match correction {
-        Some(correction) => {
-            cell.amounts[0] = cell.amounts[0].checked_add(&correction.amount)?;
-            correction.requests
-        }
-        None => 0,
+    let Some(correction) = correction else {
+        return Ok(0);
     };
-    cell.counts[6] = cell.counts[6]
-        .checked_add(corrections)
-        .ok_or(Error::Rejected("Usage count overflow"))?;
-    cell.counts[7] = cell.counts[7]
-        .checked_sub(corrections)
-        .filter(|value| *value >= 0)
+    let remaining = cell.counts[7]
+        .checked_sub(correction.requests)
+        .filter(|&value| value >= cell.partial_cost_requests && correction.requests >= 0)
         .ok_or(Error::Rejected("Invalid Usage coverage"))?;
-    Ok(corrections)
+    let priced = cell.counts[6]
+        .checked_add(correction.requests)
+        .ok_or(Error::Rejected("Usage count overflow"))?;
+    cell.amounts[0] = cell.amounts[0].checked_add(&correction.amount)?;
+    cell.counts[6] = priced;
+    cell.counts[7] = remaining;
+    Ok(correction.requests)
 }
 
 fn session_summary(
@@ -699,7 +698,9 @@ fn session_summary(
     };
     let cells = ycoding_store::usage_cells::session_totals(snapshot, id.as_lossless())?;
     if !retained
-        && cells.iter().any(|cell| cell.counts[7] > 0)
+        && cells
+            .iter()
+            .any(|cell| cell.counts[7] > cell.partial_cost_requests)
         && !handle
             .is_active_usage_data(&data)
             .map_err(analytics_error)?
@@ -709,10 +710,9 @@ fn session_summary(
     let mut totals = Totals::default();
     for mut cell in cells {
         let key = cell.key();
-        let correction = data
-            .corrections
-            .get(&key)
-            .filter(|correction| correction.requests <= cell.counts[7]);
+        let correction = data.corrections.get(&key).filter(|correction| {
+            correction.requests <= cell.counts[7] - cell.partial_cost_requests
+        });
         let corrections = apply_correction(&mut cell, correction)?;
         totals.add(&PreparedCell {
             cell,
@@ -1120,6 +1120,7 @@ pub(crate) fn presentation_key(
 #[derive(Default)]
 struct Aggregate {
     counts: [i64; ycoding_store::usage_cells::COUNTS.len()],
+    partial_cost_requests: i64,
     amounts: [Decimal; ycoding_store::usage_cells::AMOUNTS.len()],
     generation_rate: f64,
     corrections: i64,
@@ -1134,6 +1135,10 @@ impl Aggregate {
         for (target, value) in self.amounts.iter_mut().zip(&row.cell.amounts) {
             *target = target.checked_add(value)?;
         }
+        self.partial_cost_requests = self
+            .partial_cost_requests
+            .checked_add(row.cell.partial_cost_requests)
+            .ok_or(Error::Rejected("Usage count overflow"))?;
         self.generation_rate += row.cell.generation_rate;
         if !self.generation_rate.is_finite() {
             return Err(Error::Rejected("Usage rate overflow"));
@@ -1171,6 +1176,7 @@ impl Aggregate {
             } else {
                 Value::Null
             },
+            Value::BigInt(self.partial_cost_requests),
         ]);
         reports::metrics(&values)
     }

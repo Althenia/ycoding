@@ -218,9 +218,9 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
             .iter()
             .filter(|op| !matches!(op.operation_id, 7011 | 7012))
             .count(),
-        307
+        309
     );
-    assert_eq!(operations.len(), 309);
+    assert_eq!(operations.len(), 311);
     for (name, id, roles) in [
         ("meeting.review", 7011, &[1, 2, 3][..]),
         ("meeting.revise", 7012, &[1, 2, 3][..]),
@@ -265,6 +265,8 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
         ("session.scenario.list", 4132, &[1, 2, 3][..]),
         ("session.pending.edit", 4133, &[1, 2, 3][..]),
         ("session.interaction.detail", 4134, &[1, 2, 3][..]),
+        ("session.subagent.removeFinished", 4135, &[1][..]),
+        ("cue.profile", 4136, &[1][..]),
         ("session.revert.clear", 4057, &[1, 2, 3][..]),
         ("session.revert.commit", 4058, &[1][..]),
         ("session.revert.stage", 4059, &[1, 2, 3][..]),
@@ -394,7 +396,7 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     assert_eq!(
         patterns,
         BTreeMap::from([
-            (vec![1], 139),
+            (vec![1], 141),
             (vec![1, 2, 3], 152),
             (vec![2, 3], 14),
             (vec![2], 4),

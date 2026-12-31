@@ -19,6 +19,7 @@ pub struct Cost {
     pub known: Option<money::Usd>,
     pub priced_requests: NonNegativeInt,
     pub unpriced_requests: NonNegativeInt,
+    pub partial_requests: Option<NonNegativeInt>,
     pub provenance: Option<CostProvenance>,
 }
 
@@ -94,11 +95,15 @@ impl DomainDecode for Cost {
             known: o.optional("known")?,
             priced_requests: o.field("pricedRequests")?,
             unpriced_requests: o.field("unpricedRequests")?,
+            partial_requests: o.optional("partialRequests")?,
             provenance: o.optional("provenance")?,
         };
         let priced = cost.known.is_some();
         if priced != cost.provenance.is_some()
-            || priced != (cost.priced_requests.get() != 0)
+            || priced != (cost.priced_requests.get() != 0 || cost.partial_requests.is_some())
+            || cost
+                .partial_requests
+                .is_some_and(|count| count.get() == 0 || count.get() > cost.unpriced_requests.get())
             || (cost.total.is_some()
                 && !(cost.unpriced_requests.get() == 0 && cost.total == cost.known))
         {
@@ -118,6 +123,7 @@ impl DomainEncode for Cost {
             .field("pricedRequests", &self.priced_requests)
             .field("unpricedRequests", &self.unpriced_requests)
             .optional("provenance", &self.provenance)
+            .optional("partialRequests", &self.partial_requests)
             .finish()
     }
 }

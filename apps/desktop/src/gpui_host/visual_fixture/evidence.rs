@@ -470,6 +470,8 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
     let mut sent_id: Option<String> = None;
     let mut opening_panels = false;
     let mut captured_reply = false;
+    let mut comparison_rem = None;
+    let mut restored = false;
     run_click_journey(
         viewport,
         state,
@@ -578,6 +580,8 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                 1 => Some("focus"),
                 2 => Some("code"),
                 3 => Some("timeline"),
+                4 if comparison_rem.is_some() => Some("compare-large"),
+                4 if restored => Some("compare-restored"),
                 4 => Some("compare"),
                 5 => Some("attached"),
                 6 => Some("draft"),
@@ -609,8 +613,42 @@ pub fn evidence_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                 4 if probe("output-call_after").is_some()
                     && probe("output-call_before").is_some() =>
                 {
-                    if let Err(error) = check_compare(desktop, "compare") {
+                    let label = if comparison_rem.is_some() {
+                        "compare large"
+                    } else if restored {
+                        "compare restored"
+                    } else {
+                        "compare"
+                    };
+                    if let Err(error) = check_compare(desktop, label) {
                         return Some(Err(error));
+                    }
+                    if desktop.atelier_view != View::Timeline
+                        || probe("selected-call_after").is_none()
+                        || desktop.draft.text() != "What changed?"
+                    {
+                        return Some(Err("Comparison lost Timeline selection or draft".into()));
+                    }
+                    if let Some((rem, subject)) = comparison_rem.take() {
+                        if !probe("subject-call_after")
+                            .is_some_and(|large| large[3] >= 30. && large[3] > subject)
+                        {
+                            return Some(Err(
+                                "Timeline did not enlarge the selected attempt".into()
+                            ));
+                        }
+                        window.set_rem_size(rem);
+                        restored = true;
+                        window.refresh();
+                        return None;
+                    } else if !restored && window.viewport_size().height >= px(816.) {
+                        let Some(subject) = probe("subject-call_after") else {
+                            return Some(Err("Missing selected attempt subject".into()));
+                        };
+                        comparison_rem = Some((window.rem_size(), subject[3]));
+                        window.set_rem_size(px(20.));
+                        window.refresh();
+                        return None;
                     }
                     "attach-both"
                 }

@@ -32,7 +32,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-29T14:55:53+00:00'
+  at: '2026-12-31T02:36:52+00:00'
 verified: []
 ---
 
@@ -101,11 +101,13 @@ At startup the YCoding runtime settles interrupted work as history: it records a
 ## Recall, Harness² and Memory
 
 YCoding's runner meets Recall, Harness² and memory at fixed points: it selects skills at input promotion, recalls repository memories while it assembles each request, and can append a separate block of matching Harness² guidance without changing the system prompt.[^arch-doc]
-A Harness² lesson is text that grants no tool access and activates no script or plugin, and lessons are keyed by the Git common directory so that every worktree of a repository shares them.[^arch-doc]
+Learning requires explicit opt-in and repetition does not promote lessons. A Harness² lesson is text that grants no tool access and activates no script or plugin, and lessons are keyed by the Git common directory so that every worktree of a repository shares them.[^arch-doc]
 Recall injects references or abstains and records a `session.recall.recorded` receipt, and clients render the receipt and never rank.[^arch-doc]
 Only the repository memory bundle is eligible for automatic recall, and knowledge enters memory through explicit, permission-checked writes. Harness² keeps its lessons separately.[^arch-doc]
 Compaction and the provider prompt cache are neither memory nor Recall.[^arch-doc]
 [Harness² Lessons](./harness.md), [Cue and Recall](./cue-recall.md) and [Repository Memory and OKF](./memory.md) specify each part.
+
+Only the optional `subscription-media` build offers generation tools. A bound Session owns its recorded media. Core selects the allowed route and retains job state. A local save does not run generation. Private video content travels through a Session artifact operation, not a general file read.[^arch-doc]
 
 ## Execution Ownership and Routes
 

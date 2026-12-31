@@ -11,7 +11,10 @@ use super::{
 use crate::{
     exec::TaskHandle,
     resources::config::{Configuration, Roots},
-    session::autonomy::{self, ExecutionMode},
+    session::{
+        autonomy::{self, ExecutionMode},
+        orchestration::retirement::ResourceOwners,
+    },
 };
 use futures_util::FutureExt;
 use see::sync as watch;
@@ -187,6 +190,7 @@ struct State {
 type Settlement = Result<Info, (io::ErrorKind, String)>;
 pub struct Shell {
     pub event_source: crate::event_feed::EventSource,
+    resources: ResourceOwners,
     directory: PathBuf,
     output_directory: PathBuf,
     canonical_output_directory: PathBuf,
@@ -240,6 +244,7 @@ impl Shell {
         let supplemental_paths = resolve_supplemental_paths(roots).await;
         Ok(Self {
             event_source: Default::default(),
+            resources: ResourceOwners::default(),
             directory,
             output_directory,
             canonical_output_directory,
@@ -260,6 +265,10 @@ impl Shell {
             probe: Arc::new(NativeProbe),
             supplemental_paths,
         })
+    }
+    pub fn with_resource_owners(mut self, owners: ResourceOwners) -> Self {
+        self.resources = owners;
+        self
     }
     pub fn with_memory_probe(mut self, probe: Arc<dyn MemoryProbe>) -> Self {
         self.probe = probe;
@@ -458,6 +467,12 @@ impl Shell {
     }
     pub async fn create(&self, prepared: &mut Prepared) -> io::Result<Info> {
         let state = self.take(prepared)?;
+        let ownership = state.input.metadata.as_ref().and_then(|metadata| {
+            match metadata.get(&"sessionID".into()) {
+                Some(JsonValue::String(owner)) => Some(self.resources.hold(owner.clone())),
+                _ => None,
+            }
+        });
         let _ = self.retry_cleanup().await;
         let id_text = super::identifier("sh_")?;
         let id =
@@ -530,6 +545,13 @@ impl Shell {
             output_hold,
             (state.input.timeout.get() as u64, state.memory_limit_mb),
         );
+        if let Some(ownership) = ownership {
+            active
+                .lifetime
+                .lock()
+                .map_err(poison)?
+                .push(Box::new(ownership));
+        }
         let _ = active.control.set(process.control());
         self.state
             .lock()

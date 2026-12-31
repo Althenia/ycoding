@@ -192,6 +192,53 @@ async fn spawn(executable: &Path) -> Result<acp::Spawn, Error> {
     spawn_with_settings(executable, SESSION_SETTINGS).await
 }
 
+#[cfg(unix)]
+pub(crate) async fn spawn_images(executable: &Path) -> Result<acp::Spawn, Error> {
+    const IMAGE_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","unsandboxed(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)","mcp(*)"],"ask":[]}}"#;
+    let mut spawn = spawn_with_settings(executable, IMAGE_SETTINGS).await?;
+    spawn.args.extend(["--log-file".into(), "/dev/null".into()]);
+    Ok(spawn)
+}
+
+#[cfg(unix)]
+pub(crate) async fn connect_images(
+    source: &super::CatalogSource,
+    policy: &LeafPolicy,
+    context: &Context,
+) -> Result<(acp::Connected, PathBuf, PathBuf), acp::Error> {
+    let executable = source.executable().await.ok_or(acp::Error::Startup)?;
+    let spawn = spawn_images(&executable.path)
+        .await
+        .map_err(|_| acp::Error::Startup)?;
+    let home = spawn
+        .environment
+        .get("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && home.parent().is_some())
+        .ok_or(acp::Error::Startup)?;
+    let launch = Some(Launch(()));
+    let check = async {
+        let policy = policy.clone();
+        let owner = context.clone();
+        let path = spawn.executable.clone();
+        let args = spawn.args.clone();
+        crate::exec::spawn_read_blocking(move || {
+            acp::Host::check_launch(&policy, &owner, &path, &args, launch)
+        })
+        .await
+        .map_err(|_| acp::Error::Permission)??;
+        if source.executable().await.as_ref() != Some(&executable) {
+            return Err(acp::Error::Startup);
+        }
+        if !context.is_current().await || context.cancellation.is_cancelled() {
+            return Err(acp::Error::Permission);
+        }
+        Ok(())
+    };
+    let connection = acp::Host::launch(&spawn, policy, context, launch, check).await?;
+    Ok((connection, spawn.cwd, home))
+}
+
 async fn spawn_discovery(executable: &Path) -> Result<acp::Spawn, Error> {
     spawn_with_settings(executable, DISCOVERY_SETTINGS).await
 }
@@ -268,7 +315,7 @@ fn selected_options(selection: &model::Ref, slug: &str) -> Result<acp::Selection
     })
 }
 
-fn validate_subscription(
+pub(crate) fn validate_subscription(
     initialized: &InitializeResponse,
     opened: &NewSessionResponse,
 ) -> Result<(), acp::Error> {

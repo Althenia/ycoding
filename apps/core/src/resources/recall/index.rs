@@ -1,4 +1,5 @@
 use super::{
+    SearchControl,
     analysis::{self, ANALYZER, REVISION},
     candidate::Reason,
     document::{Activation, Document, Kind, Scope, Status},
@@ -6,17 +7,25 @@ use super::{
     markdown,
 };
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
+    fs,
+    io::Write,
     ops::Bound,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::Instant,
 };
 use tantivy::{
-    DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term,
-    collector::{DocSetCollector, TopDocs},
-    directory::MmapDirectory,
-    query::{AllQuery, BooleanQuery, BoostQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery},
+    Directory, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term,
+    collector::DocSetCollector,
+    directory::{
+        INDEX_WRITER_LOCK, Lock, META_LOCK, ManagedDirectory, MmapDirectory, TerminatingWrite,
+    },
+    query::{
+        AllQuery, BooleanQuery, BoostQuery, EnableScoring, Occur, PhraseQuery, Query, RangeQuery,
+        TermQuery,
+    },
     schema::{
         FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing,
         TextOptions, Value,
@@ -24,6 +33,8 @@ use tantivy::{
 };
 
 const WRITER_HEAP: usize = 15_000_000;
+const MANIFEST: &str = "meta.json";
+const INTERRUPTED: &str = ".meta.json.interrupted";
 const KW_PHRASE_SEP: &str = "__kwsep__";
 const TEXT_FIELDS: [(&str, f32); 9] = [
     ("title", 3.0),
@@ -68,6 +79,7 @@ pub struct Filter {
     pub scopes: Vec<Scope>,
     pub tags: Vec<String>,
     pub types: Vec<String>,
+    pub seen: HashSet<String>,
     pub implicit: bool,
     pub now: Option<i64>,
 }
@@ -132,7 +144,7 @@ fn schema() -> (Schema, Fields) {
             .set_tokenizer(ANALYZER)
             .set_index_option(IndexRecordOption::WithFreqsAndPositions),
     );
-    let key = builder.add_text_field("key", STRING | STORED);
+    let key = builder.add_text_field("key", STRING | STORED | FAST);
     let stamp = builder.add_text_field("stamp", STORED);
     let hash = builder.add_text_field("hash", STORED);
     let id = builder.add_text_field("id", STRING | STORED);
@@ -212,11 +224,242 @@ fn scope_of(value: &str) -> Option<Scope> {
     }
 }
 
+#[derive(Clone, Default)]
+struct Catalog {
+    records: HashMap<String, Meta>,
+    phrases: HashMap<String, HashMap<Vec<String>, HashSet<String>>>,
+    manifest: Option<Arc<fs::File>>,
+}
+
+impl Catalog {
+    fn remove(&mut self, key: &str) {
+        let Some(meta) = self.records.remove(key) else {
+            return;
+        };
+        for phrase in meta.keyword_phrases {
+            let prefix = &phrase[0];
+            if let Some(index) = self.phrases.get_mut(prefix) {
+                if let Some(keys) = index.get_mut(&phrase) {
+                    keys.remove(key);
+                    if keys.is_empty() {
+                        index.remove(&phrase);
+                    }
+                }
+                if index.is_empty() {
+                    self.phrases.remove(prefix);
+                }
+            }
+        }
+    }
+    fn insert(&mut self, key: String, meta: Meta) {
+        self.remove(&key);
+        for phrase in &meta.keyword_phrases {
+            self.phrases
+                .entry(phrase[0].clone())
+                .or_default()
+                .entry(phrase.clone())
+                .or_default()
+                .insert(key.clone());
+        }
+        self.records.insert(key, meta);
+    }
+}
+
+impl Filter {
+    pub(super) fn permits(&self, meta: &Meta) -> bool {
+        !self.seen.contains(&meta.hash)
+            && (self.kinds.is_empty() || self.kinds.contains(&meta.kind))
+            && (self.scopes.is_empty() || self.scopes.contains(&meta.scope))
+            && (self.types.is_empty() || self.types.contains(&meta.doc_type))
+            && self.tags.iter().all(|t| meta.tags.contains(t))
+            && !(self.implicit && meta.manual)
+            && self
+                .now
+                .is_none_or(|now| meta.active && now <= meta.eligible_until)
+    }
+}
+
+struct Ranking<'a> {
+    searcher: Searcher,
+    catalog: Arc<Catalog>,
+    control: SearchControl<'a>,
+    filter: &'a Filter,
+    permitted: Option<&'a dyn Fn(&str) -> bool>,
+    limit: usize,
+}
+
+impl Ranking<'_> {
+    fn allowed(&self, meta: &Meta) -> bool {
+        self.permitted.is_none_or(|allowed| allowed(&meta.id))
+    }
+    fn matches(&self, query: &dyn Query, exact: bool) -> Option<Vec<Hit>> {
+        if !self.control.active() {
+            return None;
+        }
+        let weight = query
+            .weight(EnableScoring::enabled_from_searcher(&self.searcher))
+            .ok()?;
+        let mut accepted = BinaryHeap::new();
+        let mut declined = BinaryHeap::new();
+        let mut key = String::new();
+        for reader in self.searcher.segment_readers() {
+            let keys = reader.fast_fields().str("key").ok()??;
+            let mut scorer = weight.scorer(reader, 1.0).ok()?;
+            let scorer = scorer.as_mut();
+            while scorer.doc() != tantivy::TERMINATED {
+                if !self.control.active() {
+                    return None;
+                }
+                let id = scorer.doc();
+                let score = scorer.score();
+                scorer.advance();
+                if reader.is_deleted(id) {
+                    continue;
+                }
+                if !keys
+                    .term_ords(id)
+                    .next()
+                    .is_some_and(|ord| keys.ord_to_str(ord, &mut key).unwrap_or(false))
+                {
+                    return None;
+                }
+                let Some((key, meta)) = self.catalog.records.get_key_value(&key) else {
+                    continue;
+                };
+                if self.filter.seen.contains(&meta.hash) {
+                    continue;
+                }
+                let (heap, limit) = if self.allowed(meta) {
+                    (&mut accepted, self.limit)
+                } else {
+                    (&mut declined, 64)
+                };
+                let score = if exact { 1.0 } else { score };
+                if limit == 0 || !score.is_finite() || score < 0.0 {
+                    continue;
+                }
+                let candidate = (Reverse(score.to_bits()), meta.id.as_str(), key.as_str());
+                if heap.len() < limit {
+                    heap.push(candidate);
+                } else if let Some(mut worst) = heap.peek_mut()
+                    && candidate < *worst
+                {
+                    *worst = candidate;
+                }
+            }
+        }
+        Some(
+            accepted
+                .into_sorted_vec()
+                .into_iter()
+                .chain(declined.into_sorted_vec())
+                .map(|(Reverse(bits), id, key)| {
+                    let meta = &self.catalog.records[key];
+                    Hit {
+                        key: key.to_owned(),
+                        id: id.to_owned(),
+                        kind: meta.kind,
+                        scope: meta.scope,
+                        hash: meta.hash.clone(),
+                        score: f64::from(f32::from_bits(bits)),
+                    }
+                })
+                .collect(),
+        )
+    }
+    fn matched_keyword_phrases(
+        &self,
+        positioned: &[(usize, String)],
+    ) -> (Vec<Vec<String>>, HashSet<String>) {
+        let mut seen = BTreeSet::new();
+        let mut hits = HashSet::new();
+        for (i, (_, word)) in positioned.iter().enumerate() {
+            if !self.control.active() {
+                return Default::default();
+            }
+            let Some(index) = self.catalog.phrases.get(word) else {
+                continue;
+            };
+            for (phrase, keys) in index {
+                if phrase.len() > positioned.len() - i
+                    || seen.contains(phrase)
+                    || !positioned[i..]
+                        .iter()
+                        .zip(phrase)
+                        .all(|((_, term), part)| term == part)
+                {
+                    continue;
+                }
+                for key in keys {
+                    if !self.control.active() {
+                        return Default::default();
+                    }
+                    let meta = &self.catalog.records[key];
+                    if self.filter.permits(meta) && self.allowed(meta) {
+                        hits.insert(key.clone());
+                        seen.insert(phrase.clone());
+                    }
+                }
+            }
+        }
+        (seen.into_iter().collect(), hits)
+    }
+}
+
 struct Store {
     index: Index,
     reader: IndexReader,
     fields: Fields,
-    docs: RwLock<HashMap<String, Meta>>,
+    docs: RwLock<Arc<Catalog>>,
+    path: Option<PathBuf>,
+}
+
+fn open_manifest(path: &Path) -> Result<Arc<fs::File>, Error> {
+    let target = path.join(MANIFEST);
+    if !fs::symlink_metadata(path)?.is_dir() || !fs::symlink_metadata(&target)?.is_file() {
+        return Err(Error::Busy);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(target)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::Busy);
+    }
+    Ok(Arc::new(file))
+}
+
+#[cfg(unix)]
+fn file_id(file: &fs::File) -> Result<(u64, u64, u64), Error> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino(), meta.nlink()))
+}
+
+#[cfg(windows)]
+fn file_id(file: &fs::File) -> Result<(u64, u64, u64), Error> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+        u64::from(info.nNumberOfLinks),
+    ))
 }
 
 fn open_directory(path: &Path) -> Result<Index, Error> {
@@ -227,7 +470,7 @@ fn open_directory(path: &Path) -> Result<Index, Error> {
 }
 
 impl Store {
-    fn new(index: Index) -> Result<Self, Error> {
+    fn new(index: Index, path: Option<PathBuf>) -> Result<Self, Error> {
         index.tokenizers().register(ANALYZER, analysis::analyzer());
         let (_, fields) = schema();
         let reader = index
@@ -239,6 +482,7 @@ impl Store {
             reader,
             fields,
             docs: RwLock::default(),
+            path,
         };
         store.scan()?;
         Ok(store)
@@ -246,26 +490,19 @@ impl Store {
 
     fn volatile() -> Result<Self, Error> {
         let (schema, _) = schema();
-        Self::new(Index::create_in_ram(schema))
+        Self::new(Index::create_in_ram(schema), None)
     }
 
     fn persistent(path: &Path) -> Result<Self, Error> {
-        open_directory(path).and_then(Self::new)
-    }
-
-    fn reset(path: &Path) -> Result<Self, Error> {
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                std::fs::remove_file(entry.path())?;
-            }
-        }
-        Self::new(open_directory(path)?)
+        Self::new(open_directory(path)?, Some(path.to_owned()))
     }
 
     fn scan(&self) -> Result<(), Error> {
         let searcher = self.reader.searcher();
-        let mut docs = HashMap::new();
+        let mut docs = Catalog {
+            manifest: self.path.as_deref().map(open_manifest).transpose()?,
+            ..Default::default()
+        };
         let inactive = BooleanQuery::new(vec![
             (
                 Occur::Should,
@@ -296,7 +533,7 @@ impl Store {
         *self
             .docs
             .write()
-            .map_err(|_| Error::Index("poisoned".into()))? = docs;
+            .map_err(|_| Error::Index("poisoned".into()))? = Arc::new(docs);
         Ok(())
     }
 
@@ -349,12 +586,108 @@ impl Store {
         ))
     }
 
+    fn check_manifest(&self, links: u64) -> Result<(), Error> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let expected = self
+            .docs
+            .read()
+            .map_err(|_| Error::Busy)?
+            .manifest
+            .clone()
+            .ok_or(Error::Busy)?;
+        let current = open_manifest(path)?;
+        let identity = file_id(&current)?;
+        if identity.2 != links || file_id(&expected)? != identity {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    fn publish_repair(&self, rebuilt: &Store, deadline: Instant) -> Result<Self, Error> {
+        let path = self.path.as_deref().ok_or(Error::Busy)?;
+        let backup = path.join(INTERRUPTED);
+        if Instant::now() >= deadline || backup.try_exists()? {
+            return Err(Error::Busy);
+        }
+        self.check_manifest(1)?;
+        let directory = self.index.directory();
+        let _writer = directory
+            .acquire_lock(&INDEX_WRITER_LOCK)
+            .map_err(|_| Error::Busy)?;
+        let meta_lock = directory
+            .acquire_lock(&Lock {
+                filepath: META_LOCK.filepath.clone(),
+                is_blocking: false,
+            })
+            .map_err(|_| Error::Busy)?;
+        self.check_manifest(1)?;
+        let managed = directory.list_managed_files();
+        let manifest = Path::new(MANIFEST);
+        if !managed.contains(manifest)
+            || !fs::symlink_metadata(path.join(".managed.json"))?.is_file()
+            || ManagedDirectory::wrap(Box::new(MmapDirectory::open(path)?))?.list_managed_files()
+                != managed
+            || !matches!(
+                self.index.load_metas(),
+                Err(tantivy::TantivyError::DataCorruption(_))
+            )
+        {
+            return Err(Error::Busy);
+        }
+        let source = rebuilt.index.directory();
+        let metadata = source
+            .atomic_read(manifest)
+            .map_err(tantivy::TantivyError::from)?;
+        for file in source.list_managed_files() {
+            if file == manifest {
+                continue;
+            }
+            if Instant::now() >= deadline || path.join(&file).try_exists()? {
+                return Err(Error::Busy);
+            }
+            let bytes = source
+                .open_read(&file)
+                .map_err(tantivy::TantivyError::from)?
+                .read_bytes()?;
+            let mut output = directory
+                .open_write(&file)
+                .map_err(tantivy::TantivyError::from)?;
+            output.write_all(bytes.as_slice())?;
+            output.terminate()?;
+        }
+        self.check_manifest(1)?;
+        if Instant::now() >= deadline {
+            return Err(Error::Deadline);
+        }
+        fs::hard_link(path.join(MANIFEST), backup)?;
+        directory.sync_directory()?;
+        self.check_manifest(2)?;
+        if Instant::now() >= deadline
+            || !matches!(
+                self.index.load_metas(),
+                Err(tantivy::TantivyError::DataCorruption(_))
+            )
+        {
+            return Err(Error::Busy);
+        }
+        directory.atomic_write(manifest, &metadata)?;
+        directory.sync_directory()?;
+        drop(meta_lock);
+        Self::persistent(path)
+    }
+
     fn apply(
         &self,
         removed: &[String],
         upserts: &[Document],
-        deadline: Option<Instant>,
+        control: Option<SearchControl<'_>>,
     ) -> Result<(), Error> {
+        if control.is_some_and(|search| !search.active()) {
+            return Err(Error::Deadline);
+        }
+        self.check_manifest(1)?;
         let mut writer: IndexWriter =
             self.index
                 .writer_with_num_threads(1, WRITER_HEAP)
@@ -362,6 +695,21 @@ impl Store {
                     tantivy::TantivyError::LockFailure(..) => Error::Busy,
                     other => other.into(),
                 })?;
+        self.check_manifest(1)?;
+        if self.path.is_some() {
+            let disk = self.index.load_metas()?;
+            let searcher = self.reader.searcher();
+            let segments = searcher.generation().segments();
+            if disk.schema != self.index.schema()
+                || disk.segments.len() != segments.len()
+                || disk
+                    .segments
+                    .iter()
+                    .any(|s| segments.get(&s.id()) != Some(&s.delete_opstamp()))
+            {
+                return Err(Error::Busy);
+            }
+        }
         writer.set_merge_policy(Box::new(tantivy::merge_policy::LogMergePolicy::default()));
         let f = &self.fields;
         for key in removed {
@@ -371,7 +719,7 @@ impl Store {
             Vec::with_capacity(upserts.len());
         let mut kw_analyzer = analysis::analyzer();
         for doc in upserts {
-            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            if control.is_some_and(|search| !search.active()) {
                 let _ = writer.rollback();
                 return Err(Error::Deadline);
             }
@@ -382,17 +730,21 @@ impl Store {
             writer.add_document(tantivy_doc)?;
             built_meta.push((key, chunk_hashes, keyword_phrases));
         }
-        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        if control.is_some_and(|search| !search.active()) {
             let _ = writer.rollback();
             return Err(Error::Deadline);
         }
+        self.check_manifest(1)?;
         writer.commit()?;
         drop(writer);
-        self.reader.reload()?;
+        let manifest = self.path.as_deref().map(open_manifest).transpose()?;
         let mut docs = self
             .docs
             .write()
             .map_err(|_| Error::Index("poisoned".into()))?;
+        self.reader.reload()?;
+        let docs = Arc::make_mut(&mut *docs);
+        docs.manifest = manifest;
         for key in removed {
             docs.remove(key);
         }
@@ -604,60 +956,20 @@ impl Store {
         Box::new(BooleanQuery::new(clauses))
     }
 
-    fn hit(&self, address: DocAddress, score: f32) -> Option<Hit> {
-        let doc: TantivyDocument = self.reader.searcher().doc(address).ok()?;
-        let (key, meta) = self.meta(&doc)?;
-        Some(Hit {
-            key,
-            id: meta.id,
-            kind: meta.kind,
-            scope: meta.scope,
-            hash: meta.hash,
-            score: f64::from(score),
-        })
-    }
-
-    fn matched_keyword_phrases(
-        &self,
-        positioned: &[(usize, String)],
-    ) -> (Vec<Vec<String>>, HashSet<String>) {
-        if positioned.len() < 2 {
-            return (Vec::new(), HashSet::new());
-        }
-        let query_tokens: Vec<&str> = positioned.iter().map(|(_, t)| t.as_str()).collect();
-        let Ok(docs) = self.docs.read() else {
-            return (Vec::new(), HashSet::new());
-        };
-        let mut unique_phrases: BTreeSet<Vec<String>> = BTreeSet::new();
-        let mut hit_keys = HashSet::new();
-        for (key, meta) in docs.iter() {
-            for phrase in &meta.keyword_phrases {
-                if phrase.len() >= 2
-                    && phrase.len() <= query_tokens.len()
-                    && query_tokens
-                        .windows(phrase.len())
-                        .any(|w| w.iter().zip(phrase).all(|(a, b)| *a == b.as_str()))
-                {
-                    unique_phrases.insert(phrase.clone());
-                    hit_keys.insert(key.clone());
-                }
-            }
-        }
-        (unique_phrases.into_iter().collect(), hit_keys)
-    }
-
     fn bm25(
         &self,
         query_terms: &[String],
         keyword_phrases: &[Vec<String>],
-        filter: &Filter,
-        limit: usize,
+        ranking: &Ranking<'_>,
     ) -> Vec<Hit> {
-        if (query_terms.is_empty() && keyword_phrases.is_empty()) || limit == 0 {
+        if (query_terms.is_empty() && keyword_phrases.is_empty()) || ranking.limit == 0 {
             return Vec::new();
         }
         let mut should: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for (field, boost) in &self.fields.text {
+            if !ranking.control.active() {
+                return Vec::new();
+            }
             for term in query_terms {
                 let query = TermQuery::new(
                     Term::from_field_text(*field, term),
@@ -682,36 +994,12 @@ impl Store {
                 Box::new(BoostQuery::new(Box::new(pq), boost)),
             ));
         }
-        let main = self.with_filters(Box::new(BooleanQuery::new(should)), filter);
-        let searcher = self.reader.searcher();
-        let count = searcher.num_docs() as usize;
-        if count == 0 {
-            return Vec::new();
-        }
-        let Ok(found) = searcher.search(&main, &TopDocs::with_limit(count).order_by_score()) else {
-            return Vec::new();
-        };
-        let mut hits: Vec<Hit> = found
-            .into_iter()
-            .filter_map(|(score, address)| self.hit(address, score))
-            .collect();
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.id.cmp(&b.id))
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        hits.truncate(limit);
-        hits
+        let main = self.with_filters(Box::new(BooleanQuery::new(should)), ranking.filter);
+        ranking.matches(&*main, false).unwrap_or_default()
     }
 
-    fn phrase_hits(
-        &self,
-        query_terms: &[(usize, String)],
-        filter: &Filter,
-        limit: usize,
-    ) -> Vec<Hit> {
-        if query_terms.len() < 2 || limit == 0 {
+    fn phrase_hits(&self, query_terms: &[(usize, String)], ranking: &Ranking<'_>) -> Vec<Hit> {
+        if query_terms.len() < 2 || ranking.limit == 0 {
             return Vec::new();
         }
         let phrase = PhraseQuery::new_with_offset(
@@ -720,37 +1008,15 @@ impl Store {
                 .map(|(position, t)| (*position, Term::from_field_text(self.fields.body, t)))
                 .collect(),
         );
-        let main = self.with_filters(Box::new(phrase), filter);
-        let searcher = self.reader.searcher();
-        let count = searcher.num_docs() as usize;
-        if count == 0 {
-            return Vec::new();
-        }
-        searcher
-            .search(&main, &TopDocs::with_limit(count).order_by_score())
-            .map(|found| {
-                let mut hits: Vec<Hit> = found
-                    .into_iter()
-                    .filter_map(|(score, address)| self.hit(address, score))
-                    .collect();
-                hits.sort_by(|a, b| {
-                    b.score
-                        .total_cmp(&a.score)
-                        .then_with(|| a.id.cmp(&b.id))
-                        .then_with(|| a.key.cmp(&b.key))
-                });
-                hits.truncate(limit);
-                hits
-            })
-            .unwrap_or_default()
+        let main = self.with_filters(Box::new(phrase), ranking.filter);
+        ranking.matches(&*main, false).unwrap_or_default()
     }
 
-    fn exact(&self, normalized: &str, filter: &Filter) -> Vec<(Hit, Reason)> {
+    fn exact(&self, normalized: &str, ranking: &Ranking<'_>) -> Vec<(Hit, Reason)> {
         if normalized.is_empty() {
             return Vec::new();
         }
         let f = &self.fields;
-        let searcher = self.reader.searcher();
         let mut out: Vec<(Hit, Reason)> = Vec::new();
         for (field, reason) in [
             (f.x_id, Reason::ExactId),
@@ -758,20 +1024,18 @@ impl Store {
             (f.x_ident, Reason::ExactIdentifier),
             (f.x_tag, Reason::ExactTag),
         ] {
+            if !ranking.control.active() {
+                return Vec::new();
+            }
             let query = self.with_filters(
                 Box::new(TermQuery::new(
                     Term::from_field_text(field, normalized),
                     IndexRecordOption::Basic,
                 )),
-                filter,
+                ranking.filter,
             );
-            let Ok(found) = searcher.search(&query, &DocSetCollector) else {
-                continue;
-            };
-            for address in found {
-                if let Some(hit) = self.hit(address, 1.0)
-                    && !out.iter().any(|(seen, _)| seen.key == hit.key)
-                {
+            for hit in ranking.matches(&*query, true).unwrap_or_default() {
+                if !out.iter().any(|(seen, _)| seen.key == hit.key) {
                     out.push((hit, reason));
                 }
             }
@@ -844,7 +1108,7 @@ impl Engine {
 
     pub fn len(&self) -> usize {
         self.active()
-            .and_then(|s| s.docs.read().ok().map(|d| d.len()))
+            .and_then(|s| s.docs.read().ok().map(|d| d.records.len()))
             .unwrap_or(0)
     }
 
@@ -854,7 +1118,7 @@ impl Engine {
 
     pub fn meta(&self, key: &str) -> Option<Meta> {
         self.active()
-            .and_then(|s| s.docs.read().ok().and_then(|d| d.get(key).cloned()))
+            .and_then(|s| s.docs.read().ok().and_then(|d| d.records.get(key).cloned()))
     }
 
     pub(super) fn with_metadata<T: Default>(
@@ -864,19 +1128,21 @@ impl Engine {
         let Some(store) = self.active() else {
             return T::default();
         };
-        let Ok(docs) = store.docs.read() else {
+        let Ok(docs) = store.docs.read().map(|docs| Arc::clone(&docs)) else {
             return T::default();
         };
-        f(&docs)
+        f(&docs.records)
     }
 
     pub fn metas(&self) -> Vec<(String, Meta)> {
         self.active()
             .and_then(|s| {
-                s.docs
-                    .read()
-                    .ok()
-                    .map(|d| d.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                s.docs.read().ok().map(|d| {
+                    d.records
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
             })
             .unwrap_or_default()
     }
@@ -884,14 +1150,28 @@ impl Engine {
     pub fn sync(
         &self,
         manifest: &[Entry],
-        mut load: impl FnMut(&Entry) -> Option<Document>,
-        extra: impl Fn(&Entry) -> bool,
+        load: impl FnMut(&Entry) -> Option<Document>,
+        extra: impl Fn(&Meta) -> bool,
         deadline: Instant,
     ) -> Result<(Publication, Vec<Document>), Error> {
-        let _serial = self
-            .sync
-            .lock()
-            .map_err(|_| Error::Index("poisoned".into()))?;
+        self.sync_until(manifest, load, extra, deadline, None)
+    }
+
+    pub(super) fn sync_until(
+        &self,
+        manifest: &[Entry],
+        mut load: impl FnMut(&Entry) -> Option<Document>,
+        extra: impl Fn(&Meta) -> bool,
+        deadline: Instant,
+        search: Option<SearchControl<'_>>,
+    ) -> Result<(Publication, Vec<Document>), Error> {
+        let _serial = match search {
+            Some(control) => control.lock(&self.sync).ok_or(Error::Deadline)?,
+            None => self
+                .sync
+                .lock()
+                .map_err(|_| Error::Index("poisoned".into()))?,
+        };
         let wanted: HashMap<String, &Entry> = manifest.iter().map(|e| (e.key(), e)).collect();
         let persistent = self
             .state
@@ -899,13 +1179,15 @@ impl Engine {
             .map_err(|_| Error::Index("poisoned".into()))?
             .persistent
             .clone();
-        let outcome;
+        let mut repair = None;
         let mut loaded: HashMap<String, Document> = HashMap::new();
         let mut diff = |store: &Store, loaded: &mut HashMap<String, Document>| {
             let docs = store
                 .docs
                 .read()
+                .map(|docs| Arc::clone(&docs))
                 .map_err(|_| Error::Index("poisoned".into()))?;
+            let docs = &docs.records;
             let mut removed: Vec<String> = docs
                 .keys()
                 .filter(|key| !wanted.contains_key(*key))
@@ -913,10 +1195,14 @@ impl Engine {
                 .collect();
             let mut upserts = Vec::new();
             for (key, entry) in &wanted {
-                let current = docs.get(key).is_some_and(|m| m.stamp == stamp(&entry.hash));
-                if current && !extra(entry) {
+                if search.is_some_and(|control| !control.active()) {
+                    return Err(Error::Deadline);
+                }
+                let current = docs.get(key).filter(|m| m.stamp == stamp(&entry.hash));
+                if current.is_some_and(|meta| !extra(meta)) {
                     continue;
                 }
+                let current = current.is_some();
                 let document = match loaded.get(key) {
                     Some(document) => document.clone(),
                     None => match load(entry) {
@@ -952,7 +1238,8 @@ impl Engine {
                     .active_persistent = true;
                 return Ok((Publication::Unchanged, loaded.into_values().collect()));
             }
-            match store.apply(&removed, &upserts, Some(deadline)) {
+            let control = search.unwrap_or_else(|| SearchControl::new(deadline, &|| false));
+            match store.apply(&removed, &upserts, Some(control)) {
                 Ok(()) => {
                     let mut state = self
                         .state
@@ -962,16 +1249,10 @@ impl Engine {
                     state.volatile = None;
                     return Ok((Publication::Committed, loaded.into_values().collect()));
                 }
-                Err(Error::Busy | Error::Deadline) => outcome = Publication::Volatile,
-                Err(_) => match self.recover(&mut diff, &mut loaded) {
-                    Ok(()) => {
-                        return Ok((Publication::Committed, loaded.into_values().collect()));
-                    }
-                    Err(_) => outcome = Publication::Volatile,
-                },
+                Err(Error::Deadline) if search.is_some() => return Err(Error::Deadline),
+                Err(Error::Busy | Error::Deadline) => {}
+                Err(_) => repair = Some(store),
             }
-        } else {
-            outcome = Publication::Volatile;
         }
         let existing = self
             .state
@@ -985,40 +1266,31 @@ impl Engine {
         };
         let (removed, upserts) = diff(&store, &mut loaded)?;
         if !removed.is_empty() || !upserts.is_empty() {
-            store.apply(&removed, &upserts, None)?;
+            store.apply(&removed, &upserts, search)?;
         }
+        let fresh = repair
+            .filter(|_| {
+                store
+                    .docs
+                    .read()
+                    .is_ok_and(|docs| docs.records.len() == wanted.len())
+            })
+            .and_then(|old| old.publish_repair(&store, deadline).ok());
         let mut state = self
             .state
             .lock()
             .map_err(|_| Error::Index("poisoned".into()))?;
-        state.volatile = Some(store);
-        state.active_persistent = false;
+        let outcome = if let Some(fresh) = fresh {
+            state.persistent = Some(Arc::new(fresh));
+            state.active_persistent = true;
+            state.volatile = None;
+            Publication::Committed
+        } else {
+            state.volatile = Some(store);
+            state.active_persistent = false;
+            Publication::Volatile
+        };
         Ok((outcome, loaded.into_values().collect()))
-    }
-
-    fn recover<Diff>(
-        &self,
-        diff: &mut Diff,
-        loaded: &mut HashMap<String, Document>,
-    ) -> Result<(), Error>
-    where
-        Diff: FnMut(
-            &Store,
-            &mut HashMap<String, Document>,
-        ) -> Result<(Vec<String>, Vec<Document>), Error>,
-    {
-        let path = self.directory.as_deref().ok_or(Error::Busy)?;
-        let fresh = Arc::new(Store::reset(path)?);
-        let (removed, upserts) = diff(&fresh, loaded)?;
-        fresh.apply(&removed, &upserts, None)?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Error::Index("poisoned".into()))?;
-        state.persistent = Some(fresh);
-        state.active_persistent = true;
-        state.volatile = None;
-        Ok(())
     }
 
     pub fn directory(&self) -> Option<&Path> {
@@ -1026,6 +1298,17 @@ impl Engine {
     }
 
     pub fn search(&self, text: &str, filter: &Filter, limit: usize) -> Lexical {
+        self.search_filtered(text, filter, limit, None, SearchControl::default())
+    }
+
+    pub(super) fn search_filtered(
+        &self,
+        text: &str,
+        filter: &Filter,
+        limit: usize,
+        permitted: Option<&dyn Fn(&str) -> bool>,
+        control: SearchControl<'_>,
+    ) -> Lexical {
         let empty = || Lexical {
             exact: Vec::new(),
             bm25: Vec::new(),
@@ -1035,40 +1318,58 @@ impl Engine {
         let Some(store) = self.active() else {
             return empty();
         };
-        let Ok(mut analyzer) = self.analyzer.lock() else {
+        let Some(mut analyzer) = control.lock(&self.analyzer) else {
             return empty();
         };
         let positioned = analysis::positioned(&mut analyzer, text);
         drop(analyzer);
         let mut terms: Vec<String> = Vec::new();
         for (_, term) in &positioned {
+            if !control.active() {
+                return empty();
+            }
             if !terms.contains(term) {
                 terms.push(term.clone());
             }
         }
-        let (matched_phrases, keyword_phrase_hits) = store.matched_keyword_phrases(&positioned);
-        Lexical {
+        let ranking = {
+            let Ok(catalog) = store.docs.read() else {
+                return empty();
+            };
+            Ranking {
+                searcher: store.reader.searcher(),
+                catalog: Arc::clone(&catalog),
+                control,
+                filter,
+                permitted,
+                limit,
+            }
+        };
+        let (matched_phrases, keyword_phrase_hits) = ranking.matched_keyword_phrases(&positioned);
+        let result = Lexical {
             exact: {
-                let mut exact = store.exact(&analysis::normalize(text), filter);
-                for hit in store.phrase_hits(&positioned, filter, limit) {
+                let mut exact = store.exact(&analysis::normalize(text), &ranking);
+                for hit in store.phrase_hits(&positioned, &ranking) {
                     if !exact.iter().any(|(seen, _)| seen.key == hit.key) {
                         exact.push((hit, Reason::BodyPhrase));
                     }
                 }
                 exact
             },
-            bm25: store.bm25(&terms, &matched_phrases, filter, limit),
+            bm25: store.bm25(&terms, &matched_phrases, &ranking),
             terms,
             keyword_phrase_hits,
-        }
+        };
+        if control.active() { result } else { empty() }
     }
 }
 
 impl Store {
-    fn matched_terms(&self, key: &str, terms: &[String]) -> usize {
+    fn matched_terms(&self, key: &str, terms: &[String], control: SearchControl<'_>) -> usize {
         let searcher = self.reader.searcher();
         terms
             .iter()
+            .take_while(|_| control.active())
             .filter(|term| {
                 let any = BooleanQuery::new(
                     self.fields
@@ -1105,7 +1406,18 @@ impl Store {
 
 impl Engine {
     pub fn matched_terms(&self, key: &str, terms: &[String]) -> usize {
-        self.active().map_or(0, |s| s.matched_terms(key, terms))
+        self.matched_terms_until(key, terms, SearchControl::default())
+    }
+    pub(super) fn matched_terms_until(
+        &self,
+        key: &str,
+        terms: &[String],
+        control: SearchControl<'_>,
+    ) -> usize {
+        let count = self
+            .active()
+            .map_or(0, |s| s.matched_terms(key, terms, control));
+        if control.active() { count } else { 0 }
     }
 }
 
@@ -1296,6 +1608,95 @@ mod tests {
         assert_eq!(
             engine.search("canary", &Filter::default(), 10).bm25[0].id,
             "a"
+        );
+    }
+
+    #[test]
+    fn a_replaced_manifest_or_occupied_backup_is_never_overwritten_by_live_repair() {
+        let scratch = Scratch::new("interrupted");
+        for replaced in [false, true] {
+            let path = scratch.0.join(replaced.to_string());
+            let engine = Engine::open(Some(path.clone()));
+            let source = include_str!("../../../../../docs/okf/cue-recall.md");
+            let mut doc = document(
+                "cue-recall",
+                &crate::resources::memory::format::sha256(source),
+            );
+            doc.fields.body = source.into();
+            sync(&engine, &[doc]);
+            let meta = path.join("meta.json");
+            let backup = path.join(".meta.json.interrupted");
+            let saved = path.join("previous");
+            if replaced {
+                std::fs::rename(&meta, &saved).unwrap();
+            } else {
+                std::fs::write(&backup, b"previous interruption").unwrap();
+            }
+            std::fs::write(&meta, b"unverified").unwrap();
+            let (publication, _) = engine
+                .sync(
+                    &[],
+                    |_| None,
+                    |_| false,
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .unwrap();
+            assert_eq!(publication, Publication::Volatile);
+            assert!(engine.is_empty());
+            assert_eq!(std::fs::read(meta).unwrap(), b"unverified");
+            if replaced {
+                assert!(!backup.exists());
+                assert!(saved.exists());
+            } else {
+                assert_eq!(std::fs::read(backup).unwrap(), b"previous interruption");
+            }
+        }
+    }
+
+    #[test]
+    fn phrase_postings_obey_visibility_and_survive_a_reopen_or_removal() {
+        let scratch = Scratch::new("keyword-scope");
+        let path = scratch.0.join("index");
+        let source = include_str!("../../../../../docs/okf/harness.md");
+        let title = source
+            .lines()
+            .find_map(|line| line.strip_prefix("title: "))
+            .unwrap();
+        let mut concept = document("harness", &crate::resources::memory::format::sha256(source));
+        concept.fields.body = source.into();
+        concept.fields.keywords.push(title.into());
+        let engine = Engine::open(Some(path.clone()));
+        sync(&engine, std::slice::from_ref(&concept));
+        let check = |engine: &Engine| {
+            let visible = engine.search(title, &Filter::default(), 1);
+            assert_eq!(
+                visible.keyword_phrase_hits,
+                HashSet::from([entry(&concept).key()])
+            );
+            let hidden = engine.search(
+                title,
+                &Filter {
+                    seen: HashSet::from([concept.source.content_hash.clone()]),
+                    ..Filter::default()
+                },
+                1,
+            );
+            assert!(hidden.exact.is_empty() && hidden.bm25.is_empty());
+            assert!(
+                hidden.keyword_phrase_hits.is_empty(),
+                "excluded matches must not supply phrase evidence"
+            );
+        };
+        check(&engine);
+        drop(engine);
+        let reopened = Engine::open(Some(path));
+        check(&reopened);
+        sync(&reopened, &[]);
+        assert!(
+            reopened
+                .search(title, &Filter::default(), 1)
+                .keyword_phrase_hits
+                .is_empty()
         );
     }
 

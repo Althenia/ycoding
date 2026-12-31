@@ -1,9 +1,8 @@
 ---
 type: Architecture
 title: Harness² Lessons
-description: YCoding Harness² saves at most one lesson after a run that contains an
-  observed contrast, offers active lessons for the same failure or path, measures
-  them against withheld matches, and grants no tool access.
+description: Harness² separates repository lessons, verified first-pass checks and
+  independently enabled experiments. Delivery alone does not establish benefit.
 tags:
 - harness
 - lessons
@@ -12,7 +11,7 @@ tags:
 - worktree-sharing
 generated:
   by: agent:ycoding
-  at: '2026-12-29T13:49:08+00:00'
+  at: '2026-12-31T02:36:52+00:00'
 verified: []
 sources:
 - id: harness-doc
@@ -31,9 +30,9 @@ sources:
 
 ## Lessons
 
-YCoding Harness² makes no model call before or during a run, and a run without a contrast makes no reflection request and no event.[^harness-doc][^engine]
-A contrast is a tool failure later fixed, a denial, a user correction, reopened rework or a failed Step later fixed, and one run teaches at most one lesson.[^signal]
-A lesson starts as a candidate, becomes active when the same failure is seen again, and is retired after 30 days unused or when its failure returns in more than half of at least 10 deliveries.[^ledger]
+The runner can open a checkpoint without asking a model for advice. Reflection runs in the background only after an authorized contrast. A clean run can still record lifecycle events or contribute consented observations of completed checks.[^harness-doc][^engine]
+A corrected tool failure or reopened rework with a usable path can teach at most one lesson per run. A denial, interruption or user message alone cannot.[^signal]
+A new lesson stays a candidate. Repeated saves and matching cues never promote it. Only previously active lessons can be offered. A lesson idle for more than 30 days retires. Failure counts alone do not measure a treatment effect.[^ledger][^harness-doc]
 The store holds 900 lessons per repository, archives the lowest ranked before it saves a new one, and is shared by every agent and worktree of the repository.[^ledger][^production]
 
 ## Delivery and Proof
@@ -41,11 +40,17 @@ The store holds 900 lessons per repository, archives the lowest ranked before it
 Harness² offers active lessons to Cue and Recall. Matching guidance is separate from the system prompt.[^harness-doc][^engine]
 
 In [Meeting review](./meeting-intelligence.md), the configured analysis model performs inference. Only host-inspected project paths can cue a lesson, not a path mentioned in the transcript. This tool-free agent neither requests helper ranking nor teaches lessons from the discussion. The analysis Session’s Recall receipts record delivery or abstention.[^harness-doc]
-One match in five is withheld and recorded, and no benefit is claimed before both groups hold 30 matches.[^ledger]
+Core assigns a Session family only after matching, access checks, deduplication and budget fit. Roughly one family in five is a control. Children and retries keep the same arm. The 24-hour comparison separates assignment, confirmed transport and exposure from later outcomes. Missing follow-up is unknown.[^ledger][^harness-doc]
+
+## Checks and experiments
+
+With consent, matching completed Cargo or Bun checks can support a first-pass observation. A skipped, partial, repeated or failed check is not a win. A receipt-first prediction can match a different root before any file access. It adds no prompt text and skips no check. Only a returned, nonempty History result reused after a scan qualifies. An omitted result, changed source or missing proof of reuse cannot support a prediction. The verified check still counts independently. A later matching sequence is not proof of savings.[^harness-doc]
+
+`ycoding-runtime harness discover` compares source reads on three disjoint groups of committed concepts. An independent check validates the result before transfer and evaluation. `learning` reports costs and the next decision. The source policy and the metered rebuild guidance from `start` share a budget but have distinct rollback revisions. An isolated result changes neither user configuration nor ordinary Sessions. Trial results never automatically promote a canary. Historical canaries remain auditable and manually reversible but supply no guidance.[^harness-doc]
 
 ## Configuration and Authority
 
-Harness² is on only for a Git Location whose `harness` object is present, enabled and not in `disabled` mode; settings of earlier versions are accepted and have no effect.[^config][^production]
+Lesson learning and delivery require a Git Location with explicit `harness.enabled: true` outside `disabled` mode. Trials are separately off by default and use sequential mode when no mode is specified. Only a trusted global operator file can enable `trials`; a legacy `adaptive` choice does not opt in. Other configuration can narrow the limits.[^config][^production][^harness-doc]
 A lesson is text and grants no tool access, permission or configuration change; canonical resource adoption and Rust plugin initialization run only through explicit operator commands with an exact approval record.[^harness-doc]
 
 ## Related Concepts

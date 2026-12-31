@@ -312,9 +312,8 @@ pub(crate) fn check(name: &str, app: &App, size: (usize, usize)) -> Option<Strin
     }
     crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
     let label = format!("commands-{name}-{}x{}", size.0, size.1);
-    crate::testing::compare(
+    crate::testing::shell::check(
         &label,
-        &crate::testing::fixture(&format!("{label}.panel")),
         &crate::testing::encode(&frame, (0, 0, size.0, size.1)),
     )
 }

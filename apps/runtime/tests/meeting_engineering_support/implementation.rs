@@ -419,6 +419,7 @@ impl Finding {
                 support::session_scope(&sid),
                 v5::SessionInterruptRequest {
                     params: v5::SessionInterruptRequestParams {
+                        expected_execution_id: None,
                         signal_only: None,
                         session_id: text(&sid),
                     },

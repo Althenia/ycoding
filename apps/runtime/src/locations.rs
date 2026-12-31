@@ -15,6 +15,7 @@ use ycoding_core::session::{
     cleanups::{DirectoryLease, DirectoryLeases},
     helper_generation::{Dependencies, Generate},
     index::Live,
+    orchestration::retirement::ResourceOwners,
     prediction, prompt_generator,
     snapshot::GitSnapshots,
     store::Service as SessionStore,
@@ -185,6 +186,7 @@ pub(crate) fn lifecycle_uses() -> String {
 
 struct Inner {
     client: Client,
+    terminal_owners: ResourceOwners,
     invalid_forms: RwLock<BTreeSet<session::Id>>,
     sessions: SessionStore,
     configuration: Configuration,
@@ -318,6 +320,7 @@ impl Drop for Inner {
 
 pub struct ServiceSet {
     pub info: location::Info,
+    pub(crate) terminal_owners: ResourceOwners,
     pub permissions: Permissions,
     pub saved: SavedPermissions,
     pub questions: Questions,
@@ -720,6 +723,7 @@ impl Locations {
     ) -> Self {
         Self(Arc::new(Inner {
             client,
+            terminal_owners: ResourceOwners::default(),
             invalid_forms: RwLock::default(),
             sessions,
             configuration,
@@ -1153,6 +1157,15 @@ impl Locations {
                 Ok(())
             }
         }
+    }
+
+    pub(crate) fn owns_resources(&self, id: &session::Id) -> bool {
+        let Ok(invalid) = self.0.invalid_forms.try_read() else {
+            return true;
+        };
+        self.0.closed.load(std::sync::atomic::Ordering::Acquire)
+            || invalid.contains(id)
+            || self.0.terminal_owners.held(id.as_lossless())
     }
 
     pub(crate) fn check_form_checkpoint(&self, id: &session::Id) -> Result<(), Failure> {
@@ -2163,6 +2176,7 @@ impl Locations {
             },
         };
         let mut services = ServiceSet {
+            terminal_owners: self.0.terminal_owners.clone(),
             prediction: None,
             prompts: None,
             info,

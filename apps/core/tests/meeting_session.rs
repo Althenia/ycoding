@@ -363,7 +363,7 @@ async fn completed_private_sessions(
     let analysis = seed_import(runtime, "meeting", "Retired evidence").await;
     let page = review_meeting(runtime).await;
     runtime
-        .analyze_project("meeting", &page.cards[0].revision, None, Vec::new())
+        .analyze_project("meeting", &page.cards[0].revision, None, None, Vec::new())
         .await
         .unwrap();
     let page = review_meeting(runtime).await;

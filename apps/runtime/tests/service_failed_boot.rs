@@ -584,7 +584,7 @@ async fn failed_store_boot_registration_deletion_stops_owner_and_releases_listen
 
 #[compio::test]
 async fn foreign_registration_replacement_retires_failed_owner_without_removing_replacement() {
-    for signal in [None, Some("-TERM")] {
+    for signal in [None, Some("-TERM"), Some("-INT")] {
         if signal.is_some() && !cfg!(unix) {
             continue;
         }
@@ -603,7 +603,8 @@ async fn foreign_registration_replacement_retires_failed_owner_without_removing_
         if let Some(signal) = signal {
             service.runtime.signal(signal);
         }
-        service.wait_and_diagnostics();
+        let diagnostic = service.wait_and_diagnostics();
+        assert!(diagnostic.contains(STORE_ERROR), "{signal:?}: {diagnostic}");
         assert_eq!(std::fs::read_to_string(registration).unwrap(), replacement);
         assert_port_released(&service.url).await;
     }

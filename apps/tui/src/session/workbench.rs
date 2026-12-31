@@ -60,6 +60,7 @@ impl Finder {
                     .into_iter()
                     .any(|value| value.to_lowercase().contains(&query))
                     || *id == "focus" && "chat".contains(&query)
+                    || *id == "team" && "team & processes".contains(&query)
             })
             .collect::<Vec<_>>();
         entries.sort_by_key(|(id, title, _)| {
@@ -265,6 +266,7 @@ impl CommandSelection {
 struct Return {
     scope: Scope,
     page: Box<Modal>,
+    skills: Option<u64>,
     sheets: crate::sheet::State,
     anchor: Option<crate::transcript::Anchor>,
     aligned: Option<String>,
@@ -290,6 +292,8 @@ struct Press {
 
 #[derive(Default)]
 pub(super) struct Workbench {
+    prompt: Option<(Scope, String)>,
+    copied: Option<bool>,
     command: Option<CommandSelection>,
     finder: Option<Finder>,
     back: VecDeque<Return>,
@@ -301,6 +305,78 @@ pub(super) struct Workbench {
 }
 
 impl App {
+    pub(crate) fn prompt_text(&self, id: &str) -> Option<&str> {
+        if let Some(message) = self.transcript.find(id) {
+            return (message["type"] == "user" && message["metadata"]["ycoding.shortened"] != true)
+                .then(|| wire::field(message, "text"))
+                .flatten()
+                .filter(|text| !text.trim().is_empty());
+        }
+        if let Some(input) = self
+            .transcript
+            .pending(id)
+            .filter(|input| input["type"] == "user")
+        {
+            return wire::field(&input["data"], "text").filter(|text| !text.trim().is_empty());
+        }
+        self.submission(id)
+            .map(|item| item.text())
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    pub(crate) fn selected_prompt(&self) -> Option<&str> {
+        let (scope, id) = self.workbench.prompt.as_ref()?;
+        (scope.current(self) && self.prompt_text(id).is_some()).then_some(id.as_str())
+    }
+
+    pub(crate) fn prompt_feedback(&self) -> Option<bool> {
+        self.workbench.copied
+    }
+
+    pub(crate) fn pending_prompt(&self, id: &str) -> crate::message::Prompt {
+        let selected = self.selected_prompt() == Some(id);
+        crate::message::Prompt {
+            selected,
+            position: selected.then_some((1, 1)),
+            feedback: if selected {
+                self.prompt_feedback()
+            } else {
+                None
+            },
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn select_prompt(&mut self, id: Option<String>) {
+        self.workbench.prompt = id.map(|id| (Scope::capture(self), id));
+        self.workbench.copied = None;
+        self.workbench.focus = None;
+        self.quit_confirmation = None;
+        if self.workbench.prompt.is_some() {
+            self.sheets.composing = false;
+            self.sheets.parked = true;
+        }
+    }
+
+    pub(super) fn copy_prompt(&mut self) -> Action {
+        self.quit_confirmation = None;
+        self.clicks = None;
+        self.selected_prompt()
+            .and_then(|id| self.prompt_text(id))
+            .map_or(Action::None, |source| Action::Copy(source.to_owned()))
+    }
+
+    pub(super) fn copied_prompt(&mut self, text: &str, success: bool) -> bool {
+        if !self.finder_open()
+            && matches!(self.modal, Modal::None)
+            && self.selected_prompt().and_then(|id| self.prompt_text(id)) == Some(text)
+        {
+            self.workbench.copied = Some(success);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn editing_draft(&self) -> bool {
         self.sheets.composing
             || self.sheets.view == View::Focus
@@ -312,8 +388,15 @@ impl App {
                     || !self.draft.text().is_empty())
     }
 
+    pub(crate) fn compose_with_media(&mut self) {
+        self.workbench.generation = self.workbench.generation.wrapping_add(1);
+        self.modal = Modal::None;
+        self.switch_view(View::Focus);
+        self.focus_draft();
+    }
+
     pub(super) fn focus_draft(&mut self) {
-        self.workbench.focus = None;
+        self.select_prompt(None);
         self.activity_focus = None;
         self.sheets.parked = false;
         self.sheets.composing = true;
@@ -389,6 +472,16 @@ impl App {
                 draft.selected = None;
             }
             return Action::None;
+        }
+        if matches!(
+            selected.command,
+            Command::Team
+                | Command::RecordedHistory
+                | Command::WorkspaceIndex
+                | Command::Landscape
+                | Command::LandscapeMotion
+        ) {
+            self.back_page();
         }
         if matches!(
             selected.command,
@@ -532,13 +625,21 @@ impl App {
         Action::None
     }
 
+    fn side_chats_page(&self) -> bool {
+        matches!(&self.modal, Modal::Tool(page) if page.kind == crate::tool_page::Kind::SideChats)
+    }
+
     pub(crate) fn remember_page(&mut self) {
         if self.workbench.back.len() >= 24 {
             self.workbench.back.pop_front();
         }
+        if self.side_chats_page() {
+            self.composer.tab = None;
+        }
         let previous = Return {
             scope: Scope::capture(self),
             page: Box::new(std::mem::take(&mut self.modal)),
+            skills: crate::skills::park(self),
             sheets: self.sheets.clone(),
             anchor: self.transcript.anchor.clone(),
             aligned: self.navigation.aligned.clone(),
@@ -560,15 +661,22 @@ impl App {
         }
     }
 
-    fn back_page(&mut self) -> bool {
+    pub(super) fn back_page(&mut self) -> bool {
         self.workbench.chooser = None;
         self.workbench.choice = None;
         self.workbench.generation = self.workbench.generation.wrapping_add(1);
         while let Some(previous) = self.workbench.back.pop_back() {
-            if !previous.scope.current(self) {
+            if !previous.scope.current(self)
+                || previous
+                    .skills
+                    .is_some_and(|serial| !crate::skills::restore(self, serial))
+            {
                 continue;
             }
             self.modal = *previous.page;
+            if self.side_chats_page() {
+                self.composer.tab = Some(crate::composer::Tab::SideChats);
+            }
             self.sheets = previous.sheets;
             if previous
                 .anchor
@@ -630,6 +738,7 @@ impl App {
     }
 
     pub(super) fn reset_workbench(&mut self) {
+        self.inspection = None;
         let choice = self
             .workbench
             .choice
@@ -670,9 +779,42 @@ impl App {
         Action::None
     }
 
+    pub(super) fn return_to_chat(&mut self) -> Action {
+        if self.id.is_none()
+            && let Some(id) = self
+                .views
+                .0
+                .iter()
+                .rev()
+                .find(|old| {
+                    old.epoch == self.epoch
+                        && old.location == self.location
+                        && !switcher::suppressed(self, &old.id)
+                })
+                .map(|view| view.id.clone())
+                .or_else(|| {
+                    crate::home::cards(self)
+                        .into_iter()
+                        .next()
+                        .map(|card| card.id)
+                })
+        {
+            return Action::Switch(id);
+        }
+        self.show_destination("focus")
+    }
+
     pub(super) fn show_destination(&mut self, id: &'static str) -> Action {
         self.workbench.finder = None;
-        if self.workbench_id() == id {
+        if id == "team"
+            && self
+                .id
+                .as_deref()
+                .is_some_and(|id| !switcher::suppressed(self, id))
+        {
+            return self.open_destination(id);
+        }
+        if self.workbench_id() == id && (id != "team" || matches!(self.modal, Modal::Tool(_))) {
             return Action::None;
         }
         if id == "home" && self.id.is_some() {
@@ -808,13 +950,21 @@ impl App {
                 } else {
                     None
                 };
+                let prompt =
+                    view::transcript_point(self, size, (row, col), false).map(|point| point.id);
                 let target = format!(
-                    "{project:?}:{:?}:{:?}:{:?}:{}",
+                    "{project:?}:{prompt:?}:{:?}:{:?}:{:?}:{}",
                     line.hit,
                     line.link_at(col),
                     line.images
                         .iter()
-                        .map(|image| &image.label)
+                        .map(|image| (
+                            &image.label,
+                            image
+                                .generated
+                                .as_ref()
+                                .map(|asset| (&asset.message, &asset.digest))
+                        ))
                         .collect::<Vec<_>>(),
                     line.text
                 );
@@ -950,7 +1100,7 @@ impl App {
     }
 
     fn traverse(&mut self, reverse: bool, size: Size) {
-        let hits = atelier::actions(view::hotspots(self, size), size);
+        let hits = atelier::actions(self, view::hotspots(self, size), size);
         if hits.is_empty() {
             self.workbench.focus = None;
             return;
@@ -970,13 +1120,23 @@ impl App {
     }
 
     pub(super) fn workbench_input(&mut self, key: &Key, size: Size) -> Option<Action> {
+        if let Some(action) = self.inspection_input(key, size) {
+            return Some(action);
+        }
         if matches!(key, Key::Focus(_) | Key::ThemeMode(_) | Key::Reply(_)) {
             if matches!(key, Key::Focus(false)) {
                 self.workbench.generation = self.workbench.generation.wrapping_add(1);
             }
             return None;
         }
-        if matches!(self.modal, Modal::Meeting) && self.meeting.reviewing() && !self.finder_open() {
+        if !self.finder_open()
+            && (matches!(self.modal, Modal::Meeting) && self.meeting.reviewing()
+                || crate::files::video(self).is_some()
+                    && !matches!(
+                        key,
+                        Key::Click { .. } | Key::MouseDown { .. } | Key::MouseDrag { .. }
+                    ))
+        {
             return None;
         }
         if matches!(
@@ -995,7 +1155,25 @@ impl App {
             if matches!(
                 repeat.as_ref(),
                 Key::Enter | Key::Escape | Key::Function(..) | Key::Ctrl('d') | Key::CtrlCPress
-            ) {
+            ) || self
+                .keymap
+                .commands(self.leader.is_some(), repeat)
+                .iter()
+                .any(|name| {
+                    matches!(
+                        *name,
+                        "input_submit"
+                            | "prompt_submit"
+                            | "prompt_steer"
+                            | "dialog.select.submit"
+                            | "session_interrupt"
+                    )
+                })
+                || matches!(repeat.as_ref(), Key::Char(_))
+                    && matches!(self.modal, Modal::None)
+                    && !self.editing_draft()
+                    && !self.finder_open()
+            {
                 return Some(Action::None);
             }
             if self.finder_open() {
@@ -1007,10 +1185,8 @@ impl App {
         }
         if switcher::confirming(self)
             || matches!(self.modal, Modal::Meeting) && matches!(key, Key::Char('/' | '?'))
-            || matches!(
-                self.modal,
-                Modal::Shortcuts(_) | Modal::Help | Modal::MemberExecution { .. }
-            )
+            || matches!(self.modal, Modal::Help | Modal::MemberExecution { .. })
+            || matches!(&self.modal, Modal::Shortcuts(state) if crate::shortcuts::editing(state))
         {
             return None;
         }
@@ -1035,9 +1211,9 @@ impl App {
                     | Modal::Image(_)
                     | Modal::Keys(_)
             )
-            || self.dialog_over_sheet()
+            || self.dialog_over_sheet() && !crate::skills::page(self)
             || crate::find::engaged(self)
-            || crate::composer::visible(self).is_some()
+            || crate::composer::visible(self).is_some() && !self.side_chats_page()
             || self.rail.menu.is_some()
             || self
                 .rail
@@ -1057,10 +1233,47 @@ impl App {
         }
         let bindings = self.keymap.commands(prefixed, key);
         let has = |name: &str| bindings.contains(&name);
-        let main = matches!(self.modal, Modal::None);
+        let main = matches!(self.modal, Modal::None) && !crate::skills::page(self);
         let editing = main && self.editing_draft();
         let completion = main && (self.completion.is_some() || self.slash.is_some());
         let printable = matches!(key, Key::Char(_)) && !prefixed;
+        if main
+            && !editing
+            && !completion
+            && self.workbench.focus.is_none()
+            && self.text_selection.is_none()
+            && !self.clipboard_pending
+        {
+            for (name, command) in [
+                ("workspace_index", Command::WorkspaceIndex),
+                ("landscape_toggle", Command::Landscape),
+                ("landscape_motion", Command::LandscapeMotion),
+                ("chat_return", Command::FocusSheet),
+                ("chat_new", Command::New),
+                ("chat_usage", Command::Usage),
+                ("chat_history", Command::RecordedHistory),
+                ("chat_team", Command::Team),
+            ] {
+                if (self.id.is_none()
+                    || self.sheets.view == View::Focus
+                    || self.keymap.is_custom(name)
+                    || prefixed
+                    || matches!(key, Key::Char(c) if c.is_ascii_uppercase()))
+                    && (self.id.is_some()
+                        || !matches!(command, Command::Team | Command::RecordedHistory))
+                    && has(name)
+                    && (prefixed || self.keymap.is_custom(name) || !self.keymap.user_bound(key))
+                {
+                    self.leader = None;
+                    return Some(match command {
+                        Command::FocusSheet => self.return_to_chat(),
+                        Command::New => self.show_destination("home"),
+                        Command::Usage => self.show_destination("usage"),
+                        _ => self.run(command),
+                    });
+                }
+            }
+        }
         if main && !editing && (has("input_undo") || has("input_redo")) {
             self.leader = None;
             return Some(Action::None);
@@ -1073,19 +1286,20 @@ impl App {
         {
             return None;
         }
-        let picker = matches!(
-            self.modal,
-            Modal::Models { .. }
-                | Modal::Sessions(_)
-                | Modal::Agents(_)
-                | Modal::DotThreads(_)
-                | Modal::Mcp(_)
-                | Modal::Shortcuts(_)
-                | Modal::Service(_)
-                | Modal::Workspaces(_)
-                | Modal::Files(_)
-                | Modal::Projects(_)
-        );
+        let picker = crate::skills::page(self)
+            || matches!(
+                self.modal,
+                Modal::Models { .. }
+                    | Modal::Sessions(_)
+                    | Modal::Agents(_)
+                    | Modal::DotThreads(_)
+                    | Modal::Mcp(_)
+                    | Modal::Shortcuts(_)
+                    | Modal::Service(_)
+                    | Modal::Workspaces(_)
+                    | Modal::Files(_)
+                    | Modal::Projects(_)
+            );
         if completion
             && bindings
                 .iter()
@@ -1107,9 +1321,6 @@ impl App {
                     && !self.keymap.user_bound(key))
             {
                 return Some(self.show_finder());
-            }
-            if has("help_show") && prefixed {
-                return None;
             }
             if has("help_show")
                 || (printable
@@ -1163,6 +1374,19 @@ impl App {
         {
             return None;
         }
+        if self.sheets.view == View::Focus
+            && self.selected_prompt().is_some()
+            && !editing
+            && self.workbench.focus.is_none()
+        {
+            if super::selection_copy_key(key, cfg!(target_os = "macos")) {
+                return Some(self.copy_prompt());
+            }
+            if *key == Key::Escape {
+                self.select_prompt(None);
+                return Some(Action::None);
+            }
+        }
         if *key == Key::Escape {
             if self.panel_dismissible(size) {
                 return None;
@@ -1173,9 +1397,7 @@ impl App {
             if editing && self.draft.clear_selection() {
                 return Some(Action::None);
             }
-            if self.sheets.composing
-                || editing && !self.transcript.running && self.receipt.is_none()
-            {
+            if editing {
                 self.sheets.composing = false;
                 self.sheets.parked = true;
                 return Some(Action::None);
@@ -1203,7 +1425,7 @@ impl App {
             if has("board_open")
                 && let Some(intent) = self.workbench.focus.take()
             {
-                if atelier::actions(view::hotspots(self, size), size)
+                if atelier::actions(self, view::hotspots(self, size), size)
                     .iter()
                     .any(|hit| hit.intent == intent)
                 {
@@ -1230,6 +1452,15 @@ impl App {
             return None;
         }
         if !editing {
+            if self.workbench.focus.is_none()
+                && (has("chat_prompt_next") || has("chat_prompt_previous"))
+                && (!self.keymap.user_bound(key)
+                    || self.keymap.is_custom("chat_prompt_next")
+                    || self.keymap.is_custom("chat_prompt_previous"))
+                && view::step_prompt(self, size, has("chat_prompt_next"))
+            {
+                return Some(Action::None);
+            }
             let chat_key = self.id.is_some()
                 && self.workbench.focus.is_none()
                 && (has("session_child_first")
@@ -1247,7 +1478,7 @@ impl App {
             if *key == Key::Enter
                 && let Some(intent) = self.workbench.focus.take()
             {
-                if atelier::actions(view::hotspots(self, size), size)
+                if atelier::actions(self, view::hotspots(self, size), size)
                     .iter()
                     .any(|hit| hit.intent == intent)
                 {

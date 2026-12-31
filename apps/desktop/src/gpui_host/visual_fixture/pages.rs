@@ -1,5 +1,6 @@
 use super::*;
 use crate::usage;
+use serde_json::json;
 
 fn session(
     id: &str,
@@ -513,56 +514,117 @@ pub(super) fn usage_for(query: &usage::Query) -> State {
         .enumerate()
         .map(|(index, cost)| {
             let date = crate::usage::utc_timestamp((NOW / DAY - 6 + index as u64) * DAY);
-            let mut row = metrics(26, 200_000, 14_000, cost, u64::from(index == 2));
+            let mut row = metrics(
+                26 + u64::from(index < 4),
+                200_000,
+                14_000,
+                cost,
+                if index == 2 { 2 } else { 0 },
+            );
             row["key"] = serde_json::json!(&date[..10]);
             row["label"] = row["key"].clone();
             row
         })
         .collect::<Vec<_>>();
-    let models = [
-        ("openai", "gpt-5.4-codex", 94, 780_000, 54_000, 2.84, 0),
-        (
-            "anthropic",
-            "claude-sonnet-4.6",
-            62,
-            440_000,
-            31_000,
-            1.48,
-            2,
-        ),
-        ("openai", "gpt-5.4-mini", 30, 180_000, 13_000, 0.54, 0),
-    ]
-    .map(|(provider, id, logical, input, output, cost, unpriced)| {
-        let mut row = metrics(logical, input, output, cost, unpriced);
-        row["key"] = serde_json::json!(id);
-        row["label"] = serde_json::json!(id);
-        row["model"] = serde_json::json!({"providerID":provider,"id":id});
-        row
-    });
-    let labels: &[&str] = match query.view {
-        usage::View::Hourly => &["09:00", "10:00", "11:00"],
-        usage::View::Monthly => &["2026-10", "2026-11", "2026-12"],
-        usage::View::Sessions | usage::View::Prompts => &[
-            "Harden relay reconnect backoff",
-            "Audit MoQ carrier fault isolation",
-            "Draft the migration guide",
-        ],
-        usage::View::Projects => &["YCoding", "Documentation", "Other repository"],
-        usage::View::Agents => &["build", "explore", "review"],
-        usage::View::Tasks => &["Check the build", "Review the diff", "Write release notes"],
-        _ => &[],
+    let group = match query.view {
+        usage::View::Stats => "session",
+        _ => query.group_key().unwrap_or("model"),
     };
-    let models = models
+    let sessions = [
+        ("ses_relay", "Harden relay reconnect backoff"),
+        ("ses_carrier", "Audit MoQ carrier fault isolation"),
+        ("ses_guide", "Draft the migration guide"),
+    ];
+    let projects = [
+        ("cgrp_release", "Release train"),
+        ("prj_docs", "Docs sweep"),
+        ("global", "Global (no project)"),
+    ];
+    let breakdown = match group {
+        "day" => days.clone(),
+        "provider" | "profile" => [
+            ("openai", metrics(124, 960_000, 67_000, 3.38, 0)),
+            ("anthropic", metrics(62, 440_000, 31_000, 1.48, 2)),
+        ]
         .into_iter()
-        .enumerate()
-        .map(|(index, mut row)| {
-            if let Some(label) = labels.get(index) {
-                row["key"] = serde_json::json!(label);
-                row["label"] = serde_json::json!(label);
+        .map(|(provider, mut row)| {
+            let key = if group == "profile" { json!([group, provider, null]) } else { json!([group, provider]) };
+            row["key"] = json!(key.to_string());
+            row["label"] = json!(provider);
+            row["dimensions"] = json!({"group":group,"providerID":provider});
+            if group == "profile" {
+                row["label"] = json!(format!("{provider} · Provider default"));
+                row["dimensions"]["profileState"] = json!("provider-default");
             }
             row
         })
-        .collect::<Vec<_>>();
+        .collect(),
+        _ => [
+            ("openai", "gpt-5.4-codex", metrics(94, 780_000, 54_000, 2.84, 0)),
+            ("anthropic", "claude-sonnet-4.6", metrics(62, 440_000, 31_000, 1.48, 2)),
+            ("openai", "gpt-5.4-mini", metrics(30, 180_000, 13_000, 0.54, 0)),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (provider, model, mut row))| {
+            let (session, title) = sessions[index];
+            let key = match group {
+                "model" => {
+                    row["model"] = json!({"providerID":provider,"id":model});
+                    model.to_owned()
+                }
+                "provider-model" | "provider-profile-model" => {
+                    let mut label = format!("{provider}/{model}");
+                    row["dimensions"] = json!({"group":group,"providerID":provider,"modelID":model});
+                    if group == "provider-profile-model" {
+                        row["dimensions"]["profileState"] = json!("provider-default");
+                        label.push_str(" · Provider default");
+                    }
+                    row["label"] = json!(label);
+                    if group == "provider-profile-model" { json!([group, provider, null, model]) } else { json!([group, provider, model]) }.to_string()
+                }
+                "model-id" => {
+                    row["dimensions"] = json!({"group":group,"modelID":model});
+                    row["label"] = json!(model);
+                    json!([group, model]).to_string()
+                }
+                "hour" => {
+                    let hour = format!("2027-01-15T{:02}:00", index + 6);
+                    row["label"] = json!(format!("{hour} UTC"));
+                    format!("{hour}:00.000Z")
+                }
+                "month" => ["2026-11", "2026-12", "2027-01"][index].into(),
+                "session" => {
+                    row["label"] = json!(title);
+                    session.into()
+                }
+                "project" => {
+                    let (key, label) = projects[index];
+                    row["label"] = json!(label);
+                    key.into()
+                }
+                "agent" => ["build", "explore", "review"][index].into(),
+                "prompt" => {
+                    let input = format!("msg_request_{index}");
+                    row["label"] = json!(input);
+                    row["dimensions"] = json!({"group":group,"anchor":{"sessionID":session,"inputID":input},"attribution":"complete"});
+                    json!([group, session, input]).to_string()
+                }
+                "task" => {
+                    row["label"] = json!(session);
+                    row["dimensions"] = json!({"group":group,"sessionID":session,"attribution":"complete"});
+                    json!([group, session]).to_string()
+                }
+                _ => panic!("missing fixture for Usage group {group}"),
+            };
+            if row.get("label").is_none() {
+                row["label"] = json!(key);
+            }
+            row["key"] = json!(key);
+            row
+        })
+        .collect(),
+    };
     let value = serde_json::json!({
         "status":"ready",
         "groups":2,
@@ -573,7 +635,7 @@ pub(super) fn usage_for(query: &usage::Query) -> State {
         "live":{"active":0,"streaming":0,"models":[],"history":[]},
         "quota":{"status":"preparing"},
         "daily":{"rows":days,"total":metrics(186, 1_400_000, 98_000, 4.86, 2)},
-        "breakdown":{"rows":models,"total":metrics(186, 1_400_000, 98_000, 4.86, 2)},
+        "breakdown":{"rows":breakdown,"total":metrics(186, 1_400_000, 98_000, 4.86, 2)},
     });
     let mut report = usage::present(query, &value, NOW);
     let mut rows = Vec::new();

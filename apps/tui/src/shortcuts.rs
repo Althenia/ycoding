@@ -351,6 +351,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) {
     }
 }
 
+pub(crate) fn editing(state: &State) -> bool {
+    state.recording.is_some() || state.confirm_reset_all
+}
+
 pub(crate) fn captures(state: &State, key: &Key) -> bool {
     match key {
         Key::Click { .. } | Key::Wheel { .. } => true,

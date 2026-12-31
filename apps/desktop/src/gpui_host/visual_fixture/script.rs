@@ -5,7 +5,7 @@ use gpui::{
     ScrollDelta, ScrollEvent,
 };
 use objc2::{
-    Encode, Encoding, msg_send,
+    Encode, Encoding, class, msg_send,
     runtime::{AnyObject, Bool, Sel},
     sel,
 };
@@ -628,13 +628,9 @@ async fn press(
 
 fn first_editor(native: *mut AnyObject) -> Option<*mut AnyObject> {
     unsafe {
-        let content: *mut AnyObject = msg_send![native, contentView];
         let responder: *mut AnyObject = msg_send![native, firstResponder];
-        (!responder.is_null()
-            && responder != content
-            && responder != native
-            && responds(responder, sel!(insertText:replacementRange:)))
-        .then_some(responder)
+        let editor: Bool = msg_send![responder.as_ref()?, isKindOfClass: class!(NSTextView)];
+        editor.as_bool().then_some(responder)
     }
 }
 
@@ -789,7 +785,7 @@ async fn type_text(
         .map_err(|error| error.to_string())?
 }
 
-async fn key(
+pub(in super::super) async fn key(
     keys: &str,
     window: gpui::WindowHandle<Root>,
     cx: &mut gpui::AsyncApp,

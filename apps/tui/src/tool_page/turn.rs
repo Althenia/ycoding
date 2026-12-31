@@ -168,6 +168,30 @@ pub(super) fn tool_details(app: &App, cursor: &Cursor) -> Vec<Block> {
         .zip(time("ran").or_else(|| time("created")))
         .and_then(|(end, start)| end.checked_sub(start))
         .map_or_else(|| "duration not reported".into(), |ms| format!("{ms} ms"));
+    if let Some(summary) = crate::attachment::media_summary(part) {
+        let video = crate::video::tool(part);
+        let mut blocks = vec![
+            Block::Head(if video { "Video" } else { "Image" }.into()),
+            Block::Soft(duration),
+            Block::Gap,
+        ];
+        blocks.extend(summary.lines().map(|line| Block::Text(safe(line))));
+        let mut entries = Vec::new();
+        if video || crate::attachment::image_calls(part, "", "").any(|call| call.original.is_some())
+        {
+            entries.push(("Files and artifacts".into(), Act::Run(Command::Files)));
+        }
+        if let Some(target) = older {
+            entries.push(("Older call".into(), Act::Tab(target)));
+        }
+        if let Some(target) = newer {
+            entries.push(("Newer call".into(), Act::Tab(target)));
+        }
+        if !entries.is_empty() {
+            blocks.push(Block::Buttons(entries));
+        }
+        return blocks;
+    }
     let mut blocks = vec![Block::Head(if name == "decision" {
         message::tool_label(part)
     } else {

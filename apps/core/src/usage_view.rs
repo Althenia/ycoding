@@ -1,4 +1,5 @@
 use crate::exec::governor::{BatchPolicy, Governor, OptionalCpuPermit, SliceTracker};
+use crate::feature_value;
 use crate::resources::{catalog::Catalog, credential};
 use crate::session::{
     store,
@@ -25,7 +26,7 @@ use ycoding_store::{
         UsageStageFence, UsageStagePage, UsageTask,
     },
     resources::{RequestTable, UsageAnalyticsRequestTable},
-    session::{AdmissionReceiptTable, MessageTable, SessionTable, TaskTable},
+    session::{AdmissionReceiptTable, MessageTable, PendingTable, SessionTable, TaskTable},
     tuple_key,
     usage_cells::UnpricedTable,
 };
@@ -44,6 +45,7 @@ pub const USAGE_SOURCE_TABLES: &[&str] = &[
     SessionTable::NAME,
     TaskTable::NAME,
     AdmissionReceiptTable::NAME,
+    PendingTable::NAME,
 ];
 
 pub type PricingReader = Arc<dyn Fn(&PricingRef) -> Result<Option<Pricing>, Error> + Send + Sync>;
@@ -90,6 +92,8 @@ pub struct Service {
     last_standard_now: Arc<Mutex<Option<i64>>>,
     last_build: Arc<Mutex<Option<(Instant, Duration)>>>,
     retained_prices: Arc<Mutex<Option<PriceList>>>,
+    features: Arc<feature_value::Cache>,
+    harness: Arc<feature_value::Sources>,
     stage: Arc<AtomicU8>,
     governor: Option<Arc<Governor>>,
 }
@@ -124,6 +128,8 @@ impl Service {
             last_standard_now: Arc::default(),
             last_build: Arc::default(),
             retained_prices: Arc::default(),
+            features: Arc::default(),
+            harness: Arc::default(),
             stage: Arc::default(),
             governor: None,
         }
@@ -416,6 +422,17 @@ impl Service {
             .store(blocked, Ordering::Release);
     }
 
+    pub fn track_harness(&self, data: &std::path::Path, ledger: &Arc<crate::harness::Ledger>) {
+        self.harness.track(data, ledger);
+    }
+
+    pub fn features(
+        &self,
+        revision: &LosslessString,
+    ) -> Option<ycoding_schema::feature_value::Report> {
+        self.features.get(&self.sessions.client, revision)
+    }
+
     pub fn publish(&self) -> Result<bool, Error> {
         let result = self.publish_inner();
         if result.is_err() {
@@ -470,6 +487,13 @@ impl Service {
         usage_read::retain_standard_presentations(client, &active)
     }
 
+    pub fn last_publication(&self) -> Option<Instant> {
+        self.last_build
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map(|(built, _)| built)
+    }
+
     pub fn refresh_in(&self) -> Result<Option<Duration>, Error> {
         let Some((built, took)) = *self
             .last_build
@@ -518,15 +542,6 @@ impl Service {
             .map_err(|_| Error::Rejected("Usage prices unavailable"))?
             .values()
             .any(|(at, value)| value.is_none() && at.elapsed() >= Duration::from_secs(60));
-        if published.is_some()
-            && !expired_price
-            && !handle
-                .usage_outdated()
-                .map_err(usage_read::analytics_error)?
-        {
-            let _ = usage_read::register_standard_summary(&self.sessions.client);
-            return Ok(true);
-        }
         if expired_price {
             let mut epoch = self
                 .epoch
@@ -535,7 +550,7 @@ impl Service {
             *epoch = epoch.wrapping_add(1);
         }
         let started = Instant::now();
-        let fence = {
+        let (fence, mut evidence) = {
             let snapshot = self.sessions.client.snapshot()?;
             if !ycoding_store::usage_cells::ready(&snapshot)? {
                 return Ok(false);
@@ -548,36 +563,80 @@ impl Service {
             let Some(versions) = UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES) else {
                 return Ok(false);
             };
-            UsageStageFence {
+            let fence = UsageStageFence {
                 delivery,
                 source_versions: versions,
                 epoch: self.epoch_handle(),
                 expected_epoch: self.epoch(),
                 price_epochs: self.price_epochs.clone(),
-            }
+            };
+            (fence, feature_value::Candidate::capture(&snapshot))
         };
+        let mut fingerprint = None;
+        if let Some(candidate) = evidence.as_mut() {
+            candidate.learning = self
+                .harness
+                .collect(candidate.projection.consent_start, candidate.checked.take());
+            if !expired_price
+                && published.as_ref().is_some_and(|data| {
+                    self.features.contains(
+                        &self.sessions.client,
+                        &data.revision,
+                        data.as_of,
+                        &candidate.learning,
+                    )
+                })
+                && !handle
+                    .usage_outdated()
+                    .map_err(usage_read::analytics_error)?
+            {
+                let _ = usage_read::register_standard_summary(&self.sessions.client);
+                return Ok(true);
+            }
+            fingerprint = candidate.learning.digest();
+        }
+        let previous = published.as_ref().and_then(|data| {
+            self.features
+                .baseline(&self.sessions.client, &data.revision, data.as_of)
+        });
         let build = match handle.begin_usage(fence) {
             Ok(build) => build,
             Err(analytics::Error::Unavailable) => return Ok(false),
             Err(error) => return Err(usage_read::analytics_error(error)),
         };
-        let result = handle
-            .reuse_usage(build)
+        let mut report = None;
+        let result = previous
+            .as_ref()
+            .map_or(Ok(false), |_| handle.reuse_usage(build))
             .map_err(usage_read::analytics_error)
             .and_then(|reused| {
                 if reused {
+                    report = previous;
                     return Ok(());
                 }
                 self.stage.store(1, Ordering::Relaxed);
-                self.prepare(&handle, &build)?;
+                self.prepare(
+                    &handle,
+                    &build,
+                    evidence.as_mut().map(|candidate| &mut candidate.projection),
+                )?;
                 self.stage.store(2, Ordering::Relaxed);
-                self.prepare_prices(&handle, &build)?;
+                self.prepare_prices(
+                    &handle,
+                    &build,
+                    evidence.as_mut().map(|candidate| &mut candidate.projection),
+                )?;
                 self.stage.store(3, Ordering::Relaxed);
                 self.prepare_buckets(&handle, &build)?;
                 self.stage.store(4, Ordering::Relaxed);
                 prepare_costs(&self.sessions.client, &handle, &build, self.governor())
             })
             .and_then(|()| {
+                if let Some(digest) = fingerprint {
+                    handle
+                        .bind_usage_features(build, digest)
+                        .map_err(usage_read::analytics_error)?;
+                }
                 handle
                     .keep_prices(self.encoded_prices())
                     .and_then(|()| handle.publish_usage(build))
@@ -586,6 +645,18 @@ impl Service {
         self.stage.store(0, Ordering::Relaxed);
         match result {
             Ok(()) => {
+                use feature_value::PublishOutcome;
+                let outcome = match evidence {
+                    Some(candidate) => match handle.usage_data() {
+                        Ok(Some(data)) => {
+                            self.features
+                                .publish(&self.sessions.client, &data, candidate, report)
+                        }
+                        Ok(None) => PublishOutcome::Retry,
+                        Err(_) => PublishOutcome::Unavailable,
+                    },
+                    None => PublishOutcome::Unavailable,
+                };
                 *self
                     .last_build
                     .lock()
@@ -598,7 +669,10 @@ impl Service {
                 if let Err(error) = self.warm_standard_presentations(*now) {
                     tracing::warn!(%error, "Usage standard presentations could not be registered");
                 }
-                Ok(true)
+                Ok(!matches!(outcome, PublishOutcome::Retry)
+                    || handle
+                        .usage_outdated()
+                        .map_err(usage_read::analytics_error)?)
             }
             Err(Error::Domain {
                 kind: "Usage.PreparedUnavailable",
@@ -622,6 +696,7 @@ impl Service {
         &self,
         handle: &analytics::Handle,
         build: &analytics::UsageBuild,
+        mut features: Option<&mut feature_value::Projection>,
     ) -> Result<(), Error> {
         let mut after = None;
         loop {
@@ -646,7 +721,12 @@ impl Service {
                     }
                     last_key = Some(source.clone());
                     slice.record(est);
-                    let Some(row) = row else { continue };
+                    let Some(row) = row else {
+                        if let Some(features) = &mut features {
+                            features.skipped += 1;
+                        }
+                        continue;
+                    };
                     selected.push(row);
                 }
                 (selected, last_key)
@@ -677,9 +757,18 @@ impl Service {
                             if let Some(workspace) = &row.workspace_id {
                                 usage_read::identity(workspace)?;
                             }
-                            validate_model(&row.model.domain()?)?;
+                            let model = row.model.domain()?;
+                            validate_model(&model)?;
                             if let Some(anchor) = &row.usage_anchor {
                                 validate_anchor(&anchor.domain()?)?;
+                            }
+                            let timing = row
+                                .timing
+                                .as_ref()
+                                .map(|value| value.domain())
+                                .transpose()?;
+                            if let Some(features) = &mut features {
+                                features.request(&row, &model, timing.as_ref());
                             }
                             let key = UsageAnalyticsRequestTable::primary_key(&row);
                             Ok(UsageRepresentative {
@@ -691,9 +780,14 @@ impl Service {
                                 time_created: row.time_created,
                                 invalidation: row.invalidation,
                                 namespace: namespace(&row.prompt_cache_key),
-                                timing: row.timing.map(|value| value.domain()).transpose()?,
+                                timing,
                             })
                         })();
+                        if read.is_err()
+                            && let Some(features) = &mut features
+                        {
+                            features.skipped += 1;
+                        }
                         crate::skip::usable(
                             read,
                             STAGE,
@@ -755,6 +849,9 @@ impl Service {
                             {
                                 page.hints
                                     .push(hint(&mut snapshot, &row.session_id, input)?);
+                            }
+                            if let Some(features) = &mut features {
+                                features.route(&row.route_id);
                             }
                             page.representatives.push(UsageRepresentative {
                                 family: UsageFamily::Session,
@@ -933,10 +1030,13 @@ impl Service {
                         let Some(row) = row else { continue };
                         let done = (|| -> Result<(), Error> {
                             let hint = hint(&mut snapshot, &row.session_id, &row.input_id)?;
-                            let anchor = match row.usage_anchor {
+                            let anchor = match &row.usage_anchor {
                                 Some(anchor) => Some(anchor.domain()?),
                                 None => hint.resolved.clone(),
                             };
+                            if let Some(features) = &mut features {
+                                features.task(&row);
+                            }
                             page.hints.push(hint);
                             page.tasks.push(UsageTask {
                                 id: row.session_id,
@@ -996,6 +1096,9 @@ impl Service {
                         let done = (|| -> Result<(), Error> {
                             page.hints
                                 .push(hint(&mut snapshot, &row.session_id, &row.id)?);
+                            if let Some(features) = &mut features {
+                                features.message(&row);
+                            }
                             Ok(())
                         })();
                         crate::skip::usable(
@@ -1048,6 +1151,9 @@ impl Service {
                         let done = (|| -> Result<(), Error> {
                             page.hints
                                 .push(hint(&mut snapshot, &row.session_id, &row.id)?);
+                            if let Some(features) = &mut features {
+                                features.admission(&snapshot, &row);
+                            }
                             Ok(())
                         })();
                         crate::skip::usable(
@@ -1077,6 +1183,7 @@ impl Service {
         &self,
         handle: &analytics::Handle,
         build: &analytics::UsageBuild,
+        mut features: Option<&mut feature_value::Projection>,
     ) -> Result<(), Error> {
         let mut after = None;
         let mut prices = BTreeMap::<PricingRef, Option<Pricing>>::new();
@@ -1120,6 +1227,18 @@ impl Service {
                         let read = (|| -> Result<_, Error> {
                             let dimensions = &row.cell.dimensions;
                             let model = dimensions.model.domain()?;
+                            if dimensions.source.as_str() == Some("prompt")
+                                && dimensions.agent.as_str() == Some("image_gen")
+                                && model.profile.is_none()
+                                && model.variant.is_none()
+                                && matches!(
+                                    (model.provider_id.0.as_str(), model.id.as_str()),
+                                    (Some("openai"), Some("gpt-image-2"))
+                                        | (Some("antigravity"), Some("image-generator"))
+                                )
+                            {
+                                return Ok(None);
+                            }
                             let (directory, workspace_id) =
                                 if row.cell.family.as_str() == Some("session") {
                                     let session = snapshot
@@ -1134,7 +1253,7 @@ impl Service {
                                         dimensions.workspace_id.clone(),
                                     )
                                 };
-                            Ok((
+                            Ok(Some((
                                 row,
                                 PricingRef {
                                     directory,
@@ -1143,7 +1262,7 @@ impl Service {
                                     model: model.id,
                                     profile: model.profile.map(|value| value.0),
                                 },
-                            ))
+                            )))
                         })();
                         crate::skip::usable(
                             read,
@@ -1151,6 +1270,7 @@ impl Service {
                             &crate::skip::item(&source),
                             crate::skip::UNUSABLE,
                         )
+                        .map(Option::flatten)
                         .transpose()
                     })
                     .collect::<Result<Vec<_>, Error>>()?;
@@ -1249,6 +1369,13 @@ impl Service {
                 } else {
                     (Decimal::default(), 0)
                 };
+                if requests > 0
+                    && row.cell.family.as_str() == Some("backend")
+                    && row.cell.span == 900_000
+                    && let Some(features) = &mut features
+                {
+                    features.corrected(&row.cell, &amount, requests as u64);
+                }
                 if row.cell.family.as_str() == Some("session") && row.cell.span == 900_000 {
                     let total = totals
                         .entry(row.cell.session_total().key())
@@ -1596,6 +1723,103 @@ pub(crate) static ANALYTICS_TEST_LOCK: Mutex<()> = Mutex::new(());
 mod tests {
     use super::*;
     use ycoding_schema::{DomainDecode, model, parse_json};
+
+    #[test]
+    fn media_telemetry_prices_only_ordinary_requests_not_subscription_helpers() {
+        use ycoding_store::{
+            Metadata, Options, Store, native, resources::UsageAnalyticsRequest, session::Document,
+        };
+
+        let _serial = ANALYTICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([79; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        client.submit(|tx| {
+            for (i, (agent, source, provider, id, profile)) in [
+                ("image_gen", "prompt", "openai", "gpt-image-2", None),
+                ("image_gen", "prompt", "antigravity", "image-generator", None),
+                ("voice", "prompt", "fixture", "live-model", None),
+                ("build", "step", "antigravity", "image-generator", None),
+                ("image_gen", "prompt", "openai", "gpt-image-2", Some("paid")),
+                ("prompt", "prompt", "openai", "text", None),
+            ].into_iter().enumerate() {
+                let n = i as i64 + 1;
+                UsageAnalyticsRequestTable::insert(tx, &UsageAnalyticsRequest {
+                    id: format!("prq_price_{n}").into(), session_id:"ses_price".into(),
+                    project_id:"prj_price".into(), directory:"/synthetic".into(), workspace_id: None,
+                    session_updated: 1, agent: agent.into(), source: source.into(), request: n, attempts: 1,
+                    model: Document::from_domain(&model::Ref {
+                        provider_id: provider::Id(provider.into()), id:id.into(),
+                        variant:None, profile:profile.map(|p| model::ProfileName(p.into())),
+                    })?,
+                    usage_anchor: None, task_path: Document::new(parse_json("[]").unwrap())?,
+                    continuation:"full".into(), invalidation:"provider-not-reported".into(),
+                    prompt_cache_key:"synthetic".into(), cache_read_reported:None, cache_write_reported:None,
+                    usage_reported:Some(1), cost:None, timing:None,
+                    tokens:Document::new(parse_json(r#"{"input":1000000,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#).unwrap())?,
+                    time_created: n*1000, outcome:Some("completed".into()),
+                })?;
+            }
+            Ok(())
+        }).unwrap().wait().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-media-pricing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let engine = analytics::reports::start(client.clone(), &root).unwrap();
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let observed = reads.clone();
+        let rate = model::Cost::decode(
+            &parse_json(r#"{"input":2,"output":6,"cache":{"read":0.5,"write":2.5}}"#).unwrap(),
+        )
+        .unwrap();
+        let sessions = store::Service::new(client.clone());
+        let views = Service::new(
+            sessions.clone(),
+            Some(Arc::new(move |reference| {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((reference.model.clone(), reference.profile.clone()));
+                Ok(Some(Pricing {
+                    provider: vec![rate.clone()],
+                    router: vec![],
+                }))
+            })),
+        );
+        assert!(views.publish().unwrap());
+        sessions.request_usage(None, None, None).unwrap();
+        client.analytics().unwrap().prepare_presentations().unwrap();
+        let summary = sessions.usage_all().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        store.shutdown().unwrap();
+        let mut reads = reads.lock().unwrap();
+        reads.sort();
+        assert_eq!(
+            *reads,
+            [
+                ("gpt-image-2".into(), Some("paid".into())),
+                ("image-generator".into(), None),
+                ("text".into(), None)
+            ]
+        );
+        let coverage = summary.cost_coverage.unwrap();
+        assert_eq!(coverage.priced_requests.get(), 3);
+        assert_eq!(coverage.unpriced_requests.get(), 3);
+        assert_eq!(summary.cost.unwrap().get(), 6.0);
+    }
 
     #[test]
     fn reported_zero_token_rows_can_be_priced_at_paid_and_free_rates() {

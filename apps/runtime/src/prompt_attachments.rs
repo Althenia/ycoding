@@ -3,10 +3,14 @@ use crate::{
     dispatch::{Failure, Invocation},
     session_attachment_upload,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use ycoding_core::{
+    exec,
     resources::{attachment_store, image},
-    session::attachment_admission::{self, Input, MaterializeError},
+    session::{
+        attachment_admission::{self, Input, MaterializeError},
+        attachment_read::ReadError,
+    },
     ycoding_schema::{location, prompt::FileAttachment, session},
 };
 use ycoding_protocol::v5;
@@ -49,7 +53,9 @@ pub async fn materialize(
     if invocation.remote {
         authorize(invocation, &info, &lease.info, &inputs).await?;
     }
-    let session = convert::readable(info.id.as_lossless());
+    let remote = invocation.remote;
+    let owner = info.id;
+    let session = convert::readable(owner.as_lossless());
     let inputs = inputs
         .into_iter()
         .map(|input| {
@@ -70,80 +76,125 @@ pub async fn materialize(
     let limits = image::Limits::from_configuration(&platform.config);
     let sessions = core.sessions.clone();
     let root = std::path::PathBuf::from(convert::readable(info.location.directory.as_lossless()));
-    ycoding_core::exec::spawn_blocking(move || {
-        let admission_lease = attachments
-            .admission_lease()
-            .map_err(|error| MaterializeError::Attachment(error.to_string()))?;
+    exec::spawn_blocking(move || {
+        let invalid = |error: attachment_store::Error| Failure::InvalidField {
+            message: error.to_string(),
+            field: "files",
+        };
+        let admission_lease = attachments.admission_lease().map_err(invalid)?;
+        let mut originals = BTreeMap::new();
+        for (input, _) in &inputs {
+            let Some(digest) = input
+                .uri
+                .as_str()
+                .and_then(attachment_store::managed_digest)
+            else {
+                continue;
+            };
+            if originals.contains_key(&input.uri) {
+                continue;
+            }
+            let generated = sessions
+                .generated_attachment(&owner, &digest.into())
+                .map_err(|error| match error {
+                    ReadError::InvalidDigest => invalid(attachment_store::Error::InvalidReference),
+                    ReadError::SessionNotFound => Failure::SessionNotFound(session.clone()),
+                    ReadError::NotFound => Failure::AttachmentNotFound,
+                    ReadError::TooLarge => Failure::AttachmentTooLarge,
+                    ReadError::Store(error) => crate::handlers::store_failure(error, &owner),
+                })?;
+            let Some((mut file, _)) = generated else {
+                if remote {
+                    return Err(outside());
+                }
+                continue;
+            };
+            attachments.read(&file.content).map_err(invalid)?;
+            file.mention = None;
+            originals.insert(input.uri.clone(), file);
+        }
         let mut result = Materialized {
-            files: Vec::new(),
+            files: Vec::with_capacity(inputs.len()),
             paths: Vec::new(),
             admission_lease,
         };
         for (input, uploaded) in inputs {
+            if let Some(file) = originals.get(&input.uri) {
+                result.files.push(file.clone());
+                continue;
+            }
             let (file, path) = match uploaded {
-                Some(bytes) => (
-                    attachment_admission::materialize_upload(&attachments, limits, bytes, input)?,
-                    None,
-                ),
-                None => {
-                    sessions.materialize_scoped_attachment(&attachments, limits, input, &root)?
+                Some(bytes) => {
+                    attachment_admission::materialize_upload(&attachments, limits, bytes, input)
+                        .map(|file| (file, None))
                 }
-            };
+                None => sessions.materialize_scoped_attachment(&attachments, limits, input, &root),
+            }
+            .map_err(|error| match error {
+                MaterializeError::Attachment(message) => Failure::InvalidField {
+                    message,
+                    field: "files",
+                },
+                MaterializeError::Store(_) => {
+                    Failure::Unavailable("Session store unavailable".into())
+                }
+            })?;
             result.files.push(file);
             result.paths.extend(path);
         }
-        Ok::<_, MaterializeError>(result)
+        Ok(result)
     })
     .await
     .map_err(|error| Failure::Unavailable(error.to_string()))?
-    .map_err(|error| match error {
-        MaterializeError::Attachment(message) => Failure::InvalidField {
-            message,
-            field: "files",
-        },
-        MaterializeError::Store(_) => Failure::Unavailable("Session store unavailable".into()),
-    })
 }
 
-// Remote peers may attach files inside the Session Location, catalog references and
-// resources, or staged uploads; uploads resolve against the same Session and connection.
+// Managed URIs require a generated receipt under the admission lease. Uploads
+// resolve against the same Session and connection.
 async fn authorize(
     invocation: &Invocation,
     session: &session::Info,
     location: &location::Info,
     inputs: &[Input],
 ) -> Result<(), Failure> {
-    let uris = inputs
-        .iter()
-        .map(|input| input.uri.to_utf8().map_err(|_| outside()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let root = std::fs::canonicalize(convert::readable(session.location.directory.as_lossless()))
-        .ok()
-        .filter(|_| uris.iter().any(|uri| uri.starts_with("file:")));
-    let required = uris
-        .iter()
-        .filter(|uri| {
-            if uri.starts_with(session_attachment_upload::SCHEME) {
-                return false;
-            }
-            if !uri.starts_with("file:") {
-                return true;
-            }
-            let target = url::Url::parse(uri)
+    let mut required = Vec::new();
+    let mut root = None;
+    for input in inputs {
+        let uri = input.uri.as_str().ok_or_else(outside)?;
+        if uri.starts_with(session_attachment_upload::SCHEME)
+            || attachment_store::managed_digest(uri).is_some()
+        {
+            continue;
+        }
+        if uri.starts_with("ycoding-attachment://") {
+            return Err(outside());
+        }
+        if uri.starts_with("file:")
+            && let Some(path) = url::Url::parse(uri)
                 .ok()
                 .and_then(|url| url.to_file_path().ok())
-                .and_then(|path| std::fs::canonicalize(path).ok());
-            !root
-                .as_ref()
-                .zip(target)
-                .is_some_and(|(root, target)| target.starts_with(root))
-        })
-        .collect::<Vec<_>>();
+        {
+            if root.is_none() {
+                root = exec::fs::canonicalize(convert::readable(
+                    session.location.directory.as_lossless(),
+                ))
+                .await
+                .ok();
+            }
+            if let Some(root) = &root
+                && exec::fs::canonicalize(path)
+                    .await
+                    .is_ok_and(|target| target.starts_with(root))
+            {
+                continue;
+            }
+        }
+        required.push(uri);
+    }
     if required.is_empty() {
         return Ok(());
     }
     let permitted = catalog(invocation, location).await?;
-    if required.iter().any(|uri| !permitted.contains(uri.as_str())) {
+    if required.iter().any(|uri| !permitted.contains(*uri)) {
         return Err(outside());
     }
     Ok(())

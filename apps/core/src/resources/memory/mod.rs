@@ -2,7 +2,7 @@ use crate::resources::{
     config::Configuration,
     discovery,
     filesystem::{self, Hooks, MutationRequest},
-    recall::evidence,
+    recall::{SearchControl, evidence},
 };
 use chrono::{DateTime, Utc};
 use std::{
@@ -10,7 +10,10 @@ use std::{
     fmt, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use ycoding_schema::JsonValue;
@@ -27,7 +30,7 @@ mod lifecycle;
 pub mod okf;
 mod recall;
 pub mod reset;
-mod retrieval;
+pub(crate) mod retrieval;
 pub mod schema;
 mod search;
 pub mod templates;
@@ -35,7 +38,7 @@ use bundle::{indexes, prefixes, refresh, scan};
 pub use events::EventHit;
 pub use format::{Concept, Summary, Warning};
 use format::{parse, require_id, require_readable_id, sha256, text_value};
-pub use recall::RetrievalWork;
+pub use recall::{RetrievalWork, document_snapshot};
 
 const SIDECAR_LIMIT: usize = 4096;
 const TRASH: &str = ".trash";
@@ -258,6 +261,7 @@ pub struct SearchHit {
     pub score: f64,
     pub snippet: ycoding_schema::LosslessString,
     pub(crate) automatic: Option<crate::resources::recall::candidate::Candidate>,
+    pub(crate) linked_to_first: bool,
 }
 #[derive(Debug)]
 pub struct SearchResult {
@@ -280,9 +284,10 @@ struct PendingWrite<'a> {
 }
 type ValidationGate<'a> = (&'a boundary::Validation, &'a dyn Fn() -> Result<(), Error>);
 pub struct Service {
-    options: std::sync::RwLock<Options>,
+    options: Arc<RwLock<Options>>,
     indexes: [std::sync::Mutex<recall::Slot>; 2],
-    clock: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    findings: boundary::Findings,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     semantic: Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>>,
     migration: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Option<cutover::Refusal>>>,
 }
@@ -301,9 +306,10 @@ impl Service {
             return Err(Error::InvalidConcept);
         }
         Ok(Self {
-            options: std::sync::RwLock::new(options),
+            options: Arc::new(RwLock::new(options)),
             indexes: Default::default(),
-            clock,
+            findings: Default::default(),
+            clock: clock.into(),
             semantic: None,
             migration: Default::default(),
         })
@@ -387,7 +393,16 @@ impl Service {
         {
             return Err(Error::InvalidConcept);
         }
-        self.options.write().map_err(|_| Error::Unavailable)?.limits = limits;
+        let mut options = self.options.write().map_err(|_| Error::Unavailable)?;
+        if options.limits == limits {
+            return Ok(());
+        }
+        options.limits = limits;
+        drop(options);
+        self.findings.clear();
+        for slot in &self.indexes {
+            *slot.lock().map_err(|_| Error::Unavailable)? = recall::Slot::default();
+        }
         Ok(())
     }
     pub fn status(&self, scope: Scope) -> Result<State, Error> {
@@ -411,86 +426,12 @@ impl Service {
         self.check_logical(scope, approved_root)?;
         self.describe(scope)
     }
-    fn layout(&self, scope: Scope) -> Result<State, Error> {
+    pub(crate) fn layout(&self, scope: Scope) -> Result<State, Error> {
         self.resolve(scope, true)
     }
     fn resolve(&self, scope: Scope, published_generation: bool) -> Result<State, Error> {
         let input = self.options.read().map_err(|_| Error::Unavailable)?;
-        let directory = fs::canonicalize(&input.directory)?;
-        if scope == Scope::Repository && input.repository.is_none() {
-            return Err(Error::NotFound);
-        }
-        let repository = input
-            .repository
-            .as_ref()
-            .map(|repository| {
-                let common_directory = canonical(&repository.common_directory)?;
-                let directory = canonical(&repository.directory)?;
-                let worktrees = if repository.worktrees.is_empty() {
-                    vec![directory.clone()]
-                } else {
-                    repository
-                        .worktrees
-                        .iter()
-                        .map(|p| canonical(p))
-                        .collect::<Result<_, _>>()?
-                };
-                Ok::<_, Error>(RepositoryInfo {
-                    id: format!(
-                        "repo_{}",
-                        sha256(common_directory.to_str().ok_or(Error::UnsafePath)?)
-                    ),
-                    directory,
-                    common_directory,
-                    worktrees,
-                })
-            })
-            .transpose()?;
-        let anchor = repository
-            .as_ref()
-            .map(|r| r.worktrees.first().unwrap_or(&r.directory))
-            .unwrap_or(&directory);
-        let configured_base = match &input.limits.path {
-            None => input.data.join("memory"),
-            Some(path) => {
-                let expanded = if path == "~" {
-                    input.home.clone()
-                } else if let Some(path) = path.strip_prefix("~/") {
-                    input.home.join(path)
-                } else {
-                    PathBuf::from(path)
-                };
-                if expanded.is_absolute() {
-                    expanded
-                } else {
-                    anchor.join(expanded)
-                }
-            }
-        };
-        let base = canonical(&configured_base)?;
-        let active = if published_generation {
-            cutover::published(&base)?.unwrap_or_else(|| base.clone())
-        } else {
-            base.clone()
-        };
-        let knowledge_root = active.join("knowledge");
-        let root = if scope == Scope::Knowledge {
-            knowledge_root.clone()
-        } else {
-            active
-                .join("repository")
-                .join(&repository.as_ref().ok_or(Error::NotFound)?.id)
-        };
-        Ok(State {
-            enabled: input.limits.enabled,
-            scope,
-            directory,
-            base,
-            root,
-            knowledge_root,
-            repository,
-            limits: input.limits.clone(),
-        })
+        input.resolve(scope, published_generation)
     }
     fn operate(&self, scope: Scope) -> Result<State, Error> {
         let state = self.describe(scope)?;
@@ -585,11 +526,22 @@ impl Service {
         self.search_at(&self.describe(scope)?, options)
     }
     pub fn search_at(&self, state: &State, options: Search<'_>) -> Result<SearchResult, Error> {
+        self.search_until(state, options, SearchControl::default())
+    }
+    pub(crate) fn search_until(
+        &self,
+        state: &State,
+        options: Search<'_>,
+        control: SearchControl<'_>,
+    ) -> Result<SearchResult, Error> {
+        if !control.active() {
+            return Err(Error::Unavailable);
+        }
         if options.query.encode_utf16().count() > evidence::PIECE_UNITS {
             return Err(Error::InvalidConcept);
         }
         let pieces = [options.query.to_owned()];
-        self.search_pieces(state, options, &pieces, None)
+        self.search_pieces(state, options, &pieces, None, control)
     }
     pub fn recall_at(&self, state: &State, prompt: &str) -> Result<SearchResult, Error> {
         if prompt.encode_utf16().count() <= evidence::PIECE_UNITS {
@@ -605,13 +557,26 @@ impl Service {
         }
         self.prompt_candidates(state, prompt, 5, &[])
     }
-    pub(crate) fn prompt_candidates(
+    pub fn prompt_candidates(
         &self,
         state: &State,
         prompt: &str,
         limit: usize,
         delivered: &[(String, String)],
     ) -> Result<SearchResult, Error> {
+        self.prompt_candidates_until(state, prompt, limit, delivered, SearchControl::default())
+    }
+    pub(crate) fn prompt_candidates_until(
+        &self,
+        state: &State,
+        prompt: &str,
+        limit: usize,
+        delivered: &[(String, String)],
+        control: SearchControl<'_>,
+    ) -> Result<SearchResult, Error> {
+        if !control.active() {
+            return Err(Error::Unavailable);
+        }
         let pieces = evidence::pieces(prompt);
         let Some(first) = pieces.first() else {
             return Err(Error::InvalidConcept);
@@ -626,6 +591,7 @@ impl Service {
             },
             &pieces,
             Some(delivered),
+            control,
         )
     }
     fn search_pieces(
@@ -634,13 +600,14 @@ impl Service {
         options: Search<'_>,
         pieces: &[String],
         delivered: Option<&[(String, String)]>,
+        control: SearchControl<'_>,
     ) -> Result<SearchResult, Error> {
         self.require_current(state)?;
         let limit = options.limit.unwrap_or(10);
         if !(1..=50).contains(&limit) || discovery::trim(options.query).is_empty() {
             return Err(Error::InvalidConcept);
         }
-        self.projected(state, |generation, _| {
+        self.projected_until(state, control, |generation, _, current| {
             Ok(SearchResult {
                 hits: search::rank(
                     self,
@@ -655,6 +622,7 @@ impl Service {
                         automatic: delivered.is_some(),
                         delivered: delivered.unwrap_or_default(),
                     },
+                    current,
                 )?,
                 warnings: generation.warnings.clone(),
             })
@@ -744,13 +712,17 @@ impl Service {
                 return Err(Error::StaleContent);
             }
             let proposal = parse(&submission.id, &submission.content, service.now())?;
-            let validation = boundary::Validation::prepare(&state, &proposal)?;
+            let validation = boundary::Validation::prepare(&state, &proposal)
+                .inspect_err(boundary::validation_error)?;
             if let Some(validation) = &validation {
                 if submission.human || submission.expected.is_some() || !allowed(&validation.source)
                 {
+                    crate::observability::retrieval::Work::ValidationDenied.record(1);
                     return Err(Error::Rejected("validation-not-authorized"));
                 }
-                validation.verify(&state)?;
+                validation
+                    .verify(&state)
+                    .inspect_err(boundary::validation_error)?;
             }
             Ok((state, submission, validation, allowed))
         })
@@ -806,7 +778,9 @@ impl Service {
             service.commit_write(state.clone(), input, Some((&validation, &gate)))
         })
         .map_err(|_| Error::Unavailable)?;
-        job.await.map_err(|_| Error::Unavailable)?
+        job.await
+            .map_err(|_| Error::Unavailable)?
+            .inspect_err(boundary::validation_error)
     }
     fn commit_write(
         &self,
@@ -1326,6 +1300,7 @@ impl Service {
         let rebuilt = indexes(&state, &bundle.concepts)
             .err()
             .map(|_| warning("", "index-out-of-date"));
+        recall::changed(&state);
         let warnings = bundle
             .warnings
             .into_iter()
@@ -1341,6 +1316,86 @@ impl Service {
             digest,
             removed,
             warnings,
+        })
+    }
+}
+
+impl Options {
+    fn resolve(&self, scope: Scope, published_generation: bool) -> Result<State, Error> {
+        let directory = fs::canonicalize(&self.directory)?;
+        if scope == Scope::Repository && self.repository.is_none() {
+            return Err(Error::NotFound);
+        }
+        let repository = self
+            .repository
+            .as_ref()
+            .map(|repository| {
+                let common_directory = canonical(&repository.common_directory)?;
+                let directory = canonical(&repository.directory)?;
+                let worktrees = if repository.worktrees.is_empty() {
+                    vec![directory.clone()]
+                } else {
+                    repository
+                        .worktrees
+                        .iter()
+                        .map(|p| canonical(p))
+                        .collect::<Result<_, _>>()?
+                };
+                Ok::<_, Error>(RepositoryInfo {
+                    id: format!(
+                        "repo_{}",
+                        sha256(common_directory.to_str().ok_or(Error::UnsafePath)?)
+                    ),
+                    directory,
+                    common_directory,
+                    worktrees,
+                })
+            })
+            .transpose()?;
+        let anchor = repository
+            .as_ref()
+            .map(|r| r.worktrees.first().unwrap_or(&r.directory))
+            .unwrap_or(&directory);
+        let configured_base = match &self.limits.path {
+            None => self.data.join("memory"),
+            Some(path) => {
+                let expanded = if path == "~" {
+                    self.home.clone()
+                } else if let Some(path) = path.strip_prefix("~/") {
+                    self.home.join(path)
+                } else {
+                    PathBuf::from(path)
+                };
+                if expanded.is_absolute() {
+                    expanded
+                } else {
+                    anchor.join(expanded)
+                }
+            }
+        };
+        let base = canonical(&configured_base)?;
+        let active = if published_generation {
+            cutover::published(&base)?.unwrap_or_else(|| base.clone())
+        } else {
+            base.clone()
+        };
+        let knowledge_root = active.join("knowledge");
+        let root = if scope == Scope::Knowledge {
+            knowledge_root.clone()
+        } else {
+            active
+                .join("repository")
+                .join(&repository.as_ref().ok_or(Error::NotFound)?.id)
+        };
+        Ok(State {
+            enabled: self.limits.enabled,
+            scope,
+            directory,
+            base,
+            root,
+            knowledge_root,
+            repository,
+            limits: self.limits.clone(),
         })
     }
 }

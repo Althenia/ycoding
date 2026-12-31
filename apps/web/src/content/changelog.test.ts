@@ -6,7 +6,7 @@ const tags = ["Added", "Changed", "Fixed"] as const
 describe("release entries", () => {
   test("lists the current releases newest first", async () => {
     const versions = RELEASES.map((entry) => entry.version)
-    expect(versions).toEqual(["0.5.0-alpha.5", "0.5.0-alpha.4", "0.5.0-alpha.3", "0.5.0-alpha.2", "0.5.0-alpha.1", "0.4.3-alpha.3", "0.4.3-alpha.2", "0.4.3-alpha.1", "0.4.6", "0.4.5", "0.4.4", "0.4.3", "0.4.2", "0.4.1", "0.4.0", "0.3.9", "0.3.8", "0.3.7", "0.3.6", "0.3.5", "0.3.4", "0.3.3", "0.3.2", "0.3.1", "0.3.0", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"])
+    expect(versions).toEqual(["0.5.0-alpha.6", "0.5.0-alpha.5", "0.5.0-alpha.4", "0.5.0-alpha.3", "0.5.0-alpha.2", "0.5.0-alpha.1", "0.4.3-alpha.3", "0.4.3-alpha.2", "0.4.3-alpha.1", "0.4.6", "0.4.5", "0.4.4", "0.4.3", "0.4.2", "0.4.1", "0.4.0", "0.3.9", "0.3.8", "0.3.7", "0.3.6", "0.3.5", "0.3.4", "0.3.3", "0.3.2", "0.3.1", "0.3.0", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"])
     expect(releaseYears(RELEASES)).toEqual(["2026"])
     const directory = new URL("../../../../docs/releases/", import.meta.url)
     const notes = Array.from(new Bun.Glob("v*.md").scanSync(Bun.fileURLToPath(directory)))
@@ -33,17 +33,20 @@ describe("release entries", () => {
   })
 
   test("counts the changes by category", () => {
-    const throughAlpha4 = RELEASES.filter((entry) => entry.version !== "0.5.0-alpha.5")
+    const throughAlpha5 = RELEASES.filter((entry) => entry.version !== "0.5.0-alpha.6")
+    const throughAlpha4 = throughAlpha5.filter((entry) => entry.version !== "0.5.0-alpha.5")
     const throughAlpha3 = throughAlpha4.filter((entry) => entry.version !== "0.5.0-alpha.4")
     const prior = throughAlpha3.filter((entry) => !["0.5.0-alpha.2", "0.5.0-alpha.3"].includes(entry.version))
     expect(changeTagCounts(prior)).toEqual({ Added: 102, Changed: 234, Fixed: 247 })
     expect(changeTagCounts(throughAlpha3.slice(1))).toEqual({ Added: 104, Changed: 238, Fixed: 259 })
     expect(changeTagCounts(throughAlpha3)).toEqual({ Added: 105, Changed: 240, Fixed: 263 })
     expect(changeTagCounts(throughAlpha4)).toEqual({ Added: 109, Changed: 242, Fixed: 266 })
-    expect(changeTagCounts(RELEASES)).toEqual({ Added: 112, Changed: 244, Fixed: 269 })
+    expect(changeTagCounts(throughAlpha5)).toEqual({ Added: 112, Changed: 244, Fixed: 269 })
+    expect(changeTagCounts(RELEASES)).toEqual({ Added: 118, Changed: 248, Fixed: 276 })
   })
 
   test.each([
+    { version: "0.5.0-alpha.6", date: "2026-12-31", terms: ["Cue & Recall", "Harness²", "off by default", "Desktop", "Remove finished agents", "ycoding update --version 0.5.0-alpha.6"] },
     { version: "0.5.0-alpha.5", date: "2026-12-30", terms: ["MCP", "SKILL.md", "Interaction", "microphone", "background", "ycoding update --version 0.5.0-alpha.5"] },
     { version: "0.5.0-alpha.4", date: "2026-12-30", terms: ["Meetings", "YMinutes", "Thai", "acceptance criteria", /\bsubagents\b/i, "one hour", "ycoding update --version 0.5.0-alpha.4"] },
     { version: "0.5.0-alpha.3", date: "2026-12-29", terms: ["Steer current turn", "Voice Chat", "Approve all", "flags", "pending", "Interaction", "speaker", "ycoding update --version 0.5.0-alpha.3"] },
@@ -72,6 +75,18 @@ describe("release entries", () => {
       expect(change.text.split(/\s+/).length).toBeLessThanOrEqual(20)
       expect(change.text).toEndWith(".")
     }
+  })
+
+  test("alpha.6 keeps experimental learning opt-in and limits its claims to the Mac preview", () => {
+    const preview = RELEASES.find((entry) => entry.version === "0.5.0-alpha.6")!
+    const listed = preview.changes.map((entry) => entry.text).join("\n")
+    expect(listed).toContain("not promoted automatically")
+    expect(listed).toContain("busiest hour")
+    expect(listed).toContain("requests by provider")
+    expect(listed).toContain("zero requests")
+    expect(listed).toContain("Inspect")
+    expect(listed).toContain("reconnecting")
+    expect(listed).not.toMatch(/YEcho|image generation|video generation|Flow video|smarter|proven savings|\bPWA\b/i)
   })
 
   test("0.5.0-alpha.5 lists only the ready MCP, skill and Interaction changes", async () => {

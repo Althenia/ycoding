@@ -2121,6 +2121,7 @@ pub(crate) fn edit_draft(app: &mut App, terminal: &mut crate::ui::Terminal) {
         .and_then(|draft| {
             draft
                 .map(|draft| {
+                    app.landscape.pause(app);
                     let status = terminal.suspend(|| draft.command().status())??;
                     draft.finish(status)
                 })

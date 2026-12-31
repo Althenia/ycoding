@@ -1,3 +1,5 @@
+#[path = "remove/finished.rs"]
+mod finished;
 mod support;
 
 use prost::{Message, Name};
@@ -9,6 +11,52 @@ use ycoding_core::ycoding_store::resources;
 use ycoding_core::ycoding_store::session::{Document, NewEvent};
 use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, standard};
+
+#[test]
+fn removal_contract_keeps_the_existing_family_operation() {
+    let dispatcher = standard().unwrap();
+    assert_eq!(dispatcher.operation_id("session.remove"), Some(4054));
+    assert!(dispatcher.wired().contains(&"session.remove"));
+    let family = dispatcher.descriptor(4054).unwrap();
+    assert_eq!(family.request_type, v5::SessionRemoveRequest::full_name());
+    assert_eq!(family.result_type, v5::SessionRemoveResult::full_name());
+    assert_eq!(
+        family.roles,
+        [
+            v5::PeerRole::LocalClient as i32,
+            v5::PeerRole::RemoteClient as i32,
+            v5::PeerRole::Relay as i32,
+        ]
+    );
+}
+
+#[test]
+fn removal_contract_requires_a_separate_local_finished_agent_operation() {
+    const NAME: &str = "session.subagent.removeFinished";
+    let dispatcher = standard().unwrap();
+    let id = dispatcher
+        .operation_id(NAME)
+        .expect("session.subagent.removeFinished needs its own guarded operation");
+    assert_eq!(id, 4135);
+    assert!(dispatcher.wired().contains(&NAME));
+    assert!(
+        ycoding_runtime::connector::mcp::tools()
+            .iter()
+            .all(|tool| tool.operation != Some(NAME))
+    );
+    let guarded = dispatcher.descriptor(id).unwrap();
+    let family = operation("session.remove");
+    assert_ne!(id, family.operation_id);
+    assert_ne!(guarded.request_type, family.request_type);
+    assert_ne!(guarded.result_type, family.result_type);
+    assert_eq!(guarded.roles, [v5::PeerRole::LocalClient as i32]);
+    assert_eq!(guarded.scope, family.scope);
+    assert_eq!(guarded.mutation, family.mutation);
+    assert_eq!(guarded.settlement, family.settlement);
+    assert_eq!(guarded.paging, family.paging);
+    assert_eq!(guarded.streaming, family.streaming);
+    assert_eq!(guarded.sensitivity, family.sensitivity);
+}
 
 fn remove_request(session: &str) -> Vec<u8> {
     v5::SessionRemoveRequest {

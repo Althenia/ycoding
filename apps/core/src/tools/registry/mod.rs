@@ -49,7 +49,7 @@ impl Failure {
     }
 }
 
-pub trait Tool: Send + Sync {
+pub trait Tool: Send + Sync + std::any::Any {
     fn definition(&self, name: &str) -> ToolDefinition;
     fn permission(&self) -> Option<&str>;
     fn code_path(&self) -> Option<&LosslessString> {
@@ -271,25 +271,7 @@ pub struct Registry {
     image_limits: image::Limits,
     collator: Arc<super::code_mode::Collation>,
     connectors_pending: AtomicBool,
-    search_ranking: std::sync::OnceLock<(
-        crate::resources::decision::engine::DecisionEngine,
-        super::materialization::HookRegistration,
-    )>,
-}
-
-fn memory_read(event: &super::materialization::AfterEvent) -> Option<String> {
-    let JsonValue::Object(input) = &event.input else {
-        return None;
-    };
-    let text = |key: &str| match input.get(&key.into()) {
-        Some(JsonValue::String(value)) => value.to_utf8().ok(),
-        _ => None,
-    };
-    (event.tool == "memory"
-        && text("action")? == "read"
-        && text("scope").is_none_or(|scope| scope == "repository"))
-    .then(|| text("id"))
-    .flatten()
+    search_ranking: std::sync::OnceLock<crate::resources::decision::engine::DecisionEngine>,
 }
 
 impl Registry {
@@ -327,21 +309,7 @@ impl Registry {
         self.connectors_pending.load(Ordering::Acquire)
     }
     pub fn set_search_ranking(&self, engine: crate::resources::decision::engine::DecisionEngine) {
-        let feedback = engine.clone();
-        let memory_reads = self.hooks.after(Arc::new(move |event| {
-            if let (Some(id), false) = (
-                memory_read(&event),
-                matches!(event.result, ycoding_ai::llm::ToolResultValue::Error(_)),
-            ) {
-                feedback.needed(
-                    &event.context.session_id,
-                    crate::resources::decision::workflows::RECALL,
-                    &id,
-                );
-            }
-            Box::pin(async move { Ok(event) })
-        }));
-        let _ = self.search_ranking.set((engine, memory_reads));
+        let _ = self.search_ranking.set(engine);
     }
     pub(crate) fn settle_builtins(&self, builtins: &crate::extension::plugin::Builtins) {
         *self
@@ -601,9 +569,7 @@ impl Registry {
                     tool: Arc::new(
                         super::builtin::execute::Execute::new(codemode, self.collator.clone())
                             .with_hooks(self.hooks.clone())
-                            .with_search_ranking(
-                                self.search_ranking.get().map(|(engine, _)| engine.clone()),
-                            ),
+                            .with_search_ranking(self.search_ranking.get().cloned()),
                     ),
                     name: "execute".into(),
                     namespace: None,
@@ -621,6 +587,7 @@ impl Registry {
             definitions.push(entry.tool.definition("execute"));
         }
         Materialization {
+            ranking: self.search_ranking.get().cloned(),
             definitions,
             direct,
             hooks: self.hooks.clone(),

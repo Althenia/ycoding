@@ -277,7 +277,7 @@ pub(super) async fn settle(client: &Client, child: &session::Id) -> Result<(), E
     Err(COPYING)
 }
 
-fn marker_key(child: &session::Id) -> LosslessString {
+pub(super) fn marker_key(child: &session::Id) -> LosslessString {
     LosslessString::from_utf16(
         MARKER
             .encode_utf16()
@@ -286,7 +286,7 @@ fn marker_key(child: &session::Id) -> LosslessString {
     )
 }
 
-fn parent_prefix(parent: &LosslessString) -> LosslessString {
+pub(super) fn parent_prefix(parent: &LosslessString) -> LosslessString {
     format!(
         "{PARENT}{}:",
         stringify_json(&JsonValue::String(parent.clone()))

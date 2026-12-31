@@ -1,4 +1,6 @@
 pub(crate) mod client;
+#[cfg(unix)]
+pub(crate) mod images;
 mod language;
 pub(crate) use language::{PROMPT_CONTEXT, awaits_reply, current_user_prompt};
 pub(crate) mod process;
@@ -833,28 +835,38 @@ impl Host {
         &self,
         context: &crate::tools::context::Context,
     ) -> Result<Connected, Error> {
-        if !launchable(&self.spawn).await {
+        Self::launch(&self.spawn, &self.policy, context, self.provider, async {
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn launch(
+        spawn: &Spawn,
+        policy: &crate::tools::context::policy::LeafPolicy,
+        context: &crate::tools::context::Context,
+        provider: Option<crate::tools::builtin::antigravity::acp::Launch>,
+        recheck: impl Future<Output = Result<(), Error>> + Send,
+    ) -> Result<Connected, Error> {
+        if !launchable(spawn).await {
             return Err(Error::Startup);
         }
-        let resources = vec![Self::launch_resource(
-            &self.spawn.executable,
-            &self.spawn.args,
-        )];
-        self.policy
-            .assert_launch(context, resources.clone(), self.provider)
+        let resources = vec![Self::launch_resource(&spawn.executable, &spawn.args)];
+        policy
+            .assert_launch(context, resources.clone(), provider)
             .await
             .map_err(|_| Error::Permission)?;
-        let reservation = self
-            .policy
+        let reservation = policy
             .reserve(context, "shell", resources, None)
             .await
             .map_err(|_| Error::Permission)?;
-        let (process, client) = start(&self.spawn).await?;
+        recheck.await?;
+        let (process, client) = start(spawn).await?;
         Ok(Connected {
             client,
             process,
             _reservation: reservation,
-            _lifetime: self.spawn.lifetime.clone(),
+            _lifetime: spawn.lifetime.clone(),
         })
     }
 

@@ -935,9 +935,19 @@ pub async fn activity(
         }
     }
 
-    let items = stream::iter(std::iter::once(root.id).chain(ids))
+    let epoch = &invocation.environment.services.identity.source_epoch;
+    let root_id = &root.id;
+    let items = stream::iter(std::iter::once(root.id.clone()).chain(ids))
         .map(|id| async move {
             let active = core.execution.is_active(&id);
+            let execution_id = if active && &id == root_id && !invocation.older_peer {
+                core.execution
+                    .coordinator()
+                    .interruptible_generation(&id)
+                    .map(|generation| convert::text(&ids::execution_id(epoch, &id, generation)))
+            } else {
+                None
+            };
             let activity = if active {
                 let snapshot = core
                     .sessions
@@ -952,6 +962,7 @@ pub async fn activity(
                 session_id: convert::wire(id.as_lossless()),
                 executing: active,
                 activity,
+                execution_id,
             })
         })
         .buffered(FAMILY_CONCURRENCY)

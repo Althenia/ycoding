@@ -213,6 +213,37 @@ fn navigation_preserves_the_exact_search_page_and_both_offsets() {
 }
 
 #[test]
+fn revamp_passive_source_controls_exclude_screen_capture_and_explain_authorized_import() {
+    assert_eq!(
+        PASSIVE_SOURCES,
+        [("remote", "Remote audio"), ("mic", "Microphone")]
+    );
+    let surface = include_str!("surface.rs");
+    assert!(!surface.contains(r#"("screen", "Screen")"#));
+    assert!(!surface.contains("Screen capture needs Google Live"));
+    assert!(surface.contains("authorized YMinutes package"));
+    for provider in ["google", "openai"] {
+        let mut form = Form::new(Edit::Passive);
+        assert!(form.provider.is_none() && form.track.is_none());
+        form.provider = Some(provider);
+        for track in [None, Some("screen"), Some("mixed"), Some("Mic")] {
+            form.track = track;
+            assert!(form.request(Some("ses_1"), "device-2", None).is_err());
+            assert_eq!(form.track, track);
+            assert_eq!(form.provider, Some(provider));
+        }
+        for track in ["remote", "mic"] {
+            form.track = Some(track);
+            for invalid in ["", " device-2", "device-2 ", "device-2\n", "a\nb"] {
+                assert!(form.request(Some("ses_1"), invalid, None).is_err());
+            }
+            assert!(matches!(form.request(Some("ses_1"), "device-2", None),
+                Ok(Command::Revise(body)) if body == json!({"action":"passive-start","session_id":"ses_1","track":track,"device":"device-2","provider":provider})));
+        }
+    }
+}
+
+#[test]
 fn passive_and_import_are_deliberate_distinct_actions() {
     let mut form = Form::new(Edit::Passive);
     assert!(form.request(Some("ses_1"), "device-2", None).is_err());
@@ -220,14 +251,18 @@ fn passive_and_import_are_deliberate_distinct_actions() {
     form.track = Some("screen");
     assert!(form.request(Some("ses_1"), "device-2", None).is_err());
     form.provider = Some("google");
+    assert!(form.request(Some("ses_1"), "device-2", None).is_err());
+    form.track = Some("remote");
     assert!(form.request(None, "device-2", None).is_err());
     assert!(form.request(Some("ses_1"), "\n", None).is_err());
     assert!(
-        matches!(form.request(Some("ses_1"), "device-2", None), Ok(Command::Revise(body)) if body == json!({"action":"passive-start", "session_id":"ses_1", "track":"screen","device":"device-2","provider":"google"}))
+        matches!(form.request(Some("ses_1"), "device-2", None), Ok(Command::Revise(body)) if body == json!({"action":"passive-start", "session_id":"ses_1", "track":"remote","device":"device-2","provider":"google"}))
     );
     let mut form = Form::new(Edit::Import);
     assert!(form.request(Some("ses_1"), "file.mp4", None).is_err());
     form.provider = Some("google");
+    assert!(matches!(form.request(Some("ses_1"), "file.mp4", None),
+        Ok(Command::Revise(body)) if body == json!({"action":"import","session_id":"ses_1","path":"file.mp4","provider":"google"})));
     assert!(
         matches!(form.request(Some("ses_1"), "yminutes://p/key/package", None), Ok(Command::Revise(body)) if body == json!({"action":"import", "session_id":"ses_1", "package":"yminutes://p/key/package"}))
     );

@@ -1,3 +1,4 @@
+use super::service::TERMINAL;
 use crate::platform::shell::ledger;
 use crate::session::{key, projector::record_error};
 use std::ops::Bound;
@@ -19,7 +20,6 @@ const ACTIVE: [&str; 5] = [
     "supervising",
     "cancelling",
 ];
-const TERMINAL: [&str; 4] = ["cancelled", "completed", "failed", "lost"];
 const RESUMED_EXCERPT: &str =
     "The service restarted while this subagent was working; it resumed with one recovery step.";
 

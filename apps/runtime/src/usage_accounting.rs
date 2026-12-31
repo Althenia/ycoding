@@ -190,6 +190,7 @@ fn breakdown(value: &Breakdown) -> Result<v5::UsageAccountingBreakdown, Failure>
             known: value.cost.known.map(|usd| usd.get()),
             priced_requests: value.cost.priced_requests.get() as u64,
             unpriced_requests: value.cost.unpriced_requests.get() as u64,
+            partial_requests: value.cost.partial_requests.map(|count| count.get() as u64),
             provenance: provenance(&value.cost)?,
         },
     })
@@ -208,6 +209,7 @@ fn helpers(values: &[Helper]) -> Result<Vec<v5::UsageAccountingHelper>, Failure>
                     known: helper.cost.known.map(|usd| usd.get()),
                     priced_requests: helper.cost.priced_requests.get() as u64,
                     unpriced_requests: helper.cost.unpriced_requests.get() as u64,
+                    partial_requests: helper.cost.partial_requests.map(|count| count.get() as u64),
                     provenance: provenance(&helper.cost)?,
                 },
             })

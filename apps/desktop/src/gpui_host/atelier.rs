@@ -934,6 +934,24 @@ impl Desktop {
             .gap_3()
             .h(px(22.))
             .px_1()
+            .when(self.atelier_view == View::Canvas, |row| {
+                row.relative()
+                    .block_mouse_except_scroll()
+                    .bg(rgb(palette.canvas))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(gpui::relative(1.))
+                            .h(px(tokens::RELATED))
+                            .bg(gpui::linear_gradient(
+                                180.,
+                                gpui::linear_color_stop(shell::alpha(palette.canvas, 0.), 0.),
+                                gpui::linear_color_stop(rgb(palette.canvas), 1.),
+                            )),
+                    )
+            })
             .child(
                 div()
                     .flex_none()

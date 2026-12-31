@@ -695,8 +695,8 @@ impl Journey {
         self.quiet(stage)
     }
 
-    async fn click_refresh(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
-        let [x, y, w, h] = probe("meeting-engineering-refresh").ok_or("Refresh not rendered")?;
+    fn click(&self, cx: &mut gpui::AsyncApp, id: &str) -> Result<(), String> {
+        let [x, y, w, h] = probe(id).ok_or_else(|| format!("{id} not rendered"))?;
         if x < 0.
             || y < 0.
             || w < 24.
@@ -704,12 +704,16 @@ impl Journey {
             || x + w > f32::from(self.size.0) + 1.
             || y + h > f32::from(self.size.1) + 1.
         {
-            return Err(format!("Refresh clipped: {x},{y} {w}x{h}"));
+            return Err(format!("{id} clipped: {x},{y} {w}x{h}"));
         }
         cx.update_window(self.window.into(), |_, window, cx| {
             click_at(window, cx, x + w / 2., y + h / 2.)
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+    }
+
+    async fn click_refresh(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+        self.click(cx, "meeting-engineering-refresh")?;
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while self.source.actions.borrow().is_empty() {
             if std::time::Instant::now() >= deadline {
@@ -722,6 +726,65 @@ impl Journey {
         Ok(())
     }
 
+    async fn passive_controls(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+        const DEVICE: &str = "meeting-engineering-device";
+        let selected = |id: &str| probe(&format!("meeting-engineering-selected-{id}")).is_some();
+        self.dispatch(cx, Event::Passive)?;
+        self.themes(cx, "01-passive")?;
+        if probe("meeting-engineering-screen").is_some()
+            || ["remote", "mic", "google", "openai"]
+                .into_iter()
+                .any(selected)
+            || !self.update(cx, |d, w, cx| {
+                d.inputs.get(DEVICE).is_some_and(|input| {
+                    input.text().is_empty() && input.focus_handle(cx).is_focused(w)
+                })
+            })?
+        {
+            return Err("Passive recording must start with an empty, focused device and no source or provider".into());
+        }
+        for (option, other) in [
+            ("remote", "mic"),
+            ("google", "openai"),
+            ("mic", "remote"),
+            ("openai", "google"),
+        ] {
+            self.click(cx, &format!("meeting-engineering-{option}"))?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !selected(option) {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("Click did not select {option}"));
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                self.draw(cx)?;
+            }
+            if selected(other) || probe("meeting-engineering-screen").is_some() {
+                return Err(format!(
+                    "Conflicting source or provider after selecting {option}"
+                ));
+            }
+            self.quiet(option)?;
+        }
+        if !selected("mic") || !selected("openai") {
+            return Err("Changing provider replaced the selected audio source".into());
+        }
+        self.dispatch(cx, Event::Track("screen"))?;
+        if selected("remote") || selected("mic") || !selected("openai") {
+            return Err(
+                "Unsupported screen request substituted an audio source or changed provider".into(),
+            );
+        }
+        self.dispatch(cx, Event::Back)?;
+        self.dispatch(cx, Event::Import)?;
+        if probe("meeting-engineering-recording").is_none() || probe(DEVICE).is_some() {
+            return Err("Import failed to replace the passive controls".into());
+        }
+        self.dispatch(cx, Event::Back)?;
+        self.quiet("passive recording and import cancellation")
+    }
+
     async fn run(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
         self.themes(cx, "01-history")?;
         for id in [
@@ -732,6 +795,7 @@ impl Journey {
         ] {
             probe(id).ok_or_else(|| format!("Missing {id}"))?;
         }
+        self.passive_controls(cx).await?;
         self.dispatch(cx, Event::Open("m1".into()))?;
         let detail = ReviewPage::meeting("m1");
         self.expect(cx, Command::Page(detail.clone()), "meeting")?;

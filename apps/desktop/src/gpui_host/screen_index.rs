@@ -1286,6 +1286,12 @@ impl ReviewStore {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Origin {
+    Jump,
+    WorkspaceTool,
+}
+
 fn file_destination(id: usize) -> Option<crate::files::Screen> {
     match id {
         20 => Some(crate::files::Screen::ArtifactViewer),
@@ -1310,9 +1316,19 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) {
+        self.route_screen(id, Origin::Jump, window, cx);
+    }
+
+    pub(super) fn route_screen(
+        &mut self,
+        id: usize,
+        origin: Origin,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
         self.quick_panel = None;
         self.composer_menu = None;
-        self.gallery.screen = None;
+        self.component_page = None;
         self.screen_index.decision = None;
         self.companion.page = companion_page_for_screen(id);
         if super::meeting::Screen::from_id(id).is_some() {
@@ -1348,7 +1364,8 @@ impl Desktop {
         if !matches!(id, 31..=33 | 43 | 48) {
             self.live.open_surface = None;
         }
-        if file_destination(id).is_none() {
+        let file = file_destination(id);
+        if file.is_none() {
             self.files_panel.active = None;
         }
         if self.pane == Pane::Models && id != 35 {
@@ -1412,7 +1429,24 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if let Some(screen) = file_destination(id) {
+        let dock = shell::quick_panel::transition_for_screen(id);
+        if file.is_some() || dock.is_some() {
+            if origin == Origin::Jump {
+                self.dispatch(Intent::Show(Page::Chat));
+                self.set_atelier_view(match id {
+                    2 => crate::atelier::View::Canvas,
+                    3 => crate::atelier::View::Timeline,
+                    _ => crate::atelier::View::Focus,
+                });
+                if id == 2 {
+                    self.board
+                        .select_scope(super::atelier::board::Scope::Prompt);
+                }
+                self.sync_evidence_tab();
+            }
+            self.pane = Pane::Transcript;
+        }
+        if let Some(screen) = file {
             self.open_files_screen(screen, id == 22, window, cx);
             self.screen_index.sidebar = (96..=100).contains(&id).then_some(id);
             cx.notify();
@@ -1427,19 +1461,7 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if let Some(reset) = shell::quick_panel::transition_for_screen(id) {
-            self.dispatch(Intent::Show(Page::Chat));
-            self.set_atelier_view(match id {
-                2 => crate::atelier::View::Canvas,
-                3 => crate::atelier::View::Timeline,
-                _ => crate::atelier::View::Focus,
-            });
-            if id == 2 {
-                self.board
-                    .select_scope(super::atelier::board::Scope::Prompt);
-            }
-            self.sync_evidence_tab();
-            self.pane = Pane::Transcript;
+        if let Some(reset) = dock {
             if reset.close_left_sessions && self.reading.left {
                 self.reading_action(super::reading::Action::Left, window, cx);
             }
@@ -1477,12 +1499,11 @@ impl Desktop {
                 self.open_screen(id, window, cx);
             }
             34..=38 | 44 => {
+                self.set_atelier_view(crate::atelier::View::Focus);
                 if self.state.page != Page::Chat {
-                    self.screen_index.request_workspace(id);
                     self.dispatch(Intent::Show(Page::Chat));
-                    self.set_atelier_view(crate::atelier::View::Focus);
+                    self.screen_index.request_workspace(id);
                 } else {
-                    self.set_atelier_view(crate::atelier::View::Focus);
                     self.open_composer_screen(id, window, cx);
                 }
             }
@@ -1498,8 +1519,8 @@ impl Desktop {
             }
             73..=76 | 78..=80 => {
                 if self.state.page != Page::Chat && self.state.chat.session.is_some() {
-                    self.screen_index.request_workspace(id);
                     self.dispatch(Intent::Show(Page::Chat));
+                    self.screen_index.request_workspace(id);
                 } else {
                     if id == 76 && self.state.chat.session.is_some() {
                         self.goal_command(String::new(), window, cx);
@@ -1518,7 +1539,9 @@ impl Desktop {
                 self.dispatch(Intent::Show(Page::Workspaces));
             }
             82..=86 => {
-                self.dispatch(Intent::Show(Page::Projects));
+                if self.state.page != Page::Projects {
+                    self.dispatch(Intent::Show(Page::Projects));
+                }
                 self.screen_index.request_workspace(id);
                 cx.notify();
             }
@@ -1567,7 +1590,7 @@ impl Desktop {
             id if super::component_states::SCREENS.contains(&id) => {
                 self.system = None;
                 self.management_console.open = None;
-                self.gallery.screen = Some(id);
+                self.component_page = Some(id);
             }
             _ => {}
         }
@@ -1670,7 +1693,7 @@ impl Desktop {
                 }
             }
             Action::EndReview => {
-                self.gallery.screen = None;
+                self.component_page = None;
                 self.screen_index.cancel_workspace();
                 self.screen_index.review_at = None;
                 self.close_screen_index(window, cx);
@@ -2066,7 +2089,7 @@ impl Desktop {
                         || page_without_session(*id, session).is_some())
             }),
             self.decision_history_visible(),
-            self.gallery.screen,
+            self.component_page,
             self.sidebar_screen()
                 .filter(|_| self.state.page != Page::Usage),
         )
@@ -2087,7 +2110,7 @@ impl Desktop {
 
     pub(super) fn sidebar_screen(&self) -> Option<usize> {
         if self.state.page == Page::Usage {
-            let covered = self.gallery.screen.is_some()
+            let covered = self.component_page.is_some()
                 || self.management_console.open.is_some()
                 || self.system.is_some()
                 || self.tools.is_some()
@@ -2671,14 +2694,14 @@ fn index_page_for(
     tool: Option<usize>,
     decision: Option<usize>,
     history: bool,
-    gallery: Option<usize>,
+    component_page: Option<usize>,
     sidebar: Option<usize>,
 ) -> Option<usize> {
     tool.or_else(|| {
         decision.filter(|id| matches!(id, 88..=93) || needs_session_line(*id).is_some())
     })
     .or_else(|| history.then_some(super::decision_history::SCREEN_ID))
-    .or_else(|| gallery.filter(|id| super::component_states::SCREENS.contains(id)))
+    .or_else(|| component_page.filter(|id| super::component_states::SCREENS.contains(id)))
     .or(sidebar)
 }
 

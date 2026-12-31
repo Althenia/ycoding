@@ -27,6 +27,7 @@ This folder declares the event log, the projected Session rows and the ledgers a
 - Child records point at their Session by cascading references; manifest blobs are shared and deleted only through `delete_manifest` after `manifest_references` is zero. Delete a Session only through `delete`.
 - `cleanup_sessions` returns at most 200 Sessions per page in ascending `(time_updated, id)` order with a strict cutoff. Cleanup never mutates events, sequences, messages, Session rows, revisions or manifest blobs. Terminal `external_invocation` rows (`completed | failed | cancelled | outcome_unknown`) older than the cutoff are pruned in bounded `CLEANUP_ROWS` batches via `delete_expired_external_invocations`, leaving active (`admitted | dispatched`) rows untouched.
 - A stored schema-valued column keeps its complete JSON through `Document<T>`. Do not replace it with a filtered projection.
+- Rebuild generated attachment references from completed local `image_gen` receipts, including successful children of a failed `execute`. On Session removal, replace video jobs with retirement markers in the purge transaction. Core removes the files.
 - A new or changed table is a catalog change: follow the predecessor steps in the [Store guide](../../AGENTS.md#changing-it).
 
 ## Changing it

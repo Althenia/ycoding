@@ -369,6 +369,7 @@ fn read_message(value: &JsonValue) -> Result<llm::Message, Error> {
     let value = decoder(value)?;
     Ok(llm::Message {
         id: value.optional("id").map_err(|_| Error::Schema)?,
+        context_slot: None,
         role: match value
             .tag("role", &["user", "assistant", "system", "tool"])
             .map_err(|_| Error::Schema)?

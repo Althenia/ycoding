@@ -1,3 +1,5 @@
+#[path = "../support/legacy_lessons.rs"]
+mod legacy_lessons;
 use super::{RecallHarness, fixture_services, registry, server, support, to_serde};
 use serde_json::json;
 use std::sync::Arc;
@@ -51,9 +53,29 @@ data: [DONE]
     let store = support::store();
     let tools = registry();
     let (fixture, recall) = RecallHarness::new(&store, &tools).await;
+    let mut reviewer = support::record("ses_one");
+    reviewer.directory = fixture.root.to_str().unwrap().into();
+    reviewer.agent = Some("build".into());
+    store
+        .submit(move |tx| ycoding_store::session::SessionTable::put(tx, &reviewer))
+        .unwrap()
+        .await
+        .unwrap();
     let directory = fixture.root.join("meeting");
     std::fs::create_dir_all(&directory).unwrap();
-    let ledger = Arc::new(Ledger::new(fixture.root.join("lessons")).with_draw(|_, _| false));
+    let repository = fixture
+        .memory
+        .status(ycoding_core::resources::memory::Scope::Repository)
+        .unwrap()
+        .repository
+        .unwrap()
+        .id;
+    let lesson_directory = fixture
+        .root
+        .join("data/repositories")
+        .join(repository)
+        .join("harness");
+    let ledger = Arc::new(Ledger::new(&lesson_directory).with_draw(|_, _| false));
     let draft = Draft {
         cue: "API contract".into(),
         lesson: "Validate date boundaries at midnight".into(),
@@ -63,6 +85,7 @@ data: [DONE]
     };
     ledger.record("ses_seed1", &draft).unwrap();
     let lesson = ledger.record("ses_seed2", &draft).unwrap();
+    legacy_lessons::previously_active(&lesson_directory);
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -77,11 +100,19 @@ data: [DONE]
     let mut services = fixture_services(
         &store,
         catalog,
-        vec![analysis_agent()],
+        vec![
+            analysis_agent(),
+            ycoding_core::resources::agent::empty("build".into()),
+        ],
         tools,
         Arc::new(WallClock),
         vec![],
     );
+    services.location.directory =
+        ycoding_schema::schema::AbsolutePath::new(fixture.root.to_str().unwrap()).unwrap();
+    services.configuration = Some(super::stateless_config_with(
+        r#"{"harness":{"enabled":true}}"#,
+    ));
     services.analysis = Some(analysis.clone());
     let location = services.location.clone();
     let runner = Local::new(services).with_recall(recall);
@@ -132,6 +163,7 @@ data: [DONE]
                 "meeting",
                 &page.cards[0].revision,
                 Some(format!("only-request-{n}")),
+                Some(session::Id::new("ses_one").unwrap()),
                 vec![source],
             )
             .await
@@ -183,6 +215,15 @@ data: [DONE]
     assert!(receipts[1].contains(&format!("harness:{lesson}")) && receipts[1].contains("injected"));
     assert!(receipts.iter().all(|r| !r.contains("Private note")));
     assert_eq!(ledger.lessons().unwrap().len(), 1);
+    let comparison = ledger.comparison().unwrap();
+    assert_eq!(
+        (
+            comparison.eligible,
+            comparison.offered.confirmed,
+            comparison.offered.delivered
+        ),
+        (1, 1, 1)
+    );
     task.await.unwrap();
     service.shutdown().await.unwrap();
     coordinator.shutdown().await.unwrap();

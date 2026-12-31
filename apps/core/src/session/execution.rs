@@ -268,6 +268,25 @@ impl Execution {
         self.coordinator
             .request_interrupt(id, InterruptReason::User)
     }
+
+    pub fn signal_execution(&self, id: &session::Id, generation: u64) -> Outcome {
+        if self
+            .store
+            .get(id)?
+            .is_none_or(|info| info.parent_id.is_some())
+        {
+            return Err(Error::TurnConflict(
+                "The selected execution is not an active root",
+            ));
+        }
+        self.coordinator.signal_execution(id, generation, || {
+            self.successors
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .request_stop(id);
+        })
+    }
+
     pub async fn await_idle(&self, id: &session::Id) {
         self.coordinator.await_idle(id).await
     }
@@ -1445,7 +1464,7 @@ fn io_error(error: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(error.to_string())
 }
 
-async fn lifecycle(
+pub(super) async fn lifecycle(
     store: &Service,
     id: &session::Id,
     terminal: Option<Terminal>,

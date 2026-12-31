@@ -3,6 +3,7 @@ pub mod boundary;
 pub mod chrome;
 #[cfg(test)]
 mod consent_tests;
+pub(crate) mod flow;
 #[cfg(unix)]
 pub mod isolated;
 #[cfg(unix)]
@@ -155,6 +156,16 @@ impl Capabilities {
 
 pub trait Driver: Send + Sync {
     fn platform(&self) -> &'static str;
+    fn supports_flow(&self) -> bool {
+        false
+    }
+    fn flow(
+        &self,
+        _input: Value,
+        _cancel: watch::Receiver<bool>,
+    ) -> Future<'_, Result<Value, Error>> {
+        Box::pin(async { Err(Error("unsupported")) })
+    }
     fn call(
         &self,
         operation: Operation,
@@ -337,6 +348,7 @@ struct Candidate {
     proof: Option<Value>,
 }
 struct Entry {
+    flow: Option<flow::Grant>,
     blocked: watch::Sender<Option<bool>>,
     key: String,
     driver: Arc<dyn Driver>,
@@ -401,6 +413,9 @@ impl Entry {
         *self.intent.borrow()
     }
     fn advance(&mut self) -> u64 {
+        if let Some(grant) = self.flow.as_mut() {
+            grant.transfer = None;
+        }
         let next = self.intent() + 1;
         let _ = self.intent.send_replace(next);
         self.revision = None;
@@ -758,6 +773,23 @@ impl Authority {
     pub fn usable(&self, session: &str) -> bool {
         (self.options.usable)(session)
     }
+    pub fn owns_resources(&self, session: &str) -> bool {
+        let Ok(state) = self.state.try_lock() else {
+            return true;
+        };
+        state.closed
+            || state.entries.get(session).is_some_and(|entry| {
+                !matches!(text(&entry.status, "state"), "unavailable" | "stopped")
+                    || entry.status["cleanup"]
+                        .as_str()
+                        .is_some_and(|status| status != "complete")
+                    || entry.busy
+                    || entry.capturing
+                    || entry.previewing
+                    || !entry.calls.is_empty()
+            })
+    }
+
     pub fn status(&self, session: &str) -> Value {
         self.state
             .lock()
@@ -1125,9 +1157,19 @@ impl Authority {
     fn open(
         self: &Arc<Self>,
         session: &str,
+        selection: Value,
+        control: Control,
+        window: Option<&Value>,
+    ) -> Result<Value, Error> {
+        self.open_scoped(session, selection, control, window, None)
+    }
+    fn open_scoped(
+        self: &Arc<Self>,
+        session: &str,
         mut selection: Value,
         control: Control,
         window: Option<&Value>,
+        flow: Option<flow::Grant>,
     ) -> Result<Value, Error> {
         if !valid("Request", &selection) {
             return Ok(json!({"state":"unavailable"}));
@@ -1146,6 +1188,9 @@ impl Authority {
         if let Some(prior) = state.entries.get(session)
             && (prior.status["state"] != "stopped" || prior.status["cleanup"] == "pending")
         {
+            if flow.is_some() || prior.flow.is_some() {
+                return Err(Error("busy"));
+            }
             if let Some(window) = window {
                 let matches = prior.target.as_ref().map_or_else(
                     || {
@@ -1166,6 +1211,9 @@ impl Authority {
         }
         if state.closed || !state.drivers.contains_key(&key) {
             return Ok(json!({"state":"unavailable"}));
+        }
+        if flow.is_some() && !state.drivers[&key].supports_flow() {
+            return Err(Error("unsupported"));
         }
         let capabilities = state.drivers[&key].capabilities();
         if !capabilities.supports(control)
@@ -1204,6 +1252,7 @@ impl Authority {
         state.entries.insert(
             session.into(),
             Entry {
+                flow,
                 blocked: watch::channel(None).0,
                 key: key.clone(),
                 driver,
@@ -1484,8 +1533,20 @@ impl Authority {
         generation: &str,
         preview: bool,
     ) -> Result<Call, Error> {
+        self.begin_scoped(session, generation, preview, None)
+    }
+    fn begin_scoped(
+        self: &Arc<Self>,
+        session: &str,
+        generation: &str,
+        preview: bool,
+        job: Option<&str>,
+    ) -> Result<Call, Error> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.entries.get_mut(session).ok_or(Error("stale"))?;
+        if !preview && entry.flow.as_ref().map(|grant| grant.job.as_str()) != job {
+            return Err(Error("ownership"));
+        }
         if entry.generation != generation || *entry.cancel.borrow() || entry.lease.is_none() {
             return Err(Error("stale"));
         }

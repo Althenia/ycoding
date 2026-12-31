@@ -260,6 +260,7 @@ impl Fixture {
 fn interrupt(id: &str) -> Vec<u8> {
     v5::SessionInterruptRequest {
         params: v5::SessionInterruptRequestParams {
+            expected_execution_id: None,
             signal_only: None,
             session_id: text(id),
         },
@@ -368,6 +369,20 @@ async fn interrupting_an_idle_project_master_persists_the_pause_before_replying(
 
     let server = fixture.server().await;
     let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let _: v5::InvalidRequestError = support::wire::refuse(
+        &mut client,
+        "session.interrupt",
+        session_scope(MASTER),
+        v5::SessionInterruptRequest {
+            params: v5::SessionInterruptRequestParams {
+                session_id: text(MASTER),
+                signal_only: Some(true),
+                expected_execution_id: Some(text("previous-run")),
+            },
+        },
+    )
+    .await;
+    assert!(fixture.core.coordination.get(&project.id).unwrap().active);
     let _: v5::SessionInterruptResult = success(
         client
             .call(
@@ -459,6 +474,7 @@ async fn signal_only_interrupt_acknowledges_cancellation_before_runner_exit() {
             session_scope(SIGNAL),
             v5::SessionInterruptRequest {
                 params: v5::SessionInterruptRequestParams {
+                    expected_execution_id: None,
                     session_id: text(SIGNAL),
                     signal_only: Some(true),
                 },

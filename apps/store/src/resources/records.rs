@@ -1,8 +1,9 @@
 use super::codec::{Document, Field, check, key, require, table};
 use crate::{Error, IndexDefinition, KeyPart, TableSpec, tuple_key};
 use ycoding_schema::{
-    JsonValue, LosslessString, credential, domain, model, provider_request, provider_usage,
-    telemetry, token_usage, usage_anchor,
+    DecodeError, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, credential,
+    domain, model, provider_request, provider_usage, schema::NonNegativeInt, telemetry,
+    token_usage, usage_anchor,
 };
 
 #[derive(Clone, PartialEq)]
@@ -85,6 +86,7 @@ table!(ConsentTable, Consent, "telemetry_consent", {
     check(r.id == 1, "telemetry_consent_single_row")
 }, tx, {
     super::source_changed(tx, "telemetry_consent", Self::primary_key(r), false)?;
+    super::operations::forget_verified_window(tx)?;
     crate::analytics::privacy_changed(tx, Vec::new(), false)?;
 });
 
@@ -239,36 +241,149 @@ impl DiagnosticRequest {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestMeasurement {
+    pub version: i64,
+    pub reported_attempts: i64,
+    pub priced_attempts: i64,
+    pub known_cost: Option<f64>,
+    pub exposures: Vec<provider_request::AttemptContext>,
+}
+
+impl RequestMeasurement {
+    pub fn from_fields(object: &ObjectDecoder<'_>) -> Result<Option<Self>, DecodeError> {
+        let Some(version) = object.optional::<NonNegativeInt>("measurementVersion")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            version: version.get(),
+            reported_attempts: object.field::<NonNegativeInt>("reportedAttempts")?.get(),
+            priced_attempts: object.field::<NonNegativeInt>("pricedAttempts")?.get(),
+            known_cost: object.optional("knownCost")?,
+            exposures: object.field("exposures")?,
+        }))
+    }
+
+    pub fn attach(self, mut tokens: Document<token_usage::Info>) -> Document<token_usage::Info> {
+        tokens.set_measurement(self);
+        tokens
+    }
+
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .field("measurementVersion", &(self.version as f64))
+            .field("reportedAttempts", &(self.reported_attempts as f64))
+            .field("pricedAttempts", &(self.priced_attempts as f64))
+            .optional("knownCost", &self.known_cost)
+            .field("exposures", &self.exposures)
+            .finish()
+    }
+
+    fn check(
+        &self,
+        attempts: i64,
+        cost: Option<f64>,
+        reported: Option<i64>,
+        outcome: Option<&str>,
+    ) -> Result<(), Error> {
+        check(
+            self.version == 2
+                && (0..=attempts).contains(&self.reported_attempts)
+                && (0..=self.reported_attempts).contains(&self.priced_attempts)
+                && self.known_cost.is_some() == (self.priced_attempts > 0)
+                && self
+                    .known_cost
+                    .is_none_or(|value| value.is_finite() && value >= 0.0)
+                && (cost.is_none()
+                    || (cost == self.known_cost && self.priced_attempts == attempts))
+                && (attempts != 0
+                    || (reported == Some(0) && matches!(outcome, Some("failed" | "cancelled"))))
+                && self.exposures.len() <= provider_request::MAX_CONTEXT_ATTEMPTS
+                && self
+                    .exposures
+                    .last()
+                    .is_none_or(|item| item.attempt.get() <= attempts)
+                && self
+                    .exposures
+                    .windows(2)
+                    .all(|pair| pair[0].attempt < pair[1].attempt),
+            "provider_request_measurement",
+        )
+    }
+}
+
+impl Request {
+    pub fn measurement(&self) -> Option<&RequestMeasurement> {
+        self.tokens.measurement()
+    }
+}
+
+impl UsageAnalyticsRequest {
+    pub fn measurement(&self) -> Option<&RequestMeasurement> {
+        self.tokens.measurement()
+    }
+}
+
+const MEASUREMENT: &str = "$ycoding.requestMeasurement.2";
+const CACHE_WRITE: &str = "$ycoding.cacheWriteReported.1";
+
 trait RequestCoverage: Clone {
     fn fields(&mut self) -> (&mut Document<token_usage::Info>, &mut Option<i64>);
 
     fn pack(&self) -> Result<Self, Error> {
         let mut record = self.clone();
         let (tokens, reported) = record.fields();
+        let JsonValue::Object(object) = tokens.value() else {
+            return Err(Error::Incompatible("invalid usage tokens"));
+        };
+        let key = MEASUREMENT.into();
+        if object.get(&key).is_some() {
+            return Err(Error::Incompatible("reserved usage token field"));
+        }
+        if reported.is_none() && tokens.measurement().is_none() {
+            return Ok(record);
+        }
+        let mut object = object.clone();
         if let Some(value) = *reported {
-            let JsonValue::Object(mut object) = tokens.value().clone() else {
-                return Err(Error::Incompatible("invalid usage tokens"));
-            };
             check(matches!(value, 0 | 1), "cache_write_reported")?;
-            let key = "$ycoding.cacheWriteReported.1".into();
-            if object.insert(key, JsonValue::Bool(value == 1)).is_some() {
+            if object
+                .insert(CACHE_WRITE.into(), JsonValue::Bool(value == 1))
+                .is_some()
+            {
                 return Err(Error::Incompatible("reserved usage token field"));
             }
-            *tokens = Document::new(JsonValue::Object(object))?;
         }
+        if let Some(measurement) = tokens.measurement() {
+            object.insert(key, measurement.encode());
+        }
+        *tokens = Document::new(JsonValue::Object(object))?;
         Ok(record)
     }
 
     fn unpack(&mut self) -> Result<(), Error> {
         let (tokens, reported) = self.fields();
-        let key = "$ycoding.cacheWriteReported.1".into();
-        if let JsonValue::Object(object) = tokens.value()
-            && let Some(JsonValue::Bool(value)) = object.get(&key)
-        {
+        let JsonValue::Object(object) = tokens.value() else {
+            return Err(Error::Incompatible("invalid usage tokens"));
+        };
+        let cache = CACHE_WRITE.into();
+        let key = MEASUREMENT.into();
+        if !matches!(object.get(&cache), Some(JsonValue::Bool(_))) && object.get(&key).is_none() {
+            return Ok(());
+        }
+        let mut object = object.clone();
+        if let Some(JsonValue::Bool(value)) = object.get(&cache) {
             *reported = Some(i64::from(*value));
-            let mut object = object.clone();
-            object.remove(&key);
-            *tokens = Document::new(JsonValue::Object(object))?;
+            object.remove(&cache);
+        }
+        let measurement = object.remove(&key);
+        *tokens = Document::new(JsonValue::Object(object))?;
+        if let Some(value) = measurement {
+            let path = JsonPath::default();
+            let measurement = ObjectDecoder::new(&value, &path)
+                .and_then(|fields| RequestMeasurement::from_fields(&fields))
+                .map_err(|error| Error::Record(Box::new(error)))?
+                .ok_or(Error::Incompatible("missing request measurement version"))?;
+            tokens.set_measurement(measurement);
         }
         Ok(())
     }
@@ -301,6 +416,9 @@ table!(versioned 4 write 3 with RequestCoverage, RequestTable, Request, "session
     _ => Err(Error::UnregisteredIndex)
 }, {
     check(r.outcome.as_ref().is_none_or(|value| matches!(value.as_str(), Some("completed" | "failed" | "cancelled"))), "session_provider_request_outcome")?;
+    if let Some(measurement) = r.measurement() {
+        measurement.check(r.attempts, r.cost, r.usage_reported, r.outcome.as_ref().and_then(LosslessString::as_str))?;
+    }
     check(r.usage_reported.is_none_or(|reported| reported == 1 || (reported == 0 && r.cost.is_none())), "session_provider_request_usage_reported")
 }, tx, {
     require::<crate::session::SessionTable>(tx, &key(&r.session_id))?;
@@ -319,6 +437,9 @@ table!(versioned 4 write 3 with RequestCoverage, UsageAnalyticsRequestTable, Usa
     _ => Err(Error::UnregisteredIndex)
 }, {
     check(r.outcome.as_ref().is_none_or(|value| matches!(value.as_str(), Some("completed" | "failed" | "cancelled"))), "usage_analytics_request_outcome")?;
+    if let Some(measurement) = r.measurement() {
+        measurement.check(r.attempts, r.cost, r.usage_reported, r.outcome.as_ref().and_then(LosslessString::as_str))?;
+    }
     check(r.usage_reported.is_none_or(|reported| reported == 1 || (reported == 0 && r.cost.is_none())), "usage_analytics_request_usage_reported")
 }, tx, {
     super::source_changed(tx, "usage_analytics_request", Self::primary_key(r), false)?;

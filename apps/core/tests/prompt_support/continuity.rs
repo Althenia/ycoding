@@ -1520,7 +1520,7 @@ async fn active_project_revision_churn_executes_tool_once_on_refreshed_request()
     assert_eq!(
         events
             .iter()
-            .filter(|name| name.as_str() == "session.provider.request.recorded.2")
+            .filter(|name| name.as_str() == "session.provider.request.recorded.3")
             .count(),
         2
     );
@@ -2162,7 +2162,7 @@ async fn initial_project_dispatch_waits_for_two_handbacks_and_reprepares_without
     assert_eq!(
         events
             .iter()
-            .filter(|name| name.as_str() == "session.provider.request.recorded.2")
+            .filter(|name| name.as_str() == "session.provider.request.recorded.3")
             .count(),
         1
     );
@@ -3025,7 +3025,7 @@ async fn project_continuity_resolved_handbacks_and_decision_overflow_preserves_v
     assert_eq!(
         events_1
             .iter()
-            .filter(|name| name.as_str() == "session.provider.request.recorded.2")
+            .filter(|name| name.as_str() == "session.provider.request.recorded.3")
             .count(),
         1
     );
@@ -3082,7 +3082,7 @@ async fn project_continuity_resolved_handbacks_and_decision_overflow_preserves_v
     assert_eq!(
         events_2
             .iter()
-            .filter(|name| name.as_str() == "session.provider.request.recorded.2")
+            .filter(|name| name.as_str() == "session.provider.request.recorded.3")
             .count(),
         2
     );

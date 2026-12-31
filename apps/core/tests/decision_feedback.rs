@@ -470,6 +470,19 @@ fn two_omissions_in_one_session_count_once_and_common_misses_never_promote() {
         }
     }
     assert!(feedback.off(&cohort("judge")));
+    assert!(!feedback.needed("ses_paired_299_ranked", RECALL, "both-two"));
+    assert!(!feedback.ranks(contest("ses_after_ranked", "judge")));
+    assert!(!feedback.needed("ses_after_ranked", RECALL, "ops/usual-out"));
+    let row = feedback.rows().pop().unwrap();
+    assert_eq!(
+        (row.ranked, row.usual, row.unknown),
+        (Arm::default(), Arm::default(), 0)
+    );
+    assert!(
+        feedback
+            .report()
+            .contains("300 labelled Sessions, 300 ranking misses, 300 usual misses, 0 unknown")
+    );
 }
 
 #[test]
@@ -536,4 +549,35 @@ fn the_report_distinguishes_recovery_from_an_outstanding_failure_and_counts_each
     assert!(report.contains("1 cancelled"), "{report}");
     assert!(report.contains("3 decisions"), "{report}");
     assert_eq!(Feedback::open(&root.0).unwrap().report(), report);
+}
+
+#[test]
+fn a_newer_recall_comparison_cannot_lend_its_reads_to_an_old_task_or_model() {
+    let root = filesystem_fixture::Fixture::new();
+    let first = Feedback::open(&root.0).unwrap();
+    first.record(decision("older", "earlier"));
+    first.record(decision("current", "later"));
+    for index in 0..30 {
+        let session = format!("ses_switch_{index}");
+        assert!(!first.ranks(contest(&session, "earlier")));
+        assert!(!first.ranks(Contest {
+            identity: "next".into(),
+            ranked_out: vec!["current/one".into()],
+            usual_out: vec!["current/two".into()],
+            ..contest(&session, "later")
+        }));
+    }
+    first.save().unwrap();
+    let restored = Feedback::open(&root.0).unwrap();
+    for index in 0..30 {
+        let session = format!("ses_switch_{index}");
+        assert!(
+            !restored.needed(&session, RECALL, "ops/usual-out"),
+            "an obsolete comparison must not be labelled"
+        );
+        assert!(restored.needed(&session, RECALL, "current/two"));
+        assert!(!restored.needed(&session, RECALL, "current/two"));
+    }
+    assert_eq!(policy(&restored, "earlier"), Policy::Trial);
+    assert_eq!(policy(&restored, "later"), Policy::On);
 }

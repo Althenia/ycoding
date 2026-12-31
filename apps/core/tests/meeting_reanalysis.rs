@@ -71,6 +71,7 @@ async fn analyze(
             "review",
             &page.cards[0].revision,
             Some(question.into()),
+            None,
             sources,
         )
         .await

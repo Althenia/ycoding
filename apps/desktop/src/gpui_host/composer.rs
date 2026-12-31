@@ -99,35 +99,55 @@ fn popup_menu_items(id: usize, live: bool) -> Vec<MenuItemSpec> {
     }
 }
 
-fn is_more_destination_active(
-    screen: usize,
+#[derive(Clone, Copy)]
+struct MoreState {
     page: Page,
     sessions_open: bool,
     inspector_open: bool,
-    companion_tab: crate::companion::Tab,
-    files_active: Option<crate::files::Screen>,
-    usage_dock_open: bool,
-) -> bool {
-    match screen {
-        4 => page == Page::Sessions || (page == Page::Chat && sessions_open),
-        7 => page == Page::Projects,
-        5 => inspector_open && companion_tab == crate::companion::Tab::Activity,
-        13 => inspector_open && companion_tab == crate::companion::Tab::Running,
-        22 => inspector_open && companion_tab == crate::companion::Tab::Review,
-        21 => {
-            inspector_open
-                && companion_tab == crate::companion::Tab::Changes
-                && files_active.is_none()
+    tab: crate::companion::Tab,
+    files: Option<crate::files::Screen>,
+    review: bool,
+    usage: bool,
+    quick: Option<shell::quick_panel::Kind>,
+}
+
+impl MoreState {
+    fn active(self, screen: usize) -> bool {
+        use crate::{companion::Tab, files::Screen};
+        use shell::quick_panel::Kind;
+        match self.page {
+            Page::Sessions => return screen == 4,
+            Page::Projects => return screen == 7,
+            Page::Settings => return screen == 6,
+            Page::Chat => {}
+            _ => return false,
         }
-        14 => inspector_open && !usage_dock_open && companion_tab == crate::companion::Tab::Context,
-        16 => page == Page::Chat && inspector_open && usage_dock_open,
-        6 => page == Page::Settings,
-        20 => {
-            inspector_open
-                && companion_tab == crate::companion::Tab::Changes
-                && files_active == Some(crate::files::Screen::ArtifactViewer)
+        match self.quick {
+            Some(Kind::Sessions) => return screen == 4,
+            Some(Kind::Settings) => return screen == 6,
+            None => {}
         }
-        _ => false,
+        if screen == 4 {
+            return self.sessions_open;
+        }
+        if !self.inspector_open {
+            return false;
+        }
+        if self.usage {
+            return screen == 16;
+        }
+        match self.tab {
+            Tab::Activity => screen == 5,
+            Tab::Running => screen == 13,
+            Tab::Context => screen == 14,
+            Tab::Review => false,
+            Tab::Changes => match self.files {
+                None => screen == 21,
+                Some(Screen::CompareRevisions) if self.review => screen == 22,
+                Some(Screen::ArtifactViewer) => screen == 20,
+                _ => false,
+            },
+        }
     }
 }
 
@@ -178,6 +198,13 @@ fn popup_row(
     palette: presentation::ShellPalette,
 ) -> gpui::Stateful<Div> {
     let active = chosen == Some(true);
+    let check = active.then(|| {
+        div()
+            .ml_auto()
+            .flex_none()
+            .scene_probe(&format!("menu-check-{id}"))
+            .child(icons::icon(icons::Icon::Check, 16., palette.accent_graphic))
+    });
     let text_ink = if active {
         palette.current_ink
     } else {
@@ -211,13 +238,7 @@ fn popup_row(
                 .text_color(rgb(text_ink))
                 .child(label.clone()),
         )
-        .when(active, |row| {
-            row.child(div().ml_auto().flex_none().child(icons::icon(
-                icons::Icon::Check,
-                16.,
-                palette.accent_graphic,
-            )))
-        });
+        .children(check);
     gpui_view::action_button_with_body(
         id,
         body,
@@ -254,7 +275,9 @@ fn attach_row(sender: Sender<Action>, palette: presentation::ShellPalette) -> gp
 }
 
 fn destination_action(menu: usize, screen: usize) -> Action {
-    if menu == 37 && screen == 31 {
+    if menu == 38 {
+        Action::WorkspaceTool(screen)
+    } else if menu == 37 && screen == 31 {
         Action::Live(live_control::Action::Toggle)
     } else {
         Action::ComposerDestination(screen)
@@ -360,15 +383,12 @@ impl Desktop {
             .flex_none()
             .w_full()
             .px(px(if compact { 8. } else { 16. }))
-            .pt(px(if inline {
-                8.
-            } else if compact {
-                12.
+            .py(px(if inline || compact {
+                presentation::tokens::TIGHT
             } else {
-                15.
+                6.
             }))
-            .pb(px(if inline || compact { 8. } else { 10. }))
-            .gap(px(9.))
+            .gap(px(presentation::tokens::TIGHT))
             .rounded(px(radius))
             .bg(rgb(palette.sheet))
             .occlude()
@@ -539,7 +559,7 @@ impl Desktop {
         let editor = div()
             .scene_probe("composer-input")
             .min_w_0()
-            .h(px(self.composer.composer_height()))
+            .h(px(gpui_input::COMPOSER_HEIGHT))
             .child(input);
         let model = self
             .footer_facts()
@@ -606,13 +626,7 @@ impl Desktop {
                 Action::ComposerDestination(4),
             ))
             .child(middle)
-            .child(self.icon_chip(
-                "composer-more",
-                "More workspace tools",
-                icons::Icon::Sliders,
-                palette,
-                Action::ComposerMenu(38),
-            ))
+            .child(self.more_tools(palette, compact))
             .child(self.icon_chip(
                 "composer-meeting",
                 "Meeting or Live Control",
@@ -634,7 +648,72 @@ impl Desktop {
             .children(self.voice_strip(palette))
             .children(above)
             .child(tools)
-            .children(self.composer_menu.map(|id| self.shortcut_menu(id, palette)))
+            .children(self.composer_menu.filter(|id| *id != 38).map(|id| {
+                let menu = self
+                    .shortcut_menu(id, palette)
+                    .absolute()
+                    .bottom(gpui::relative(1.))
+                    .mb_2()
+                    .when(matches!(id, 34 | 35), |menu| menu.left_0())
+                    .when(!matches!(id, 34 | 35), |menu| menu.right_0())
+                    .max_h(px((self.viewport.get().1 - 240.).max(90.)));
+                gpui::deferred(menu).with_priority(1)
+            }))
+    }
+
+    fn more_tools(&self, palette: presentation::ShellPalette, compact: bool) -> Div {
+        let sender = self.sender.clone();
+        let open = self.composer_menu == Some(38);
+        let trigger = gpui_view::action_button_with_body(
+            "composer-more".into(),
+            shell::header_glyph(shell::HeaderGlyph::Ellipsis, 17., palette.secondary_ink),
+            "More workspace tools".into(),
+            None,
+            Rc::new(move || {
+                let _ = sender.try_send(Action::ComposerMenu(38));
+            }),
+        )
+        .aria_expanded(open)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(if compact { 26. } else { 36. }))
+        .p_0()
+        .rounded(px(6.))
+        .hover(move |style| shell::raise(style, palette))
+        .focus_visible(move |style| style.shadow(shell::glow(palette)));
+        div()
+            .relative()
+            .flex_none()
+            .child(trigger)
+            .when(open, |host| {
+                let menu = self.shortcut_menu(38, palette);
+                let overlay = gpui::canvas(
+                    move |button, window, cx| {
+                        let width = px(popup_width(38, window.viewport_size().width.into()));
+                        let bottom = button.top() - px(7.);
+                        let mut menu = menu
+                            .w(width)
+                            .max_h((bottom - px(8.)).max(px(0.)))
+                            .into_any_element();
+                        let measured = menu.layout_as_root(
+                            size(width.into(), gpui::AvailableSpace::MaxContent),
+                            window,
+                            cx,
+                        );
+                        let x = (button.center().x - measured.width / 2.).clamp(
+                            px(9.),
+                            window.viewport_size().width - measured.width - px(9.),
+                        );
+                        menu.prepaint_at(gpui::point(x, bottom - measured.height), window, cx);
+                        menu
+                    },
+                    |_, mut menu, window, cx| menu.paint(window, cx),
+                )
+                .absolute()
+                .inset_0();
+                host.child(gpui::deferred(overlay).with_priority(1))
+            })
     }
 
     pub(super) fn open_composer_screen(
@@ -648,9 +727,9 @@ impl Desktop {
             34..=38 | 44 if self.composer_menu != Some(id) => Some(id),
             _ => None,
         };
-        if matches!(self.composer_menu, Some(36 | 37)) {
+        if matches!(self.composer_menu, Some(36..=38)) {
             window.focus(&self.composer_menu_focus, cx);
-        } else if self.composer_menu.is_none() && matches!(previous, Some(36 | 37)) {
+        } else if self.composer_menu.is_none() && matches!(previous, Some(36..=38)) {
             window.focus(&self.composer.focus_handle(cx), cx);
         }
         if id == PICK_FILES && !self.dialog && !self.draft.locked() {
@@ -758,7 +837,7 @@ impl Desktop {
         )
     }
 
-    fn shortcut_menu(&self, id: usize, palette: presentation::ShellPalette) -> impl IntoElement {
+    fn shortcut_menu(&self, id: usize, palette: presentation::ShellPalette) -> gpui::Stateful<Div> {
         let live = self
             .state
             .meeting
@@ -767,15 +846,11 @@ impl Desktop {
             .is_some_and(crate::meeting::Room::active);
         let destinations = popup_menu_items(id, live);
         let mut menu = column()
+            .gap_0()
+            .scene_probe("composer-menu")
             .id("composer-shortcuts")
-            .absolute()
-            .bottom(gpui::relative(1.))
-            .mb_2()
-            .when(matches!(id, 34 | 35), |menu| menu.left_0())
-            .when(!matches!(id, 34 | 35), |menu| menu.right_0())
             .occlude()
             .w(px(popup_width(id, self.viewport.get().0)))
-            .max_h(px((self.viewport.get().1 - 240.).max(90.)))
             .overflow_y_scroll()
             .bg(if palette.daylight() {
                 rgb(palette.sheet).into()
@@ -839,23 +914,21 @@ impl Desktop {
                 ))
             };
         }
-        let inspector_open = self.inspector_open();
-        let sessions_open = self.workbench.state.layout.sessions.open;
+        let visible = MoreState {
+            page: self.state.page,
+            sessions_open: self.reading.left,
+            inspector_open: self.inspector_open(),
+            tab: self.visible_companion_tab(),
+            files: self.files_panel.active,
+            review: self.files_panel.review,
+            usage: self.companion.usage_dock.is_some(),
+            quick: self.quick_panel,
+        };
         for (index, item) in destinations.into_iter().enumerate() {
             if item.divider_before {
                 menu = menu.child(popup_divider(palette));
             }
-            let chosen = (id == 38).then(|| {
-                is_more_destination_active(
-                    item.screen,
-                    self.state.page,
-                    sessions_open,
-                    inspector_open,
-                    self.companion.state.tab,
-                    self.files_panel.active,
-                    self.companion.usage_dock.is_some(),
-                )
-            });
+            let chosen = (id == 38).then(|| visible.active(item.screen));
             let live = id == 37 && item.screen == 31;
             let row = self
                 .popup_item(
@@ -866,7 +939,7 @@ impl Desktop {
                     destination_action(id, item.screen),
                     palette,
                 )
-                .when(matches!(id, 36 | 37) && index == 0, |row| {
+                .when(matches!(id, 36..=38) && index == 0, |row| {
                     row.track_focus(&self.composer_menu_focus)
                 })
                 .capture_key_down(|event, _, cx| {
@@ -881,7 +954,7 @@ impl Desktop {
                 None => row,
             });
         }
-        gpui::deferred(menu).with_priority(1)
+        menu
     }
 }
 
@@ -889,7 +962,7 @@ pub(super) fn composer_frame(input: impl IntoElement, edge: u32) -> Div {
     div()
         .scene_probe("composer-input")
         .debug_selector(|| "composer input".into())
-        .h(px(gpui_input::COMPOSER_HEIGHT))
+        .h(px(26.))
         .flex_none()
         .border_1()
         .border_color(rgb(edge))
@@ -903,8 +976,8 @@ mod tests {
         popup_row, presentation,
     };
     use super::{
-        CATALOG_OFFLINE_NOTE, composer_menu_note_44, composer_placeholder,
-        is_more_destination_active, popup_menu_items, popup_width,
+        CATALOG_OFFLINE_NOTE, MoreState, composer_menu_note_44, composer_placeholder,
+        popup_menu_items, popup_width,
     };
     use crate::{companion::Tab, files::Screen, gpui_host::icons::Icon, ui::Page};
     use async_channel::Sender;
@@ -964,105 +1037,238 @@ mod tests {
 
     #[test]
     fn more_menu_marks_pages_drawer_artifacts_and_inspector_tabs_distinctly() {
-        assert!(is_more_destination_active(
-            4,
-            Page::Sessions,
-            false,
-            false,
-            Tab::Context,
-            None,
-            false,
-        ));
-        assert!(is_more_destination_active(
-            4,
-            Page::Chat,
-            true,
-            false,
-            Tab::Context,
-            None,
-            false,
-        ));
-        assert!(!is_more_destination_active(
-            4,
-            Page::Chat,
-            false,
-            false,
-            Tab::Context,
-            None,
-            false,
-        ));
-        assert!(is_more_destination_active(
-            7,
-            Page::Projects,
-            false,
-            false,
-            Tab::Context,
-            None,
-            false,
-        ));
-        assert!(!is_more_destination_active(
-            16,
-            Page::Usage,
-            false,
-            false,
-            Tab::Context,
-            None,
-            false,
-        ));
-        assert!(is_more_destination_active(
-            16,
-            Page::Chat,
-            false,
-            true,
-            Tab::Context,
-            None,
-            true,
-        ));
-        assert!(!is_more_destination_active(
-            14,
-            Page::Chat,
-            false,
-            true,
-            Tab::Context,
-            None,
-            true,
-        ));
-        assert!(is_more_destination_active(
-            6,
-            Page::Settings,
-            false,
-            false,
-            Tab::Context,
-            None,
-            false,
-        ));
-        assert!(is_more_destination_active(
-            21,
-            Page::Chat,
-            false,
-            true,
-            Tab::Changes,
-            None,
-            false,
-        ));
-        assert!(!is_more_destination_active(
-            21,
-            Page::Chat,
-            false,
-            true,
-            Tab::Changes,
-            Some(Screen::ArtifactViewer),
-            false,
-        ));
-        assert!(is_more_destination_active(
-            20,
-            Page::Chat,
-            false,
-            true,
-            Tab::Changes,
-            Some(Screen::ArtifactViewer),
-            false,
-        ));
+        assert!(
+            MoreState {
+                page: Page::Sessions,
+                sessions_open: false,
+                inspector_open: false,
+                tab: Tab::Context,
+                files: None,
+                usage: false,
+                review: false,
+                quick: None
+            }
+            .active(4)
+        );
+        assert!(
+            MoreState {
+                page: Page::Chat,
+                sessions_open: true,
+                inspector_open: false,
+                tab: Tab::Context,
+                files: None,
+                usage: false,
+                review: false,
+                quick: None
+            }
+            .active(4)
+        );
+        assert!(
+            !MoreState {
+                page: Page::Chat,
+                sessions_open: false,
+                inspector_open: false,
+                tab: Tab::Context,
+                files: None,
+                usage: false,
+                review: false,
+                quick: None
+            }
+            .active(4)
+        );
+        assert!(
+            MoreState {
+                page: Page::Projects,
+                sessions_open: false,
+                inspector_open: false,
+                tab: Tab::Context,
+                files: None,
+                usage: false,
+                review: false,
+                quick: None
+            }
+            .active(7)
+        );
+        assert!(
+            !MoreState {
+                page: Page::Usage,
+                sessions_open: false,
+                inspector_open: false,
+                tab: Tab::Context,
+                files: None,
+                usage: false,
+                review: false,
+                quick: None
+            }
+            .active(16)
+        );
+        assert!(
+            MoreState {
+                page: Page::Chat,
+                sessions_open: false,
+                inspector_open: true,
+                tab: Tab::Context,
+                files: None,
+                usage: true,
+                review: false,
+                quick: None
+            }
+            .active(16)
+        );
+        assert!(
+            !MoreState {
+                page: Page::Chat,
+                sessions_open: false,
+                inspector_open: true,
+                tab: Tab::Context,
+                files: None,
+                usage: true,
+                review: false,
+                quick: None
+            }
+            .active(14)
+        );
+        assert!(
+            MoreState {
+                page: Page::Settings,
+                sessions_open: false,
+                inspector_open: false,
+                tab: Tab::Context,
+                files: None,
+                usage: false,
+                review: false,
+                quick: None
+            }
+            .active(6)
+        );
+        assert!(
+            MoreState {
+                page: Page::Chat,
+                sessions_open: false,
+                inspector_open: true,
+                tab: Tab::Changes,
+                files: None,
+                usage: false,
+                review: false,
+                quick: None
+            }
+            .active(21)
+        );
+        assert!(
+            !MoreState {
+                page: Page::Chat,
+                sessions_open: false,
+                inspector_open: true,
+                tab: Tab::Changes,
+                files: Some(Screen::ArtifactViewer),
+                usage: false,
+                review: false,
+                quick: None
+            }
+            .active(21)
+        );
+        assert!(
+            MoreState {
+                page: Page::Chat,
+                sessions_open: false,
+                inspector_open: true,
+                tab: Tab::Changes,
+                files: Some(Screen::ArtifactViewer),
+                usage: false,
+                review: false,
+                quick: None
+            }
+            .active(20)
+        );
+    }
+
+    #[test]
+    fn revamp_more_menu_does_not_check_review_for_pending_approvals() {
+        assert!(
+            !MoreState {
+                page: Page::Chat,
+                sessions_open: false,
+                inspector_open: true,
+                tab: Tab::Review,
+                files: None,
+                usage: false,
+                review: false,
+                quick: None
+            }
+            .active(22)
+        );
+    }
+
+    #[test]
+    fn revamp_more_menu_checks_visible_docks_instead_of_covered_content() {
+        use super::shell::quick_panel::Kind;
+        let file = MoreState {
+            page: Page::Chat,
+            sessions_open: false,
+            inspector_open: true,
+            tab: Tab::Changes,
+            files: Some(Screen::CompareRevisions),
+            review: true,
+            usage: false,
+            quick: None,
+        };
+        let checked = |state: MoreState| {
+            popup_menu_items(38, false)
+                .into_iter()
+                .filter(|item| state.active(item.screen))
+                .map(|item| item.screen)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(checked(file), [22]);
+        assert!(
+            checked(MoreState {
+                review: false,
+                ..file
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            checked(MoreState {
+                quick: Some(Kind::Sessions),
+                ..file
+            }),
+            [4]
+        );
+        assert_eq!(
+            checked(MoreState {
+                quick: Some(Kind::Settings),
+                ..file
+            }),
+            [6]
+        );
+        assert_eq!(
+            checked(MoreState {
+                usage: true,
+                ..file
+            }),
+            [16]
+        );
+        assert_eq!(
+            checked(MoreState {
+                tab: Tab::Running,
+                ..file
+            }),
+            [13]
+        );
+        assert_eq!(
+            checked(MoreState {
+                tab: Tab::Activity,
+                ..file
+            }),
+            [5]
+        );
+        assert!(
+            checked(MoreState {
+                inspector_open: false,
+                ..file
+            })
+            .is_empty()
+        );
     }
 
     #[test]

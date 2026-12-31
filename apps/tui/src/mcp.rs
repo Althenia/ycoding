@@ -686,7 +686,7 @@ mod tests {
     use crate::{
         launch::Selection,
         session::{App, Modal},
-        testing::{compare, encode, fixture},
+        testing::encode,
         view,
     };
 
@@ -813,7 +813,7 @@ mod tests {
             };
             dialog::overlay(&mut frame, panel(&app.mcp, state, size));
             let actual = encode(&frame, (0, 0, size.0, size.1));
-            failures.extend(compare(name, &fixture(&format!("{name}.panel")), &actual));
+            failures.extend(crate::testing::shell::check(name, &actual));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }

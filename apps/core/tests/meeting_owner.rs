@@ -764,7 +764,7 @@ async fn inherited_ask_model_captures_the_explicit_analysis_selection_with_its_p
 #[compio::test]
 async fn an_in_flight_question_keeps_its_admitted_model_while_the_owner_saves_a_new_one() {
     bounded(async {
-        let f = Arc::new(Fixture::start(quiet(), inventory()).await);
+        let f = Fixture::start(quiet(), inventory()).await;
         let (key, owner) = f.links().await;
         assert_eq!(
             f.save(
@@ -776,28 +776,26 @@ async fn an_in_flight_question_keeps_its_admitted_model_while_the_owner_saves_a_
             200
         );
         let held = f.held.wait();
-        let pending = {
-            let (f, key) = (f.clone(), key.clone());
-            ycoding_core::exec::spawn(async move { f.ask(&key, "hold").await })
-        };
-        let _ = held.await;
-        assert_eq!(f.last_created(), (None, explicit("m1", Some("fast"), None)));
-        let (status, settings) = f
-            .save(
-                &owner,
-                json!({ "askModel": { "providerID": "p", "id": "m1", "variant": "deep" } }),
-            )
-            .await;
-        assert_eq!(status, 200);
-        assert_eq!(settings["askModel"]["variant"], "deep");
-        let (_, state) = f.request("/view/state", &key, None).await;
-        assert_eq!(state["ask"]["busy"], true);
-        f.hold.wake();
-        assert_eq!(pending.await.unwrap()["status"], "answered");
+        let (answer, ()) = futures_util::join!(f.ask(&key, "hold"), async {
+            let _ = held.await;
+            assert_eq!(f.last_created(), (None, explicit("m1", Some("fast"), None)));
+            let (status, settings) = f
+                .save(
+                    &owner,
+                    json!({ "askModel": { "providerID": "p", "id": "m1", "variant": "deep" } }),
+                )
+                .await;
+            assert_eq!(status, 200);
+            assert_eq!(settings["askModel"]["variant"], "deep");
+            let (_, state) = f.request("/view/state", &key, None).await;
+            assert_eq!(state["ask"]["busy"], true);
+            f.hold.wake();
+        });
+        assert_eq!(answer["status"], "answered");
         assert_eq!(f.created.lock().unwrap().len(), 1);
         f.ask(&key, "After the change?").await;
         assert_eq!(f.last_created(), (None, explicit("m1", Some("deep"), None)));
-        Arc::into_inner(f).unwrap().shutdown().await;
+        f.shutdown().await;
     })
     .await;
 }

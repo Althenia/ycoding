@@ -5,7 +5,7 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
-use super::{Desktop, Pane, Root};
+use super::{Desktop, Root};
 use crate::artifact::{self, SelectedFileState, ViewerContent};
 use crate::companion::patch;
 use crate::files::{
@@ -254,10 +254,6 @@ impl Desktop {
         self.files_panel.active = Some(screen);
         self.files_panel.copy_status = None;
         self.files_panel.restore_confirming = None;
-        self.dispatch(Intent::Show(Page::Chat));
-        self.set_atelier_view(crate::atelier::View::Focus);
-        self.sync_evidence_tab();
-        self.pane = Pane::Transcript;
         if self.state.page == Page::Chat {
             self.handle_companion(
                 super::companion::Action::Show(crate::companion::Tab::Changes),
@@ -313,6 +309,12 @@ impl Desktop {
                 }
             }
             Action::SelectScreen(screen) => {
+                if self.companion_page() {
+                    self.screen_index.sidebar = screen.map(|selected| usize::from(selected.id()));
+                    if screen.is_none() {
+                        self.companion.page = None;
+                    }
+                }
                 self.files_panel.review = false;
                 self.files_panel.review_diff = None;
                 self.files_panel.active = screen;
@@ -1075,6 +1077,7 @@ impl Desktop {
         });
         let mut panel = div()
             .id("screen-22-file-review")
+            .scene_probe("screen-22-file-review")
             .flex()
             .flex_col()
             .gap(px(8.))

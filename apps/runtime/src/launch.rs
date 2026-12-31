@@ -19,6 +19,8 @@ use ycoding_core::ycoding_schema::{
 use ycoding_core::ycoding_store::{Metadata, Options, Store, native};
 use ycoding_protocol::connection::Budgets;
 
+pub mod trials;
+
 include!(concat!(env!("OUT_DIR"), "/bundled_models.rs"));
 include!(concat!(env!("OUT_DIR"), "/antigravity_identity.rs"));
 
@@ -44,12 +46,26 @@ Usage: ycoding-runtime [serve] [--hostname <host>] [--port <port>] [--service | 
        ycoding-runtime config update [--check]
        ycoding-runtime config restore
        ycoding-runtime harness status
+       ycoding-runtime harness preview <relative-path-to-Cargo.toml>
+       ycoding-runtime harness start <relative-path-to-Cargo.toml>
+       ycoding-runtime harness discover <relative-path-to-Cargo.toml> <study.md> <transfer.md> <evaluation.md>
+       ycoding-runtime harness learning
+       ycoding-runtime harness revert-learning <current-revision> <previous-revision>
+       ycoding-runtime harness results [<trial-id>]
+       ycoding-runtime harness cancel <trial-id>
+       ycoding-runtime harness revert <current-revision> <previous-revision>
        ycoding-runtime harness restore
        ycoding-runtime harness report <paired-json-file>
        ycoding-runtime harness validate <user|repository> <resource> <before-file> <after-file>
        ycoding-runtime harness adopt <user|repository> <resource> <before-file> <after-file>
        ycoding-runtime harness rollback <transaction-id> <before-file> <after-file>
        ycoding-runtime harness plugin-init <identity> <binary>
+
+Run from the Git root. Preview checks the committed Cargo task and limits locally.
+Only start uses a model. Discover compares local Git lookups on three distinct
+committed docs/okf concepts. Both require harness.trials: true in global
+settings and an idle, closed runtime store. Learning reads the local evidence.
+Use results or status for trial IDs. Revert restores only the previous guidance.
 
 Options:
   --hostname <host>  Bind hostname or IP address (default 127.0.0.1)
@@ -311,6 +327,10 @@ pub enum Parsed {
         operation: ConfigOperation,
     },
     HarnessReport(PathBuf),
+    HarnessTrial {
+        roots: Box<config::Roots>,
+        action: trials::Action,
+    },
     HarnessLessons {
         roots: Box<config::Roots>,
         restore: bool,
@@ -344,6 +364,12 @@ pub fn parse_launch(
     args: &[String],
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Parsed, LaunchError> {
+    if let [group, help] = args
+        && group == "harness"
+        && matches!(help.as_str(), "-h" | "--help")
+    {
+        return Ok(Parsed::Help);
+    }
     if let [group, action, file] = args
         && group == "harness"
         && action == "report"
@@ -365,6 +391,7 @@ pub fn parse_launch(
         [group, action] if group == "harness" && action == "restore" => Some(true),
         _ => None,
     };
+    let trial = trials::parse(args)?;
     let plugin_init = match args {
         [group, action, identity, binary] if group == "harness" && action == "plugin-init" => {
             Some((identity, binary))
@@ -372,6 +399,7 @@ pub fn parse_launch(
         _ => None,
     };
     let adoption = if lessons.is_none()
+        && trial.is_none()
         && plugin_init.is_none()
         && args.first().is_some_and(|arg| arg == "harness")
     {
@@ -428,6 +456,7 @@ pub fn parse_launch(
         None
     };
     let mut position = if lessons.is_some()
+        || trial.is_some()
         || adoption.is_some()
         || plugin_init.is_some()
         || configure.is_some()
@@ -555,6 +584,12 @@ pub fn parse_launch(
         .unwrap_or_else(std::env::temp_dir);
     let mut roots = config::Roots::runtime(&home, &temp, &environment).map_err(message)?;
     roots.apply_channel(&channel, &environment);
+    if let Some(action) = trial {
+        return Ok(Parsed::HarnessTrial {
+            roots: Box::new(roots),
+            action,
+        });
+    }
     let repair_settings = env("YCODING_REPAIR_SETTINGS").filter(|value| !value.is_empty());
     if !paths
         && lessons.is_none()
@@ -971,6 +1006,16 @@ fn production_environment(
     config: &LaunchConfig,
     inherited: impl IntoIterator<Item = (String, String)>,
 ) -> BTreeMap<String, String> {
+    let mut environment = runtime_environment(inherited);
+    if let Some(value) = config.environment.get(FRONTEND_EXECUTABLE_KEY) {
+        environment.insert(FRONTEND_EXECUTABLE_KEY.into(), value.clone());
+    }
+    environment
+}
+
+fn runtime_environment(
+    inherited: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
     inherited
         .into_iter()
         .filter(|(key, _)| {
@@ -979,12 +1024,6 @@ fn production_environment(
                 && key != FRONTEND_EXECUTABLE_KEY
                 && key != "YCODING_FRONTEND_ARGUMENTS"
         })
-        .chain(
-            config
-                .environment
-                .get(FRONTEND_EXECUTABLE_KEY)
-                .map(|value| (FRONTEND_EXECUTABLE_KEY.into(), value.clone())),
-        )
         .chain(
             ANTIGRAVITY_IDENTITY
                 .into_iter()
@@ -1079,20 +1118,7 @@ pub fn run_inherited(
     data: Option<u32>,
     cleanup: Option<u32>,
 ) -> Result<(), LaunchError> {
-    let pool = CorePool::new(CorePool::default_cores())?;
-    let read_pool = ReadPool::new(ReadPool::default_cores())?;
-    CorePool::install_global(pool.clone());
-    ReadPool::install_global(read_pool.clone());
-    struct PoolGuard(Arc<CorePool>, Arc<ReadPool>);
-    impl Drop for PoolGuard {
-        fn drop(&mut self) {
-            ReadPool::clear_global();
-            self.1.shutdown();
-            CorePool::clear_global();
-            self.0.shutdown();
-        }
-    }
-    let pool_guard = PoolGuard(pool, read_pool);
+    let pool_guard = PoolGuard::install()?;
     let parent = ycoding_core::extension::ParentOwner::inherit(data, cleanup)
         .map_err(|error| LaunchError::Message(format!("parent plugin descriptors: {error}")))?
         .map(Arc::new);
@@ -1102,13 +1128,37 @@ pub fn run_inherited(
             .map_err(|error| LaunchError::Message(format!("parent plugin startup: {error}"))),
         None => Ok(()),
     };
-    let body = started.and_then(|()| run_started(config, runtime, parent.clone()));
+    let mut pending_signals = None;
+    let body =
+        started.and_then(|()| run_started(config, runtime, parent.clone(), &mut pending_signals));
     let cleanup = runtime
         .block_on(crate::production::close_parent(parent.as_deref()))
         .map_err(LaunchError::CoreShutdown);
     drop(pool_guard);
+    drop(pending_signals);
     crate::liveness::Deadline::process().disarm();
     launch_results([body, cleanup])
+}
+
+struct PoolGuard(Arc<CorePool>, Arc<ReadPool>);
+
+impl PoolGuard {
+    fn install() -> io::Result<Self> {
+        let pool = CorePool::new(CorePool::default_cores())?;
+        let read_pool = ReadPool::new(ReadPool::default_cores())?;
+        CorePool::install_global(pool.clone());
+        ReadPool::install_global(read_pool.clone());
+        Ok(Self(pool, read_pool))
+    }
+}
+
+impl Drop for PoolGuard {
+    fn drop(&mut self) {
+        ReadPool::clear_global();
+        self.1.shutdown();
+        CorePool::clear_global();
+        self.0.shutdown();
+    }
 }
 
 const STORE_OWNED: &str =
@@ -1128,6 +1178,7 @@ fn run_started(
     config: LaunchConfig,
     runtime: &compio::runtime::Runtime,
     parent: Option<Arc<ycoding_core::extension::ParentOwner>>,
+    pending_signals: &mut Option<Signals>,
 ) -> Result<(), LaunchError> {
     let started = Instant::now();
     // A managed owner takes this channel's election lease before the store
@@ -1156,7 +1207,7 @@ fn run_started(
     };
     let body = run_bootstrap(&config, runtime, &mut managed, parent, started);
     let cleanup = match managed.as_mut() {
-        Some(managed) => runtime.block_on(managed.finish()),
+        Some(managed) => runtime.block_on(managed.finish(pending_signals)),
         None => Ok(()),
     };
     launch_results([body, cleanup])
@@ -1853,11 +1904,14 @@ impl ManagedLaunch {
         launch_results([stopping, withdrawn, closed])
     }
 
-    async fn finish(&mut self) -> Result<(), LaunchError> {
+    async fn finish(&mut self, pending_signals: &mut Option<Signals>) -> Result<(), LaunchError> {
         self.stop.wake();
         let signals = match self.signals.take() {
             Some(signals) => match signals.await {
-                Ok((result, _pending)) => result.map_err(LaunchError::from),
+                Ok((result, pending)) => {
+                    *pending_signals = pending;
+                    result.map_err(LaunchError::from)
+                }
                 Err(error) => Err(io::Error::other(error).into()),
             },
             None => Ok(()),

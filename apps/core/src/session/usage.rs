@@ -9,6 +9,9 @@ pub(crate) fn valid_counter(value: Option<f64>) -> bool {
 pub(crate) struct AttemptUsage {
     pub(crate) counts: [f64; 5],
     pub(crate) cost: Option<f64>,
+    pub(crate) known_cost: Option<f64>,
+    pub(crate) priced_attempts: u32,
+    pub(crate) reported_attempts: u32,
     cost_complete: bool,
     pub(crate) usage_reported: bool,
     pub(crate) read_reported: bool,
@@ -19,6 +22,9 @@ impl Default for AttemptUsage {
         Self {
             counts: [0.0; 5],
             cost: None,
+            known_cost: None,
+            priced_attempts: 0,
+            reported_attempts: 0,
             cost_complete: true,
             usage_reported: true,
             read_reported: true,
@@ -54,12 +60,14 @@ impl AttemptUsage {
             normalized.cache.write.get(),
         ];
         let cost = estimated_cost_from_llm(costs, report, &tokens, route_id, context_used);
-        let has_tokens = counts.iter().any(|&count| count > 0.0);
         let usage_reported = complete(report, route_id);
         Self {
             counts,
             cost,
-            cost_complete: usage_reported && (cost.is_some() || !has_tokens),
+            known_cost: cost,
+            priced_attempts: u32::from(cost.is_some()),
+            reported_attempts: u32::from(usage_reported),
+            cost_complete: cost.is_some(),
             usage_reported,
             read_reported: valid_counter(report.cache_read_input_tokens),
             write_reported: valid_counter(report.cache_write_input_tokens),
@@ -67,16 +75,18 @@ impl AttemptUsage {
     }
     pub(crate) fn add(self, next: Self) -> Self {
         let cost_complete = self.cost_complete && next.cost_complete;
+        let known_cost = match (self.known_cost, next.known_cost) {
+            (Some(left), Some(right)) => Some(left + right),
+            (left, right) => left.or(right),
+        };
         Self {
             counts: std::array::from_fn(|index| self.counts[index] + next.counts[index]),
-            cost: if !cost_complete {
-                None
-            } else {
-                match (self.cost, next.cost) {
-                    (Some(left), Some(right)) => Some(left + right),
-                    (left, right) => left.or(right),
-                }
-            },
+            cost: cost_complete.then_some(known_cost).flatten(),
+            known_cost,
+            priced_attempts: self.priced_attempts.saturating_add(next.priced_attempts),
+            reported_attempts: self
+                .reported_attempts
+                .saturating_add(next.reported_attempts),
             cost_complete,
             usage_reported: self.usage_reported && next.usage_reported,
             read_reported: self.read_reported && next.read_reported,

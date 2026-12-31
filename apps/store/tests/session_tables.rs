@@ -550,6 +550,309 @@ fn message(id: &str, seq: i64) -> session::Message {
     }
 }
 
+mod image_ownership {
+    use super::{
+        Metadata, Options, Store, TableSpec, hash, input, message, project, record, root, session,
+    };
+    use ycoding_schema::{DomainDecode, LosslessString, parse_json, prompt::FileAttachment};
+    use ycoding_store::{native, session::attachment};
+
+    fn store() -> Store {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([13; 16], 1),
+        )
+        .unwrap();
+        store
+            .submit(|tx| {
+                project::ProjectTable::insert(tx, &root())?;
+                for owner in ["ses_owner", "ses_peer"] {
+                    session::SessionTable::insert(tx, &record(owner))?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        store
+    }
+
+    fn file(name: &str) -> String {
+        let digest = "a".repeat(64);
+        format!(
+            r#"{{"mime":"image/png","name":"{name}","content":{{"type":"managed","digest":"{digest}","bytes":70,"path":"attachments/sha256/aa/{digest}"}}}}"#
+        )
+    }
+
+    fn receipt() -> String {
+        let digest = "a".repeat(64);
+        let file = file("original.png");
+        format!(
+            r#"{{"image":{{"uri":"ycoding-attachment://sha256/{digest}","file":{file},"provider":"gpt_image","operation":"generate","width":1,"height":1,"transparent":true}}}}"#
+        )
+    }
+
+    fn tool(name: &str, status: &str, structured: &str) -> String {
+        let error = if status == "error" {
+            r#", "error":{"type":"unknown","message":"failed"}"#
+        } else {
+            ""
+        };
+        format!(
+            r#"{{"type":"tool","id":"outer","name":"{name}","executed":false,"time":{{"created":1,"ran":2}},"state":{{"status":"{status}","input":{{}},"content":[],"structured":{structured}{error}}}}}"#
+        )
+    }
+
+    fn assistant(part: &str) -> session::Message {
+        session::Message {
+            session_id: "ses_owner".into(),
+            type_: "assistant".into(),
+            data: parse_json(&format!(
+                r#"{{"time":{{"created":1}},"agent":"build","model":{{"providerID":"local","id":"fixture"}},"content":[{part}]}}"#
+            ))
+            .unwrap(),
+            ..message("msg_image", 1)
+        }
+    }
+
+    fn put(store: &Store, message: session::Message) {
+        store
+            .submit(move |tx| session::MessageTable::put(tx, &message))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    fn nested() -> String {
+        let receipt = receipt()
+            .replace("gpt_image", "nano_banana")
+            .replace("generate", "edit");
+        format!(
+            r#"{{"toolCalls":[{{"id":"inner","index":0,"name":"image_gen","tool":"image_gen","status":"completed","input":{{}},"structured":{receipt}}}]}}"#
+        )
+    }
+
+    fn descriptor(name: &str) -> FileAttachment {
+        FileAttachment::decode(&parse_json(&file(name)).unwrap()).unwrap()
+    }
+
+    fn generated(store: &Store, owner: &str) -> Option<(FileAttachment, LosslessString)> {
+        let statement = store.client().read_statement(4);
+        let snapshot = statement.client().snapshot().unwrap();
+        let result = attachment::generated(&snapshot, &owner.into(), &hash()).unwrap();
+        let usage = statement.usage();
+        assert!(!usage.tables.contains_key(session::MessageTable::NAME));
+        assert!(!usage.tables.contains_key(session::PendingTable::NAME));
+        result
+    }
+
+    fn find(store: &Store, owner: &str) -> Option<FileAttachment> {
+        attachment::find(&store.snapshot().unwrap(), &owner.into(), &hash()).unwrap()
+    }
+
+    #[test]
+    fn completed_local_result_belongs_only_to_its_session() {
+        let store = store();
+        let row = assistant(&tool("image_gen", "completed", &receipt()));
+        row.info().unwrap();
+        put(&store, row.clone());
+        let expected = descriptor("original.png");
+        assert_eq!(find(&store, "ses_peer"), None);
+        assert_eq!(generated(&store, "ses_peer"), None);
+        assert_eq!(find(&store, "ses_owner"), Some(expected.clone()));
+        assert_eq!(
+            generated(&store, "ses_owner"),
+            Some((expected, "gpt_image".into()))
+        );
+        store
+            .submit(move |tx| {
+                tx.delete::<session::MessageTable>(&session::MessageTable::primary_key(&row))
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(find(&store, "ses_owner"), None);
+        assert_eq!(generated(&store, "ses_owner"), None);
+    }
+
+    #[test]
+    fn completed_child_survives_running_completed_or_failed_execute() {
+        let store = store();
+        for status in ["running", "completed", "error"] {
+            let row = assistant(&tool("execute", status, &nested()));
+            row.info().unwrap();
+            put(&store, row);
+            let found = find(&store, "ses_owner");
+            assert_eq!(found.unwrap().name, Some("original.png".into()), "{status}");
+            assert_eq!(
+                generated(&store, "ses_owner"),
+                Some((descriptor("original.png"), "nano_banana".into())),
+                "{status}"
+            );
+        }
+        put(&store, assistant(&tool("execute", "completed", "{}")));
+        assert_eq!(find(&store, "ses_owner"), None);
+        assert_eq!(generated(&store, "ses_owner"), None);
+    }
+
+    #[test]
+    fn user_reuse_never_creates_or_overrides_generated_identity() {
+        let store = store();
+        let row = assistant(&tool("image_gen", "completed", &receipt()));
+        put(&store, row.clone());
+        let data = parse_json(&format!(
+            r#"{{"text":"reuse","time":{{"created":2}},"files":[{}],"structured":{}}}"#,
+            file("renamed.png"),
+            receipt()
+        ))
+        .unwrap();
+        let user = session::Message {
+            session_id: "ses_owner".into(),
+            type_: "user".into(),
+            data,
+            ..message("msg_user", 2)
+        };
+        let pending = session::Pending {
+            session_id: user.session_id.clone(),
+            type_: user.type_.clone(),
+            data: user.data.clone(),
+            ..input("msg_user", 2)
+        };
+        store
+            .submit(move |tx| session::admit(tx, &pending))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let original = Some((descriptor("original.png"), "gpt_image".into()));
+        assert_eq!(generated(&store, "ses_owner"), original);
+        store
+            .submit(move |tx| session::promote(tx, &user))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(generated(&store, "ses_owner"), original);
+        assert_eq!(find(&store, "ses_owner"), Some(descriptor("original.png")));
+        store
+            .submit(move |tx| {
+                tx.delete::<session::MessageTable>(&session::MessageTable::primary_key(&row))
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(generated(&store, "ses_owner"), None);
+        assert_eq!(find(&store, "ses_owner"), Some(descriptor("renamed.png")));
+    }
+
+    #[test]
+    fn deleting_one_session_keeps_the_peers_own_provider_and_file() {
+        let store = store();
+        let direct = tool("image_gen", "completed", &receipt());
+        let other = tool(
+            "execute",
+            "completed",
+            &nested().replace("original.png", "peer.png"),
+        );
+        put(&store, assistant(&direct));
+        put(
+            &store,
+            session::Message {
+                session_id: "ses_peer".into(),
+                id: "msg_peer".into(),
+                ..assistant(&other)
+            },
+        );
+        let peer = Some((descriptor("peer.png"), "nano_banana".into()));
+        assert_eq!(generated(&store, "ses_peer"), peer);
+        assert_eq!(
+            generated(&store, "ses_owner"),
+            Some((descriptor("original.png"), "gpt_image".into()))
+        );
+        store
+            .submit(|tx| session::delete(tx, &"ses_owner".into()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(generated(&store, "ses_owner"), None);
+        assert_eq!(find(&store, "ses_owner"), None);
+        assert_eq!(generated(&store, "ses_peer"), peer);
+        assert_eq!(find(&store, "ses_peer"), Some(descriptor("peer.png")));
+    }
+
+    #[test]
+    fn untrusted_or_unsettled_content_does_not_grant_read_access() {
+        let store = store();
+        let direct = tool("image_gen", "completed", &receipt());
+        let calls = nested();
+        let mut invalid = vec![
+            tool("read", "completed", &receipt()),
+            tool("execute", "completed", &receipt()),
+            tool("image_gen", "running", &receipt()),
+            tool("image_gen", "error", &receipt()),
+            direct.replace("\"executed\":false", "\"executed\":true"),
+            direct.replace("\"executed\":false,", ""),
+            direct.replace("\"image\":", "\"error\":true,\"image\":"),
+            direct.replace("\"structured\":", "\"structured\":{},\"result\":"),
+            direct.replace(
+                "\"input\":{},\"content\":[],\"structured\":",
+                "\"structured\":{},\"content\":[],\"input\":",
+            ),
+            tool("execute", "completed", &calls.replace("completed", "error")),
+            tool(
+                "execute",
+                "completed",
+                &calls.replace("completed", "running"),
+            ),
+            tool("execute", "completed", &calls.replace("\"index\":0,", "")),
+            tool(
+                "execute",
+                "completed",
+                &calls.replace("\"index\":0", "\"index\":0,\"executed\":true"),
+            ),
+            tool(
+                "execute",
+                "completed",
+                &calls.replace("\"tool\":\"image_gen\"", "\"tool\":\"other\""),
+            ),
+            tool(
+                "execute",
+                "completed",
+                &calls.replace("\"name\":\"image_gen\"", "\"name\":\"other\""),
+            ),
+            tool("execute", "completed", &calls).replace("\"executed\":false", "\"executed\":true"),
+            tool("read", "completed", &calls),
+        ];
+        for (from, to) in [
+            ("gpt_image", "other"),
+            ("generate", "save"),
+            (
+                "ycoding-attachment://sha256/a",
+                "ycoding-attachment://sha256/b",
+            ),
+            ("attachments/sha256/aa/", "attachments/sha256/bb/"),
+            ("image/png", "text/plain"),
+            ("\"bytes\":70", "\"bytes\":0"),
+            ("\"bytes\":70", "\"bytes\":20971521"),
+            ("\"width\":1", "\"width\":0"),
+            ("\"height\":1", "\"height\":1.5"),
+            ("\"transparent\":true", "\"transparent\":\"true\""),
+        ] {
+            assert!(direct.contains(from));
+            invalid.push(direct.replace(from, to));
+        }
+        for (index, part) in invalid.iter().enumerate() {
+            put(&store, assistant(part));
+            assert_eq!(find(&store, "ses_owner"), None, "case {index}");
+            assert_eq!(generated(&store, "ses_owner"), None, "case {index}");
+        }
+        let mut user = assistant(&direct);
+        user.type_ = "user".into();
+        put(&store, user);
+        assert_eq!(find(&store, "ses_owner"), None);
+        assert_eq!(generated(&store, "ses_owner"), None);
+    }
+}
+
 #[test]
 fn session_delete_cascades_messages_but_not_nonreferences() {
     let store = store();
@@ -580,6 +883,11 @@ fn session_delete_cascades_messages_but_not_nonreferences() {
                 },
             )?;
             for name in [
+                r#"video-job:"s":vid_11111111111111111111111111111111"#,
+                r#"video-job:"ss":vid_11111111111111111111111111111111"#,
+                r#"video-job:"s":vid_22222222222222222222222222222222"#,
+                "video-active:vid_22222222222222222222222222222222",
+                "video-active:vid_33333333333333333333333333333333",
                 r#"voice-wake:"s":1"#,
                 r#"voice-wake:"s":2"#,
                 r#"voice-wake:"ss":1"#,
@@ -594,7 +902,23 @@ fn session_delete_cascades_messages_but_not_nonreferences() {
         .unwrap();
     let snapshot = store.snapshot().unwrap();
     for (name, kept) in [
+        (
+            r#"video-job:"s":vid_11111111111111111111111111111111"#,
+            false,
+        ),
+        (
+            r#"video-job:"ss":vid_11111111111111111111111111111111"#,
+            true,
+        ),
         (r#"voice-wake:"s":1"#, false),
+        (
+            r#"video-job:"s":vid_22222222222222222222222222222222"#,
+            false,
+        ),
+        ("video-active:vid_22222222222222222222222222222222", false),
+        ("video-active:vid_33333333333333333333333333333333", true),
+        ("video-retired:vid_22222222222222222222222222222222", true),
+        ("video-retired:vid_33333333333333333333333333333333", false),
         (r#"voice-wake:"s":2"#, false),
         (r#"voice-wake:"ss":1"#, true),
     ] {

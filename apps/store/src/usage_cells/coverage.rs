@@ -19,6 +19,7 @@ const MARKER: &[u8] = b"usage_coverage_v1";
 const CONVERTED: &[u8] = &[1];
 const ALIGNED: &[u8] = &[2];
 const POSITION: &[u8] = b"usage_coverage_position_v1";
+const MEASURED_POSITION: &[u8] = b"usage_measurement_position_v2";
 
 pub(crate) fn current(read: &ReadTransaction) -> Result<bool, Error> {
     Ok(read
@@ -37,6 +38,7 @@ pub(crate) fn mark_converted(write: &WriteTransaction) -> Result<(), Error> {
 pub(crate) fn checkpoint(write: &WriteTransaction, cursor: &[u8]) -> Result<(), Error> {
     let mut table = write.open_table(definition("storage_metadata"))?;
     table.insert(POSITION, cursor)?;
+    table.insert(MEASURED_POSITION, cursor)?;
     if table
         .get(MARKER)?
         .is_none_or(|value| value.value() != ALIGNED)
@@ -57,11 +59,28 @@ pub(super) fn foreign_projection(read: &ReadTransaction) -> Result<bool, Error> 
     let Some(saved) = metadata.get(POSITION)? else {
         return Ok(false);
     };
+    if metadata
+        .get(MEASURED_POSITION)?
+        .is_some_and(|measured| measured.value() != saved.value())
+    {
+        return Ok(true);
+    }
     let cursor = read.open_table(definition(crate::analytics::facts::CursorTable::NAME))?;
     let key = crate::tuple_key(&[crate::KeyPart::String(&super::CONSUMER.into())]);
     Ok(cursor
         .get(key.as_slice())?
         .is_some_and(|row| row.value() != saved.value()))
+}
+
+pub(crate) fn has_entries(read: &ReadTransaction) -> Result<bool, Error> {
+    let lower = [0, 1];
+    let upper = [0, TABLES.len() as u8 + 1];
+    Ok(read
+        .open_table(definition("storage_metadata"))?
+        .range(lower.as_slice()..upper.as_slice())?
+        .next()
+        .transpose()?
+        .is_some())
 }
 
 pub(crate) fn key(name: &str, primary: &[u8]) -> Option<[u8; 34]> {
@@ -82,12 +101,18 @@ fn cell(record: &dyn Any) -> Option<&Cell> {
 
 pub(crate) fn encoded(record: Option<&dyn Any>) -> Result<Option<Vec<u8>>, Error> {
     if let Some(cell) = record.and_then(cell)
-        && (cell.counts[18] != 0 || cell.counts[19] != 0 || !cell.amounts[11].is_zero())
+        && (cell.counts[18] != 0
+            || cell.counts[19] != 0
+            || !cell.amounts[11].is_zero()
+            || cell.partial_cost_requests != 0)
     {
         let mut bytes = Vec::new();
         cell.counts[18].encode(&mut bytes)?;
         cell.counts[19].encode(&mut bytes)?;
         cell.amounts[11].encode(&mut bytes)?;
+        if cell.partial_cost_requests != 0 {
+            cell.partial_cost_requests.encode(&mut bytes)?;
+        }
         return Ok(Some(bytes));
     }
     Ok(None)
@@ -165,6 +190,12 @@ pub(crate) fn restore<T: TableSpec>(
         cell.counts[18] = i64::decode(&mut input)?;
         cell.counts[19] = i64::decode(&mut input)?;
         cell.amounts[11] = Decimal::decode(&mut input)?;
+        if !input.is_empty() {
+            cell.partial_cost_requests = i64::decode(&mut input)?;
+            if cell.partial_cost_requests <= 0 {
+                return Err(Error::Incompatible("invalid partial price coverage"));
+            }
+        }
         if !input.is_empty() {
             return Err(Error::Incompatible("invalid Usage coverage"));
         }

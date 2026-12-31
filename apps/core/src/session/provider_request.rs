@@ -13,8 +13,8 @@ use ycoding_schema::{
 use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
     resources::{
-        DiagnosticRequest, DiagnosticRequestTable, Request, RequestTable, Usage,
-        UsageAnalyticsRequest, UsageAnalyticsRequestTable, UsageTable,
+        DiagnosticRequest, DiagnosticRequestTable, Request, RequestMeasurement, RequestTable,
+        Usage, UsageAnalyticsRequest, UsageAnalyticsRequestTable, UsageTable,
     },
     session::{
         Document, SessionTable, TaskTable,
@@ -312,6 +312,79 @@ pub struct Pending {
     pub(crate) instruction_reset: bool,
     pub usage_anchor: Option<usage_anchor::Ref>,
     _activity: Arc<usage_activity::Contribution>,
+    exposure:
+        Arc<std::sync::Mutex<std::collections::BTreeMap<u32, super::recall::ContextEvidence>>>,
+    final_context: Option<super::recall::ContextEvidence>,
+    usage: Option<super::usage::AttemptUsage>,
+}
+
+impl Pending {
+    pub(crate) fn record_exposure(&self, attempt: u32, context: super::recall::ContextEvidence) {
+        if attempt == 0 {
+            return;
+        }
+        let mut attempts = self.exposure.lock().unwrap_or_else(|e| e.into_inner());
+        attempts.entry(attempt).or_insert(context);
+        if attempts.len() > provider_request::MAX_CONTEXT_ATTEMPTS {
+            attempts.pop_first();
+        }
+    }
+
+    pub(crate) fn with_context(mut self, context: super::recall::ContextEvidence) -> Self {
+        self.final_context = Some(context);
+        self
+    }
+
+    pub(crate) fn with_usage(mut self, usage: super::usage::AttemptUsage) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
+    fn measured(&self, fields: ObjectEncoder, attempts: u32) -> ObjectEncoder {
+        let Some(usage) = self.usage else {
+            return fields;
+        };
+        if attempts > 0
+            && let Some(context) = self.final_context
+        {
+            self.record_exposure(attempts, context);
+        }
+        let tracked = self.exposure.lock().unwrap_or_else(|e| e.into_inner());
+        let exposures = tracked
+            .range(..=attempts)
+            .map(|(&ordinal, context)| {
+                let channel = |count: super::recall::ContextCount| {
+                    (count != super::recall::ContextCount::default()).then(|| {
+                        ObjectEncoder::new()
+                            .field("fresh", &f64::from(count.fresh))
+                            .field("replayed", &f64::from(count.replayed))
+                            .field("retained", &f64::from(count.retained))
+                            .field("tokens", &f64::from(count.tokens))
+                            .finish()
+                    })
+                };
+                ObjectEncoder::new()
+                    .field("attempt", &f64::from(ordinal))
+                    .optional("recall", &context.recall)
+                    .optional("harness", &context.harness)
+                    .optional("memory", &channel(context.memory))
+                    .optional("skills", &channel(context.skills))
+                    .optional("lessons", &channel(context.lessons))
+                    .optional("notice", &channel(context.notice))
+                    .optional("delegated", &channel(context.delegated))
+                    .optional("other", &channel(context.other))
+                    .field("withheld", &f64::from(context.withheld))
+                    .field("dropped", &f64::from(context.dropped))
+                    .finish()
+            })
+            .collect::<Vec<_>>();
+        fields
+            .field("measurementVersion", &2.0)
+            .field("exposures", &exposures)
+            .field("pricedAttempts", &f64::from(usage.priced_attempts))
+            .field("reportedAttempts", &f64::from(usage.reported_attempts))
+            .optional("knownCost", &usage.known_cost)
+    }
 }
 
 pub struct Completion<'a> {
@@ -450,6 +523,9 @@ impl Service {
             })?
             .await?;
         Ok(Pending {
+            exposure: Default::default(),
+            final_context: None,
+            usage: None,
             _activity: Arc::new(usage_activity::request(
                 &self.client,
                 session,
@@ -601,11 +677,13 @@ pub fn recorded_fields(
     pending: &Pending,
     completion: &Completion,
 ) -> Result<JsonValue, Error> {
-    Ok(
-        request_fields(begin, &pending.id, pending.request, completion)
-            .optional("usageAnchor", &pending.usage_anchor)
-            .finish(),
-    )
+    Ok(pending
+        .measured(
+            request_fields(begin, &pending.id, pending.request, completion),
+            completion.attempts,
+        )
+        .optional("usageAnchor", &pending.usage_anchor)
+        .finish())
 }
 
 pub(crate) fn request_fields(
@@ -631,7 +709,7 @@ pub(crate) fn request_fields(
         .field("systemDigest", begin.system_digest.as_str())
         .field("toolDigest", begin.tool_digest.as_str())
         .field("request", &(request as f64))
-        .field("attempts", &(completion.attempts.max(1) as f64))
+        .field("attempts", &f64::from(completion.attempts))
         .field("invalidation", completion.invalidation)
         .field("continuation", completion.continuation)
         .optional("cacheReadReported", &completion.cache_read_reported)
@@ -642,6 +720,65 @@ pub(crate) fn request_fields(
         .optional("cost", &completion.cost)
         .field("tokens", completion.tokens)
         .field("time", &(completion.time as f64))
+}
+
+pub(super) fn limit_timing(
+    tx: &mut Write<'_>,
+    kind: &LosslessString,
+    data: &JsonValue,
+) -> Result<Option<JsonValue>, Error> {
+    if !matches!(
+        kind.as_str(),
+        Some(
+            "session.provider.request.recorded.1"
+                | "session.provider.request.recorded.2"
+                | "session.provider.request.recorded.3"
+        )
+    ) {
+        return Ok(None);
+    }
+    let JsonValue::Object(fields) = data else {
+        return Ok(None);
+    };
+    let Some(JsonValue::Object(timing)) = fields.get(&"timing".into()) else {
+        return Ok(None);
+    };
+    let Some(raw_time) = fields.get(&"time".into()) else {
+        return Ok(None);
+    };
+    let at = ycoding_schema::schema::DateTimeUtcFromMillis::decode(raw_time)
+        .map_err(record_error)?
+        .epoch_millis();
+    let consent =
+        tx.get::<ycoding_store::resources::ConsentTable>(&tuple_key(&[KeyPart::I64(1)]))?;
+    let historical = consent.as_ref().is_some_and(|row| row.decided_at > at);
+    if !historical
+        && consent.is_some_and(|row| {
+            row.enabled == 1
+                && row.decided_at >= 0
+                && row.notice_version == ycoding_schema::telemetry::CURRENT_NOTICE_VERSION
+        })
+    {
+        return Ok(None);
+    }
+    let private = ["firstOutputMs", "totalMs", "retryWaitMs"];
+    if !historical
+        && !private
+            .iter()
+            .any(|name| timing.get(&(*name).into()).is_some())
+    {
+        return Ok(None);
+    }
+    let mut fields = fields.clone();
+    if let Some(JsonValue::Object(timing)) = fields.get_mut(&"timing".into()) {
+        for name in private {
+            timing.remove(&name.into());
+        }
+        if historical || timing.is_empty() {
+            fields.remove(&"timing".into());
+        }
+    }
+    Ok(Some(JsonValue::Object(fields)))
 }
 
 pub(crate) fn apply(
@@ -668,7 +805,7 @@ pub(crate) fn apply(
     let continuation: LosslessString = object.field("continuation").map_err(record_error)?;
     let source: LosslessString = object.field("source").map_err(record_error)?;
     let attempts: i64 = object
-        .field::<ycoding_schema::schema::PositiveInt>("attempts")
+        .field::<ycoding_schema::schema::NonNegativeInt>("attempts")
         .map_err(record_error)?
         .get();
     let reported: Option<bool> = object.optional("cacheReadReported").map_err(record_error)?;
@@ -695,7 +832,12 @@ pub(crate) fn apply(
         .map(Document::from_domain)
         .transpose()?;
     let model_document = Document::from_domain(&model)?;
-    let tokens_document = Document::from_domain(&tokens)?;
+    let mut tokens_document = Document::from_domain(&tokens)?;
+    let measurement = RequestMeasurement::from_fields(object).map_err(record_error)?;
+    let known_cost = measurement.as_ref().and_then(|value| value.known_cost);
+    if let Some(measurement) = measurement {
+        tokens_document = measurement.attach(tokens_document);
+    }
     let timing_document = timing.as_ref().map(Document::from_domain).transpose()?;
     let cost = cost.filter(|_| usage_reported != Some(0));
     let cost_value = cost.as_ref().map(|cost| cost.get());
@@ -811,10 +953,9 @@ pub(crate) fn apply(
     usage.helpers += i64::from(!step);
     usage.continued += i64::from(continuation.as_str() == Some("continued"));
     usage.fallback += i64::from(continuation.as_str() == Some("fallback"));
-    usage.cost = match (usage.cost, cost.as_ref()) {
-        (current, None) => current,
-        (current, Some(cost)) => Some(current.unwrap_or(0.0) + cost.get()),
-    };
+    if let Some(amount) = cost_value.or(known_cost) {
+        *usage.cost.get_or_insert(0.0) += amount;
+    }
     usage.input += tokens.input.get() as i64;
     usage.output += tokens.output.get() as i64;
     usage.reasoning += tokens.reasoning.get() as i64;

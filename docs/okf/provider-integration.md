@@ -30,8 +30,8 @@ sources:
 - id: monitoring-spec
   resource: repo:///specs/operational-monitoring.md
 generated:
-  at: '2026-12-29T14:16:52+00:00'
   by: agent:ycoding
+  at: '2026-12-31T02:36:52+00:00'
 verified: []
 ---
 
@@ -131,6 +131,8 @@ A cache optimization is incomplete if it lowers correctness or hides provider er
 Provider usage diagnostics must not block model execution or expose credentials.[^product-dir]
 
 Operational `model_fallback` counts a committed reroute incident, not a skipped candidate or proof that the replacement answered. Machine-wide prepared provider rows use existing request observations without returning provider or request identifiers; latency and throughput carry their own sample counts. These operational counts do not change routing or replace Session request diagnostics.[^fallback-doc][^monitoring-spec]
+
+Only the `subscription-media` build exposes generation tools. Image dispatch distinguishes `chatgpt-images` and `antigravity-acp-images`. The downstream CLI can perform its own inference. With a compatible extension, Flow records at most one provider request per submitted job; an original can still fail local import after remote completion. An attempt count is not a charge.[^efficiency-doc]
 
 ## Conversational Voice
 

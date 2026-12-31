@@ -25,6 +25,7 @@ pub(crate) async fn authorize(
     environment: &crate::Environment,
     descriptor: &v5::OperationDescriptor,
     request: &v5::Request,
+    via_mcp: bool,
 ) -> Result<(), Failure> {
     let caller_location = match descriptor.diagnostic_name.as_str() {
         "project.current" => decode_compatible::<v5::ProjectCurrentRequest>(&request.payload)
@@ -280,13 +281,17 @@ pub(crate) async fn authorize(
             message: "Managed subagents are read-only",
         });
     }
-    if matches!(
-        descriptor.diagnostic_name.as_str(),
-        "session.pin" | "session.unpin"
-    ) && !managed
+    if matches!(operation, "session.pin" | "session.unpin")
+        && !managed
+        && (via_mcp || info.parent_id.is_some())
     {
         return Err(Failure::Forbidden(
-            "Only managed children may be pinned remotely".into(),
+            if via_mcp {
+                "MCP can only pin or unpin managed children"
+            } else {
+                "Side chats cannot be pinned remotely"
+            }
+            .into(),
         ));
     }
     if let Some(parent) = &info.parent_id {

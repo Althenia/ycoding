@@ -18,6 +18,8 @@ It does not own tool execution or permission decisions (`../tools`), guardrail c
 | `voice.rs` | Bound root or active Project Master eligibility, transactional role and pause checks, synthetic voice work admission by trusted utterance identity, exact-turn steering and interruption, pending withdrawal and wake-failure reconciliation. |
 | `run_coordinator.rs`, `execution.rs`, `execution/interrupted.rs` | One drain per Session, wakes, the process-global `Execution`, settlement of interrupted runs. |
 | `runner/` | The only prompt loop ([guide](./runner/AGENTS.md)). |
+| `history/` | Model-facing exact lookup, request and page budgets, validated receipt reuse and bounded progress. |
+| `refinement.rs`, `refinement/`, `harness_config.rs` | Operator trial policy, committed task checks, proposals and execution, shared budget, retained evidence without automatic promotion, recovery and rollback ([Harness²](../../../../docs/harness.md#bounded-experiments)). |
 | `projector.rs`, `store.rs`, `index.rs`, `history.rs`, `live_state.rs` | Event to row projection, the store `Service`, lock-free `SessionIndex` (`ArcSwapOption<SessionIndexSnapshot>`), history reads. |
 | `draft.rs` | Contiguous visible text checkpoints, interruption recovery and transactional retirement, separate from context compaction. |
 | `store/projection/journal.rs` | Partitioned derived changes, bounded retention, gap markers and recovery checkpoints. |

@@ -85,7 +85,7 @@ pub struct Service {
 }
 
 impl Service {
-    fn locked<T>(
+    pub(crate) fn locked<T>(
         &self,
         target: &Target,
         operation: impl FnOnce() -> std::result::Result<T, Error>,

@@ -41,9 +41,11 @@ sources:
   resource: repo:///specs/desktop.md#native-management-contracts
 - id: review-wire
   resource: repo:///specs/wire-operation-inventory.md#engineering-review
+- id: private-controls
+  resource: repo:///specs/wire-operation-inventory.md#additive-frontend-boundary-operations
 generated:
   by: agent:ycoding
-  at: '2026-12-29T23:35:43+00:00'
+  at: '2026-12-30T20:19:52+00:00'
 verified: []
 ---
 
@@ -68,6 +70,8 @@ The connector’s status control and `session.status` use the same bounded root 
 `session.artifact.resolve` and `session.artifact.list` locate files and page directories on the producing runtime. `session.artifact.read` returns revision-bound ranges up to 1 MiB. Task evidence requires recorded ownership and a scoped grant; a managed worktree resolves only while its owning Session’s repository registers it; any other path outside the owning Session’s directory needs the owning Session’s `external_directory` permission; paths in messages grant nothing. Unix traversal refuses symlinks.[^artifact-ranges]
 
 `session.subagent.list` reports the active count for all direct children of the requested parent, not just the current page. Web and Desktop report running shells separately, qualifying incomplete owner coverage or a truncated list without treating missing data as zero.[^spec-session]
+
+`session.subagent.removeFinished` (4135) and `cue.profile` (4136) require a matching local client. Neither is a Remote or MCP method. The removal receipt binds the ordered targets and command; `receiptOnly` reconciles a lost reply without a new selection. Profile status reads the bound root Session’s scope without installing anything.[^private-controls][^spec-session]
 
 ## Connected Context
 
@@ -165,6 +169,7 @@ Voice uses authenticated tracks outside ordinary operation dispatch. The relay c
 [^arch-doc]: repo:///docs/architecture.md
 [^spec-session]: repo:///specs/session.md
 [^artifact-ranges]: repo:///docs/runtime.md#transcript-history
+[^private-controls]: repo:///specs/wire-operation-inventory.md#additive-frontend-boundary-operations
 [^runtime-doc]: repo:///docs/runtime.md#rendering-guarantees
 [^harness-doc]: repo:///docs/harness.md
 [^desktop-chat]: repo:///specs/desktop.md#chat-workspace

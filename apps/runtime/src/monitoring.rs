@@ -9,6 +9,25 @@ use ycoding_protocol::v5;
 const MAX_INTEGER: u64 = 9_007_199_254_740_991;
 const STALE_MS: u64 = 120_000;
 
+fn rpc_label(rpc: operations::Rpc) -> Option<&'static str> {
+    static LABELS: std::sync::LazyLock<std::collections::BTreeMap<u32, [String; 2]>> =
+        std::sync::LazyLock::new(|| {
+            ycoding_protocol::OPERATIONS
+                .iter()
+                .map(|op| {
+                    (
+                        op.operation_id,
+                        [
+                            format!("local:{}", op.diagnostic_name),
+                            format!("remote:{}", op.diagnostic_name),
+                        ],
+                    )
+                })
+                .collect()
+        });
+    Some(LABELS.get(&rpc.operation)?[usize::from(rpc.remote)].as_str())
+}
+
 fn number(value: u64) -> Result<u64, Failure> {
     if value <= MAX_INTEGER {
         Ok(value)
@@ -99,7 +118,12 @@ pub async fn get(
                         generated_at_ms: None,
                         window_start_ms: None,
                         last_observed_at_ms: Some(number(row.last_observed_at_ms)?),
-                        cohort: row.cohort.map(text).transpose()?,
+                        cohort: row
+                            .rpc
+                            .and_then(rpc_label)
+                            .or(row.cohort)
+                            .map(text)
+                            .transpose()?,
                     })
                 })
                 .collect::<Result<_, Failure>>()?;
@@ -261,4 +285,27 @@ pub async fn get(
             tasks: Some(tasks),
         },
     })
+}
+
+#[test]
+fn all_registered_rpc_labels_are_fixed_bounded_and_distinguish_transport() {
+    let mut seen = std::collections::BTreeSet::new();
+    for op in ycoding_protocol::OPERATIONS.iter() {
+        for remote in [false, true] {
+            let rpc = operations::Rpc {
+                operation: op.operation_id,
+                remote,
+            };
+            assert!(seen.insert(rpc.encode().unwrap()));
+            let label = rpc_label(rpc).unwrap();
+            assert!(label.encode_utf16().count() <= 128);
+            assert_eq!(
+                label.split_once(':'),
+                Some((
+                    if remote { "remote" } else { "local" },
+                    op.diagnostic_name.as_str()
+                ))
+            );
+        }
+    }
 }

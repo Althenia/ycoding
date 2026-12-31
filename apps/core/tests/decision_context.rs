@@ -934,6 +934,7 @@ async fn manual_always_reply_publish_failure_leaves_no_grant_and_no_decision_his
         Err(ycoding_core::process::guardrails::Error::Declined)
     ));
     assert!(durable(&harness.fixture, &root, "session.guardrail.approved.1").is_empty());
+    assert!(durable(&harness.fixture, &root, "session.guardrail.approved.2").is_empty());
     assert!(durable(&harness.fixture, &root, "session.guardrail.decided.1").is_empty());
     assert!(service.status(&root).unwrap().decisions.unwrap().is_empty());
 
@@ -946,10 +947,11 @@ async fn manual_always_reply_publish_failure_leaves_no_grant_and_no_decision_his
         .unwrap();
     settled(second.wait.unwrap()).await.unwrap().release();
 
-    assert_eq!(
-        durable(&harness.fixture, &root, "session.guardrail.approved.1").len(),
-        1
-    );
+    assert!(durable(&harness.fixture, &root, "session.guardrail.approved.1").is_empty());
+    let approvals = durable(&harness.fixture, &root, "session.guardrail.approved.2");
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(text(get(&approvals[0], "execution")), "sandboxed");
+    assert_eq!(get(&approvals[0], "ruleIDs"), &second_req.rule_ids.encode());
     let decided = durable(&harness.fixture, &root, "session.guardrail.decided.1");
     assert_eq!(decided.len(), 1);
     assert_eq!(text(get(&decided[0], "reply")), "always");

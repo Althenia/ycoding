@@ -45,7 +45,7 @@ mod intelligent;
 mod media;
 mod parity;
 pub use evidence::{evidence_journey, sent_context_journey};
-pub use media::media_journey;
+pub use media::{media_journey, video_journey};
 mod history;
 pub use history::history_journey;
 pub use intelligent::{intelligent_journey, lens_journey, probe_journey};
@@ -107,6 +107,8 @@ pub(super) fn sample_account() -> ycoding_client::account::Overview {
 
 type Geometry = BTreeMap<String, [f32; 4]>;
 thread_local! {
+    static TARGET_WINDOW: std::cell::Cell<Option<gpui::WindowId>> = const { std::cell::Cell::new(None) };
+    static RECORD_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static GEOMETRY: RefCell<Option<Geometry>> = const { RefCell::new(None) };
     static JOURNEY_PHASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MIRROR_COMPOSER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -115,10 +117,15 @@ thread_local! {
 }
 
 pub(crate) fn record_paint(name: &str) {
-    PAINTS.with(|paints| paints.borrow_mut().push(name.to_owned()));
+    if RECORD_FRAME.get() {
+        PAINTS.with(|paints| paints.borrow_mut().push(name.to_owned()));
+    }
 }
 
 pub(crate) fn record_wire(name: &str, points: &[(f32, f32)]) {
+    if !RECORD_FRAME.get() {
+        return;
+    }
     WIRES.with(|wires| {
         wires.borrow_mut().insert(
             name.to_owned(),
@@ -135,8 +142,15 @@ pub(crate) fn probing() -> bool {
     GEOMETRY.with(|geometry| geometry.borrow().is_some())
 }
 
-pub(super) fn start_frame() {
+pub(super) fn start_frame(window: &Window) {
     scroll::render_started();
+    let selected = TARGET_WINDOW
+        .get()
+        .is_none_or(|target| target == window.window_handle().window_id());
+    RECORD_FRAME.set(selected);
+    if !selected {
+        return;
+    }
     WIRES.with(|wires| wires.borrow_mut().clear());
     PAINTS.with(|paints| paints.borrow_mut().clear());
     GEOMETRY.with(|geometry| {
@@ -147,10 +161,15 @@ pub(super) fn start_frame() {
 }
 
 pub(crate) fn record(name: &str, bounds: Bounds<gpui::Pixels>) {
+    if !RECORD_FRAME.get() {
+        return;
+    }
     GEOMETRY.with(|geometry| {
         if let Some(bounds_by_name) = geometry.borrow_mut().as_mut() {
             let mut selector = name.to_owned();
-            if name.starts_with("decision-actions:") {
+            if name.starts_with("decision-actions:")
+                || matches!(name, "voice-lab-retry" | "recall-view-context")
+            {
                 let mut occurrence = 1;
                 while bounds_by_name.contains_key(&selector) {
                     occurrence += 1;
@@ -191,10 +210,10 @@ const ATELIER_FIRST_PROMPT: &str =
 const ATELIER_FIRST_ANSWER: &str = "Two boundaries drop a row: the first page when a filter tag changes, and the last page when the cursor equals the final sort key. Both are fixed in the paging module.";
 const ATELIER_PROMPT: &str = "Fix the reverse-sort paging defect, run the virtual scroll test suite and confirm the bundle still tree-shakes.";
 const ATELIER_REPLY: &str = "Reverse sorting now carries the cursor through filter changes. The suite is running and the bundle check waits on one permission.";
-const ATELIER_PATCH: &str = "diff --git a/src/page.ts b/src/page.ts\n--- a/src/page.ts\n+++ b/src/page.ts\n@@ -41,7 +41,9 @@ export function nextPage(cursor: Cursor) {\n   const key = cursor.key\n-  return rows.filter((row) => row.key > key)\n+  return cursor.reverse\n+    ? rows.filter((row) => row.key < key)\n+    : rows.filter((row) => row.key > key)\n }";
+const ATELIER_PATCH: &str = "diff --git a/src/page.ts b/src/page.ts\n--- a/src/page.ts\n+++ b/src/page.ts\n@@ -41,3 +41,5 @@ export function nextPage(cursor: Cursor) {\n   const key = cursor.key\n-  return rows.filter((row) => row.key > key)\n+  return cursor.reverse\n+    ? rows.filter((row) => row.key < key)\n+    : rows.filter((row) => row.key > key)\n }";
 const LEDGER: &str = "/synthetic/home/.ycoding/data/tasks/ses_atelier/ledger.md";
 const LEDGER_PATCH: &str = "--- /synthetic/home/.ycoding/data/tasks/ses_atelier/ledger.md\n+++ /synthetic/home/.ycoding/data/tasks/ses_atelier/ledger.md\n@@ -1,2 +1,4 @@\n # Ledger\n-next: page\n+next: reverse\n+- cursor kept\n+- tests added";
-const ATELIER_SECOND_PATCH: &str = "diff --git a/test/page.test.ts b/test/page.test.ts\n--- a/test/page.test.ts\n+++ b/test/page.test.ts\n@@ -12,3 +12,6 @@ describe(\"nextPage\", () => {\n+  test(\"reverse order keeps the cursor across a filter change\", () => {\n+    expect(nextPage({ key: 9, reverse: true })).toHaveLength(8)\n+  })\n })";
+const ATELIER_SECOND_PATCH: &str = "diff --git a/test/page.test.ts b/test/page.test.ts\n--- a/test/page.test.ts\n+++ b/test/page.test.ts\n@@ -12,1 +12,4 @@ describe(\"nextPage\", () => {\n+  test(\"reverse order keeps the cursor across a filter change\", () => {\n+    expect(nextPage({ key: 9, reverse: true })).toHaveLength(8)\n+  })\n })";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scene {
@@ -235,6 +254,8 @@ enum Scene {
     ReadingTimeline,
     ReadingInspector,
     AtelierFocus,
+    AtelierImages,
+    AtelierVideo,
     AtelierDeferred,
     AtelierFocusDetails,
     AtelierProcessing,
@@ -350,6 +371,8 @@ impl Scene {
             | Self::ReadingOutcomes
             | Self::ReadingMenu
             | Self::AtelierFocus
+            | Self::AtelierImages
+            | Self::AtelierVideo
             | Self::AtelierDeferred
             | Self::AtelierFocusDetails
             | Self::AtelierProcessing
@@ -421,6 +444,8 @@ impl Scene {
             "reading-inspector" => Ok(Self::ReadingInspector),
             "atelier-deferred" => Ok(Self::AtelierDeferred),
             "atelier-focus" => Ok(Self::AtelierFocus),
+            "atelier-images" => Ok(Self::AtelierImages),
+            "atelier-video" => Ok(Self::AtelierVideo),
             "atelier-focus-details" => Ok(Self::AtelierFocusDetails),
             "atelier-processing" => Ok(Self::AtelierProcessing),
             "atelier-processing-board" => Ok(Self::AtelierProcessingBoard),
@@ -484,6 +509,8 @@ impl Scene {
     fn state(self) -> State {
         match self {
             Self::MeetingJourney | Self::MeetingRecapSync => return Self::MeetingReady.state(),
+            Self::AtelierImages => return generated_images(),
+            Self::AtelierVideo => return media::generated_video(None),
             Self::MeetingChat => {
                 let mut state = Self::AtelierFocus.state();
                 let result = serde_json::json!({
@@ -1053,6 +1080,10 @@ impl Scene {
 }
 
 fn fixture_png() -> Vec<u8> {
+    swatch([214, 112, 84])
+}
+
+fn swatch(color: [u8; 3]) -> Vec<u8> {
     const WIDTH: u32 = 320;
     const HEIGHT: u32 = 180;
     let mut raw = Vec::with_capacity((HEIGHT * (1 + WIDTH * 3)) as usize);
@@ -1062,7 +1093,7 @@ fn fixture_png() -> Vec<u8> {
             let grid = x % 40 == 0 || y % 40 == 0;
             let inside = (x as i32 - 190).pow(2) + (y as i32 - 90).pow(2) < 52 * 52;
             let pixel = match (grid, inside) {
-                (_, true) => [214, 112, 84],
+                (_, true) => color,
                 (true, false) => [118, 140, 178],
                 _ => [
                     (28 + x * 40 / WIDTH) as u8,
@@ -1109,6 +1140,56 @@ fn fixture_png() -> Vec<u8> {
     chunk(&mut png, b"IDAT", &zlib);
     chunk(&mut png, b"IEND", &[]);
     png
+}
+
+fn generated_images() -> State {
+    use serde_json::json;
+    let mut state = evidence::recorded();
+    state.chat.captured_origins = Read::Unavailable;
+    let session = state.chat.session.as_mut().unwrap();
+    session.title = "Amber and blue studies".into();
+    if let Read::Ready(sessions) = &mut state.sessions {
+        sessions.value.items = vec![session.clone()];
+    }
+    let mut image = |bytes: Vec<u8>, provider: &str, operation: &str| {
+        let digest: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let result = json!({"image":{
+            "uri":format!("ycoding-attachment://sha256/{digest}"),
+            "file":{"name":"study.png","mime":"image/png","content":{
+                "type":"managed","digest":digest,"bytes":bytes.len(),
+                "path":format!("attachments/sha256/{}/{digest}",&digest[..2])}},
+            "provider":provider,"operation":operation,"width":320,"height":180,"transparent":false
+        }});
+        state.chat.image_previews.push(ui::ImagePreview {
+            revision: 1,
+            session_id: SESSION_ID.into(),
+            message_id: "msg_art".into(),
+            digest,
+            status: ui::ImageStatus::Ready {
+                mime: "image/png".into(),
+                bytes: bytes.into(),
+            },
+        });
+        result
+    };
+    let original = image(fixture_png(), "gpt_image", "generate");
+    let edit = image(swatch([46, 133, 238]), "nano_banana", "edit");
+    let raw = json!({"session":{"id":SESSION_ID},"sourceEpoch":"images","watermark":{"aggregateID":SESSION_ID,"seq":2},"messages":[
+        {"id":"msg_request","type":"user","time":{"created":1000},"text":"Create an amber sun on a grid with GPT Image. Use Nano Banana to make a blue copy."},
+        {"id":"msg_art","type":"assistant","agent":"YCoding","time":{"created":2000,"completed":4000},"content":[
+            {"type":"tool","name":"image_gen","id":"draw","executed":false,"state":{"status":"completed","input":{},"structured":original}},
+            {"type":"tool","name":"execute","id":"code","executed":false,"state":{"status":"completed","input":{},"structured":{"toolCalls":[
+                {"id":"edit","index":0,"name":"image_gen","tool":"image_gen","status":"completed","structured":edit}
+            ]}}}
+        ]}
+    ]});
+    let page = workspace::transcript_paging::Page::parse(&raw, SESSION_ID).unwrap();
+    history::install(&mut state, page, 1, 0).unwrap();
+    state
 }
 
 fn fixture_context() -> Read<model::Context> {
@@ -1754,6 +1835,7 @@ pub(super) fn draw_scene(
     cx: &mut gpui::AsyncApp,
 ) -> Result<(), String> {
     cx.update_window(handle, |_, window, cx| {
+        TARGET_WINDOW.set(Some(handle.window_id()));
         window.simulate_next_frame(cx);
         window.refresh();
         window.draw(cx).clear(cx);
@@ -2258,6 +2340,16 @@ pub fn capture_frames(
                 *result.borrow_mut() = capture.map_err(|error| error.to_string()).and_then(
                     |(viewport, scale, docked, desktop_view, display, listing, image, mark_font)| {
                         let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone());
+                        if scene == Scene::AtelierImages {
+                            let items = geometry.as_ref().ok_or("Missing image geometry")?;
+                            for (call, expected) in [("draw", [214u8, 112, 84]), ("code", [46, 133, 238])] {
+                                let [x, y, w, h] = *items.get(&format!("generated-image-msg_art-{call}-0")).ok_or("Missing generated thumbnail")?;
+                                let pixel = image.get_pixel_checked(((x + w * 0.6) * scale) as u32, ((y + h / 2.) * scale) as u32).ok_or("Generated thumbnail outside the viewport")?;
+                                if (0..3).any(|i| pixel[i].abs_diff(expected[i]) > 24) {
+                                    return Err(format!("{call} did not paint its expected original: {pixel:?}"));
+                                }
+                            }
+                        }
                         let gutter_dot = geometry.as_ref().and_then(|items| {
                             if scene != Scene::AtelierProcessingBoard {
                                 return None;
@@ -3259,6 +3351,7 @@ fn run_click_journey(
             .join("layout.json");
         let init = result.clone();
         let window = match cx.open_window(scene_window(bounds), move |window, cx| {
+            window.resize(window_size);
             cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
                 Ok(mut desktop) => {
                     desktop.appearance = presentation::Presentation {
@@ -3295,6 +3388,12 @@ fn run_click_journey(
                     let Some(desktop) = root.0.as_mut() else {
                         return Some(Err("click journey desktop did not initialize".into()));
                     };
+                    let actual = window.viewport_size();
+                    if actual != window_size {
+                        return Some(Err(format!(
+                            "Click journey requested {width}x{height}, got {actual:?}"
+                        )));
+                    }
                     tick(desktop, window, cx)
                 });
                 match step {

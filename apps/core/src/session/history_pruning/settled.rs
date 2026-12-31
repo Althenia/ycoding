@@ -542,7 +542,11 @@ fn dispensable(
     let session = &event.aggregate_id;
     if matches!(
         event.type_.as_str(),
-        Some("session.provider.request.recorded.1" | "session.provider.request.recorded.2")
+        Some(
+            "session.provider.request.recorded.1"
+                | "session.provider.request.recorded.2"
+                | "session.provider.request.recorded.3"
+        )
     ) {
         let Some(JsonValue::String(id)) = field(&event.data, "id") else {
             return Ok(false);
@@ -588,7 +592,9 @@ fn is_dispensable<R: ReadStore + ?Sized>(
     }
     if matches!(
         kind,
-        "session.provider.request.recorded.1" | "session.provider.request.recorded.2"
+        "session.provider.request.recorded.1"
+            | "session.provider.request.recorded.2"
+            | "session.provider.request.recorded.3"
     ) {
         let Some(JsonValue::String(id)) = field(&event.data, "id") else {
             return Ok(false);

@@ -22,7 +22,7 @@ use ycoding_schema::{LosslessString, session, session_review};
 use ycoding_store::{
     Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, WeakClient,
     project::{DirectoryTable, ProjectTable},
-    resources::{Shell, ShellTable},
+    resources::{ExternalInvocation, ExternalInvocationTable, Shell, ShellTable},
     session::{
         Event, EventTable, NotificationTable, PendingTable, Session, SessionTable, Task, TaskTable,
     },
@@ -35,7 +35,7 @@ const SESSION_INDEX_SCHEMA_VERSION: u32 = 1;
 const EXECUTION_STARTED: &str = "session.execution.started.1";
 const EXECUTION_FAILED: &str = "session.execution.failed.1";
 const RESTART_LOST_PREFIX: &str = "evt_task_restart_lost_";
-const PROJECTED_TABLES: [&str; 7] = [
+const PROJECTED_TABLES: [&str; 8] = [
     ProjectTable::NAME,
     DirectoryTable::NAME,
     SessionTable::NAME,
@@ -43,6 +43,7 @@ const PROJECTED_TABLES: [&str; 7] = [
     PendingTable::NAME,
     NotificationTable::NAME,
     ShellTable::NAME,
+    ExternalInvocationTable::NAME,
 ];
 /// Past this many recorded keys and events, recovery rebuilds again instead
 /// of re-applying the backlog.
@@ -768,6 +769,27 @@ impl PendingInputs {
 }
 
 #[derive(Clone, Default)]
+struct ResourceIndex {
+    owners: CowBTreeMap<LosslessString, LosslessString>,
+    by_session: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+}
+
+impl ResourceIndex {
+    fn update(&mut self, id: LosslessString, owner: Option<LosslessString>) {
+        if self.owners.get(&id) == owner.as_ref() {
+            return;
+        }
+        if let Some(previous) = self.owners.remove(&id) {
+            remove_from_cow_set_map(&mut self.by_session, &previous, &id);
+        }
+        if let Some(session) = owner {
+            self.owners.insert(id.clone(), session.clone());
+            insert_into_cow_set_map(&mut self.by_session, session, id);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct StatusPartition {
     pub active_goal_sessions: CowBTreeSet<LosslessString>,
     pub pending_sessions: CowBTreeSet<LosslessString>,
@@ -786,9 +808,48 @@ pub struct StatusPartition {
     pending_inputs: CowBTreeMap<LosslessString, PendingInputs>,
     lost_shell_records: CowBTreeMap<LosslessString, LostShellRecord>,
     lost_shells_by_session: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+    owned_shells: ResourceIndex,
+    external_work: ResourceIndex,
+    undelivered_by_task: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+    incomplete_ownership: bool,
 }
 
 impl StatusPartition {
+    fn track_invocation(&mut self, row: ExternalInvocation) {
+        let held = matches!(
+            row.state.as_str(),
+            Some("admitted" | "dispatched" | "outcome_unknown")
+        );
+        self.external_work
+            .update(row.id, row.target_session_id.filter(|_| held));
+    }
+
+    fn notify(&mut self, id: LosslessString, notification: UndeliveredNotification) {
+        self.forget_notification(&id);
+        insert_into_cow_set_map(
+            &mut self.undelivered_by_task,
+            notification.task_session_id.clone(),
+            id.clone(),
+        );
+        self.undelivered_notifications.insert(id, notification);
+    }
+
+    fn forget_notification(&mut self, id: &LosslessString) {
+        if let Some(previous) = self.undelivered_notifications.remove(id) {
+            remove_from_cow_set_map(&mut self.undelivered_by_task, &previous.task_session_id, id);
+        }
+    }
+
+    pub(super) fn has_notification_hold(&self, id: &LosslessString) -> bool {
+        self.undelivered_by_task.contains_key(id)
+    }
+
+    pub(super) fn has_owned_work(&self, id: &LosslessString) -> bool {
+        self.incomplete_ownership
+            || self.owned_shells.by_session.contains_key(id)
+            || self.external_work.by_session.contains_key(id)
+    }
+
     fn has_any_durable_sources(&self) -> bool {
         !self.active_tasks.is_empty()
             || !self.undelivered_notifications.is_empty()
@@ -1031,6 +1092,17 @@ pub struct ReviewsPartition {
 }
 
 impl ReviewsPartition {
+    pub(super) fn retirement_blocked(&self, id: &LosslessString, latest: i64) -> bool {
+        match self.reviews_by_session.get(id) {
+            None => latest != -1,
+            Some(reviews) => {
+                reviews.last_seq != latest
+                    || reviews.open_count != 0
+                    || reviews.items.values().any(Folded::is_stopped_recovery)
+            }
+        }
+    }
+
     fn items(&self, id: &LosslessString) -> impl DoubleEndedIterator<Item = &Folded> + Clone {
         self.reviews_by_session
             .get(id)
@@ -1778,6 +1850,7 @@ struct CatalogSupport {
     pending: bool,
     event: bool,
     shell: bool,
+    external: bool,
     group: bool,
     projects: bool,
     directories: bool,
@@ -1793,6 +1866,7 @@ impl CatalogSupport {
             pending: has(PendingTable::NAME),
             event: has(EventTable::NAME),
             shell: has(ShellTable::NAME),
+            external: has(ExternalInvocationTable::NAME),
             group: has(ycoding_store::coordination::GroupTable::NAME),
             projects: has(ProjectTable::NAME),
             directories: has(DirectoryTable::NAME),
@@ -1895,6 +1969,9 @@ impl FactHold {
     }
 }
 
+type ResourceProbe = dyn Fn(&session::Id) -> bool + Send + Sync;
+pub(super) type TaskGate = Arc<async_lock::RwLock<()>>;
+
 pub struct SessionIndex {
     client: WeakClient,
     fact_holds: Mutex<Vec<Weak<AtomicI64>>>,
@@ -1912,6 +1989,9 @@ pub struct SessionIndex {
     state: Mutex<()>,
     journal_sync: Mutex<()>,
     live: Mutex<LiveSources>,
+    task_gates: super::step_boundary::Registry<TaskGate>,
+    pub(super) resource_probe: OnceLock<Arc<ResourceProbe>>,
+    pub(super) retention_cursor: Mutex<Option<Vec<u8>>>,
     projection_observation: OnceLock<ycoding_store::ProjectionObservation>,
 }
 
@@ -1959,6 +2039,9 @@ impl SessionIndex {
             state: Mutex::new(()),
             journal_sync: Mutex::new(()),
             live: Mutex::default(),
+            task_gates: Arc::default(),
+            resource_probe: OnceLock::new(),
+            retention_cursor: Mutex::default(),
             projection_observation: OnceLock::new(),
         });
         let mut guard = index
@@ -2445,6 +2528,32 @@ impl SessionIndex {
         Ok(self.snapshot()?.children_of(parent_id))
     }
 
+    pub(super) fn task_gate(
+        &self,
+        id: &LosslessString,
+    ) -> Arc<super::step_boundary::Keyed<TaskGate>> {
+        super::step_boundary::Keyed::acquire(&self.task_gates, id.clone(), TaskGate::default)
+    }
+
+    pub(super) fn control_in_flight(&self, id: &LosslessString) -> bool {
+        let Ok(gates) = self.task_gates.try_lock() else {
+            return true;
+        };
+        gates.get(id).is_some_and(|gate| gate.strong_count() > 0)
+    }
+
+    pub(super) fn has_live_work(&self, id: &session::Id) -> bool {
+        let Ok(live) = self.live.try_lock() else {
+            return true;
+        };
+        let busy = live
+            .sets
+            .values()
+            .any(|owners| owners.contains(id.as_lossless()));
+        drop(live);
+        busy || self.resource_probe.get().is_some_and(|held| held(id))
+    }
+
     /// Replaces one live source's Session set and republishes the prepared
     /// activity when the set changed. It never reads the store, so producers
     /// may call it while holding their own locks.
@@ -2530,7 +2639,7 @@ impl SessionIndex {
         }
 
         if self.support.session {
-            visit::<SessionTable>(&db_snap, |row| {
+            let complete = visit::<SessionTable>(&db_snap, |row| {
                 let entry = Arc::new(SessionEntry::from_row(&row)?);
                 let id = entry.info.id.as_lossless().clone();
                 if let Some(parent) = &entry.info.parent_id {
@@ -2570,6 +2679,7 @@ impl SessionIndex {
                 sessions.by_id.insert(id, entry);
                 Ok(())
             })?;
+            status.incomplete_ownership |= !complete;
             sessions.rebuild_all_roots();
         }
 
@@ -2581,12 +2691,7 @@ impl SessionIndex {
         }
 
         if self.support.notification {
-            load_undelivered_notifications(
-                &db_snap,
-                self.support.event,
-                &mut status.undelivered_notifications,
-                &mut status.lost_notifications,
-            )?;
+            load_undelivered_notifications(&db_snap, self.support.event, &mut status)?;
         }
 
         if self.support.event && self.support.session {
@@ -2611,9 +2716,19 @@ impl SessionIndex {
             status.rebuild_all_failed_roots(&sessions);
         }
 
+        if self.support.external {
+            let complete = visit::<ExternalInvocationTable>(&db_snap, |row| {
+                status.track_invocation(row);
+                Ok(())
+            })?;
+            status.incomplete_ownership |= !complete;
+        }
         if self.support.shell {
             let mut lost_sids = BTreeSet::new();
-            visit::<ShellTable>(&db_snap, |row| {
+            let complete = visit::<ShellTable>(&db_snap, |row| {
+                status
+                    .owned_shells
+                    .update(row.id.clone(), row.session_id.clone());
                 if row.time_lost.is_none() {
                     return Ok(());
                 }
@@ -2635,6 +2750,7 @@ impl SessionIndex {
                 lost_sids.insert(sid);
                 Ok(())
             })?;
+            status.incomplete_ownership |= !complete;
             for sid in lost_sids {
                 status.reevaluate_lost_shells_for_session(&sessions, &sid);
             }
@@ -2719,6 +2835,7 @@ impl SessionIndex {
         let mut pending_keys = BTreeSet::<&[u8]>::new();
         let mut notification_keys = BTreeSet::<&[u8]>::new();
         let mut shell_keys = BTreeSet::<&[u8]>::new();
+        let mut external_keys = BTreeSet::<&[u8]>::new();
         for (table, raw_key) in changed_keys {
             if *table == SessionTable::NAME {
                 session_keys.insert(raw_key.as_slice());
@@ -2730,6 +2847,8 @@ impl SessionIndex {
                 notification_keys.insert(raw_key.as_slice());
             } else if *table == ShellTable::NAME {
                 shell_keys.insert(raw_key.as_slice());
+            } else if *table == ExternalInvocationTable::NAME {
+                external_keys.insert(raw_key.as_slice());
             }
         }
 
@@ -2742,7 +2861,8 @@ impl SessionIndex {
             || !task_keys.is_empty()
             || !pending_keys.is_empty()
             || !notification_keys.is_empty()
-            || !shell_keys.is_empty();
+            || !shell_keys.is_empty()
+            || !external_keys.is_empty();
         let db_snap = if has_key_updates {
             Some(client.snapshot()?)
         } else {
@@ -2996,7 +3116,7 @@ impl SessionIndex {
                                 durable_outstanding_dirty = true;
                             }
                             for k in notice_keys_to_remove {
-                                status.undelivered_notifications.remove(&k);
+                                status.forget_notification(&k);
                                 if status.lost_notifications.remove(&k).is_some() {
                                     lost_sessions_dirty = true;
                                 }
@@ -3080,7 +3200,7 @@ impl SessionIndex {
                 let Some(notice_id) = decode_string_key(raw_key) else {
                     continue;
                 };
-                match skip::get::<NotificationTable>(db_snap, raw_key, STAGE)? {
+                match ownership_row::<NotificationTable>(db_snap, raw_key, &mut next.status)? {
                     Some(notice) if notice.delivered == 0 => {
                         let is_lost = self.support.event
                             && skip::get::<EventTable>(
@@ -3090,7 +3210,7 @@ impl SessionIndex {
                             )?
                             .is_some();
                         let status = Arc::make_mut(&mut next.status);
-                        status.undelivered_notifications.insert(
+                        status.notify(
                             notice.id.clone(),
                             UndeliveredNotification {
                                 parent_id: notice.parent_id.clone(),
@@ -3116,7 +3236,7 @@ impl SessionIndex {
                             || next.status.lost_notifications.contains_key(&notice_id)
                         {
                             let status = Arc::make_mut(&mut next.status);
-                            status.undelivered_notifications.remove(&notice_id);
+                            status.forget_notification(&notice_id);
                             if status.lost_notifications.remove(&notice_id).is_some() {
                                 lost_sessions_dirty = true;
                             }
@@ -3127,13 +3247,33 @@ impl SessionIndex {
             }
         }
 
+        if !external_keys.is_empty() && self.support.external {
+            let db_snap = db_snap.as_ref().expect("db snapshot opened for key lookup");
+            for raw_key in external_keys {
+                if let Some(row) =
+                    ownership_row::<ExternalInvocationTable>(db_snap, raw_key, &mut next.status)?
+                {
+                    Arc::make_mut(&mut next.status).track_invocation(row);
+                } else if let Some(id) = decode_string_key(raw_key) {
+                    Arc::make_mut(&mut next.status)
+                        .external_work
+                        .update(id, None);
+                }
+            }
+        }
+
         if !shell_keys.is_empty() && self.support.shell {
             let db_snap = db_snap.as_ref().expect("db snapshot opened for key lookup");
             for raw_key in shell_keys {
                 let Some(shell_id) = decode_string_key(raw_key) else {
                     continue;
                 };
-                match skip::get::<ShellTable>(db_snap, raw_key, STAGE)? {
+                let row = ownership_row::<ShellTable>(db_snap, raw_key, &mut next.status)?;
+                Arc::make_mut(&mut next.status).owned_shells.update(
+                    shell_id.clone(),
+                    row.as_ref().and_then(|row| row.session_id.clone()),
+                );
+                match row {
                     Some(Shell {
                         id,
                         session_id: Some(sid),
@@ -3426,8 +3566,7 @@ fn is_terminal_task(task: Option<&Task>) -> bool {
 fn load_undelivered_notifications(
     snapshot: &Snapshot,
     check_events: bool,
-    undelivered: &mut CowBTreeMap<LosslessString, UndeliveredNotification>,
-    lost: &mut CowBTreeMap<LosslessString, LosslessString>,
+    status: &mut StatusPartition,
 ) -> Result<(), Error> {
     let prefix = tuple_key(&[KeyPart::I64(0)]);
     let mut after = None;
@@ -3446,6 +3585,7 @@ fn load_undelivered_notifications(
             STAGE,
         )?;
         journal::read_rows(page.records.len());
+        status.incomplete_ownership |= page.skipped > 0;
         for notice in page.records {
             let is_lost = check_events
                 && skip::get::<EventTable>(
@@ -3455,9 +3595,11 @@ fn load_undelivered_notifications(
                 )?
                 .is_some();
             if is_lost {
-                lost.insert(notice.id.clone(), notice.parent_id.clone());
+                status
+                    .lost_notifications
+                    .insert(notice.id.clone(), notice.parent_id.clone());
             }
-            undelivered.insert(
+            status.notify(
                 notice.id,
                 UndeliveredNotification {
                     parent_id: notice.parent_id,
@@ -3525,25 +3667,45 @@ fn latest_event(
     }
 }
 
+fn ownership_row<T: TableSpec>(
+    snapshot: &Snapshot,
+    key: &[u8],
+    status: &mut Arc<StatusPartition>,
+) -> Result<Option<T::Record>, Error> {
+    match snapshot.get::<T>(key) {
+        Err(error) if !error.stops_start() => {
+            skip::report(STAGE, &skip::item(key), skip::UNREADABLE);
+            Arc::make_mut(status).incomplete_ownership = true;
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
 fn visit<T: TableSpec>(
     snapshot: &Snapshot,
     mut visit: impl FnMut(T::Record) -> Result<(), Error>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let mut after: Option<Vec<u8>> = None;
+    let mut complete = true;
     loop {
         let page = skip::page::<T>(snapshot, after.as_deref(), PAGE, STAGE)?;
+        complete &= page.skipped == 0;
         let read = page.records.len();
         for row in page.records {
             let item = skip::item(&T::primary_key(&row));
             match visit(row) {
                 Ok(()) => {}
                 Err(error) if error.stops_start() => return Err(error),
-                Err(_) => skip::report(STAGE, &item, skip::UNUSABLE),
+                Err(_) => {
+                    complete = false;
+                    skip::report(STAGE, &item, skip::UNUSABLE);
+                }
             }
         }
         journal::read_rows(read);
         let Some(next) = page.next else {
-            return Ok(());
+            return Ok(complete);
         };
         after = Some(next);
     }

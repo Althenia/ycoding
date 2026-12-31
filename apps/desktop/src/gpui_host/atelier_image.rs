@@ -63,7 +63,12 @@ impl gpui_view::TranscriptUi {
         if let Some(image) = cache.images.get(digest) {
             return Some(image.clone());
         }
-        let image = Arc::new(gpui::Image::from_bytes(format(mime)?, bytes.to_vec()));
+        let format = if mime == "image/webp" {
+            gpui_view::image_format(mime)?
+        } else {
+            format(mime)?
+        };
+        let image = Arc::new(gpui::Image::from_bytes(format, bytes.to_vec()));
         cache.images.insert(digest.to_owned(), image.clone());
         Some(image)
     }
@@ -78,7 +83,14 @@ impl gpui_view::TranscriptUi {
         let mut cache = self.previews.borrow_mut();
         let previews = &state.chat.image_previews;
         cache.images.retain(|digest, image| {
-            let keep = previews.iter().any(|preview| {
+            let keep = state.chat.videos.jobs.values().any(|held| {
+                held.poster.is_some()
+                    && held
+                        .job
+                        .poster
+                        .as_ref()
+                        .is_some_and(|poster| poster.digest == *digest)
+            }) || previews.iter().any(|preview| {
                 preview.digest == *digest && matches!(preview.status, ImageStatus::Ready { .. })
             });
             if !keep {
@@ -236,6 +248,51 @@ impl Desktop {
                     .into(),
                 });
             self.thumbnails.push(thumbnail);
+        }
+        for pick in self.draft.picks() {
+            let slash::MentionPick::Image {
+                display,
+                session,
+                message,
+                digest,
+                ..
+            } = pick
+            else {
+                continue;
+            };
+            let Some(revision) = self.state.connection.revision() else {
+                continue;
+            };
+            if self.thumbnails.len() >= 20
+                || self.state.chat.selected_session.as_ref() != Some(session)
+                || ui::generated_image(&self.state, revision, message, digest).is_none()
+            {
+                continue;
+            }
+            let Some(preview) = self.state.chat.image_preview(revision, message, digest) else {
+                continue;
+            };
+            let ImageStatus::Ready { mime, bytes } = &preview.status else {
+                continue;
+            };
+            if let Some(index) = old.iter().position(|entry| {
+                entry.marker == *display
+                    && entry
+                        .bytes
+                        .as_ref()
+                        .is_some_and(|source| Arc::ptr_eq(source, bytes))
+            }) {
+                self.thumbnails.push(old.swap_remove(index));
+                continue;
+            }
+            if let Some(source) = self.transcript_ui.managed_image(digest, mime, bytes) {
+                self.thumbnails.push(Thumbnail {
+                    marker: display.clone(),
+                    bytes: Some(bytes.clone()),
+                    label: display.clone(),
+                    source: source.into(),
+                });
+            }
         }
         for (marker, path) in local_thumbnails(&self.draft, self.mention_directory()) {
             if self.thumbnails.len() >= 20 {

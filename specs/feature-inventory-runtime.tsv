@@ -1,0 +1,299 @@
+id	label	version	coverage	trigger
+action.decision.choice	Tool action · decision choice	1	uninstrumented	decision choice
+action.decision.multiselect	Tool action · decision multiselect	1	uninstrumented	decision multiselect
+action.decision.predicate	Tool action · decision predicate	1	uninstrumented	decision predicate
+action.decision.ranking	Tool action · decision ranking	1	uninstrumented	decision ranking
+action.decision.score	Tool action · decision score	1	uninstrumented	decision score
+action.decision.text	Tool action · decision text	1	uninstrumented	decision text
+action.goal.clear	Tool action · goal clear	1	instrumented	goal clear
+action.goal.complete	Tool action · goal complete	1	instrumented	goal complete
+action.goal.get	Tool action · goal get	1	instrumented	goal get
+action.goal.report	Tool action · goal report	1	instrumented	goal report
+action.goal.rework	Tool action · goal rework	1	instrumented	goal rework
+action.goal.set	Tool action · goal set	1	instrumented	goal set
+action.goal.stop	Tool action · goal stop	1	instrumented	goal stop
+action.goal.update	Tool action · goal update	1	instrumented	goal update
+action.image_gen.edit	Tool action · image_gen edit	1	instrumented	image_gen edit
+action.image_gen.generate	Tool action · image_gen generate	1	instrumented	image_gen generate
+action.image_gen.save	Tool action · image_gen save	1	instrumented	image_gen save
+action.interaction.chrome.click	Tool action · interaction chrome.click	1	uninstrumented	interaction chrome.click
+action.interaction.chrome.fill	Tool action · interaction chrome.fill	1	uninstrumented	interaction chrome.fill
+action.interaction.chrome.navigate	Tool action · interaction chrome.navigate	1	uninstrumented	interaction chrome.navigate
+action.interaction.chrome.scroll	Tool action · interaction chrome.scroll	1	uninstrumented	interaction chrome.scroll
+action.interaction.confirm	Tool action · interaction confirm	1	instrumented	interaction confirm
+action.interaction.highlight	Tool action · interaction highlight	1	instrumented	interaction highlight
+action.interaction.macos.click	Tool action · interaction macos.click	1	uninstrumented	interaction macos.click
+action.interaction.macos.drag	Tool action · interaction macos.drag	1	uninstrumented	interaction macos.drag
+action.interaction.macos.key	Tool action · interaction macos.key	1	uninstrumented	interaction macos.key
+action.interaction.macos.press	Tool action · interaction macos.press	1	uninstrumented	interaction macos.press
+action.interaction.macos.scroll	Tool action · interaction macos.scroll	1	uninstrumented	interaction macos.scroll
+action.interaction.macos.set_value	Tool action · interaction macos.setValue	1	uninstrumented	interaction macos.setValue
+action.interaction.mode.owned	Tool action · interaction mode.owned	1	uninstrumented	interaction mode.owned
+action.interaction.mode.tab	Tool action · interaction mode.tab	1	uninstrumented	interaction mode.tab
+action.interaction.observe	Tool action · interaction observe	1	instrumented	interaction observe
+action.interaction.overlay.arrow	Tool action · interaction overlay.arrow	1	uninstrumented	interaction overlay.arrow
+action.interaction.overlay.circle	Tool action · interaction overlay.circle	1	uninstrumented	interaction overlay.circle
+action.interaction.overlay.clear	Tool action · interaction overlay.clear	1	uninstrumented	interaction overlay.clear
+action.interaction.overlay.freehand	Tool action · interaction overlay.freehand	1	uninstrumented	interaction overlay.freehand
+action.interaction.overlay.label	Tool action · interaction overlay.label	1	uninstrumented	interaction overlay.label
+action.interaction.overlay.pointer	Tool action · interaction overlay.pointer	1	uninstrumented	interaction overlay.pointer
+action.interaction.overlay.rectangle	Tool action · interaction overlay.rectangle	1	uninstrumented	interaction overlay.rectangle
+action.interaction.overlay.spotlight	Tool action · interaction overlay.spotlight	1	uninstrumented	interaction overlay.spotlight
+action.interaction.overlay.underline	Tool action · interaction overlay.underline	1	uninstrumented	interaction overlay.underline
+action.interaction.perform	Tool action · interaction perform	1	instrumented	interaction perform
+action.interaction.request	Tool action · interaction request	1	instrumented	interaction request
+action.interaction.run	Tool action · interaction run	1	instrumented	interaction run
+action.interaction.run.code	Tool action · interaction run.code	1	uninstrumented	interaction run.code
+action.interaction.run.script	Tool action · interaction run.script	1	uninstrumented	interaction run.script
+action.interaction.status	Tool action · interaction status	1	instrumented	interaction status
+action.interaction.stop	Tool action · interaction stop	1	instrumented	interaction stop
+action.lsp.code_actions	Tool action · lsp code_actions	1	instrumented	lsp code_actions
+action.lsp.declaration	Tool action · lsp declaration	1	instrumented	lsp declaration
+action.lsp.definition	Tool action · lsp definition	1	instrumented	lsp definition
+action.lsp.diagnostics	Tool action · lsp diagnostics	1	instrumented	lsp diagnostics
+action.lsp.document_symbols	Tool action · lsp document_symbols	1	instrumented	lsp document_symbols
+action.lsp.hover	Tool action · lsp hover	1	instrumented	lsp hover
+action.lsp.implementation	Tool action · lsp implementation	1	instrumented	lsp implementation
+action.lsp.incoming_calls	Tool action · lsp incoming_calls	1	instrumented	lsp incoming_calls
+action.lsp.outgoing_calls	Tool action · lsp outgoing_calls	1	instrumented	lsp outgoing_calls
+action.lsp.references	Tool action · lsp references	1	instrumented	lsp references
+action.lsp.rename	Tool action · lsp rename	1	instrumented	lsp rename
+action.lsp.restart	Tool action · lsp restart	1	instrumented	lsp restart
+action.lsp.status	Tool action · lsp status	1	instrumented	lsp status
+action.lsp.type_definition	Tool action · lsp type_definition	1	instrumented	lsp type_definition
+action.lsp.workspace_symbols	Tool action · lsp workspace_symbols	1	instrumented	lsp workspace_symbols
+action.meeting.start	Tool action · meeting start	1	instrumented	meeting start
+action.meeting.status	Tool action · meeting status	1	instrumented	meeting status
+action.meeting.stop	Tool action · meeting stop	1	instrumented	meeting stop
+action.memory.delete	Tool action · memory delete	1	instrumented	memory delete
+action.memory.graph	Tool action · memory graph	1	instrumented	memory graph
+action.memory.list	Tool action · memory list	1	instrumented	memory list
+action.memory.model_install	Tool action · memory model-install	1	instrumented	memory model-install
+action.memory.purge	Tool action · memory purge	1	instrumented	memory purge
+action.memory.read	Tool action · memory read	1	instrumented	memory read
+action.memory.restore	Tool action · memory restore	1	instrumented	memory restore
+action.memory.retire	Tool action · memory retire	1	instrumented	memory retire
+action.memory.review	Tool action · memory review	1	instrumented	memory review
+action.memory.search	Tool action · memory search	1	instrumented	memory search
+action.memory.status	Tool action · memory status	1	instrumented	memory status
+action.memory.supersede	Tool action · memory supersede	1	instrumented	memory supersede
+action.memory.template	Tool action · memory template	1	instrumented	memory template
+action.memory.trash	Tool action · memory trash	1	instrumented	memory trash
+action.memory.vacuum	Tool action · memory vacuum	1	instrumented	memory vacuum
+action.memory.write	Tool action · memory write	1	instrumented	memory write
+action.project.answer	Tool action · project answer	1	instrumented	project answer
+action.project.assign	Tool action · project assign	1	instrumented	project assign
+action.project.attach	Tool action · project attach	1	instrumented	project attach
+action.project.checkpoint	Tool action · project checkpoint	1	instrumented	project checkpoint
+action.project.continuity	Tool action · project continuity	1	instrumented	project continuity
+action.project.create	Tool action · project create	1	instrumented	project create
+action.project.decide	Tool action · project decide	1	instrumented	project decide
+action.project.escalate	Tool action · project escalate	1	instrumented	project escalate
+action.project.inspect	Tool action · project inspect	1	instrumented	project inspect
+action.project.interrupt	Tool action · project interrupt	1	instrumented	project interrupt
+action.project.link	Tool action · project link	1	instrumented	project link
+action.project.list	Tool action · project list	1	instrumented	project list
+action.project.model	Tool action · project model	1	instrumented	project model
+action.project.prioritize	Tool action · project prioritize	1	instrumented	project prioritize
+action.project.release	Tool action · project release	1	instrumented	project release
+action.project.remove	Tool action · project remove	1	instrumented	project remove
+action.project.resolve	Tool action · project resolve	1	instrumented	project resolve
+action.project.send	Tool action · project send	1	instrumented	project send
+action.project.status	Tool action · project status	1	instrumented	project status
+action.project.track	Tool action · project track	1	instrumented	project track
+action.project.work	Tool action · project work	1	instrumented	project work
+action.session_control.get	Tool action · session_control get	1	instrumented	session_control get
+action.session_control.history	Tool action · session_control history	1	instrumented	session_control history
+action.session_control.pin	Tool action · session_control pin	1	instrumented	session_control pin
+action.session_control.rename	Tool action · session_control rename	1	instrumented	session_control rename
+action.session_control.todos	Tool action · session_control todos	1	instrumented	session_control todos
+action.session_control.unpin	Tool action · session_control unpin	1	instrumented	session_control unpin
+action.subagent_control.answer	Tool action · subagent_control answer	1	instrumented	subagent_control answer
+action.subagent_control.cancel	Tool action · subagent_control cancel	1	instrumented	subagent_control cancel
+action.subagent_control.list	Tool action · subagent_control list	1	instrumented	subagent_control list
+action.subagent_control.resume	Tool action · subagent_control resume	1	instrumented	subagent_control resume
+action.subagent_control.send	Tool action · subagent_control send	1	instrumented	subagent_control send
+action.subagent_control.switch_model	Tool action · subagent_control switch_model	1	instrumented	subagent_control switch_model
+action.subagent_report.progress	Tool action · subagent_report progress	1	instrumented	subagent_report progress
+action.subagent_report.question	Tool action · subagent_report question	1	instrumented	subagent_report question
+action.video_gen.animate	Tool action · video_gen animate	1	instrumented	video_gen animate
+action.video_gen.cancel	Tool action · video_gen cancel	1	instrumented	video_gen cancel
+action.video_gen.edit	Tool action · video_gen edit	1	instrumented	video_gen edit
+action.video_gen.extend	Tool action · video_gen extend	1	instrumented	video_gen extend
+action.video_gen.generate	Tool action · video_gen generate	1	instrumented	video_gen generate
+action.video_gen.reference	Tool action · video_gen reference	1	instrumented	video_gen reference
+action.video_gen.resume	Tool action · video_gen resume	1	instrumented	video_gen resume
+action.video_gen.save	Tool action · video_gen save	1	instrumented	video_gen save
+action.video_gen.status	Tool action · video_gen status	1	instrumented	video_gen status
+action.worktree.create	Tool action · worktree create	1	instrumented	worktree create
+action.worktree.list	Tool action · worktree list	1	instrumented	worktree list
+analytics.attribution	Resolve usage owner	1	unknown	Dispatch attribution
+analytics.composition	Maintain prepared analytics	1	unknown	Reporting service start
+analytics.erasure	Erase revoked telemetry	1	unknown	Collection withdrawn
+analytics.feature_value	Publish feature evidence	1	instrumented	Prepare an authorized usage revision
+analytics.monitoring	Read operational history	1	instrumented	Monitoring request
+analytics.operational	Collect bounded operational samples	1	instrumented	Metric emission
+analytics.prompt_cost	Attribute prompt costs	1	unknown	Prompt accounting request
+analytics.release	Publish verified usage revision	1	unknown	Prepared usage publication
+analytics.report	Read usage report	1	unknown	Prepared report query
+analytics.retention	Expire client latency	1	unknown	Latency retention sweep
+analytics.task_cost	Attribute task costs	1	unknown	Task accounting request
+analytics.telemetry	Ingest client latency	1	instrumented	Client latency batch
+analytics.usage	Read usage dashboard	1	unknown	Prepared dashboard read
+analytics.worker	Refresh analytical mirror	1	unknown	Mirror work admitted
+goal.continuation	Continue an active Goal	1	unknown	Goal service wake
+goal.decisions	Reconcile Goal decisions	1	unknown	Durable decision update
+goal.restart	Resume Goal after interruption	1	unknown	Managed restart with active Goal
+goal.synthesis	Plan Goal continuation	1	instrumented	Goal steering request
+goal.verification	Verify Goal completion	1	unknown	Completion request
+inference.antigravity	Antigravity host selection	1	unknown	Antigravity resolution
+inference.cache	Provider cache accounting	1	unknown	Provider cache report
+inference.cache_key	Prompt cache identity	1	unknown	Resolve cache namespace
+inference.claude	Claude Code protocol	1	unknown	Claude Code route selection
+inference.continuation	Continue provider state	1	unknown	Select retained context
+inference.fallback	Recover through model fallback	1	unknown	Eligible provider failure
+inference.generate	Generate text	1	unknown	Location generation request
+inference.helper	Run helper generation	1	unknown	Helper request
+inference.image_analysis	Analyze image input	1	unknown	Image fallback
+inference.image_generation	Generate images	1	unknown	Image model request
+inference.incident	Model incident guidance	1	unknown	Record provider incident
+inference.live	Live generation activity	1	unknown	Generation state change
+inference.pricing	Resolve provider cost	1	unknown	Price request usage
+inference.prompt	Generate prompt	2	instrumented	Prompt helper request
+inference.quota	Read prepared quota	1	unknown	Read provider usage
+inference.quota_refresh	Refresh provider quota	1	unknown	Refresh requested or due
+inference.refresh	Recover rejected credentials	1	unknown	Rejected provider authentication
+inference.revoke	Invalidate retained provider state	1	unknown	Continuation no longer current
+inference.selection	Resolve provider and model	1	unknown	Model selection
+inference.session	Generate in Session	1	unknown	Session generation request
+inference.speed	Generation throughput	1	unknown	Metered generation
+inference.title	Generate Session title	1	instrumented	First prompt title
+learning.adopt	Apply approved resource	1	unknown	Resource adoption
+learning.approval	Verify resource authority	1	uninstrumented	Proposal approval check
+learning.archive	Archive lower ranked lessons	1	unknown	Lesson capacity reached
+learning.checkpoint	Continue unfinished signal detection	1	unknown	Interrupted or unanswered run
+learning.comparison	Report lesson assignments and follow-up	1	instrumented	Read lesson cohort counts
+learning.detect	Harness² signal detection	1	unknown	Settled Session messages
+learning.disable	Resolve Harness² activation	1	unknown	Resolve configuration layers
+learning.discovery	Compare isolated source checks	1	instrumented	Inspect a committed strategy discovery cycle
+learning.exclusion	Record unassigned lesson opportunities	1	unknown	Duplicate, stale or non-fitting lesson
+learning.holdout	Assign optional lesson	1	unknown	Fitting optional lesson
+learning.import	Import prior lessons	1	unknown	Read legacy experience collection
+learning.lifecycle	Record Harness² run boundaries	1	unknown	Harness run start and settlement
+learning.persist	Save lesson revision	1	unknown	Validated reflection
+learning.plugin	Verify plugin authority	1	uninstrumented	Plugin approval check
+learning.receipt	Record reflected lesson identifiers	1	unknown	Validated lesson saved
+learning.replay	Revalidate lesson on replay	1	unknown	Restore selected context
+learning.report	Inspect comparison evidence	1	unknown	Validate comparison report
+learning.restore	Restore lesson collection	1	unknown	Restore saved lessons
+learning.retention	Expire earlier comparison reports	1	unknown	Managed retention sweep
+learning.rollback	Restore prior resource	1	unknown	Committed resource rollback
+learning.transport	Record lesson delivery	1	unknown	Transport handoff
+learning.verified	Observe first-pass local checks	1	instrumented	Check a local task outcome
+media.answers	Answer Meeting questions	1	unknown	Meeting question
+media.artifact	Verify Meeting output	1	unknown	Review-linked write
+media.attach	Materialize attachments	1	unknown	Session attachment admission
+media.capture	Capture Meeting audio	1	unknown	Capture start
+media.findings	Extract Meeting findings	1	unknown	Meeting analysis
+media.generation	Inspect generation diagnostics	1	unknown	Image or video operational sample
+media.history	Retrieve Meeting evidence	1	unknown	Retained Meeting lookup
+media.image_costs	Attribute image generation usage	1	instrumented	Image request settlement
+media.live	Realtime audio transport	1	unknown	Live voice request
+media.meeting	Start local Meeting service	1	unknown	Meeting runtime startup
+media.microphone	Capture native speech	1	unknown	Native voice start
+media.native_capture	Start native Meeting capture	1	unknown	Native capture start
+media.participant	Join Meeting participant	1	unknown	Participant join
+media.pause	Pause Meeting capture	1	unknown	Capture pause
+media.preview	Preview voice	1	unknown	Voice audition
+media.read	Read retained attachments	1	unknown	Attachment lookup
+media.retry	Retry retained failed audio	1	unknown	Capture retry
+media.steer	Steer with speech	1	unknown	Voice proposal
+media.transcribe	Transcribe audio segments	1	unknown	Speech recognition
+media.transcriber	Install transcription model	1	unknown	Transcription model install
+media.upload	Stage Session attachments	1	unknown	Connection upload
+media.video_costs	Attribute video generation usage	1	instrumented	Video request settlement
+media.voice	Stream voice interaction	1	unknown	Voice connection
+media.voice_costs	Attribute voice usage	1	instrumented	Metered voice settlement
+route.ai_sdk	Provider route · Language plugin	1	instrumented	ai-sdk:*
+route.anthropic_messages	Provider route · anthropic-messages	1	instrumented	anthropic-messages
+route.antigravity_acp	Provider route · antigravity-acp	1	instrumented	antigravity-acp
+route.antigravity_acp_images	Provider route · antigravity-acp-images	1	instrumented	antigravity-acp-images
+route.antigravity_interactions	Provider route · antigravity-interactions	1	instrumented	antigravity-interactions
+route.chatgpt_images	Provider route · chatgpt-images	1	instrumented	chatgpt-images
+route.claude_agent	Provider route · claude-agent	1	instrumented	claude-agent
+route.flow	Provider route · flow	1	instrumented	flow
+route.gemini	Provider route · gemini	1	instrumented	gemini
+route.openai_chat	Provider route · openai-chat	1	instrumented	openai-chat
+route.openai_codex_responses	Provider route · openai-codex-responses	1	instrumented	openai-codex-responses
+route.openai_codex_websocket_responses	Provider route · openai-codex-websocket-responses	1	instrumented	openai-codex-websocket-responses
+route.openai_compatible_chat	Provider route · openai-compatible-chat	1	instrumented	openai-compatible-chat
+route.openai_compatible_responses	Provider route · openai-compatible-responses	1	instrumented	openai-compatible-responses
+route.openai_responses	Provider route · openai-responses	1	instrumented	openai-responses
+route.openai_responses_websocket	Provider route · openai-responses-websocket	1	instrumented	openai-responses-websocket
+route.openrouter_responses	Provider route · openrouter-responses	1	instrumented	openrouter-responses
+run.abort	Interrupt execution	1	unknown	Interrupt running task
+run.admission	Admit prompt once	1	instrumented	Prompt with input identity
+run.completion	Settle declared work	1	unknown	session.work.completed
+run.draft	Recover live response draft	1	unknown	Flush pending draft
+run.drain	Serialize Session execution	1	unknown	Wake Session
+run.duplicate	Prevent duplicate work	1	unknown	Repeated tool call
+run.failure	Assess failure and uncertain effects	1	unknown	Failed tool settlement
+run.planning	Classify planning requests	1	unknown	Planning instruction
+run.queue	Promote queued prompt	1	unknown	Runner ready to idle
+run.response	Check and repair final answer	1	unknown	Final answer assessment
+run.stall	Observe stalled Steps	1	unknown	Step watchdog
+run.steer	Promote steering inputs	1	unknown	Step boundary
+run.step	Record logical Step	1	instrumented	Start model Step
+run.stream	Publish live response	1	unknown	Provider delta
+run.traffic	Filter accidental tool traffic	1	uninstrumented	Stream text boundary
+service.compaction	Context compaction	1	instrumented	compaction
+service.decision	Decision engine	1	instrumented	decision
+service.harness	Harness² guidance	1	instrumented	harness
+service.harness_compose	Harness² composition	1	unknown	harness-compose
+service.harness_probe	Harness² probes	1	instrumented	harness-probe
+service.harness_propose	Harness² proposals	1	unknown	harness-propose
+service.harness_reflect	Harness² reflection	1	instrumented	harness-reflect
+service.harness_trial	Harness² trials	1	instrumented	harness-trial
+service.prediction	Prompt prediction	1	instrumented	prediction
+service.provider	Provider requests	1	instrumented	provider
+service.recall	Cue & Recall	2	instrumented	recall
+team.authority	Check Project execution authority	1	unknown	Member execution request
+team.continuity	Recover pending Project deliveries	1	unknown	Reconcile Project work
+team.delegation	Launch subagent task	1	instrumented	Child launch
+team.escalation	Escalate unresolved decision	1	unknown	Unresolved Project request
+team.message	Deliver coordinated work	1	unknown	Project send
+team.projects	Coordinate Project members	1	unknown	Authorized membership change
+team.recovery	Recover managed child	1	unknown	Managed service restart
+team.remove_finished	Remove selected finished agents	1	unknown	Confirm selected child revisions
+team.report	Apply child result	1	unknown	Child settlement
+team.retirement_hold	Protect child terminal resources	1	unknown	Check terminal ownership
+team.view	Refresh Team View	1	unknown	Team observation
+tool.decision	Tool · decision	1	instrumented	decision
+tool.edit	Tool · edit	1	instrumented	edit
+tool.execute	Tool · execute	1	instrumented	execute
+tool.glob	Tool · glob	1	instrumented	glob
+tool.goal	Tool · goal	1	instrumented	goal
+tool.grep	Tool · grep	1	instrumented	grep
+tool.image_gen	Tool · image_gen	1	instrumented	image_gen
+tool.interaction	Tool · interaction	1	instrumented	interaction
+tool.lsp	Tool · lsp	1	instrumented	lsp
+tool.meeting	Tool · meeting	1	instrumented	meeting
+tool.meeting_history	Tool · meeting_history	1	instrumented	meeting_history
+tool.memory	Tool · memory	1	instrumented	memory
+tool.patch	Tool · patch	1	instrumented	patch
+tool.project	Tool · project	1	instrumented	project
+tool.question	Tool · question	1	instrumented	question
+tool.read	Tool · read	1	instrumented	read
+tool.session_control	Tool · session_control	1	instrumented	session_control
+tool.shell	Tool · shell	1	instrumented	shell
+tool.skill	Tool · skill	1	instrumented	skill
+tool.subagent	Tool · subagent	1	instrumented	subagent
+tool.subagent_control	Tool · subagent_control	1	instrumented	subagent_control
+tool.subagent_report	Tool · subagent_report	1	instrumented	subagent_report
+tool.task_complete	Tool · task_complete	1	instrumented	task_complete
+tool.todowrite	Tool · todowrite	1	instrumented	todowrite
+tool.video_gen	Tool · video_gen	1	instrumented	video_gen
+tool.webfetch	Tool · webfetch	1	instrumented	webfetch
+tool.websearch	Tool · websearch	1	instrumented	websearch
+tool.worktree	Tool · worktree	1	instrumented	worktree
+tool.write	Tool · write	1	instrumented	write

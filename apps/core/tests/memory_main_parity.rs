@@ -123,16 +123,32 @@ async fn derived_recall_index_recovers_without_restoring_removed_concepts() {
         .path
         .join("data/recall/index")
         .join(format::sha256(f.root().as_os_str().as_encoded_bytes()))
-        .join("tantivy-v1")
+        .join("tantivy-v2")
         .join("meta.json");
     assert!(fs::metadata(&cache).unwrap().len() > 64);
-    fs::write(&cache, b"interrupted derived data").unwrap();
+    let index = cache.parent().unwrap();
+    let unrelated = index.join("unrelated");
+    let old = index.join(".meta.json.previous");
+    fs::write(&unrelated, b"not managed by the index").unwrap();
+    fs::write(&old, b"retained generation").unwrap();
+    let interrupted = b"interrupted derived data";
+    fs::write(&cache, interrupted).unwrap();
     f.store
         .delete(Scope::Repository, "second", &digest)
         .await
         .unwrap();
     assert_eq!(ids(&f.search("lantern")), ["first"]);
-    assert_ne!(fs::read(cache).unwrap(), b"interrupted derived data");
+    assert_ne!(fs::read(&cache).unwrap(), b"interrupted derived data");
+    assert_eq!(fs::read(&unrelated).unwrap(), b"not managed by the index");
+    assert_eq!(fs::read(&old).unwrap(), b"retained generation");
+    assert_eq!(
+        fs::read(index.join(".meta.json.interrupted")).unwrap(),
+        interrupted
+    );
+    let reopened = ycoding_core::resources::recall::index::Engine::open(Some(index.to_owned()));
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(reopened.metas()[0].1.id, "first");
+    assert!(!f.root().join("second.md").exists());
 }
 fn snippet(hit: &SearchHit) -> String {
     String::from_utf16(&hit.snippet.code_units().collect::<Vec<_>>()).unwrap()

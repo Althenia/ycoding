@@ -88,11 +88,11 @@ Search and list leave the Markdown collection unchanged.
 
 Search runs locally and returns ranked results from the selected collection. [`cue-retrieval.md`](./cue-retrieval.md) describes the engine:
 
-- **Tokens:** the query and concept text are NFC-normalized and lowercased, then split into word tokens that keep underscores. Common English function words are dropped from the query. This normalization applies only to matching; stored concept content is never normalized. There is no stemming, accent or locale folding, prefix, or Boolean syntax. Distinct query tokens are OR terms.
+- **Tokens:** the analyzer lowercases and NFC-normalizes text for matching. It preserves underscores and combining marks, segments Thai runs with ICU and represents tokens over 1,024 bytes by a digest. It drops common English function words. These rules never rewrite a concept. Distinct query tokens are OR terms.
 - **Fields:** Tantivy BM25 scores the title (boost 3), identifiers (3), headings (2.5), tags (2), keywords (2), description (2), type (2), body (1), and relationships (0.5). Each field is length-normalized separately.
 - **Exact tiers:** a concept whose ID, title, tag, or identifier equals the query, or whose body contains the query as a phrase, ranks above BM25-only results.
 - **Filters:** `type` and `tag` are exact, case-sensitive matches. `Toolchain` does not match the tag `toolchain`.
-- **Semantic ranking:** when the embedding model is installed, no exact match exists and the best BM25 score is below the lexical-sufficiency threshold, the engine also embeds the query and fuses the BM25 and vector ranks with reciprocal rank fusion. Without the model, ranking is lexical only.
+- **Semantic ranking:** the local router can skip inference for exact or sufficiently strong lexical matches. When a search uses both lists, reciprocal rank fusion combines their ranks. A hit without a measured cosine does not gain semantic support just because another hit has a vector. Unavailable inference leaves lexical search usable.
 - **Order:** exact tiers first, then the fused rank when semantic search ran or the BM25 score otherwise; ties sort by ascending concept ID. Search returns the top `limit` results without a BM25 floor, so a weak match can appear. Scores depend on the collection's contents and are comparable only within one result.
 - **Snippet:** at most 320 UTF-16 code units from the body, positioned at the first matching token's original text and never splitting a surrogate pair. It is not guaranteed to end on a whole-character (grapheme) boundary.
 
@@ -105,15 +105,15 @@ Semantic recall needs one embedding model on disk, and recall never downloads it
 { "action": "model-install", "authorized": true }
 ```
 
-`authorized` must be the boolean `true`. A missing, `false`, or non-boolean value is refused before any network request, and so is any other field except `scope`, which has no effect on this action. The refusal says that explicit model download authorization is required.
+`authorized` must be the boolean `true`. A missing, `false` or non-boolean value is refused before any network request. The only other optional field is `scope`. It selects the collection for the access check, not an embedding profile. The tool cannot choose a download URL or switch models.
 
-The action downloads the pinned revision of `BAAI/bge-small-en-v1.5` (ONNX weights, tokenizer, and configuration, about 133 MB in five files) from Hugging Face into `models/bge-small-en-v1.5/<revision>` under the YCoding data directory. Each file streams to a temporary `.part` file and is renamed into place only when its size and SHA-256 hash equal the values pinned in the runtime. Once every file is verified, a `.verified` marker records the revision. A file that exceeds its pinned size, ends at a different size, or hashes differently is deleted and the action fails, so no unverified file is ever installed under its final name.
+The action installs the active pinned profile. The default, `BAAI/bge-small-en-v1.5`, uses the `Xenova/bge-small-en-v1.5` ONNX export and lives in `models/bge-small-en-v1.5/<revision>` under the YCoding data directory. `intfloat/multilingual-e5-small` uses `models/profiles/<model-ID digest>/<revision>`. The runtime checks each artifact's size and SHA-256 before publishing it and writes `.verified` only after verifying the set. Directory links are not supported. The permission and guardrail checks cover the model directory, marker and pinned files as well as the collection. Outside-directory checks still apply.
 
-The `status` action reports `embedding` as `installed`, or says that recall is lexical only and names this action.
+With memory enabled and a model service configured, `status` reports `embedding` and a `retrieval` object. Check `state`, `loadedRevision`, `lexicalOnly`, `paused` and `fallback` before interpreting results. `installed` does not mean the model has loaded. Collection coverage, when available, counts documents and chunks separately. Missing coverage does not mean zero eligible documents. The native `cue.profile` operation provides additional controls for staging, reindexing and rolling back a profile. See [Cue & Recall](./cue-retrieval.md#embedding-model-provisioning).
 
 The action is idempotent. When the directory already holds the marker and every file still verifies, it returns the directory without any network request. After an interrupted or failed run, a repeat call skips the files that already verify and fetches the rest. A successful install also clears a previous model-load failure, so recall can load the model without restarting the Session.
 
-The result has `installed: true`, the model id `BAAI/bge-small-en-v1.5`, the pinned `revision`, and the absolute `directory`. Failures return a tool error: `Semantic recall is not configured.` when the runtime has no embedding model, or `Embedding model install failed:` followed by the cause for a network or HTTP error, a file-system error, an oversized file, or an integrity mismatch. The action does not touch any concept, so it records no `memory.changed` cue.
+The result has `installed: true`, the active `model` ID, the pinned `revision`, and the absolute `directory`. Failures return a tool error: `Semantic recall is not configured.` when the runtime has no embedding model, or `Embedding model install failed:` followed by the cause for a network or HTTP error, a file-system error, an oversized file, or an integrity mismatch. The action does not touch any concept, so it records no `memory.changed` cue.
 
 Recall loads the installed model offline. Without it, search and skill selection use lexical ranking alone.
 

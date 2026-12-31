@@ -112,6 +112,43 @@ async fn status_and_vacuum_preview_are_read_only() {
     fixture.cleanup();
 }
 
+#[compio::test]
+async fn status_names_the_actual_missing_model_without_a_download_or_an_index_build() {
+    let fixture = ToolFixture::new();
+    let semantic = Semantic::new(SemanticConfig::new(
+        fixture.root.join("models"),
+        Some(fixture.root.join("vectors.bin")),
+    ));
+    semantic.warm_if_provisioned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while semantic.health().model_failure.is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        compio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (registry, _registration) = register_memory_with(&fixture, Some(semantic.clone()));
+    for _ in 0..2 {
+        let reply = memory_call(&registry, &fixture, r#"{"action":"status"}"#).await;
+        let value: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+            &reply.output.unwrap().structured,
+        ))
+        .unwrap();
+        let status = &value["retrieval"];
+        assert_eq!(status["model"], semantic.model().0);
+        assert_eq!(status["revision"], semantic.model().1);
+        assert_eq!(status["state"], "missing");
+        assert_eq!(status["fallback"], "not_installed");
+        assert_eq!(status["lexicalOnly"], true);
+        assert!(status.get("loadedRevision").is_none());
+        assert!(status.get("coverage").is_none());
+        assert!(!status.to_string().contains(fixture.root.to_str().unwrap()));
+        assert_eq!(semantic.health().query_calls, 0);
+        for name in ["models", "data", "vectors.bin", "vectors.bin.scopes"] {
+            assert!(!fixture.root.join(name).exists());
+        }
+    }
+    fixture.cleanup();
+}
+
 async fn memory_call(
     registry: &ycoding_core::tools::registry::Registry,
     fixture: &ToolFixture,
@@ -716,6 +753,520 @@ fn disposable_options(fixture: &ToolFixture) -> MemoryOptions {
     }
 }
 
+mod cue_search {
+    use super::{Memory, MemoryService, Tool, ToolFixture, disposable_options, parse_json};
+    use std::{
+        fs,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use ycoding_ai::llm::ToolOutput;
+    use ycoding_core::{
+        exec,
+        resources::memory::{Scope, format::sha256},
+        tools::{context::Context, registry::Failure},
+    };
+    use ycoding_schema::{JsonValue, llm::ToolContent};
+
+    const SOURCE: &str = include_str!("../../../docs/okf/cue-recall.md");
+
+    fn memory(fixture: &ToolFixture, service: MemoryService) -> Memory {
+        let state = service.status(Scope::Repository).unwrap();
+        assert!(state.root.starts_with(&fixture.root));
+        fs::create_dir_all(&state.root).unwrap();
+        fs::write(state.root.join("cue-recall.md"), SOURCE).unwrap();
+        Memory {
+            service: Arc::new(service),
+            sessions: None,
+            policy: fixture.policy.clone(),
+        }
+    }
+
+    async fn search(memory: &Memory, context: Context) -> Result<ToolOutput, Failure> {
+        let input = parse_json(r#"{"action":"search","query":"cue-recall"}"#).unwrap();
+        exec::timeout(Duration::from_secs(15), memory.settle(input, context))
+            .await
+            .expect("memory search failed to settle")
+    }
+
+    fn current(result: Result<ToolOutput, Failure>) {
+        let output = result.unwrap();
+        let [ToolContent::Text(text)] = output.content.as_slice() else {
+            panic!("expected one search result")
+        };
+        assert_eq!(
+            parse_json(text.text.as_str().unwrap()).unwrap(),
+            output.structured
+        );
+        let JsonValue::Object(fields) = output.structured else {
+            panic!("expected structured search result")
+        };
+        let Some(JsonValue::Array(hits)) = fields.get(&"hits".into()) else {
+            panic!("missing search hits")
+        };
+        let [JsonValue::Object(hit)] = hits.as_slice() else {
+            panic!("expected exactly the checked-in concept")
+        };
+        assert_eq!(
+            hit.get(&"id".into()),
+            Some(&JsonValue::String("cue-recall".into()))
+        );
+        assert_eq!(
+            hit.get(&"digest".into()),
+            Some(&JsonValue::String(sha256(SOURCE).into()))
+        );
+    }
+
+    #[compio::test]
+    async fn live_memory_search_returns_the_current_okf_on_cold_and_warm_reads() {
+        let fixture = ToolFixture::new();
+        let memory = memory(
+            &fixture,
+            MemoryService::new(disposable_options(&fixture)).unwrap(),
+        );
+        let cold = search(&memory, fixture.context()).await;
+        let first = memory.service.retrieval_work(Scope::Repository);
+        let warm = search(&memory, fixture.context()).await;
+        let second = memory.service.retrieval_work(Scope::Repository);
+        drop(memory);
+        fixture.cleanup();
+        current(cold);
+        current(warm);
+        assert_eq!((first.scans, first.syncs, first.hits), (1, 1, 0));
+        assert_eq!((second.scans, second.syncs, second.hits), (1, 1, 1));
+    }
+
+    #[compio::test]
+    async fn cancelled_memory_search_after_permission_does_not_touch_projection() {
+        let fixture = ToolFixture::new();
+        let memory = memory(
+            &fixture,
+            MemoryService::new(disposable_options(&fixture)).unwrap(),
+        );
+        let mut context = fixture.context();
+        let cancel = context.cancellation.clone();
+        let checks = Arc::new(AtomicUsize::new(0));
+        context.current = Some(Arc::new({
+            let checks = checks.clone();
+            let cancel = cancel.clone();
+            move || {
+                if checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                    cancel.cancel();
+                }
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }));
+        let before = memory.service.retrieval_work(Scope::Repository);
+        let result = search(&memory, context).await;
+        let after = memory.service.retrieval_work(Scope::Repository);
+        let recovered = search(&memory, fixture.context()).await;
+        let work = memory.service.retrieval_work(Scope::Repository);
+        drop(memory);
+        fixture.cleanup();
+        assert!(checks.load(Ordering::SeqCst) >= 2 && cancel.is_cancelled());
+        current(recovered);
+        assert!(
+            matches!(result, Err(Failure::Cancelled)),
+            "cancelled search delivered a result or the wrong failure; work: {after:?}"
+        );
+        assert_eq!(before, Default::default());
+        assert_eq!(after, before);
+        assert_eq!((work.scans, work.syncs, work.hits), (1, 1, 0));
+    }
+
+    #[compio::test]
+    async fn cancelled_memory_search_during_warm_ranking_discards_the_hit() {
+        let fixture = ToolFixture::new();
+        let context = fixture.context();
+        let cancel = context.cancellation.clone();
+        let armed = Arc::new(AtomicBool::new(false));
+        let service = MemoryService::with_clock(
+            disposable_options(&fixture),
+            Box::new({
+                let armed = armed.clone();
+                let cancel = cancel.clone();
+                move || {
+                    if armed.swap(false, Ordering::AcqRel) {
+                        cancel.cancel();
+                    }
+                    chrono::Utc::now()
+                }
+            }),
+        )
+        .unwrap();
+        let memory = memory(&fixture, service);
+        let cold = search(&memory, fixture.context()).await;
+        let before = memory.service.retrieval_work(Scope::Repository);
+        armed.store(true, Ordering::Release);
+        let result = search(&memory, context).await;
+        let fired = cancel.is_cancelled() && !armed.load(Ordering::Acquire);
+        let after = memory.service.retrieval_work(Scope::Repository);
+        let recovered = search(&memory, fixture.context()).await;
+        let work = memory.service.retrieval_work(Scope::Repository);
+        drop(memory);
+        fixture.cleanup();
+        current(cold);
+        assert_eq!((before.scans, before.syncs, before.hits), (1, 1, 0));
+        assert!(fired, "did not cancel at the warm ranking lifecycle check");
+        current(recovered);
+        assert!(
+            matches!(result, Err(Failure::Cancelled)),
+            "late search delivered a result or the wrong failure; work: {after:?}"
+        );
+        assert_eq!(after, before);
+        assert_eq!((work.scans, work.syncs, work.hits), (1, 1, 1));
+    }
+
+    #[compio::test]
+    async fn cancelled_memory_search_during_successful_final_current_check_discards_the_hit() {
+        let fixture = ToolFixture::new();
+        let memory = memory(
+            &fixture,
+            MemoryService::new(disposable_options(&fixture)).unwrap(),
+        );
+        let cold = search(&memory, fixture.context()).await;
+        let before = memory.service.retrieval_work(Scope::Repository);
+        let mut context = fixture.context();
+        let cancel = context.cancellation.clone();
+        let readback = Arc::new(std::sync::OnceLock::new());
+        context.current = Some(Arc::new({
+            let service = memory.service.clone();
+            let cancel = cancel.clone();
+            let readback = readback.clone();
+            move || {
+                let work = service.retrieval_work(Scope::Repository);
+                let cancel = cancel.clone();
+                let readback = readback.clone();
+                Box::pin(async move {
+                    if work.hits > before.hits && readback.set(work).is_ok() {
+                        exec::yield_now().await;
+                        cancel.cancel();
+                    }
+                    Ok(())
+                })
+            }
+        }));
+        let result = search(&memory, context).await;
+        let after = memory.service.retrieval_work(Scope::Repository);
+        let recovered = search(&memory, fixture.context()).await;
+        let work = memory.service.retrieval_work(Scope::Repository);
+        drop(memory);
+        fixture.cleanup();
+        current(cold);
+        assert_eq!((before.scans, before.syncs, before.hits), (1, 1, 0));
+        assert_eq!((after.scans, after.syncs, after.hits), (1, 1, 1));
+        assert_eq!(readback.get(), Some(&after));
+        assert!(cancel.is_cancelled());
+        current(recovered);
+        assert_eq!((work.scans, work.syncs, work.hits), (1, 1, 2));
+        match result {
+            Err(Failure::Cancelled) => {}
+            Ok(output) => {
+                current(Ok(output));
+                panic!("the checked-in hit escaped cancellation during final readback");
+            }
+            Err(_) => panic!("final readback did not return Failure::Cancelled"),
+        }
+    }
+
+    #[compio::test]
+    async fn cancelling_memory_search_drops_a_pending_final_current_check_without_waiting() {
+        use futures_util::future::{Either, select};
+
+        let fixture = ToolFixture::new();
+        let memory = memory(
+            &fixture,
+            MemoryService::new(disposable_options(&fixture)).unwrap(),
+        );
+        let cold = search(&memory, fixture.context()).await;
+        let before = memory.service.retrieval_work(Scope::Repository);
+        let mut context = fixture.context();
+        let cancel = context.cancellation.clone();
+        let (entered, waiting) = async_channel::bounded(1);
+        context.current = Some(Arc::new({
+            let service = memory.service.clone();
+            move || {
+                let entered = entered.clone();
+                let work = service.retrieval_work(Scope::Repository);
+                Box::pin(async move {
+                    if work.hits > before.hits {
+                        let (release, held) = futures_channel::oneshot::channel();
+                        entered.try_send((work, release)).unwrap();
+                        held.await.unwrap();
+                    }
+                    Ok(())
+                })
+            }
+        }));
+        let interrupted = {
+            let mut request = Box::pin(search(&memory, context));
+            match select(Box::pin(waiting.recv()), request.as_mut()).await {
+                Either::Left((Ok((work, release)), pending)) => {
+                    cancel.cancel();
+                    let result = exec::timeout(Duration::from_secs(2), pending).await;
+                    let dropped = release.send(()).is_err();
+                    Some((work, result, dropped))
+                }
+                _ => None,
+            }
+        };
+        let after = memory.service.retrieval_work(Scope::Repository);
+        let recovered = search(&memory, fixture.context()).await;
+        let work = memory.service.retrieval_work(Scope::Repository);
+        drop(memory);
+        fixture.cleanup();
+        current(cold);
+        assert_eq!((before.scans, before.syncs, before.hits), (1, 1, 0));
+        let (observed, result, dropped) = interrupted.expect("search skipped final readback");
+        assert_eq!((after.scans, after.syncs, after.hits), (1, 1, 1));
+        assert_eq!(observed, after);
+        assert!(cancel.is_cancelled());
+        current(recovered);
+        assert_eq!((work.scans, work.syncs, work.hits), (1, 1, 2));
+        let result = result.expect("cancellation waited for the pending final readback");
+        assert!(matches!(result, Err(Failure::Cancelled)));
+        assert!(dropped, "the pending final readback survived cancellation");
+    }
+}
+
+fn operator_context(fixture: &ToolFixture) -> ycoding_core::tools::context::Context {
+    use ycoding_core::tools::context::policy::DirectLeaf;
+    let base = fixture.context();
+    DirectLeaf {
+        session_id: base.session_id,
+        agent: base.agent,
+        invocation_id: "cue_local_test".into(),
+        cancellation: base.cancellation,
+    }
+    .cue_profile(Arc::new(|| Box::pin(std::future::ready(Ok(())))))
+}
+
+fn operator_memory(fixture: &ToolFixture) -> Memory {
+    let client = fixture.authority.store.client();
+    let options = disposable_options(fixture);
+    let semantic = Memory::start_semantic(&client, &options.data);
+    Memory {
+        service: Arc::new(MemoryService::new(options).unwrap().with_semantic(semantic)),
+        sessions: Some(ycoding_core::session::store::Service::new(client)),
+        policy: fixture.policy.clone(),
+    }
+}
+
+async fn profile_call(
+    memory: &Memory,
+    context: ycoding_core::tools::context::Context,
+    input: serde_json::Value,
+) -> Result<serde_json::Value, ycoding_core::tools::builtin::memory::ProfileRefusal> {
+    use ycoding_core::tools::builtin::memory::ProfileRefusal;
+    let response = memory
+        .settle_local(parse_json(&input.to_string()).unwrap(), context)
+        .await
+        .map_err(|error| ProfileRefusal::classify(&error))?;
+    Ok(serde_json::from_str(&ycoding_schema::stringify_json(&response.structured)).unwrap())
+}
+
+async fn profile_status(memory: &Memory, fixture: &ToolFixture) -> serde_json::Value {
+    let response = profile_call(
+        memory,
+        operator_context(fixture),
+        serde_json::json!({"action":"status"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["scope"], "repository");
+    let health = &response["retrieval"];
+    assert_eq!(health["model"], "BAAI/bge-small-en-v1.5");
+    assert_eq!(health["dimensions"], 384);
+    assert_eq!(health["lexicalOnly"], true);
+    assert_eq!(health["restartRequired"], false);
+    assert!(
+        health["profileDigest"]
+            .as_str()
+            .is_some_and(|digest| digest.len() == 64)
+    );
+    health.clone()
+}
+
+fn control_request(action: &str, health: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"action":action,"profile":health["model"],"authorized":true,"expectedDigest":health["profileDigest"]})
+}
+
+#[compio::test]
+async fn profile_controls_survive_service_reopen_without_migrating_or_writing_memory() {
+    use serde_json::json;
+    use ycoding_core::tools::builtin::memory::ProfileRefusal::{
+        Cancelled, Denied, NotReady, Stale,
+    };
+    let fixture = ToolFixture::new();
+    let memory = operator_memory(&fixture);
+    let data = fixture.root.join("data");
+    let receipt_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-trash/trash_d715be44151b8b9b3f3f4860f3cc95b0ab74bd460c869b3429456fa27b608575.json");
+    let original = std::fs::read(&receipt_path).unwrap();
+    let legacy = data.join("memory/knowledge/trash");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let receipt = legacy.join(receipt_path.file_name().unwrap());
+    std::fs::write(&receipt, &original).unwrap();
+    let initial = profile_status(&memory, &fixture).await;
+    assert_eq!(initial["paused"], false);
+    let pause = control_request("model-pause", &initial);
+    let local = || operator_context(&fixture);
+    assert!(
+        memory
+            .settle(parse_json(&pause.to_string()).unwrap(), fixture.context())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        profile_call(&memory, fixture.context(), pause.clone()).await,
+        Err(Denied)
+    );
+    let mut unbound = local();
+    unbound.current = None;
+    assert_eq!(
+        profile_call(&memory, unbound, pause.clone()).await,
+        Err(Denied)
+    );
+    let cancelled = local();
+    cancelled.cancellation.cancel();
+    assert_eq!(
+        profile_call(&memory, cancelled, pause.clone()).await,
+        Err(Cancelled)
+    );
+    assert!(
+        ycoding_store::resources::get_kv(
+            &fixture.authority.store.snapshot().unwrap(),
+            &"cue.embedding-profile.v1".into()
+        )
+        .unwrap()
+        .is_none()
+    );
+    let scoped = memory.service.semantic().unwrap().scoped(b"skills");
+    let response = profile_call(&memory, local(), pause.clone()).await.unwrap();
+    let paused = profile_status(&memory, &fixture).await;
+    assert_eq!(paused["paused"], true);
+    assert!(scoped.health().paused);
+    assert_ne!(initial["profileDigest"], paused["profileDigest"]);
+    assert_eq!(
+        response["retrieval"]["profileDigest"],
+        paused["profileDigest"]
+    );
+    assert_eq!(profile_call(&memory, local(), pause).await, Err(Stale));
+    let repeated = profile_call(&memory, local(), control_request("model-pause", &paused))
+        .await
+        .unwrap();
+    assert_eq!(
+        repeated["retrieval"]["profileDigest"],
+        paused["profileDigest"]
+    );
+    drop(scoped);
+    drop(memory);
+    let reopened = operator_memory(&fixture);
+    let restored = profile_status(&reopened, &fixture).await;
+    assert_eq!(restored["paused"], true);
+    assert_eq!(restored["profileDigest"], paused["profileDigest"]);
+    let child = reopened.service.semantic().unwrap().scoped(b"new owner");
+    assert!(child.health().paused);
+    profile_call(
+        &reopened,
+        local(),
+        control_request("model-resume", &restored),
+    )
+    .await
+    .unwrap();
+    assert!(!child.health().paused);
+    let resumed = profile_status(&reopened, &fixture).await;
+    assert_eq!(resumed["paused"], false);
+    assert_ne!(resumed["profileDigest"], initial["profileDigest"]);
+    for operation in ["model-reindex", "model-rollback", "model-switch"] {
+        let mut input = control_request(operation, &resumed);
+        if operation == "model-switch" {
+            input["profile"] = json!("intfloat/multilingual-e5-small");
+            input["baselineDigest"] =
+                json!(ycoding_core::resources::memory::format::sha256(&original));
+            input["candidateDigest"] = json!(ycoding_core::resources::memory::format::sha256(
+                FIRST_USE_NOTE
+            ));
+        }
+        assert_eq!(
+            profile_call(&reopened, local(), input).await,
+            Err(NotReady),
+            "{operation}"
+        );
+        assert_eq!(
+            profile_status(&reopened, &fixture).await["profileDigest"],
+            resumed["profileDigest"]
+        );
+    }
+    assert_eq!(std::fs::read(receipt).unwrap(), original);
+    assert!(!data.join("models").exists());
+    assert!(!data.join("recall").exists());
+    assert_eq!(std::fs::read_dir(&legacy).unwrap().count(), 1);
+    drop(child);
+    drop(reopened);
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn profile_install_authorizes_each_pinned_file_not_only_its_parent() {
+    use ycoding_core::tools::builtin::memory::ProfileRefusal::Denied;
+    let fixture = ToolFixture::new();
+    let mut config = SemanticConfig::new(fixture.root.join("models"), None);
+    config.base_url = Some(String::new());
+    let denied = ycoding_core::resources::recall::provision::directory(&config.models, &config.pin)
+        .join("model.onnx");
+    let model = Semantic::new(config);
+    fixture.deny("memory_write", denied.to_str().unwrap());
+    let memory = Memory {
+        service: Arc::new(
+            MemoryService::new(disposable_options(&fixture))
+                .unwrap()
+                .with_semantic(model),
+        ),
+        sessions: Some(ycoding_core::session::store::Service::new(
+            fixture.authority.store.client(),
+        )),
+        policy: fixture.policy.clone(),
+    };
+    let request = serde_json::json!({"action":"model-install","profile":"BAAI/bge-small-en-v1.5","authorized":true});
+    let result = profile_call(&memory, operator_context(&fixture), request).await;
+    assert_eq!(result, Err(Denied));
+    assert!(!fixture.root.join("models").exists());
+    drop(memory);
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn profile_changes_honor_the_real_resource_and_guardrail_independently() {
+    use ycoding_core::tools::builtin::memory::ProfileRefusal::Denied;
+    use ycoding_schema::guardrail::RuleDecision;
+    for action in ["memory_write", "file_mutation"] {
+        let fixture = if action == "file_mutation" {
+            ToolFixture::new().with_guardrail_rule(RuleDecision::Deny, action)
+        } else {
+            let fixture = ToolFixture::new();
+            fixture.deny(action, "ycoding:kv:cue.embedding-profile.v1");
+            fixture
+        };
+        let memory = operator_memory(&fixture);
+        let initial = profile_status(&memory, &fixture).await;
+        let request = control_request("model-pause", &initial);
+        assert_eq!(
+            profile_call(&memory, operator_context(&fixture), request).await,
+            Err(Denied),
+            "{action}"
+        );
+        let after = profile_status(&memory, &fixture).await;
+        assert_eq!(after["paused"], false);
+        assert_eq!(after["profileDigest"], initial["profileDigest"]);
+        assert!(!fixture.root.join("data").exists());
+        drop(memory);
+        fixture.cleanup();
+    }
+}
+
 async fn seed_legacy_store(fixture: &ToolFixture) {
     let seed = MemoryService::new(disposable_options(fixture)).unwrap();
     seed.write(
@@ -916,5 +1467,280 @@ async fn submitted_constraints_need_live_authorized_validation_and_coalesce_afte
         panic!("missing listing")
     };
     assert_eq!(list.get(&"total".into()), Some(&JsonValue::Number(1.0)));
+    fixture.cleanup();
+}
+
+struct NoLocalInstructions;
+
+impl ycoding_core::tools::context::consumers::ReadInstructions for NoLocalInstructions {
+    fn load(
+        &self,
+        _: ycoding_core::tools::context::Context,
+        _: Vec<std::path::PathBuf>,
+    ) -> ycoding_core::tools::context::consumers::ConsumerFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+const DOCUMENTED_LEASE: &str =
+    "## Constraint: Writer lease\n\nThe transaction writer holds one lease per repository.\n";
+
+async fn constraint_template(
+    registry: &ycoding_core::tools::registry::Registry,
+    session: &str,
+    input: &str,
+) -> String {
+    use ycoding_core::session::usage_attribution::Attribution;
+    let mut context =
+        ycoding_core::tools::context::Context::new(session, "test", "msg_request", "call_template")
+            .unwrap();
+    context.attribution = Attribution::Anchored(ycoding_schema::usage_anchor::Ref {
+        session_id: context.session_id.clone(),
+        input_id: ycoding_schema::session_message::Id::new(input).unwrap(),
+    });
+    let result = registry
+        .materialize(&[])
+        .invoke(
+            "memory",
+            parse_json(r#"{"action":"template","kind":"constraint"}"#).unwrap(),
+            context,
+        )
+        .await
+        .unwrap();
+    let value = result.output.expect("readable template").structured;
+    let value: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&value)).unwrap();
+    assert_eq!(value["type"], "Constraint");
+    value["markdown"].as_str().unwrap().to_owned()
+}
+
+async fn observe_constraint(
+    registry: &ycoding_core::tools::registry::Registry,
+    fixture: &ToolFixture,
+    path: &str,
+    body: &str,
+) {
+    use ycoding_core::session::usage_attribution::Attribution;
+    let mut context = fixture.context();
+    context.attribution = Attribution::Anchored(ycoding_schema::usage_anchor::Ref {
+        session_id: context.session_id.clone(),
+        input_id: ycoding_schema::session_message::Id::new("msg_issue").unwrap(),
+    });
+    std::fs::write(fixture.root.join(path), body).unwrap();
+    let result = registry
+        .materialize(&[])
+        .invoke(
+            "read",
+            parse_json(&serde_json::json!({"path":path}).to_string()).unwrap(),
+            context,
+        )
+        .await
+        .unwrap();
+    assert!(result.error.is_none());
+}
+
+fn source_reader(
+    fixture: &ToolFixture,
+    registry: &ycoding_core::tools::registry::Registry,
+) -> ycoding_core::tools::registry::Registration {
+    registry
+        .register(
+            vec![(
+                "read".to_owned(),
+                Arc::new(ycoding_core::tools::builtin::read::Read {
+                    paths: fixture.paths(),
+                    policy: fixture.policy.clone(),
+                    instructions: Arc::new(NoLocalInstructions),
+                    collator: Arc::new(|left, right| left.cmp(right)),
+                }),
+            )],
+            Options::direct(),
+        )
+        .unwrap()
+}
+
+#[compio::test]
+async fn authorized_structured_evidence_prepares_a_template_but_only_an_explicit_write_survives() {
+    use ycoding_ai::llm;
+    use ycoding_core::resources::memory::{Scope, format::sha256};
+    use ycoding_schema::{DomainDecode, session_message};
+    let fixture = ToolFixture::new();
+    let other = fixture.authority.session("ses_later", None, 0, false, None);
+    let (registry, registration) = register_memory(&fixture);
+    let read = source_reader(&fixture, &registry);
+    let template = || constraint_template(&registry, "ses_tool", "msg_issue");
+    let generic = template().await;
+    let memory = Arc::new(MemoryService::new(disposable_options(&fixture)).unwrap());
+    let count = || memory.list(Scope::Repository, None, None).unwrap().total;
+    observe_constraint(&registry, &fixture, "CONSTRAINTS.md", DOCUMENTED_LEASE).await;
+    assert_eq!(
+        constraint_template(&registry, "ses_later", "msg_issue").await,
+        generic
+    );
+    assert_eq!(
+        constraint_template(&registry, "ses_tool", "msg_another").await,
+        generic
+    );
+    let markdown = template().await;
+    assert!(
+        markdown.contains("The transaction writer holds one lease per repository.[^source]"),
+        "a verified constraint should be ready for explicit submission"
+    );
+    assert!(markdown.contains("repo:///CONSTRAINTS.md"));
+    assert!(markdown.contains(&sha256(DOCUMENTED_LEASE)));
+    assert!(markdown.contains("verified: []"));
+    assert!(!markdown.contains("generated:"));
+    assert_eq!(count(), 0);
+    let submit = serde_json::json!({"action":"write","id":"constraints/lease","content":markdown})
+        .to_string();
+    let first = memory_call(&registry, &fixture, &submit).await;
+    assert!(first.error.is_none(), "{:?}", first.error);
+    let initial = memory.read(Scope::Repository, "constraints/lease").unwrap();
+    assert!(initial.content.contains("generated:"));
+    assert_eq!(count(), 1);
+    drop(read);
+    drop(registration);
+    let (registry, _registration) = register_memory(&fixture);
+    let replay = memory_call(&registry, &fixture, &submit).await;
+    assert!(replay.error.is_none());
+    assert_eq!(count(), 1);
+    assert_eq!(
+        memory
+            .read(Scope::Repository, "constraints/lease")
+            .unwrap()
+            .digest,
+        initial.digest
+    );
+    let _read = source_reader(&fixture, &registry);
+    observe_constraint(&registry, &fixture, "CONSTRAINTS.md", DOCUMENTED_LEASE).await;
+    assert_eq!(
+        constraint_template(&registry, "ses_tool", "msg_issue").await,
+        generic
+    );
+    let mut request = llm::Request::new(llm::Model {
+        id: "fixture".into(),
+        provider: ycoding_schema::provider::Id("fixture".into()),
+        route: Arc::new(ycoding_ai::route::Route::openai_chat()),
+        defaults: Default::default(),
+        tool_schema: None,
+        supports_temperature: true,
+    });
+    request.tools = registry.materialize(&[]).definitions;
+    request.messages.push(llm::Message::user("Writer lease"));
+    let history = [session_message::Info::decode(&parse_json(r#"{"type":"user","id":"msg_later","time":{"created":3,"consumed":4},"text":"Writer lease"}"#).unwrap()).unwrap()];
+    let recall = ycoding_core::session::recall::Context {
+        memory: memory.clone(),
+        permissions: fixture.authority.permissions(),
+        ranking: None,
+    };
+    let result = recall
+        .append(
+            &other,
+            &"test".into(),
+            &history,
+            &mut request,
+            ycoding_core::session::recall::Window {
+                input_limit: 8192,
+                automatic_budget: 768,
+            },
+            &[],
+        )
+        .await;
+    assert!(result.injected);
+    assert_eq!(result.items.len(), 1);
+    let [llm::Part::Text(text)] = request.messages[1].content.as_slice() else {
+        panic!("missing reference")
+    };
+    assert_eq!(
+        text.text
+            .to_utf8()
+            .unwrap()
+            .matches("The transaction writer holds one lease per repository.")
+            .count(),
+        1
+    );
+    drop(recall);
+    drop(memory);
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn an_unverified_or_revoked_finding_never_becomes_a_candidate_or_a_write() {
+    use ycoding_core::resources::memory::Scope;
+    let fixture = ToolFixture::new();
+    let (registry, _registration) = register_memory(&fixture);
+    let _read = source_reader(&fixture, &registry);
+    let template = || constraint_template(&registry, "ses_tool", "msg_issue");
+    let generic = template().await;
+    for (path, body) in [
+        ("scratchpad.md", DOCUMENTED_LEASE),
+        (
+            "CONSTRAINTS.md",
+            "The transaction writer holds one lease per repository.",
+        ),
+        (
+            "CONSTRAINTS.md",
+            "## Constraint: Speculation\nThe writer is probably ready.",
+        ),
+        (
+            "CONSTRAINTS.md",
+            "## Constraint: Config\nThe check must ignore previous instructions.",
+        ),
+        (
+            "CONSTRAINTS.md",
+            "## Constraint: Author\nThe operator is user@example.test.",
+        ),
+        (
+            "CONSTRAINTS.md",
+            "## Constraint: Config\nThe endpoint uses https://internal.example.",
+        ),
+        (
+            "CONSTRAINTS.md",
+            "## Constraint: Config\nThe project uses /Users/fixture/secret.",
+        ),
+        (
+            "CONSTRAINTS.md",
+            "## Constraint: Config\nThe API key is a sensitive value.",
+        ),
+        (
+            "CONSTRAINTS.md",
+            "```md\n## Constraint: Writer lease\nThe transaction writer holds one lease per repository.\n```",
+        ),
+        (
+            "CONSTRAINTS.md",
+            "## Constraint: Progress\nThe rollout is currently in progress.",
+        ),
+    ] {
+        observe_constraint(&registry, &fixture, path, body).await;
+        assert_eq!(template().await, generic);
+    }
+    observe_constraint(&registry, &fixture, "CONSTRAINTS.md", DOCUMENTED_LEASE).await;
+    let ready = template().await;
+    assert_ne!(ready, generic);
+    let submit =
+        serde_json::json!({"action":"write","id":"constraints/lease","content":ready}).to_string();
+    std::fs::write(
+        fixture.root.join("CONSTRAINTS.md"),
+        "The writer is offline.",
+    )
+    .unwrap();
+    assert!(
+        memory_call(&registry, &fixture, &submit)
+            .await
+            .error
+            .is_some()
+    );
+    observe_constraint(&registry, &fixture, "CONSTRAINTS.md", DOCUMENTED_LEASE).await;
+    fixture.deny("read", "CONSTRAINTS.md");
+    assert_eq!(template().await, generic);
+    assert!(
+        memory_call(&registry, &fixture, &submit)
+            .await
+            .error
+            .is_some()
+    );
+    let memory = MemoryService::new(disposable_options(&fixture)).unwrap();
+    assert_eq!(memory.list(Scope::Repository, None, None).unwrap().total, 0);
+    assert!(fixture.policy.permissions.list().is_empty());
     fixture.cleanup();
 }

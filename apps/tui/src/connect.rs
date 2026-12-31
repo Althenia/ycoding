@@ -671,6 +671,7 @@ pub(crate) fn login(
     }) {
         return Ok(Vec::new());
     }
+    app.landscape.pause(app);
     let status = terminal.suspend(|| {
         catalog::bundled().and_then(|mut cmd| {
             cmd.arg("--ycoding-internal-antigravity-login-v1")

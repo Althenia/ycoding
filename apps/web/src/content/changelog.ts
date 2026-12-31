@@ -22,6 +22,82 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.5.0-alpha.6",
+    date: "2026-12-31",
+    title: "Pre-release: Session tools, Recall and feature usage on Apple Silicon",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Open Team & shells in the terminal and choose Remove finished agents to review exactly which agents will be removed.",
+      },
+      {
+        tag: "Added",
+        text: "Inspect a recorded step, its tools and their results without leaving the terminal conversation.",
+      },
+      {
+        tag: "Added",
+        text: "Compare feature activity and verified outcomes in Usage on Desktop and in the terminal.",
+      },
+      {
+        tag: "Added",
+        text: "See requests by provider for the selected period in Desktop’s Monthly report.",
+      },
+      {
+        tag: "Added",
+        text: "Review meeting acceptance criteria alongside project evidence and send selected work to a Session.",
+      },
+      {
+        tag: "Added",
+        text: "Preview a Harness² trial and inspect its evidence or revert a revision from the command line.",
+      },
+      {
+        tag: "Changed",
+        text: "Cue & Recall shows the matching passage and explains why a source was selected or left out.",
+      },
+      {
+        tag: "Changed",
+        text: "Harness² learning is off by default, and lessons and trial results are not promoted automatically.",
+      },
+      {
+        tag: "Changed",
+        text: "The terminal opens recent Sessions for the current workspace and keeps the conversation visible beside its inspector on wider screens.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop groups active Sessions and pending decisions by workspace and keeps their actions close to the conversation.",
+      },
+      {
+        tag: "Fixed",
+        text: "Repeating a Session history search reuses matching results instead of scanning the same messages again.",
+      },
+      {
+        tag: "Fixed",
+        text: "Returning to a Session restores eligible Recall entries without adding a second copy.",
+      },
+      {
+        tag: "Fixed",
+        text: "Terminal diagnostics keep values aligned while new monitoring samples arrive.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop finds the busiest hour across the entire selected period, even when it falls outside the visible chart.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop no longer shows zero requests while Hourly or Monthly reports are loading.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop keeps the activity indicator clear of the view tabs while reconnecting in a narrow window.",
+      },
+      {
+        tag: "Fixed",
+        text: "Tool status and Inspect no longer overlap in narrow Desktop conversations.",
+      },
+    ],
+  },
+  {
     version: "0.5.0-alpha.5",
     date: "2026-12-30",
     title: "Pre-release: MCP skills and background Mac controls on Apple Silicon",

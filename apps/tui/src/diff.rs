@@ -1862,7 +1862,7 @@ mod tests {
     const DEFAULT: &str = crate::theme::DEFAULT;
 
     fn cells(name: &str, rows: usize) -> Vec<String> {
-        crate::testing::fixture(&format!("{name}.panel"))
+        crate::testing::selection_fixture(&format!("{name}.panel"))
             .lines()
             .skip(1)
             .take(rows * 2)
@@ -2018,7 +2018,7 @@ mod tests {
         ] {
             diff.loaded(response);
             let name = format!("history-diff-{state}-110x50");
-            let expected = crate::testing::fixture(&format!("{name}.panel"));
+            let expected = crate::testing::selection_fixture(&format!("{name}.panel"));
             let actual = crate::testing::encode(&diff.render((110, 50), DEFAULT), (0, 0, 110, 50));
             let failure = crate::testing::compare(&name, &expected, &actual);
             assert!(failure.is_none(), "{}", failure.unwrap_or_default());
@@ -2157,7 +2157,7 @@ mod tests {
         assert!(lines[0].ends_with("0 files"));
         assert_eq!(lines[2], " No changes to show");
         let fixture = |name: &str| {
-            crate::testing::fixture(&format!("history-diff-{name}-110x50.panel"))
+            crate::testing::selection_fixture(&format!("history-diff-{name}-110x50.panel"))
                 .lines()
                 .filter_map(|line| line.strip_prefix('|'))
                 .take(4)
@@ -2197,7 +2197,7 @@ mod tests {
             ((110, 50), "history-diff-110x50"),
             ((80, 24), "history-diff-80x24"),
         ] {
-            let expected = crate::testing::fixture(&format!("{name}.panel"))
+            let expected = crate::testing::selection_fixture(&format!("{name}.panel"))
                 .lines()
                 .filter_map(|line| line.strip_prefix('|'))
                 .map(str::to_owned)

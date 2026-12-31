@@ -13,9 +13,13 @@ use std::{
 };
 use ycoding_core::{
     resources::config::{Configuration, LoadOptions, Roots},
-    session::{retention, store::Service},
+    session::{orchestration, pending, retention, run_coordinator, store::Service},
 };
-use ycoding_schema::{LosslessString, domain, instruction, parse_json, session};
+use ycoding_schema::{
+    DomainDecode, JsonValue, LosslessString, domain, event, instruction, parse_json, session,
+    session_message, session_orchestration::NotificationType, session_pending, stringify_json,
+    tool_invocation,
+};
 use ycoding_store::{
     Catalog, IndexOrder, IndexQuery, KeyPart, Metadata, Options, Store,
     native::{self, DatabaseKind},
@@ -441,6 +445,485 @@ async fn cleanup(store: &Store, days: i64, set: &Active) -> usize {
         .unwrap();
     assert!(sweep.failures.is_empty(), "{:?}", sweep.failures);
     sweep.deleted
+}
+
+struct ParentWake(session::Id);
+
+impl orchestration::Execution for ParentWake {
+    fn wake(&self, owner: &session::Id) -> run_coordinator::Outcome {
+        assert_eq!(owner, &self.0);
+        Ok(())
+    }
+
+    fn resume(&self, _: &session::Id) -> run_coordinator::RunFuture {
+        panic!("notification delivery must not explicitly resume a Session")
+    }
+
+    fn interrupt(&self, _: &session::Id) -> run_coordinator::RunFuture {
+        panic!("notification delivery must not interrupt a Session")
+    }
+}
+
+fn terminal_input(parent: &str, child: &str, state: &str) -> session_message::Id {
+    let call_id: LosslessString = format!("call_{child}").into();
+    let source = tool_invocation::Source::Assistant(tool_invocation::AssistantSource {
+        message_id: session_message::Id::new(format!("msg_{parent}")).unwrap(),
+        call_id: call_id.clone(),
+    });
+    let kind = match state {
+        "completed" => NotificationType::Completed,
+        "lost" => NotificationType::Lost,
+        _ => panic!("no terminal result for {state}"),
+    };
+    orchestration::Launch::new(&id(parent), &source, &call_id).notification(2, &kind)
+}
+
+async fn managed_child(store: &Store, input: Seed, state: &str, delivered: bool) {
+    let child = input.id;
+    let parent = input.parent.unwrap();
+    let created = input.updated;
+    seed(store, input);
+    let sessions = Service::new(store.client());
+    let launch = format!(
+        r#"{{"type":"launched","parentID":"{parent}","source":{{"type":"tool","messageID":"msg_{parent}","callID":"call_{child}"}},"invocationID":"call_{child}","inputID":"msg_{child}","description":"Review","agent":"zeus","model":{{"providerID":"local","id":"test"}},"promptDigest":"{}","background":true,"delivery":"steer"}}"#,
+        "0".repeat(64)
+    );
+    let mut changes = vec![launch.as_str(), r#"{"type":"started"}"#];
+    match state {
+        "running" => {}
+        "completed" => changes.push(r#"{"type":"completed","excerpt":"Done"}"#),
+        "lost" => changes.push(r#"{"type":"lost"}"#),
+        _ => panic!("unsupported fixture state {state}"),
+    }
+    for (index, change) in changes.iter().enumerate() {
+        sessions
+            .publish(tables::NewEvent {
+                id: format!("evt_task_{child}_{index}").into(),
+                aggregate_id: child.into(),
+                created,
+                type_: "session.task.updated.1".into(),
+                data: json(&format!(r#"{{"sessionID":"{child}","change":{change}}}"#)),
+            })
+            .await
+            .unwrap();
+    }
+    if delivered {
+        let notifier =
+            orchestration::Service::new(sessions.clone(), Arc::new(ParentWake(id(parent))));
+        assert_eq!(notifier.dispatch_notifications().await.unwrap(), 1);
+        assert_eq!(notifier.dispatch_notifications().await.unwrap(), 0);
+        let input_id = terminal_input(parent, child, state);
+        let pending = sessions.pending(&input_id).unwrap().expect("parent notice");
+        let data = session_pending::SyntheticData::decode(&pending.data).unwrap();
+        let metadata = data.metadata.unwrap();
+        assert_eq!(
+            metadata.get(&"childID".into()),
+            Some(&JsonValue::String(child.into()))
+        );
+        assert_eq!(
+            metadata.get(&"type".into()),
+            Some(&JsonValue::String(state.into()))
+        );
+        assert_eq!(
+            metadata.get(&"revision".into()),
+            Some(&JsonValue::Number(2.0))
+        );
+        let snapshot = store.snapshot().unwrap();
+        let receipt = snapshot
+            .get::<tables::AdmissionReceiptTable>(&key(input_id.as_lossless()))
+            .unwrap()
+            .expect("terminal notice admission");
+        assert_eq!(&receipt.id, input_id.as_lossless());
+        assert_eq!(receipt.session_id.as_str(), Some(parent));
+        assert_eq!(receipt.type_.as_str(), Some("synthetic"));
+        assert_eq!(
+            receipt.text_digest,
+            Some(digest(&stringify_json(&JsonValue::String(data.text))))
+        );
+        let notice = tables::notification_by_transition(&snapshot, &child.into(), &state.into(), 2)
+            .unwrap()
+            .expect("projected terminal result");
+        assert_eq!(notice.delivered, 1);
+        assert!(notice.time_delivered.is_some());
+    }
+}
+
+#[compio::test]
+async fn finished_child_expires_without_waiting_for_its_parent_or_live_sibling() {
+    let store = store();
+    let parent = "ses_retained_parent";
+    let child = "ses_expired_finished";
+    let sibling = "ses_retained_sibling";
+    seed(
+        &store,
+        Seed {
+            id: parent,
+            updated: NOW,
+            instruction: Some("shared"),
+            ..Seed::default()
+        },
+    );
+    managed_child(
+        &store,
+        Seed {
+            id: child,
+            parent: Some(parent),
+            updated: OLD,
+            instruction: Some("shared"),
+            manifest: Some("finished only"),
+            ..Seed::default()
+        },
+        "completed",
+        true,
+    )
+    .await;
+    managed_child(
+        &store,
+        Seed {
+            id: sibling,
+            parent: Some(parent),
+            updated: OLD,
+            ..Seed::default()
+        },
+        "running",
+        false,
+    )
+    .await;
+    let before = [parent, sibling].map(|name| rows(&store, name));
+    let active = Arc::new(Mutex::new(vec![id(sibling)]));
+    let sessions = Service::new(store.client());
+    assert!(sessions.idle_roots(CUTOFF).unwrap().is_empty());
+    assert_eq!(cleanup(&store, 8, &active).await, 0);
+    kept(&store, child);
+    assert_eq!(cleanup(&store, 7, &active).await, 1);
+    removed(&store, child);
+    assert_eq!([parent, sibling].map(|name| rows(&store, name)), before);
+    assert_eq!(blobs(&store, "shared").instruction, 1);
+    assert_eq!(blobs(&store, "finished only").manifest, 0);
+    assert!(sessions.get(&id(child)).unwrap().is_none());
+    let snapshot = store.snapshot().unwrap();
+    assert!(
+        snapshot
+            .get::<tables::TaskTable>(&key(&child.into()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        tables::notification_by_transition(&snapshot, &child.into(), &"completed".into(), 2)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .get::<tables::TaskTable>(&key(&sibling.into()))
+            .unwrap()
+            .is_some()
+    );
+    drop(snapshot);
+    assert_eq!(cleanup(&store, 7, &active).await, 0);
+    let error = sessions
+        .publish(tables::NewEvent {
+            id: "evt_late_finished".into(),
+            aggregate_id: child.into(),
+            created: NOW,
+            type_: "session.renamed.1".into(),
+            data: json(&format!(r#"{{"sessionID":"{child}","title":"Late"}}"#)),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ycoding_store::Error::Domain {
+                kind: "aggregate_deleted",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    removed(&store, child);
+}
+
+#[compio::test]
+async fn finished_child_retention_rejects_ambiguous_held_or_referenced_work() {
+    let store = store();
+    let parent = "ses_recent_owner";
+    seed(
+        &store,
+        Seed {
+            id: parent,
+            updated: NOW,
+            ..Seed::default()
+        },
+    );
+    let protected = [
+        "ses_exact_cutoff",
+        "ses_active_cutoff",
+        "ses_pinned_child",
+        "ses_suspended_child",
+        "ses_pending_child",
+        "ses_lost_child",
+        "ses_running_child",
+        "ses_executing_child",
+        "ses_child_with_descendant",
+        "ses_fork_source",
+        "ses_undelivered_child",
+    ];
+    for child in protected {
+        let state = match child {
+            "ses_lost_child" => "lost",
+            "ses_running_child" => "running",
+            _ => "completed",
+        };
+        managed_child(
+            &store,
+            Seed {
+                id: child,
+                parent: Some(parent),
+                updated: if child == "ses_exact_cutoff" {
+                    CUTOFF
+                } else {
+                    OLD
+                },
+                active: (child == "ses_active_cutoff").then_some(CUTOFF),
+                pinned: child == "ses_pinned_child",
+                suspended: child == "ses_suspended_child",
+                pending: child == "ses_pending_child",
+                ..Seed::default()
+            },
+            state,
+            !matches!(child, "ses_undelivered_child" | "ses_running_child"),
+        )
+        .await;
+    }
+    seed(
+        &store,
+        Seed {
+            id: "ses_not_managed",
+            parent: Some(parent),
+            updated: OLD,
+            ..Seed::default()
+        },
+    );
+    seed(
+        &store,
+        Seed {
+            id: "ses_descendant",
+            parent: Some("ses_child_with_descendant"),
+            updated: NOW,
+            ..Seed::default()
+        },
+    );
+    seed(
+        &store,
+        Seed {
+            id: "ses_retained_fork",
+            fork: Some("ses_fork_source"),
+            updated: NOW,
+            ..Seed::default()
+        },
+    );
+    let before = protected.map(|child| rows(&store, child));
+    let active = Arc::new(Mutex::new(vec![id("ses_executing_child")]));
+    assert_eq!(cleanup(&store, 7, &active).await, 0);
+    assert_eq!(protected.map(|child| rows(&store, child)), before);
+    for name in [
+        parent,
+        "ses_not_managed",
+        "ses_descendant",
+        "ses_retained_fork",
+    ] {
+        kept(&store, name);
+    }
+    let notice = tables::notification_by_transition(
+        &store.snapshot().unwrap(),
+        &"ses_undelivered_child".into(),
+        &"completed".into(),
+        2,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(notice.delivered, 0);
+    active.lock().unwrap().clear();
+    assert_eq!(cleanup(&store, 7, &active).await, 1);
+    removed(&store, "ses_executing_child");
+}
+
+#[compio::test]
+async fn finished_child_retention_requires_a_matching_terminal_admission_even_for_old_delivery_flags()
+ {
+    const PARENT: &str = "ses_notice_owner";
+    const OTHER: &str = "ses_other_owner";
+    const CONTROL: &str = "ses_delivery_proven";
+    const CONFLICT: &str = "ses_quarantined";
+    let store = store();
+    for owner in [PARENT, OTHER] {
+        seed(
+            &store,
+            Seed {
+                id: owner,
+                updated: NOW,
+                ..Seed::default()
+            },
+        );
+    }
+    let damaged = [
+        "ses_no_receipt",
+        "ses_other_parent",
+        "ses_other_kind",
+        "ses_other_text",
+        "ses_no_digest",
+    ];
+    for child in damaged.into_iter().chain([CONTROL, CONFLICT]) {
+        managed_child(
+            &store,
+            Seed {
+                id: child,
+                parent: Some(PARENT),
+                updated: OLD,
+                ..Seed::default()
+            },
+            "completed",
+            child != CONFLICT,
+        )
+        .await;
+    }
+    let sessions = Service::new(store.client());
+    let input = terminal_input(PARENT, CONFLICT, "completed");
+    let occupied = sessions
+        .admit_input(pending::Request {
+            id: input.clone(),
+            session_id: id(PARENT),
+            input: session_pending::Message::decode(&json(
+                r#"{"type":"user","data":{"text":"unrelated input"},"delivery":"queue"}"#,
+            ))
+            .unwrap(),
+            event_id: event::Id::new("evt_conflict").unwrap(),
+            created: NOW,
+        })
+        .await
+        .unwrap()
+        .pending;
+    let notifier = orchestration::Service::new(sessions.clone(), Arc::new(ParentWake(id(PARENT))));
+    notifier.dispatch_notifications().await.unwrap();
+    assert_eq!(notifier.dispatch_notifications().await.unwrap(), 0);
+    store
+        .submit(move |tx| {
+            for child in damaged {
+                let receipt_key = key(terminal_input(PARENT, child, "completed").as_lossless());
+                let mut receipt = tx
+                    .get::<tables::AdmissionReceiptTable>(&receipt_key)?
+                    .unwrap();
+                match child {
+                    "ses_no_receipt" => {
+                        assert!(tx.delete::<tables::AdmissionReceiptTable>(&receipt_key)?);
+                        continue;
+                    }
+                    "ses_other_parent" => receipt.session_id = OTHER.into(),
+                    "ses_other_kind" => receipt.type_ = "user".into(),
+                    "ses_other_text" => receipt.text_digest = Some(digest("different input")),
+                    "ses_no_digest" => receipt.text_digest = None,
+                    _ => unreachable!(),
+                }
+                tables::AdmissionReceiptTable::put(tx, &receipt)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let before = damaged.map(|name| rows(&store, name));
+    let control_id = terminal_input(PARENT, CONTROL, "completed");
+    let receipt = sessions
+        .admission(&id(PARENT), &control_id, "synthetic")
+        .unwrap()
+        .unwrap();
+    let active = Active::default();
+    assert_eq!(cleanup(&store, 7, &active).await, 1);
+    removed(&store, CONTROL);
+    assert_eq!(
+        sessions
+            .admission(&id(PARENT), &control_id, "synthetic")
+            .unwrap(),
+        Some(receipt)
+    );
+    assert_eq!(damaged.map(|name| rows(&store, name)), before);
+    kept(&store, CONFLICT);
+    assert_eq!(sessions.pending(&input).unwrap(), Some(occupied));
+    assert_eq!(cleanup(&store, 7, &active).await, 0);
+}
+
+#[compio::test]
+async fn finished_child_retention_requires_a_restorable_backup_and_rechecks_execution() {
+    use ycoding_store::backup;
+
+    let (directory, _) = configuration(None);
+    let path = directory.0.join("core.redb");
+    let store =
+        Store::initialize(&path, Options::core(), catalog(), Metadata::new([9; 16], 1)).unwrap();
+    seed_project(&store);
+    let parent = "ses_recent_backup_owner";
+    let child = "ses_finished_backup";
+    seed(
+        &store,
+        Seed {
+            id: parent,
+            updated: NOW,
+            ..Seed::default()
+        },
+    );
+    managed_child(
+        &store,
+        Seed {
+            id: child,
+            parent: Some(parent),
+            updated: OLD,
+            ..Seed::default()
+        },
+        "completed",
+        true,
+    )
+    .await;
+    let original = rows(&store, child);
+    let active = Active::default();
+    fs::write(backup::path(&path), b"invalid backup").unwrap();
+    assert_eq!(cleanup(&store, 7, &active).await, 0);
+    assert!(!backup::marker(&path).exists());
+    assert_eq!(rows(&store, child), original);
+    fs::remove_file(backup::path(&path)).unwrap();
+
+    let marker = backup::marker(&path);
+    let sweep = Service::new(store.client())
+        .retain(NOW, 7, move || {
+            if marker.is_file() {
+                vec![id(child)]
+            } else {
+                Vec::new()
+            }
+        })
+        .await
+        .unwrap();
+    assert!(sweep.failures.is_empty(), "{:?}", sweep.failures);
+    assert_eq!(sweep.deleted, 0, "execution started after selection");
+    assert!(backup::marker(&path).is_file());
+    assert_eq!(rows(&store, child), original);
+    assert_eq!(cleanup(&store, 7, &active).await, 1);
+    removed(&store, child);
+    kept(&store, parent);
+    let restored_path = directory.0.join("restored.redb");
+    fs::copy(backup::path(&path), &restored_path).unwrap();
+    let restored = Store::open(&restored_path, Options::core(), catalog()).unwrap();
+    assert_eq!(rows(&restored, child), original);
+    assert!(
+        restored
+            .snapshot()
+            .unwrap()
+            .get::<tables::TaskTable>(&key(&child.into()))
+            .unwrap()
+            .is_some()
+    );
+    restored.shutdown().unwrap();
+    store.shutdown().unwrap();
 }
 
 #[compio::test]

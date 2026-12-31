@@ -101,6 +101,7 @@ impl Op {
 pub(crate) struct State {
     session: Option<String>,
     status: Option<Status>,
+    unreadable: bool,
     serial: u64,
     pending_serial: u64,
     pending: Option<Op>,
@@ -411,12 +412,19 @@ pub(crate) fn can_stop(app: &App) -> bool {
 }
 
 pub(crate) fn can_resume(app: &App) -> bool {
-    current(app).is_some_and(Status::resumable) && app.interaction.pending.is_none()
+    !app.interaction.unreadable
+        && current(app).is_some_and(Status::resumable)
+        && app.interaction.pending.is_none()
 }
 
 pub(crate) fn verified_grant(app: &App) -> Option<(&str, String)> {
     let state = &app.interaction;
-    if !app.online || !app.fresh || state.stale || state.pending.is_some() || state.notice.is_some()
+    if !app.online
+        || !app.fresh
+        || state.stale
+        || state.unreadable
+        || state.pending.is_some()
+        || state.notice.is_some()
     {
         return None;
     }
@@ -425,7 +433,8 @@ pub(crate) fn verified_grant(app: &App) -> Option<(&str, String)> {
 }
 
 pub(crate) fn can_control(app: &App, action: &str) -> bool {
-    app.interaction.pending.is_none()
+    !app.interaction.unreadable
+        && app.interaction.pending.is_none()
         && current(app).is_some_and(|status| {
             status.steerable() && (action != "pause" || status.phase == Phase::Active)
         })
@@ -752,6 +761,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
     match outcome.result {
         Ok(value) => {
             state.status = value.get("data").and_then(read_status);
+            state.unreadable = false;
             if op == Op::Read {
                 state.notice = None;
             }
@@ -762,6 +772,9 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
         }
         Err(error) => {
             state.stale = op != Op::Read;
+            if op == Op::Read {
+                state.unreadable = true;
+            }
             state.notice = Some(format!(
                 "{} · {}",
                 op.unconfirmed(),
@@ -778,6 +791,7 @@ pub(crate) fn footer(app: &App) -> Option<(String, Color)> {
     let (label, ink) = match state.pending {
         Some(Op::Stop) => ("Stopping control…".into(), WARNING),
         Some(Op::Resume) => ("Resuming control…".into(), INFO),
+        _ if state.unreadable => return None,
         _ => status.line(),
     };
     Some((label, ink))
@@ -826,7 +840,7 @@ pub(crate) fn key(app: &mut App, key: &Key) -> bool {
         Key::Char(INTERACTION_RESUME) => resume(app),
         Key::Char(INTERACTION_PAUSE) => control(app, "pause"),
         Key::Char(INTERACTION_STOP_ACTION) => control(app, "stop_action"),
-        Key::Char(INTERACTION_CORRECT) if current(app).is_some_and(Status::steerable) => {
+        Key::Char(INTERACTION_CORRECT) if can_control(app, "steer") => {
             app.interaction.correction = Some(String::new());
         }
         _ => {}
@@ -933,6 +947,13 @@ pub(crate) fn panel(app: &App, size: (usize, usize)) -> Panel {
                     ));
                 }
             }
+        }
+        (Some(_), None) if can_stop(app) => {
+            lines.push(row(
+                &format!("{INTERACTION_STOP} Stop control"),
+                ERROR,
+                false,
+            ));
         }
         _ => lines.push(row("No live control in this Session", SUBDUED, false)),
     }

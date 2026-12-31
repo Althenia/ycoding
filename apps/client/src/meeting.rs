@@ -104,11 +104,14 @@ pub fn passive(
     track: &str,
     device: &str,
 ) -> Result<Value, &'static str> {
-    if !matches!(provider, "google" | "openai") || !matches!(track, "remote" | "screen" | "mic") {
-        return Err("Select one source and one provider");
+    if track == "screen" {
+        return Err("For screen evidence, import an authorized YMinutes package");
     }
-    if track == "screen" && provider != "google" {
-        return Err("Screen-only capture requires Google Live");
+    if !matches!(provider, "google" | "openai") || !matches!(track, "remote" | "mic") {
+        return Err("Select one audio source and one provider");
+    }
+    if device.trim() != device || device.chars().any(char::is_control) {
+        return Err("Enter the exact YMinutes device ID");
     }
     let device = bounded(device, 256)?;
     Ok(
@@ -637,6 +640,9 @@ mod tests {
     fn passive_never_replaces_a_source_device_or_provider() {
         for (provider, track, device) in [
             ("openai", "screen", "a"),
+            ("google", "screen", "a"),
+            ("google", "remote", " a "),
+            ("openai", "mic", "a\nb"),
             ("", "mic", "b"),
             ("google", "mixed", "a"),
             ("google", "mic", "  "),
@@ -644,8 +650,8 @@ mod tests {
             assert!(passive(Some("ses_1"), provider, track, device).is_err());
         }
         assert_eq!(
-            passive(Some("ses_1"), "google", "screen", "a").unwrap(),
-            json!({"action":"passive-start","session_id":"ses_1","provider":"google","track":"screen","device":"a"})
+            passive(Some("ses_1"), "google", "remote", "a").unwrap(),
+            json!({"action":"passive-start","session_id":"ses_1","provider":"google","track":"remote","device":"a"})
         );
     }
 

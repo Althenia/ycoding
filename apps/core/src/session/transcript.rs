@@ -45,6 +45,7 @@ const DAMAGED_NOTICES: usize = 1024;
 pub(super) struct Cache {
     windows: Mutex<Windows>,
     sizes: Mutex<Sizes>,
+    pub(super) evidence: super::history::Evidence,
 }
 
 /// Sessions whose history stays counted.
@@ -525,6 +526,7 @@ impl Cache {
 
     pub(super) fn observe(&self, position: u64, tables: &[&str], keys: &[(&str, Vec<u8>)]) {
         self.recount(tables, keys);
+        self.evidence.observe(position, tables, keys);
         let mut windows = self
             .windows
             .lock()
@@ -698,6 +700,7 @@ impl Cache {
     }
 
     pub(super) fn trim_to(&self, max_bytes: usize) -> usize {
+        self.evidence.trim();
         let mut windows = self
             .windows
             .lock()
@@ -731,7 +734,7 @@ const SEARCH_ROWS: usize = 2048;
 const SEARCH_BYTES: i64 = 8 * 1024 * 1024;
 
 pub(super) enum Search {
-    Match(i64, LosslessString),
+    Match(i64, Arc<session_message::Info>, (u64, u64)),
     Unfinished(i64),
     Exhausted,
 }
@@ -742,6 +745,16 @@ pub(super) fn search(
     id: &session::Id,
     needle: &super::readable::Needle,
     place: Place,
+) -> Result<Search, Error> {
+    search_checked(snapshot, id, needle, place, || Ok(()))
+}
+
+pub(super) fn search_checked(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    needle: &super::readable::Needle,
+    place: Place,
+    check: impl Fn() -> Result<(), Error>,
 ) -> Result<Search, Error> {
     let history = History::read(snapshot, id)?;
     let (mut lower, mut upper, order) = match place {
@@ -766,6 +779,7 @@ pub(super) fn search(
     let (mut read, mut bytes) = (0, 0);
     let mut last = None;
     loop {
+        check()?;
         let (rows, more) = history.page(
             snapshot,
             lower,
@@ -778,12 +792,12 @@ pub(super) fn search(
             },
         )?;
         for row in &rows {
-            if row.kind == MESSAGE
-                && needle
-                    .find(&read_one(snapshot, row, history.covered)?.message, 0)
-                    .is_some()
-            {
-                return Ok(Search::Match(row.seq, row.id.clone()));
+            check()?;
+            if row.kind == MESSAGE {
+                let message = read_one(snapshot, row, history.covered)?.message;
+                if let Some(span) = needle.find(&message, 0) {
+                    return Ok(Search::Match(row.seq, message, span));
+                }
             }
             read += 1;
             bytes = bytes.saturating_add(row.bytes);

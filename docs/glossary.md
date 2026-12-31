@@ -77,7 +77,9 @@ One definition per term, with the page that specifies it. Source uses these word
 | --- | --- | --- |
 | Instruction | Text the runner places in the system part of a request: the agent prompt, built-in blocks, `AGENTS.md` files. | [Runtime](./runtime.md#instructions) |
 | Skill | Loadable guidance for a task, activated explicitly or by a cue. | [Repository resources](./repository-resources.md) |
-| Harness² | The subsystem that keeps lessons from observed failures and measures whether showing them helps. | [Harness](./harness.md) |
+| Harness² | Repository lessons, observations of verified checks and separately enabled experiments. Guidance grants no authority. | [Harness](./harness.md) |
+| Learning | Evidence about a strategy or the policy that chose it, including costs, failed transfers and decisions to keep the current policy. | [Features and Learning](./runtime.md#features-and-learning) |
+| Embedding profile | A pinned local model and its preprocessing rules. A ready model does not imply complete coverage of a collection. | [Profile controls](./cue-retrieval.md#profile-controls) |
 | Lesson | A cue and a text saved after one observed contrast, offered again for the same failure or path. | [Harness](./harness.md#lessons) |
 | Experience | An OKF concept type: a lesson with a cue label and its evidence. | [Memory](./memory.md#experiences) |
 | Cue | A runtime transition that can activate a skill, such as a command, a path, compaction or recovery. | [Cue & Recall](./cue-retrieval.md#flow) |

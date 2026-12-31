@@ -2,12 +2,14 @@ import legacyDurable from "./fixtures/durable-event-manifest-legacy.json"
 
 export function durableManifestGolden() {
   const predecessor = "session.provider.request.recorded.1"
-  const current = "session.provider.request.recorded.2"
-  if (legacyDurable.indexOf(predecessor) === -1 || legacyDurable.includes(current))
+  const covered = "session.provider.request.recorded.2"
+  const current = "session.provider.request.recorded.3"
+  if (legacyDurable.indexOf(predecessor) === -1 || legacyDurable.includes(covered) || legacyDurable.includes(current))
     throw new Error("Invalid legacy provider-request versions in the durable golden input")
   return legacyDurable.flatMap((key) => {
     if (key === "session.revert.committed.1") return [key, "session.message.rated.1", "session.scenario.saved.1"]
-    if (key === predecessor) return [key, current]
+    if (key === "session.recall.recorded.1") return [key, "session.recall.recorded.2"]
+    if (key === predecessor) return [key, covered, current]
     if (key === "session.guardrail.approved.1") return [key, "session.guardrail.approved.2"]
     if (key === "session.question.settled.1") return ["session.input.edited.1", key]
     return [key]

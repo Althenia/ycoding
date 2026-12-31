@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 4000 last: 4134 };
+option (ycoding.v5.operation_range) = { first: 4000 last: 4136 };
 
 enum Decision_Item_kind {
   DECISION_ITEM_KIND_PERMISSION = 1 [(ycoding.v5.domain_label) = "permission"];
@@ -4801,6 +4801,7 @@ message session_interaction_stop_Result {
 message session_interrupt_Request_params {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   optional bool signalOnly = 2;
+  optional LosslessString expectedExecutionID = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
 }
 
 message session_interrupt_Request {
@@ -5480,6 +5481,7 @@ message UsageAccounting_Cost {
   required uint64 pricedRequests = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/usage-accounting.ts#UsageAccounting.Cost" integer_min: "0" integer_max: "9007199254740991" }];
   required uint64 unpricedRequests = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/usage-accounting.ts#UsageAccounting.Cost" integer_min: "0" integer_max: "9007199254740991" }];
   optional UsageAccounting_Cost_provenance provenance = 5;
+  optional uint64 partialRequests = 6 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
 }
 
 message UsageAccounting_PromptCost_helpers {
@@ -6225,6 +6227,12 @@ message SessionOrchestration_Task {
   optional uint64 pinnedAt = 12 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-orchestration.ts#SessionOrchestration.Task" integer_min: "0" integer_max: "9007199254740991" }];
   optional SessionOrchestration_Task_stoppedRecovery stoppedRecovery = 13;
   optional uint64 run = 14 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
+  optional SessionSubagentRetirement retirement = 15;
+}
+
+message SessionSubagentRetirement {
+  required bool eligible = 1;
+  optional LosslessString reason = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
 }
 
 message SessionOrchestration_Progress {
@@ -6345,6 +6353,90 @@ message session_subagent_message_Request {
 
 message session_subagent_message_Result {
   required SessionOrchestration_Task data = 1;
+}
+
+enum CueProfileAction {
+  CUE_PROFILE_ACTION_STATUS = 1 [(ycoding.v5.domain_label) = "status"];
+  CUE_PROFILE_ACTION_MODEL_INSTALL = 2 [(ycoding.v5.domain_label) = "model-install"];
+  CUE_PROFILE_ACTION_MODEL_PAUSE = 3 [(ycoding.v5.domain_label) = "model-pause"];
+  CUE_PROFILE_ACTION_MODEL_RESUME = 4 [(ycoding.v5.domain_label) = "model-resume"];
+  CUE_PROFILE_ACTION_MODEL_RETRY = 5 [(ycoding.v5.domain_label) = "model-retry"];
+  CUE_PROFILE_ACTION_MODEL_REINDEX = 6 [(ycoding.v5.domain_label) = "model-reindex"];
+  CUE_PROFILE_ACTION_MODEL_SWITCH = 7 [(ycoding.v5.domain_label) = "model-switch"];
+  CUE_PROFILE_ACTION_MODEL_ROLLBACK = 8 [(ycoding.v5.domain_label) = "model-rollback"];
+}
+
+enum CueProfileScope {
+  CUE_PROFILE_SCOPE_REPOSITORY = 1 [(ycoding.v5.domain_label) = "repository"];
+  CUE_PROFILE_SCOPE_KNOWLEDGE = 2 [(ycoding.v5.domain_label) = "knowledge"];
+}
+
+message cue_profile_Request_params {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+}
+
+message cue_profile_Request_payload {
+  required CueProfileAction action = 1;
+  optional CueProfileScope scope = 2;
+  optional LosslessString profile = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional bool authorized = 4;
+  optional LosslessString expectedDigest = 5 [(ycoding.v5.constraints) = { utf16_min: 64 utf16_max: 64 }];
+  optional LosslessString baselineDigest = 6 [(ycoding.v5.constraints) = { utf16_min: 64 utf16_max: 64 }];
+  optional LosslessString candidateDigest = 7 [(ycoding.v5.constraints) = { utf16_min: 64 utf16_max: 64 }];
+}
+
+message cue_profile_Request {
+  required cue_profile_Request_params params = 1;
+  required cue_profile_Request_payload payload = 2;
+}
+
+message cue_profile_Result {
+  required Value data = 1;
+}
+
+message session_subagent_removeFinished_Request_params {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+  required LosslessString commandID = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+}
+
+message SessionSubagentRemovalTarget {
+  required LosslessString childID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+  required uint64 revision = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 run = 3 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
+}
+
+message session_subagent_removeFinished_Request_payload {
+  required bool receiptOnly = 1;
+  repeated SessionSubagentRemovalTarget targets = 2 [(ycoding.v5.constraints) = { count_min: 1 count_max: 100 }];
+}
+
+message session_subagent_removeFinished_Request {
+  required session_subagent_removeFinished_Request_params params = 1;
+  required session_subagent_removeFinished_Request_payload payload = 2;
+}
+
+enum SessionSubagentRemovalStatus {
+  SESSION_SUBAGENT_REMOVAL_STATUS_REMOVED = 1 [(ycoding.v5.domain_label) = "removed"];
+  SESSION_SUBAGENT_REMOVAL_STATUS_ALREADY_REMOVED = 2 [(ycoding.v5.domain_label) = "alreadyRemoved"];
+  SESSION_SUBAGENT_REMOVAL_STATUS_REFUSED = 3 [(ycoding.v5.domain_label) = "refused"];
+}
+
+message SessionSubagentRemovalOutcome {
+  required LosslessString childID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+  required uint64 revision = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 run = 3 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
+  required SessionSubagentRemovalStatus status = 4;
+  optional LosslessString reason = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+}
+
+message SessionSubagentRemovalReceipt {
+  required LosslessString commandID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required bool replayed = 2;
+  repeated SessionSubagentRemovalOutcome results = 3 [(ycoding.v5.constraints) = { count_min: 1 count_max: 100 }];
+}
+
+message session_subagent_removeFinished_Result {
+  required SessionSubagentRemovalReceipt data = 1;
 }
 
 message session_subagent_resume_Request_params {
@@ -9057,6 +9149,14 @@ message Recall_Scores {
   optional double semantic = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/recall.ts#Recall.Scores" }];
   optional double rrf = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/recall.ts#Recall.Scores" }];
   optional uint64 rank = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/recall.ts#Recall.Scores" integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 bm25Rank = 5 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/recall.rs#Scores" integer_min: "1" integer_max: "9007199254740991" }];
+  optional uint64 semanticRank = 6 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/recall.rs#Scores" integer_min: "1" integer_max: "9007199254740991" }];
+  optional uint64 exactRank = 7 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/recall.rs#Scores" integer_min: "1" integer_max: "9007199254740991" }];
+  optional uint64 startByte = 8 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/recall.rs#Scores" integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 endByte = 9 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/recall.rs#Scores" integer_min: "1" integer_max: "9007199254740991" }];
+  optional LosslessString chunk = 10 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/recall.rs#Scores" utf16_min: 64 utf16_max: 64 }];
+  optional LosslessString digest = 11 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/recall.rs#Scores" utf16_min: 64 utf16_max: 64 }];
+  optional LosslessString decision = 12 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/recall.rs#Scores" utf16_min: 1 utf16_max: 24 }];
 }
 
 message Recall_Source {
@@ -9479,6 +9579,7 @@ message SessionLogItemValue31_data {
   optional LosslessString snapshot = 9;
   optional SessionLogItemValue31_data_files files = 10;
   optional LosslessString snapshotUnavailable = 11;
+  optional bool costReported = 12;
 }
 
 message SessionLogItemValue31_data_files {
@@ -9523,6 +9624,7 @@ message SessionLogItemValue32_data {
   optional LosslessString snapshot = 9;
   optional SessionLogItemValue32_data_files files = 10;
   optional LosslessString snapshotUnavailable = 11;
+  optional bool costReported = 12;
 }
 
 message SessionLogItemValue32_data_files {
@@ -11549,6 +11651,44 @@ service server_session {
       roles: LOCAL_CLIENT
       roles: REMOTE_CLIENT
       roles: RELAY
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc cue_profile(cue_profile_Request) returns (cue_profile_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4136
+      diagnostic_name: "cue.profile"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.ForbiddenError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      roles: LOCAL_CLIENT
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc session_subagent_removeFinished(session_subagent_removeFinished_Request) returns (session_subagent_removeFinished_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4135
+      diagnostic_name: "session.subagent.removeFinished"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.ForbiddenError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      roles: LOCAL_CLIENT
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED

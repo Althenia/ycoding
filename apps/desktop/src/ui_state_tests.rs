@@ -809,6 +809,616 @@ pub(crate) fn open_session(revision: u64, id: &str) -> State {
     state
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn recall_receipt(session: &str, version: u8) -> serde_json::Value {
+    use serde_json::json;
+    use ycoding_schema::{
+        DomainDecode, DomainEncode, parse_json, session_event::PublicDurableEvent, stringify_json,
+    };
+
+    let mut scores = json!({"bm25":1.5, "semantic":0.25, "rrf":0.03, "rank":0});
+    if version == 2 {
+        scores["bm25Rank"] = json!(4);
+        scores["semanticRank"] = json!(1);
+        scores["decision"] = json!("fused");
+        scores["startByte"] = json!(24);
+        scores["endByte"] = json!(79);
+        scores["chunk"] = json!("e".repeat(64));
+        scores["digest"] = json!("a".repeat(64));
+    }
+    let event = json!({
+        "type":"session.recall.recorded", "id":format!("evt_recall_{version}"), "created":150,
+        "durable":{"aggregateID":session, "seq":version, "version":version},
+        "data":{
+            "sessionID":session, "key":format!("k{version}"), "trigger":"prompt",
+            "methods":["bm25", "semantic", "rrf"], "outcome":"injected", "elapsedMs":3,
+            "injectedTokens":12, "items":[{
+                "kind":"memory", "id":"facts/writer", "stage":"injected", "method":"rrf",
+                "source":{"id":"facts/writer", "revision":"r3"}, "reason":"matched cue",
+                "scores":scores, "tokens":12
+            }]
+        }
+    });
+    let receipt = PublicDurableEvent::decode(&parse_json(&event.to_string()).unwrap()).unwrap();
+    serde_json::from_str(&stringify_json(&receipt.encode())).unwrap()
+}
+
+pub(crate) fn image_result(digest: &str, bytes: usize) -> serde_json::Value {
+    serde_json::json!({
+        "uri":format!("ycoding-attachment://sha256/{digest}"),
+        "file":{"mime":"image/webp", "name":"crane.webp", "content":{
+            "type":"managed", "digest":digest, "bytes":bytes,
+            "path":format!("attachments/sha256/{}/{digest}", &digest[..2])
+        }},
+        "provider":"gpt_image", "operation":"generate", "width":2,"height":1,"transparent":false
+    })
+}
+
+pub(crate) fn image_call(image: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "type":"tool", "name":"image_gen", "id":"draw", "executed":false,
+        "state":{"status":"completed", "input":{"prompt":"private-brief", "savePath":"private-output"},
+            "structured":{"image":image, "export":"failed"},
+            "content":[{"type":"text", "text":"private-result"}]}
+    })
+}
+
+pub(crate) fn image_state(parts: serde_json::Value) -> State {
+    const SESSION: &str = "ses_art";
+    let mut state = open_session(4, SESSION);
+    state.chat.selected_session = Some(SESSION.into());
+    let raw = serde_json::json!({
+        "sourceEpoch":"epoch", "session":{"id":SESSION}, "watermark":{"aggregateID":SESSION,"seq":2},
+        "messages":[{"type":"assistant","id":"msg_art","agent":"build","finish":"stop",
+            "time":{"created":1,"completed":2},"content":parts}]
+    });
+    let page = crate::workspace::transcript_paging::Page::parse(&raw, SESSION).unwrap();
+    let projection = crate::Workspace::project_transcript(page).unwrap();
+    state.chat.transcript_pages = Some(ui::TranscriptPages {
+        revision: 4,
+        generation: state.connection.generation,
+        page: projection.page,
+        loading: false,
+        error: None,
+        prepend: 0,
+        reading: Default::default(),
+    });
+    state.chat.transcript = Read::Ready(AtRevision {
+        revision: 4,
+        value: projection
+            .messages
+            .into_iter()
+            .map(crate::application::ui_transcript_message)
+            .collect(),
+    });
+    state
+}
+
+pub(crate) fn webp_fixture() -> (String, Vec<u8>) {
+    let mut bytes = Vec::new();
+    image_webp::WebPEncoder::new(&mut bytes)
+        .encode(
+            &[0, 70, 180, 255, 110, 0],
+            2,
+            1,
+            image_webp::ColorType::Rgb8,
+        )
+        .unwrap();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    (digest, bytes)
+}
+
+pub(crate) const CLIP: &str = "vid_11111111111111111111111111111111";
+pub(crate) const EDIT: &str = "vid_22222222222222222222222222222222";
+
+pub(crate) fn video_receipt(job: &str, revision: u64, stage: &str) -> serde_json::Value {
+    use serde_json::json;
+    let mut video = json!({"jobID":job,"revision":revision,"route":"flow","operation":"generate",
+        "model":"omni_flash_1_2","aspectRatio":"16:9","duration":3,"resolution":"360p",
+        "stage":stage,"audio":true,"estimatedCredits":7});
+    if stage == "completed" {
+        video["confirmedCredits"] = json!(5);
+        video["original"] = json!({"artifactID":format!("video:{job}:original"),"mime":"video/mp4",
+            "digest":"a".repeat(64),"bytes":22*1024*1024,"width":640,"height":360,"durationMs":3000,"audio":true});
+        video["poster"] = json!({"artifactID":format!("video:{job}:poster"),"mime":"image/jpeg",
+            "digest":"b".repeat(64),"bytes":702});
+    }
+    video
+}
+
+pub(crate) fn video_call(id: &str, video: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"type":"tool","name":"video_gen","id":id,"executed":false,
+        "state":{"status":"completed","input":{"prompt":"private-brief","savePath":"private-output.mp4"},
+            "result":"private-output", "content":[{"type":"text","text":"private-text 99%"}],
+            "structured":{"video":video}}})
+}
+
+pub(crate) fn video_nested(calls: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"type":"tool","name":"execute","id":"code","executed":false,
+        "state":{"status":"completed","input":{"code":"private-script"}, "result":"private-output",
+            "content":[{"type":"text","text":"private-echo 83%"}],"structured":{"toolCalls":calls}}})
+}
+
+#[test]
+fn generated_video_reopen_keeps_one_latest_job_per_original_and_edit_with_the_image() {
+    use serde_json::json;
+    let mut edit = video_receipt(EDIT, 3, "completed");
+    edit["operation"] = json!("edit");
+    edit["parentJobID"] = json!(CLIP);
+    edit["export"] = json!("failed");
+    let mut original = video_receipt(CLIP, 4, "completed");
+    original["export"] = json!("saved");
+    let nested = video_nested(json!([
+        {"id":"inner1","name":"video_gen","tool":"video_gen","index":0,"status":"completed",
+            "input":{"operation":"status","jobID":CLIP},"structured":{"video":original}},
+        {"id":"inner2","name":"video_gen","tool":"video_gen","index":1,"status":"completed",
+            "input":{"prompt":"private-edit"},"structured":{"video":edit}},
+        {"id":"inner3","name":"image_gen","tool":"image_gen","index":2,"status":"completed",
+            "structured":{"image":image_result(&"f".repeat(64), 120)}}
+    ]));
+    let parts = json!([video_call("start", video_receipt(CLIP,1,"queued")), nested,
+        video_call("late",video_receipt(CLIP,2,"generating")),
+        {"type":"tool", "name":"read", "id":"legacy", "state":{"status":"completed", "input":{}, "result":"ordinary result"}}]);
+    for _ in 0..2 {
+        let state = image_state(parts.clone());
+        let message = &visible(&state.chat.transcript, Some(4)).unwrap()[0];
+        let text = view::message_markdown(message);
+        assert_eq!(
+            text.matches("Omni Flash 1.2").count(),
+            2,
+            "one current receipt per job"
+        );
+        for label in [
+            "Flow",
+            "3 s",
+            "16:9",
+            "360p",
+            "Audio",
+            "640 × 360",
+            "7 credits estimated",
+            "5 credits confirmed",
+            "Edited",
+            "Saved",
+            "Save failed",
+            "GPT Image",
+            "ordinary result",
+        ] {
+            assert!(text.contains(label), "missing {label}");
+        }
+        for forbidden in [
+            "private-",
+            "video:",
+            "vid_",
+            "99%",
+            "83%",
+            "Queued",
+            "Generating",
+            &"a".repeat(64),
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "leaked video metadata or regressed stage"
+            );
+        }
+        assert!(!format!("{message:?}").contains("private-"));
+        assert!(message.generated(&"f".repeat(64)).is_some());
+        assert!(!message.parts.contains(&ui::MessagePart::Unanswered));
+    }
+}
+
+#[test]
+fn generated_video_stages_disclose_only_reported_progress_and_remote_credit_risk() {
+    use serde_json::json;
+    for (stage, title) in [
+        ("queued", "Queued"),
+        ("preparing", "Preparing"),
+        ("submitting", "Submitting"),
+        ("generating", "Generating"),
+        ("paused", "Paused"),
+        ("downloading", "Downloading"),
+        ("verifying", "Verifying"),
+        ("uncertain", "Submission uncertain"),
+        ("interrupted", "Interrupted"),
+        ("cancelled", "Cancelled"),
+        ("failed", "Failed"),
+    ] {
+        let mut video = video_receipt(CLIP, 2, stage);
+        if stage == "generating" {
+            video["progress"] = json!(37);
+        }
+        let risk = matches!(stage, "uncertain" | "interrupted" | "cancelled");
+        video["remoteMayContinue"] = json!(risk);
+        if stage == "failed" {
+            video["code"] = json!("quota");
+        }
+        let state = image_state(json!([video_call("clip", video)]));
+        let message = &visible(&state.chat.transcript, Some(4)).unwrap()[0];
+        let text = view::transcript_body(message, false);
+        assert!(text.contains(title), "missing {title}");
+        assert_eq!(text.contains("37%"), stage == "generating");
+        assert_eq!(text.contains("may continue"), risk);
+        assert_eq!(text.contains("may use credits"), risk);
+        assert_eq!(text.contains("quota"), stage == "failed");
+        assert!(text.contains("7 credits estimated") && !text.contains("credits confirmed"));
+        assert!(
+            !text.contains("private-") && !text.contains("99%") && !text.contains("(completed)")
+        );
+        assert!(!message.parts.contains(&ui::MessagePart::Unanswered));
+    }
+}
+
+#[test]
+fn generated_video_preflight_discloses_only_a_fixed_failure_or_cancel_reason() {
+    use serde_json::json;
+    for (kind, message, label) in [
+        ("aborted", "Step interrupted", "Video cancelled"),
+        (
+            "tool.failed",
+            "Insufficient included Flow credits. Nothing was submitted.",
+            "Flow quota or credit limit reached",
+        ),
+        (
+            "tool.failed",
+            "The signed-in Flow account is unavailable or changed. Nothing was submitted.",
+            "Check the signed-in Flow account",
+        ),
+        (
+            "tool.failed",
+            "Video cancellation is pending; remote work may continue and use credits",
+            "Remote work may continue and may use credits",
+        ),
+        (
+            "tool.failed",
+            "ACP video generation is unavailable: no verified native Antigravity operation. Nothing was submitted.",
+            "ACP video generation is unavailable",
+        ),
+        ("tool.failed", "private-message", "Video failed"),
+    ] {
+        let mut call = video_call("clip", video_receipt(CLIP, 1, "completed"));
+        call["state"]["status"] = json!("error");
+        call["state"]["error"] = json!({"type":kind,"message":message});
+        let state = image_state(json!([call]));
+        let row = &visible(&state.chat.transcript, Some(4)).unwrap()[0];
+        let body = view::message_markdown(row);
+        assert!(body.contains(label), "{label}");
+        assert!(!format!("{row:?}").contains("private-") && !body.contains("Omni Flash"));
+        assert!(crate::video::Owner::for_message(&state, "msg_art", CLIP).is_none());
+    }
+    let mut malformed = video_nested(json!([]));
+    malformed["state"]["structured"]["video"] = video_receipt(CLIP, 2, "completed");
+    let state = image_state(json!([malformed]));
+    let row = &visible(&state.chat.transcript, Some(4)).unwrap()[0];
+    assert!(view::message_markdown(row).contains("Video unavailable"));
+    assert!(!format!("{row:?}").contains("private-"));
+    assert!(crate::video::Owner::for_message(&state, "msg_art", CLIP).is_none());
+}
+
+#[test]
+fn generated_video_forged_or_malformed_media_never_become_playable_receipts() {
+    use serde_json::json;
+    let good = video_call("clip", video_receipt(CLIP, 1, "completed"));
+    for (path, value) in [
+        ("/executed", json!(true)),
+        ("/executed", json!(null)),
+        ("/state/status", json!("error")),
+        ("/state/structured/video/jobID", json!("vid_INVALID")),
+        ("/state/structured/video/stage", json!("generating")),
+        ("/state/structured/video/revision", json!(0)),
+        ("/state/structured/video/route", json!("acp")),
+        ("/state/structured/video/model", json!("other")),
+        ("/state/structured/video/operation", json!("save")),
+        ("/state/structured/video/aspectRatio", json!("4:3")),
+        ("/state/structured/video/duration", json!(16)),
+        ("/state/structured/video/resolution", json!("1080p")),
+        (
+            "/state/structured/video/original/artifactID",
+            json!(format!("video:{EDIT}:original")),
+        ),
+        ("/state/structured/video/original/bytes", json!(134217729)),
+        ("/state/structured/video/original/width", json!(0)),
+        ("/state/structured/video/original/durationMs", json!(0)),
+        ("/state/structured/video/original/audio", json!(1)),
+        (
+            "/state/structured/video/original/digest",
+            json!("A".repeat(64)),
+        ),
+        ("/state/structured/video/original/mime", json!("text/html")),
+        ("/state/structured/video/poster/bytes", json!(1048577)),
+        (
+            "/state/structured/video/poster/artifactID",
+            json!("https://example.invalid/private-signed"),
+        ),
+        (
+            "/state/structured/video/poster/mime",
+            json!("image/svg+xml"),
+        ),
+    ] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        let state = image_state(json!([bad]));
+        let message = &visible(&state.chat.transcript, Some(4)).unwrap()[0];
+        let body = view::message_markdown(message);
+        assert!(
+            !body.contains("private-") && !body.contains("Omni Flash") && !body.contains("video:"),
+            "{path}"
+        );
+        assert!(
+            body.contains("Video unavailable") || body.contains("Video failed"),
+            "{path}"
+        );
+        assert!(ui::image_targets(std::slice::from_ref(message)).is_empty());
+    }
+}
+
+#[test]
+fn generated_image_reopen_keeps_the_original_and_edit_without_private_tool_payloads() {
+    use serde_json::json;
+    let mut edit = image_result(&"b".repeat(64), 126);
+    edit["provider"] = json!("nano_banana");
+    edit["operation"] = json!("edit");
+    let parts = json!([
+        image_call(image_result(&"a".repeat(64), 120)),
+        {"type":"tool", "name":"execute", "id":"code", "executed":false, "state":{
+            "status":"completed", "input":{"code":"private-script"}, "result":"private-echo",
+            "structured":{"toolCalls":[{"name":"image_gen", "tool":"image_gen", "status":"completed",
+                "id":"nested", "index":0, "input":{"prompt":"private-brief"}, "structured":{"image":edit, "export":"saved"}}]}
+        }},
+        {"type":"tool", "name":"read", "id":"legacy", "state":{"status":"completed", "input":{}, "result":"ordinary result"}}
+    ]);
+    for _ in 0..2 {
+        let state = image_state(parts.clone());
+        let messages = visible(&state.chat.transcript, Some(4)).unwrap();
+        let message = &messages[0];
+        let text = view::transcript_body(message, false);
+        for forbidden in [
+            "private-",
+            "ycoding-attachment:",
+            "attachments/sha256",
+            &"a".repeat(64),
+            &"b".repeat(64),
+        ] {
+            assert!(!text.contains(forbidden), "image tool payload exposed");
+        }
+        for label in [
+            "GPT Image",
+            "Nano Banana",
+            "2 × 1",
+            "Save failed",
+            "Saved",
+            "ChatGPT",
+            "Antigravity",
+            "ordinary result",
+        ] {
+            assert!(text.contains(label), "missing {label}");
+        }
+        assert!(!message.parts.contains(&ui::MessagePart::Unanswered));
+    }
+}
+
+#[test]
+fn generated_image_streaming_code_mode_never_displays_partial_private_input() {
+    use serde_json::json;
+    for input in [
+        json!("private-partial"),
+        json!({"code":"return tools.image_gen({prompt: 'private-brief'})"}),
+    ] {
+        let state = image_state(json!([{"type":"tool","id":"code","name":"execute",
+            "state":{"status":"streaming", "input":input}}]));
+        let messages = visible(&state.chat.transcript, Some(4)).unwrap();
+        assert!(!view::transcript_body(&messages[0], false).contains("private-"));
+    }
+}
+
+#[test]
+fn generated_image_failure_and_cancellation_are_not_completed_or_replayable() {
+    use serde_json::json;
+    for (kind, expected) in [
+        ("tool.cancelled", "Cancelled"),
+        ("aborted", "Image interrupted"),
+        ("tool.stalled", "Image interrupted"),
+        ("rate_limit", "Image quota or rate limit reached"),
+        ("image.failed", "Image failed"),
+    ] {
+        let mut call = image_call(image_result(&"c".repeat(64), 120));
+        call["state"]["status"] = json!("error");
+        call["state"]["error"] = json!({"type":kind, "message":"private-error"});
+        let state = image_state(json!([call]));
+        let messages = visible(&state.chat.transcript, Some(4)).unwrap();
+        let text = view::transcript_body(&messages[0], false);
+        assert!(text.contains(expected));
+        assert!(!text.contains("private-") && !text.contains("ycoding-attachment:"));
+        assert!(ui::image_targets(messages).is_empty());
+    }
+    for (kind, reason, expected) in [
+        ("aborted", "Step interrupted", "Cancelled"),
+        (
+            "tool.execution",
+            "ChatGPT image quota or rate limit reached",
+            "quota",
+        ),
+        ("tool.execution", "Image request refused", "refused"),
+        (
+            "tool.execution",
+            "Image transfer interrupted",
+            "interrupted",
+        ),
+        (
+            "tool.execution",
+            "Nano Banana via Antigravity CLI: authentication. No verified image.",
+            "Sign in",
+        ),
+        (
+            "tool.execution",
+            "Nano Banana via Antigravity CLI: rate_limit. No verified image. Do not repeat an uncertain dispatch.",
+            "Image quota or rate limit reached",
+        ),
+    ] {
+        let mut call = image_call(serde_json::Value::Null);
+        call["state"]["status"] = json!("error");
+        call["state"]["error"] = json!({"type":kind, "message":reason});
+        let state = image_state(json!([call]));
+        let messages = visible(&state.chat.transcript, Some(4)).unwrap();
+        assert!(view::transcript_body(&messages[0], false).contains(expected));
+    }
+    let state = image_state(
+        json!([{"type":"tool","name":"image_gen","id":"save","executed":false,
+        "state":{"status":"completed","input":{"operation":"save","savePath":"private-path"},"structured":{"export":"saved"}}}]),
+    );
+    let messages = visible(&state.chat.transcript, Some(4)).unwrap();
+    let text = view::transcript_body(&messages[0], false);
+    assert!(text.contains("Saved original") && !text.contains("private-path"));
+    assert!(
+        !messages[0]
+            .parts
+            .iter()
+            .any(|part| matches!(part, ui::MessagePart::GeneratedImage(_)))
+    );
+}
+
+#[test]
+fn generated_image_save_only_reports_the_original_across_disclosures() {
+    use crate::atelier::{Attempt, Recorded};
+    use serde_json::json;
+    let direct = image_save_call();
+    let nested = json!({"type":"tool", "id":"code", "name":"execute", "executed":false,
+        "state":{"status":"completed", "input":{"code":"private-script"}, "result":"private-result",
+            "structured":{"toolCalls":[{"tool":"image_gen", "name":"image_gen", "id":"save", "index":0,
+                "status":"completed", "input":direct["state"]["input"], "structured":{"export":"saved"}}]}}});
+    for call in [direct, nested] {
+        let state = image_state(json!([call]));
+        let messages = visible(&state.chat.transcript, Some(4)).unwrap();
+        let message = &messages[0];
+        assert!(matches!(
+            message.parts.as_slice(),
+            [ui::MessagePart::Tool { .. }]
+        ));
+        let item = view::build_tool_item(&message.parts[0]).unwrap();
+        assert_eq!(item.display_name, "Saved original");
+        assert_eq!(item.status, "completed");
+        assert_eq!(item.output.as_deref(), Some("Saved original"));
+        assert!(item.input.is_none() && item.structured.is_none() && item.error.is_none());
+        let text = view::message_markdown(message);
+        assert_eq!(text.matches("Saved original").count(), 1);
+        for forbidden in [
+            "Create or edit",
+            "unavailable",
+            "failed",
+            "private-",
+            "ycoding-attachment:",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "unexpected {forbidden} in save receipt"
+            );
+        }
+        let blocks = view::transcript_blocks(message, Default::default());
+        assert!(
+            matches!(blocks.as_slice(), [view::TranscriptBlock::Tools { summary, failed: false, .. }] if summary.starts_with("Saved original"))
+        );
+        let attempt = Attempt::all(messages).next().unwrap();
+        assert_eq!(attempt.title, "Saved original");
+        assert_eq!(attempt.component().title, "Saved original");
+        assert_eq!(attempt.component().text, "Saved original");
+        let units = crate::atelier::units(messages, false);
+        assert!(units[0].attachments.is_empty());
+        assert!(
+            matches!(units[0].recorded[0].parts.as_slice(), [Recorded::Tool { title, status, .. }] if title == "Saved original" && status == "completed")
+        );
+    }
+}
+
+pub(crate) fn image_save_call() -> serde_json::Value {
+    serde_json::json!({"type":"tool", "name":"image_gen", "id":"save", "executed":false,
+        "state":{"status":"completed", "input":{"operation":"save", "savePath":"private-path/crane.webp",
+            "references":[{"role":"target", "attachmentURI":format!("ycoding-attachment://sha256/{}", "a".repeat(64))}]},
+            "structured":{"export":"saved"}, "content":[{"type":"text","text":"Saved the original image without regenerating it."}]}})
+}
+
+#[test]
+fn generated_image_save_only_never_turns_a_conflicting_receipt_into_an_asset() {
+    use serde_json::json;
+    for result in [
+        json!({"export":"saved", "image":image_result(&"a".repeat(64), 120)}),
+        json!({"export":"saved", "image":{}}),
+        json!({"export":"saved", "error":true}),
+        json!({"export":"failed"}),
+    ] {
+        let mut call = image_save_call();
+        call["state"]["structured"] = result;
+        let state = image_state(json!([call]));
+        let messages = visible(&state.chat.transcript, Some(4)).unwrap();
+        assert!(!view::message_markdown(&messages[0]).contains("Saved original"));
+        assert!(messages[0].generated(&"a".repeat(64)).is_none());
+    }
+}
+
+#[test]
+fn generated_image_follow_up_is_an_explicit_same_session_reference_not_an_upload() {
+    use serde_json::json;
+    let (digest, bytes) = webp_fixture();
+    let mut state = image_state(json!([image_call(image_result(&digest, bytes.len()))]));
+    let mut editor = DraftEditor::default();
+    editor.edit("🙂 Edit this".into());
+    let selection = ui::ImageSelection {
+        revision: 4,
+        session: "ses_art".into(),
+        message: "msg_art".into(),
+        digest: digest.clone(),
+    };
+    assert!(editor.reference_image(&state, &selection).is_err());
+    assert_eq!(editor.text(), "🙂 Edit this");
+    state.chat.image_previews.push(ui::ImagePreview {
+        revision: 4,
+        session_id: "ses_art".into(),
+        message_id: "msg_art".into(),
+        digest: digest.clone(),
+        status: ui::ImageStatus::Ready {
+            mime: "image/webp".into(),
+            bytes: bytes.into(),
+        },
+    });
+    editor.reference_image(&state, &selection).unwrap();
+    assert_eq!(editor.text(), "🙂 Edit this [Image 1] ");
+    assert!(editor.reference_image(&state, &selection).is_err());
+    let mut earlier = DraftEditor::default();
+    earlier.paste_image(vec![1].into(), 0, 0).unwrap();
+    let combined = earlier.followed_by(editor.clone());
+    assert!(combined.text().contains("[Image 1]"));
+    assert!(combined.text().contains("[Image 2]"));
+    assert_eq!(combined.picks()[0].display(), "[Image 2]");
+    assert!(combined.evidence_problem(&state).is_none());
+    let ids = || DraftIds {
+        session_id: "ses_unused".into(),
+        message_id: "msg_use".into(),
+    };
+    let mut stale = editor.clone();
+    state.chat.selected_session = Some("ses_other".into());
+    assert!(stale.send(&state, None, ids).is_none());
+    assert_eq!(stale.text(), editor.text());
+    state.chat.selected_session = Some("ses_art".into());
+    let Some(Intent::Send(draft)) = editor.send(&state, None, ids) else {
+        panic!("follow-up should send")
+    };
+    assert_eq!(draft.ids.session_id, "ses_art");
+    assert!(draft.images.is_empty());
+    let (files, agents) =
+        crate::workspace::draft_mentions(&draft.text, &draft.picks, "ses_art").unwrap();
+    assert_eq!(
+        files,
+        [
+            json!({"uri":format!("ycoding-attachment://sha256/{digest}"),"name":"Image 1.webp","mention":{"start":13,"end":22,"text":"[Image 1]"}})
+        ]
+    );
+    assert!(agents.is_empty());
+    assert!(crate::workspace::draft_mentions(&draft.text, &draft.picks, "ses_other").is_err());
+    stale.edit("No image".into());
+    assert!(stale.picks().is_empty());
+}
+
 #[test]
 fn prior_success_matches_the_confirmed_check_before_command_redaction() {
     let mut state = open_session(4, "ses_evidence");

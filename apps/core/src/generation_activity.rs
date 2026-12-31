@@ -1,4 +1,7 @@
-use crate::session::generation_meter::Meter;
+use crate::session::{
+    generation_meter::Meter,
+    orchestration::retirement::{ResourceHold, ResourceOwners},
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError},
@@ -24,6 +27,7 @@ pub(crate) struct Registration {
 }
 
 struct Entry {
+    _hold: Option<ResourceHold>,
     key: String,
     model: model::Ref,
     tokens: u64,
@@ -41,6 +45,7 @@ struct Slot {
     tokens: u64,
 }
 struct State {
+    resources: ResourceOwners,
     wall_ms: i64,
     anchor: u64,
     now: u64,
@@ -56,6 +61,7 @@ struct State {
 impl Service {
     pub fn new(wall_ms: i64, ns: u64) -> Self {
         Self(Arc::new(Mutex::new(State {
+            resources: ResourceOwners::default(),
             wall_ms,
             anchor: ns,
             now: ns,
@@ -84,9 +90,11 @@ impl Service {
         state.advance(now);
         state.sequence = state.sequence.saturating_add(1);
         let order = state.sequence;
+        let hold = state.resources.hold(session.as_lossless().clone());
         state.entries.insert(
             (meter.request_id.as_lossless().clone(), meter.attempt),
             Entry {
+                _hold: Some(hold),
                 key: stringify_json(&meter.model.encode()),
                 model: meter.model.clone(),
                 tokens: 0,
@@ -113,6 +121,13 @@ impl Service {
             .unwrap_or_else(PoisonError::into_inner)
             .entries
             .len()
+    }
+
+    pub fn owns_resources(&self, owner: &session::Id) -> bool {
+        let Ok(state) = self.0.try_lock() else {
+            return true;
+        };
+        state.resources.held(owner.as_lossless())
     }
 
     pub fn live(&self, session: &session::Id) -> Option<JsonValue> {
@@ -142,6 +157,7 @@ impl Service {
             return;
         }
         let mut entry = known.unwrap_or_else(|| Entry {
+            _hold: None,
             key: stringify_json(&meter.model.encode()),
             model: meter.model.clone(),
             tokens: 0,

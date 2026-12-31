@@ -544,6 +544,15 @@ pub fn require_telemetry_report(snapshot: &Snapshot) -> Result<(), Error> {
     Ok(())
 }
 const TELEMETRY_ERASURE: &str = "telemetry.erasure";
+pub const VERIFIED_WINDOW: &str = "telemetry.verified.v1";
+const TELEMETRY_USAGE_CUT: &str = "telemetry.erasure.usage";
+
+pub(super) fn forget_verified_window(tx: &mut Write<'_>) -> Result<(), Error> {
+    if tx.registered::<KvTable>() {
+        remove_kv(tx, &VERIFIED_WINDOW.into())?;
+    }
+    Ok(())
+}
 
 pub fn begin_telemetry_erasure(tx: &mut Write<'_>, now: i64) -> Result<(), Error> {
     set_kv(
@@ -564,6 +573,38 @@ pub fn telemetry_erasure_owed(snapshot: &Snapshot) -> Result<bool, Error> {
     }
 }
 
+pub(crate) fn telemetry_usage_cut(snapshot: &Snapshot) -> Result<Option<i64>, Error> {
+    match snapshot.get::<SequenceTable>(&key(&TELEMETRY_USAGE_CUT.into())) {
+        Ok(row) => Ok(row.map(|row| row.high_water)),
+        Err(Error::UnregisteredTable(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn acknowledge_telemetry_purge(
+    tx: &mut Write<'_>,
+    through: Option<i64>,
+) -> Result<bool, Error> {
+    if tx.registered::<KvTable>()
+        && tx
+            .get::<KvTable>(&key(&TELEMETRY_ERASURE.into()))?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    if tx.registered::<SequenceTable>() {
+        let target = key(&TELEMETRY_USAGE_CUT.into());
+        let current = tx.get::<SequenceTable>(&target)?.map(|row| row.high_water);
+        if current != through {
+            return Ok(false);
+        }
+        if current.is_some() {
+            tx.delete::<SequenceTable>(&target)?;
+        }
+    }
+    Ok(true)
+}
+
 pub fn erase_telemetry_batch(tx: &mut Write<'_>) -> Result<bool, Error> {
     let marker: LosslessString = TELEMETRY_ERASURE.into();
     let Some(owed) = tx.get::<KvTable>(&key(&marker))? else {
@@ -576,40 +617,74 @@ pub fn erase_telemetry_batch(tx: &mut Write<'_>) -> Result<bool, Error> {
         }
         return Ok(true);
     }
-    let after = match owed.value.value() {
-        JsonValue::Array(bytes) => Some(
-            bytes
+    let value = owed.value.value();
+    let backend = session::position(value, "backend");
+    if backend.is_none() {
+        let after = match value {
+            JsonValue::Array(bytes) => bytes
                 .iter()
-                .filter_map(|byte| match byte {
-                    JsonValue::Number(byte) => Some(*byte as u8),
+                .map(|byte| match byte {
+                    JsonValue::Number(n) if f64::from(*n as u8) == *n => Some(*n as u8),
                     _ => None,
                 })
-                .collect::<Vec<_>>(),
-        ),
-        _ => None,
-    };
-    let rows = tx.scan::<RequestTable>(
-        after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                .collect::<Option<Vec<_>>>(),
+            _ => session::position(value, "session"),
+        };
+        let rows = tx.scan::<RequestTable>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            128,
+        )?;
+        if let Some(last) = rows.last().map(RequestTable::primary_key) {
+            for mut row in rows.into_iter().filter(|row| row.timing.is_some()) {
+                row.timing = None;
+                RequestTable::put(tx, &row)?;
+            }
+            return save_erasure_position(tx, &owed, "session", &last);
+        }
+    }
+    let rows = tx.scan::<UsageAnalyticsRequestTable>(
+        backend.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
         Bound::Unbounded,
         128,
     )?;
-    let Some(last) = rows.last().map(RequestTable::primary_key) else {
-        remove_kv(tx, &marker)?;
-        analytics::privacy_changed(tx, Vec::new(), true)?;
-        return Ok(false);
-    };
-    for mut row in rows.into_iter().filter(|row| row.timing.is_some()) {
-        row.timing = None;
-        RequestTable::put(tx, &row)?;
+    if let Some(last) = rows.last().map(UsageAnalyticsRequestTable::primary_key) {
+        for mut row in rows.into_iter().filter(|row| row.timing.is_some()) {
+            row.timing = None;
+            UsageAnalyticsRequestTable::put(tx, &row)?;
+        }
+        return save_erasure_position(tx, &owed, "backend", &last);
     }
-    let reached = last
-        .into_iter()
-        .map(|byte| JsonValue::Number(f64::from(byte)))
-        .collect();
+    remove_kv(tx, &marker)?;
+    analytics::privacy_changed(tx, Vec::new(), true)?;
+    if tx.registered::<crate::usage_cells::LeafTable>()
+        && tx.registered::<analytics::facts::FactTable>()
+    {
+        let high_water = analytics::facts::high_water(tx)?;
+        SequenceTable::put(
+            tx,
+            &Sequence {
+                name: TELEMETRY_USAGE_CUT.into(),
+                high_water,
+            },
+        )?;
+    }
+    Ok(false)
+}
+
+fn save_erasure_position(
+    tx: &mut Write<'_>,
+    owed: &Kv,
+    family: &str,
+    last: &[u8],
+) -> Result<bool, Error> {
+    let value = ObjectEncoder::new()
+        .field(family, &session::position_text(last))
+        .finish();
     set_kv(
         tx,
-        &marker,
-        &session::Document::new(JsonValue::Array(reached))?,
+        &owed.key,
+        &session::Document::new(value)?,
         owed.time_updated,
     )?;
     Ok(true)
@@ -671,6 +746,7 @@ impl ConsentTable {
         let deleted =
             delete_source::<Self>(tx, "telemetry_consent", &tuple_key(&[KeyPart::I64(1)]))?;
         if deleted {
+            forget_verified_window(tx)?;
             analytics::privacy_changed(tx, Vec::new(), false)?;
         }
         Ok(deleted)

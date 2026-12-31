@@ -1,10 +1,17 @@
+pub(crate) mod findings;
+mod profiles;
 use crate::{
-    resources::memory::{self, Scope, Service},
+    resources::{
+        memory::{self, Scope, Service},
+        recall::{SEARCH_LIMIT, SearchControl, search_blocking},
+    },
     tools::{
         context::{Context, policy::LeafPolicy},
         registry::{Failure, Tool, ToolFuture},
     },
 };
+use futures_util::FutureExt;
+pub use profiles::ProfileRefusal;
 use std::{path::Path, sync::Arc};
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{
@@ -19,12 +26,17 @@ pub struct Memory {
     pub policy: Arc<LeafPolicy>,
 }
 
+async fn active(context: &Context) -> bool {
+    futures_util::select_biased! {
+        () = context.cancellation.cancelled().fuse() => false,
+        current = context.is_current().fuse() => current && !context.cancellation.is_cancelled(),
+    }
+}
+
 impl Memory {
-    async fn install_model(&self) -> Result<ToolOutput, Failure> {
-        let semantic = self
-            .service
-            .semantic()
-            .ok_or_else(|| Failure::message("Semantic recall is not configured."))?;
+    async fn install_model(
+        semantic: &crate::resources::recall::semantic::Semantic,
+    ) -> Result<ToolOutput, Failure> {
         let directory = semantic.install().await.map_err(|error| {
             Failure::message(format!("Embedding model install failed: {error}"))
         })?;
@@ -112,6 +124,20 @@ impl Tool for Memory {
                     | "model-install"
             ) || applying;
             let read_only_preview = action == "vacuum" && !applying;
+            let mut resources = vec![resource.clone()];
+            if action == "model-install"
+                && let Some(model) = self.service.semantic()
+            {
+                let directory = model.directory();
+                if !directory.starts_with(&status.directory) {
+                    let target = vec![path(&directory.join("*"))];
+                    self.policy
+                        .assert(&context, "external_directory", target.clone(), target, None)
+                        .await?;
+                }
+                resources.push(path(&directory));
+                resources.extend(model.model_files().map(|file| path(&file)));
+            }
             let mut metadata = JsonObject::new();
             metadata.insert(
                 "operation".into(),
@@ -135,23 +161,25 @@ impl Tool for Memory {
                     } else {
                         "memory_read"
                     },
-                    vec![resource.clone()],
+                    resources.clone(),
                     vec!["*".into()],
                     Some(metadata.clone()),
                 )
                 .await?;
             if action == "status" {
-                let mut value = status_output(status);
-                if let (JsonValue::Object(fields), Some(semantic)) =
-                    (&mut value, self.service.semantic())
-                {
-                    let embedding = if semantic.installed() {
-                        "installed"
-                    } else {
-                        "missing: recall is lexical only; run the memory action model-install with authorized true"
-                    };
-                    fields.insert("embedding".into(), json_string(embedding));
-                }
+                let service = self.service.clone();
+                let value=crate::exec::spawn_blocking(move || {
+                    let health=service.retrieval_status(&status)?;
+                    let mut value=status_output(status);
+                    if let (JsonValue::Object(fields),Some(health))=(&mut value,health) {
+                        let state=health["state"].as_str().unwrap_or("unknown");
+                        let embedding=if state=="missing" {"missing: recall is lexical only; run the memory action model-install with authorized true"}else{state};
+                        fields.insert("embedding".into(),json_string(embedding));
+                        let encoded=parse_json(&health.to_string()).map_err(|_|memory::Error::Unavailable)?;
+                        fields.insert("retrieval".into(),encoded);
+                    }
+                    Ok::<_,memory::Error>(value)
+                }).await.unwrap_or(Err(memory::Error::Unavailable)).map_err(memory_failure)?;
                 return output(value);
             }
             if action == "graph" && scope == Scope::Repository {
@@ -203,7 +231,7 @@ impl Tool for Memory {
                         .reserve(
                             &context,
                             "file_mutation",
-                            vec![resource],
+                            resources,
                             Some(guardrail_metadata),
                         )
                         .await?,
@@ -225,15 +253,21 @@ impl Tool for Memory {
                     .unwrap_or(Err(memory::Error::Unavailable))
                 }
                 "search" => {
+                    if context.cancellation.is_cancelled() {
+                        return Err(Failure::Cancelled);
+                    }
                     let service = self.service.clone();
                     let status = status.clone();
                     let query = text(input, "query")?;
                     let type_ = optional_text(input, "type")?;
                     let tag = optional_text(input, "tag")?;
                     let limit = number(input, "limit")?;
-                    crate::exec::spawn_blocking(move || {
+                    let deadline = std::time::Instant::now() + SEARCH_LIMIT;
+                    let cancellation = context.cancellation.clone();
+                    let search = search_blocking(deadline, move |pending| {
+                        let stopped = || pending.cancelled() || cancellation.is_cancelled();
                         service
-                            .search_at(
+                            .search_until(
                                 &status,
                                 memory::Search {
                                     query: &query,
@@ -241,11 +275,18 @@ impl Tool for Memory {
                                     type_: type_.as_deref(),
                                     tag: tag.as_deref(),
                                 },
+                                SearchControl::new(deadline, &stopped),
                             )
                             .map(search_output)
-                    })
-                    .await
-                    .unwrap_or(Err(memory::Error::Unavailable))
+                    });
+                    let result = futures_util::select_biased! {
+                        () = context.cancellation.cancelled().fuse() => return Err(Failure::Cancelled),
+                        result = search.fuse() => result,
+                    };
+                    if !active(&context).await {
+                        return Err(Failure::Cancelled);
+                    }
+                    result.unwrap_or(Err(memory::Error::Unavailable))
                 }
                 "read" => {
                     let service = self.service.clone();
@@ -275,66 +316,23 @@ impl Tool for Memory {
                         expected: expected.clone(),
                         human: optional_bool(input, "allowHumanActor")?.unwrap_or(false),
                     };
-                    if context.cancellation.is_cancelled() || !context.is_current().await {
+                    if !active(&context).await {
                         crate::observability::retrieval::Work::Cancelled.record(1);
                         return Err(Failure::Cancelled);
                     }
-                    let authority = self.policy.permissions.clone();
-                    let owner = context.clone();
-                    let sessions = self.sessions.clone();
+                    let authority = self.authority(&context);
+                    let cancellation = context.cancellation.clone();
                     let approved = status.clone();
                     let pending = Arc::new(());
                     let live = Arc::downgrade(&pending);
                     let allowed = move |source: &Path| {
-                        if live.upgrade().is_none() || owner.cancellation.is_cancelled() {
-                            return false;
-                        }
-                        if let Some(store) = &sessions
-                            && !store.get(&owner.session_id).is_ok_and(|session| {
-                                session.is_some_and(|session| {
-                                    session
-                                        .agent
-                                        .as_ref()
-                                        .is_none_or(|agent| agent == &owner.agent)
-                                        && session.time.removed.is_none()
-                                        && session.time.archived.is_none()
-                                        && session
-                                            .location
-                                            .directory
-                                            .as_lossless()
-                                            .as_str()
-                                            .is_some_and(|dir| {
-                                                std::fs::canonicalize(dir).is_ok_and(|current| {
-                                                    current == approved.directory
-                                                })
-                                            })
-                                })
-                            })
-                        {
-                            return false;
-                        }
-                        let permitted = |action: &str, target: &Path| {
-                            matches!(
-                                authority.evaluate_effective(
-                                    &owner.session_id,
-                                    Some(&owner.agent),
-                                    &action.into(),
-                                    &path(target)
-                                ),
-                                Ok(crate::tools::policy::Effect::Allow)
-                            )
-                        };
-                        ["memory", "memory_read", "memory_write"]
-                            .into_iter()
-                            .all(|action| permitted(action, &approved.root))
-                            && source
-                                .strip_prefix(&approved.directory)
-                                .is_ok_and(|relative| permitted("read", relative))
-                            && permitted("read", source)
+                        live.upgrade().is_some()
+                            && !cancellation.is_cancelled()
+                            && authority.allows(&approved, source, false)
                     };
                     let result = self
                         .service
-                        .submit_managed(status.clone(), submission, allowed, context.is_current())
+                        .submit_managed(status.clone(), submission, allowed, active(&context))
                         .await;
                     drop(pending);
                     result.map(|written| {
@@ -373,9 +371,17 @@ impl Tool for Memory {
                         .await
                         .unwrap_or(Err(memory::Error::Unavailable))
                 }
-                "template" => memory::templates::by_kind(&text(input, "kind")?)
-                    .map(template_output)
-                    .ok_or(memory::Error::InvalidConcept),
+                "template" => {
+                    let kind = text(input, "kind")?;
+                    let prepared = if kind == "constraint" {
+                        self.prepared(&context, &status).await
+                    } else {
+                        None
+                    };
+                    memory::templates::by_kind(&kind)
+                        .map(|template| template_output(template, prepared))
+                        .ok_or(memory::Error::InvalidConcept)
+                }
                 "delete" => self
                     .service
                     .delete(scope, &text(input, "id")?, &text(input, "expectedDigest")?)
@@ -410,7 +416,14 @@ impl Tool for Memory {
                     .map(vacuum_output),
                 "graph" => self.service.graph(scope).await.map(graph_output),
                 "model-install" => {
-                    let installed = self.install_model().await;
+                    let model = self
+                        .service
+                        .semantic()
+                        .ok_or_else(|| Failure::message("Semantic recall is not configured."))?;
+                    if !active(&context).await {
+                        return Err(Failure::Cancelled);
+                    }
+                    let installed = Self::install_model(model).await;
                     drop(reservation);
                     return installed;
                 }
@@ -900,14 +913,14 @@ fn review_output(value: memory::Review) -> JsonValue {
         ("warnings".into(), warnings(value.warnings)),
     ])
 }
-fn template_output(value: &memory::templates::Template) -> JsonValue {
+fn template_output(value: &memory::templates::Template, prepared: Option<String>) -> JsonValue {
     object_value([
         ("kind".into(), json_string(value.kind)),
         ("type".into(), json_string(value.type_name)),
         ("purpose".into(), json_string(value.purpose)),
         (
             "markdown".into(),
-            json_string(memory::templates::skeleton(value)),
+            json_string(prepared.unwrap_or_else(|| memory::templates::skeleton(value))),
         ),
     ])
 }
@@ -1023,6 +1036,86 @@ mod tests {
             assert!(validate_input(object(&input).unwrap(), "template").is_ok());
         }
         assert!(kinds.iter().any(|kind| kind == "reference"));
+    }
+
+    #[test]
+    fn model_controls_refuse_missing_authority_unknown_profiles_and_submitted_proof() {
+        let digest = memory::format::sha256("bounded operator selection");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("memory.input-schema.json")).unwrap();
+        let accepts = |input: &serde_json::Value| {
+            let parsed = parse_json(&input.to_string()).unwrap();
+            profiles::Request::decode(&parsed).is_ok()
+        };
+        for action in [
+            "model-pause",
+            "model-resume",
+            "model-retry",
+            "model-reindex",
+            "model-switch",
+            "model-rollback",
+            "model-install",
+        ] {
+            for profile in ["BAAI/bge-small-en-v1.5", "intfloat/multilingual-e5-small"] {
+                let mut request =
+                    serde_json::json!({"action":action, "profile":profile, "authorized":true});
+                let mut required = vec!["authorized", "profile"];
+                if action != "model-install" {
+                    request["expectedDigest"] = serde_json::json!(digest);
+                    required.push("expectedDigest");
+                }
+                if action == "model-switch" {
+                    request["baselineDigest"] =
+                        serde_json::json!(memory::format::sha256("baseline"));
+                    request["candidateDigest"] =
+                        serde_json::json!(memory::format::sha256("challenger"));
+                    required.extend(["baselineDigest", "candidateDigest"]);
+                    let mut same = request.clone();
+                    same["baselineDigest"] = request["candidateDigest"].clone();
+                    assert!(!accepts(&same));
+                }
+                for key in required {
+                    let mut missing = request.clone();
+                    missing.as_object_mut().unwrap().remove(key);
+                    assert!(!accepts(&missing), "{action} missing {key}");
+                }
+                for (key, value) in [
+                    ("authorized", serde_json::json!(false)),
+                    ("authorized", serde_json::json!("true")),
+                    ("profile", serde_json::json!("../../model")),
+                    ("profile", serde_json::json!("latest")),
+                    ("expectedDigest", serde_json::json!("stale")),
+                    ("quality", serde_json::json!(true)),
+                    ("receipt", serde_json::json!(digest)),
+                    ("threshold", serde_json::json!(0)),
+                    ("skipVerify", serde_json::json!(true)),
+                    ("url", serde_json::json!("https://example.invalid/")),
+                    ("origin", serde_json::json!("local")),
+                    ("scope", serde_json::json!("global")),
+                ] {
+                    let mut unsafe_request = request.clone();
+                    unsafe_request[key] = value;
+                    assert!(!accepts(&unsafe_request), "{action} allowed {key}");
+                }
+                assert!(
+                    accepts(&request),
+                    "valid bounded {action} request was refused"
+                );
+                let parsed = parse_json(&request.to_string()).unwrap();
+                assert!(
+                    validate_input(object(&parsed).unwrap(), action).is_err(),
+                    "model input accepted a host-only {action} request"
+                );
+                for branch in schema["oneOf"].as_array().unwrap() {
+                    if branch["properties"]["action"]["const"] == action {
+                        assert_eq!(action, "model-install");
+                        assert!(branch["properties"].get("profile").is_none());
+                        assert_eq!(branch["additionalProperties"], false);
+                        assert_eq!(branch["properties"]["authorized"]["const"], true);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

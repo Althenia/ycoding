@@ -7,12 +7,15 @@ mod mcp_owner;
 pub(crate) mod meeting;
 mod observer;
 pub(crate) mod owner;
+mod refinement;
 mod refresh;
 pub(crate) mod standalone;
 #[cfg(test)]
 pub(crate) mod tests;
 mod tools;
 mod view_consumers;
+
+pub(crate) use refinement::{Refinement, compose_refinement};
 
 use crate::{
     Configuration, Core, LocationServices, Locations, SnapshotSettings, dispatch::Failure, ids,
@@ -58,6 +61,77 @@ pub struct Production {
     pub steer: Option<Arc<dyn autonomy::Steer>>,
     pub ripgrep: std::path::PathBuf,
     pub meeting: bool,
+}
+
+fn provider_executor() -> Arc<Executor> {
+    Arc::new(Executor::default_http())
+}
+
+fn local_catalog(
+    source: &models_dev::Service,
+    accounts: &catalog::AccountCatalog,
+    credentials: &credential::Service,
+    disk: &config::Configuration,
+) -> Result<catalog::Catalog, Failure> {
+    let snapshots = source
+        .read_only()
+        .map_err(|_| unavailable("local model catalog"))?;
+    let mut catalog = catalog::Catalog::from_config(snapshots, disk)
+        .map_err(|_| unavailable("configured account catalog"))?;
+    accounts
+        .seed(&mut catalog, credentials)
+        .map_err(|_| unavailable("configured account catalog"))?;
+    let documents = disk
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            config::Entry::Document { info, .. } => Some(info.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    catalog
+        .configure(&documents)
+        .map_err(|_| unavailable("configured account catalog"))?;
+    Ok(catalog)
+}
+
+fn helper_models(
+    store: Service,
+    models: Arc<model::Resolver>,
+    credentials: credential::Service,
+    auth: auth::Preparation,
+    claude: Option<model::ClaudeHost>,
+    settings: policy::helper::Settings,
+) -> Arc<policy::helper::Models> {
+    Arc::new(policy::helper::Models {
+        standalone: None,
+        models,
+        credentials,
+        auth,
+        claude,
+        store,
+        settings,
+    })
+}
+
+fn session_generator(
+    services: &runner::Services,
+    models: Arc<policy::helper::Models>,
+    instruction_context: Option<ycoding_core::session::instruction_assembly::Context>,
+    refresh: Option<runner::Refresh>,
+) -> Arc<ycoding_core::session::generate::Service> {
+    Arc::new(ycoding_core::session::generate::Service {
+        store: services.store.clone(),
+        location: services.location.clone(),
+        agents: services.agents.clone(),
+        models,
+        executor: services.executor.clone(),
+        attachments: services.attachments.clone(),
+        instructions: services.instructions.clone(),
+        instruction_context,
+        refresh,
+        extensions: services.extensions.clone(),
+    })
 }
 
 pub struct Composed {
@@ -401,6 +475,25 @@ impl Core {
                 .initialize()
                 .map_err(|_| unavailable("runtime directories"))?;
         }
+        if let Err(stop) = ycoding_core::session::refinement::recover(
+            &production.configuration.roots.data,
+            &client,
+        )
+        .await
+        {
+            use ycoding_core::session::refinement::Stop;
+            let cause = match stop {
+                Stop::Busy => "busy",
+                Stop::Scope => "scope",
+                Stop::Storage => "storage",
+                _ => "unresolved",
+            };
+            tracing::warn!(
+                stage = "refinement_recovery",
+                cause,
+                "Local trial recovery deferred"
+            );
+        }
         let credentials = credential::Service::new(client.clone());
         let events = Feed::attach(&client);
         let git = Arc::new(git::Service::new(16 * 1024 * 1024));
@@ -446,6 +539,7 @@ impl Core {
                 options.ready.clone(),
                 options.operational_version.clone(),
             )?;
+            let semantic = globals::Globals::semantic(client.clone(), &production).await?;
             globals::Globals::start_with_catalog(
                 client.clone(),
                 &production,
@@ -456,6 +550,7 @@ impl Core {
                 accounts,
                 catalog,
                 &global,
+                semantic,
             )
             .map(|globals| (globals, global, catalog_loaded, sessions))
         }
@@ -693,7 +788,7 @@ impl Core {
             events: events.clone(),
             credentials,
             antigravity,
-            executor: Arc::new(Executor::default_http()),
+            executor: provider_executor(),
             git,
             publisher: Arc::new(move |event| {
                 feed.publish(crate::services::ephemeral(&event)?);
@@ -782,6 +877,22 @@ impl Core {
             })
         });
         let _ = factory.orchestration.set(orchestration.clone());
+        let resources = Arc::downgrade(&factory.globals);
+        let loaded = locations.downgrade();
+        orchestration.bind_retirement_resources(move |id| {
+            let (Some(globals), Some(locations), Some(owner)) = (
+                resources.upgrade(),
+                loaded.upgrade(),
+                id.as_lossless().as_str(),
+            ) else {
+                return true;
+            };
+            locations.owns_resources(id)
+                || globals.interaction.owns_resources(owner)
+                || globals.admission.owns_resources(owner)
+                || globals.computer.owns_resources(owner)
+                || globals.generation.owns_resources(id)
+        });
         delivery.bind(orchestration.clone(), execution);
         let coordination_runtime = crate::coordination::bind(crate::coordination::Bindings {
             coordination: factory.globals.coordination.clone(),
@@ -1089,6 +1200,9 @@ impl Core {
         let recover = started.recover;
         let tasks_fut = async {
             let tasks_started = Instant::now();
+            ycoding_core::tools::builtin::video_gen::recover(&sessions)
+                .await
+                .map_err(|error| stage_failed("video job recovery", error))?;
             if recover {
                 orchestration
                     .recover_restart()
@@ -1713,31 +1827,8 @@ impl Factory {
         }
         let mut catalog = self.globals.composition.run(async {
             if local {
-                let snapshots = self
-                    .globals
-                    .catalog
-                    .read_only()
-                    .map_err(|_| unavailable("local model catalog"))?;
-                let mut catalog = catalog::Catalog::from_config(snapshots, &disk)
-                    .map_err(|_| unavailable("configured account catalog"))?;
-                self.globals
-                    .accounts
-                    .lock()
-                    .await
-                    .seed(&mut catalog, &self.credentials)
-                    .map_err(|_| unavailable("configured account catalog"))?;
-                let documents = disk
-                    .entries
-                    .iter()
-                    .filter_map(|entry| match entry {
-                        config::Entry::Document { info, .. } => Some(info.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                catalog
-                    .configure(&documents)
-                    .map_err(|_| unavailable("configured account catalog"))?;
-                return Ok(catalog);
+                let accounts = self.globals.accounts.lock().await;
+                return local_catalog(&self.globals.catalog, &accounts, &self.credentials, &disk);
             }
             let _discovery = self.globals.account_discovery.lock().await;
             let mut accounts = self.globals.accounts.lock().await.clone();
@@ -1936,6 +2027,13 @@ impl Factory {
         );
         let repository = prepared.repository.clone();
         let semantic = self.globals.semantic.clone();
+        let skill_model = semantic.scoped(
+            &[
+                b"skills\0".as_slice(),
+                directory.as_os_str().as_encoded_bytes(),
+            ]
+            .concat(),
+        );
         let memory_options = memory::Options {
             directory: directory.clone(),
             home: roots.home.clone(),
@@ -1996,7 +2094,8 @@ impl Factory {
                             self.client.clone(),
                         )
                         .await
-                        .map_err(|_| unavailable("Location shell"))?,
+                        .map_err(|_| unavailable("Location shell"))?
+                        .with_resource_owners(services.terminal_owners.clone()),
                     );
                     shell
                         .event_source
@@ -2008,7 +2107,8 @@ impl Factory {
                             }),
                         )
                         .map_err(|_| unavailable("shell events"))?;
-                    let pty = Arc::new(ycoding_core::platform::pty::Pty::new(directory.clone()));
+                    let pty = Arc::new(ycoding_core::platform::pty::Pty::new(directory.clone())
+                        .with_resource_owners(services.terminal_owners.clone()));
                     pty.event_source
                         .bind(
                             self.events.clone(),
@@ -2108,6 +2208,10 @@ impl Factory {
                 .map(|previous| previous.computer.clone())
                 .unwrap_or_else(|| Arc::new(self.globals.computer.service()));
             let pending = services.pending();
+            let attachments = Arc::new(
+                attachment_store::Store::new(roots.data.clone())
+                    .map_err(|_| unavailable("managed attachments"))?,
+            );
             let (registry, registration) = tools::compose(
                 self,
                 services,
@@ -2116,6 +2220,10 @@ impl Factory {
                 &platform,
                 tools::Handles {
                     interaction: &self.globals.interaction,
+                    #[cfg(feature = "subscription-media")]
+                    attachments: attachments.clone(),
+                    #[cfg(feature = "subscription-media")]
+                    models: prepared.models.clone(),
                     skills: skills.clone(),
                     mcp: &mcp,
                 },
@@ -2154,10 +2262,6 @@ impl Factory {
                 .map_err(|_| unavailable("harness configuration"))?
                 .filter(ycoding_core::session::harness_config::Resolved::active);
             let repository_resources = prepared.repository_resources.clone();
-            let attachments = Arc::new(
-                attachment_store::Store::new(roots.data.clone())
-                    .map_err(|_| unavailable("managed attachments"))?,
-            );
             let helpers = policy::helper::Settings::from_configuration(&prepared.disk)
                 .map_err(|_| unavailable("helper model configuration"))?;
             let meeting = self
@@ -2227,15 +2331,14 @@ impl Factory {
                 providers: Some(providers.clone()),
                 ..self.globals.preparation.clone()
             };
-            let helper_models = Arc::new(policy::helper::Models {
-                standalone: None,
-                models: prepared.models.clone(),
-                credentials: self.credentials.clone(),
-                auth: preparation.clone(),
-                claude: Some(self.globals.claude.clone()),
-                store: Service::new(self.client.clone()),
-                settings: helpers.clone(),
-            });
+            let helper_models = helper_models(
+                Service::new(self.client.clone()),
+                prepared.models.clone(),
+                self.credentials.clone(),
+                preparation.clone(),
+                Some(self.globals.claude.clone()),
+                helpers.clone(),
+            );
             let image_analyzer = ycoding_core::session::image_analyzer::Service::new(
                 prepared.disk.clone(),
                 helper_models.clone(),
@@ -2612,19 +2715,7 @@ impl Factory {
                 self.globals.generation.clone(),
                 self.globals.clock.clone(),
             ));
-            let session_generate = Arc::new(ycoding_core::session::generate::Service {
-                store: Service::new(self.client.clone()),
-                location: reference.clone(),
-                agents: agents.clone(),
-                models: helper_models,
-                executor: self.executor.clone(),
-                attachments: attachments.clone(),
-                instructions: instructions.clone(),
-                instruction_context: Some(instruction_context.clone()),
-                refresh: refresh.clone(),
-                extensions: extensions.clone(),
-            });
-            let runner = runner::Local::new(runner::Services {
+            let runner_services = runner::Services {
                 snapshots: Some(snapshots),
                 store: Service::new(self.client.clone()),
                 events: self.events.clone(),
@@ -2657,8 +2748,12 @@ impl Factory {
                     ..self.globals.claude.clone()
                 }),
                 auth: Some(preparation),
-                skill_resolver: Some(Arc::new(SkillResolver(skills.clone(), semantic.clone()))),
-            })
+                skill_resolver: Some(Arc::new(SkillResolver(skills.clone(), skill_model.clone()))),
+            };
+            let session_generate = session_generator(
+                &runner_services, helper_models, Some(instruction_context.clone()), refresh.clone(),
+            );
+            let runner = runner::Local::new(runner_services)
             .with_instructions(instruction_context)
             .with_antigravity(antigravity)
             .with_recall(ycoding_core::session::recall::Context {
@@ -2688,11 +2783,12 @@ impl Factory {
                     feed: self.events.clone(),
                     location: reference.clone(),
                 };
+                let ledger = Arc::new(ycoding_core::harness::Ledger::new(directory));
                 let engine = ycoding_core::harness::Engine::new(
-                    Arc::new(ycoding_core::harness::Ledger::new(directory)),
+                    ledger.clone(),
                     Arc::new(ycoding_core::session::harness_reflector::Service::new(
                         dependencies,
-                    )),
+                    ).with_configuration(prepared.disk.clone())),
                     Arc::new(ycoding_core::session::harness_events::Emitter::spawn(
                         store,
                         self.globals.clock.clone(),
@@ -2704,6 +2800,8 @@ impl Factory {
                 runner.install_harness(ycoding_core::session::runner::harness_hooks::Hooks::new(
                     engine,
                 ));
+                self.globals.usage_views.track_harness(&roots.data, &ledger);
+                self.wake_usage();
             }
             let generate = Arc::new(generate::Service {
                 models: prepared.models.clone(),
@@ -4246,6 +4344,15 @@ impl Maintenance {
                         Err(error) => {
                             tracing::error!(%error, "Session history sweep failed")
                         }
+                    }
+                    if ycoding_core::tools::builtin::video_gen::retire(
+                        &sessions,
+                        &factory.options.roots.data,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!("Generated video retirement deferred");
                     }
                     match &attachments {
                         Ok(attachments) => {

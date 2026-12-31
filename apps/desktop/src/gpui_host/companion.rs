@@ -175,6 +175,7 @@ pub(super) struct Panel {
     opener: Option<FocusHandle>,
     pub(super) owner: Option<Owner>,
     running_children: bool,
+    running_requested: bool,
     children: Vec<String>,
     shell: Option<String>,
     pub(super) path: Option<String>,
@@ -224,6 +225,7 @@ impl Panel {
             opener: None,
             owner: None,
             running_children: false,
+            running_requested: false,
             children: Vec::new(),
             shell: None,
             path: None,
@@ -287,8 +289,10 @@ impl Desktop {
         self.companion.state.open || self.companion.reading
     }
 
-    fn companion_running(&self) -> bool {
-        if self.screen_index.review_at == Some(13) && self.companion.state.tab == Tab::Running {
+    fn running_tab_available(&self) -> bool {
+        if self.companion.running_requested
+            || (self.screen_index.review_at == Some(13) && self.companion.state.tab == Tab::Running)
+        {
             return true;
         }
         (self.companion.owner.is_some()
@@ -306,7 +310,9 @@ impl Desktop {
     }
 
     pub(super) fn visible_companion_tab(&self) -> Tab {
-        self.companion.state.visible_tab(self.companion_running())
+        self.companion
+            .state
+            .visible_tab(self.running_tab_available())
     }
 
     pub(super) fn companion_full_changes(&self) -> bool {
@@ -673,6 +679,9 @@ impl Desktop {
             && self.atelier_workspace();
         let entering = reading && !self.companion.reading;
         self.companion.reading = reading;
+        if !self.inspector_open() || self.companion.state.tab != Tab::Running {
+            self.companion.running_requested = false;
+        }
         self.park_hidden_review();
         if entering && !self.companion.state.open {
             self.companion.state.tab = Tab::Changes;
@@ -736,6 +745,7 @@ impl Desktop {
                     window.focus(&self.companion.toggle, cx);
                 }
                 self.companion.running_children = false;
+                self.companion.running_requested = false;
                 self.companion.children.clear();
                 self.companion.expanded_child = None;
                 self.companion.selected_source = None;
@@ -801,7 +811,7 @@ impl Desktop {
                 self.state.connection.phase,
                 ui::ConnectionPhase::Reconnecting
             )
-            && !self.companion_running()
+            && !self.running_tab_available()
             && (self.companion.owner.is_none()
                 || matches!(
                     self.companion_data(),
@@ -964,7 +974,9 @@ impl Desktop {
             Action::Tab(tab) => {
                 self.close_usage_dock();
                 self.companion.tab_menu = false;
-                self.companion.state.select(tab, self.companion_running());
+                self.companion
+                    .state
+                    .select(tab, self.running_tab_available());
                 None
             }
             Action::TabMenu => {
@@ -1116,6 +1128,8 @@ impl Desktop {
             }
             Action::FullChanges if self.companion_page() => {
                 self.companion.page = None;
+                self.companion.full = false;
+                self.screen_index.sidebar = None;
                 window.focus(&self.companion.focus, cx);
                 None
             }
@@ -1302,6 +1316,7 @@ impl Desktop {
         self.quick_panel = None;
         let was_open = self.inspector_open();
         let previous = self.visible_companion_tab();
+        self.companion.running_requested = matches!(action, Action::Show(Tab::Running));
         let is_context_screen = matches!(action, Action::OpenContextScreen(_));
         if is_context_screen {
             self.companion.pending_child = matches!(action, Action::OpenContextScreen(40));
@@ -1418,7 +1433,9 @@ impl Desktop {
             Action::Tab(tab) => {
                 self.close_usage_dock();
                 self.companion.tab_menu = false;
-                self.companion.state.select(tab, self.companion_running());
+                self.companion
+                    .state
+                    .select(tab, self.running_tab_available());
                 None
             }
             _ => return,
@@ -1628,33 +1645,26 @@ impl Desktop {
                 Tab::Context => self.companion_context(data, palette, goal_field),
             }
         };
-        let content = if self.companion_page() {
-            let title = match tab {
-                Tab::Activity | Tab::Running => "Notifications inbox",
-                Tab::Review => "Team review",
-                Tab::Changes | Tab::Context => "Files & results",
-            };
-            column()
+        if self.companion_page() {
+            let title = self
+                .files_panel
+                .active
+                .map_or("Files & results", crate::files::Screen::label);
+            let page = column()
                 .w_full()
-                .max_w(px(860.))
+                .max_w(px(924.))
                 .mx_auto()
-                .gap_3()
+                .pt(px(48.))
+                .pb(px(36.))
+                .gap(px(20.))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
+                        .gap_2()
                         .items_center()
                         .justify_between()
-                        .child(
-                            div()
-                                .id("companion-page-title")
-                                .role(Role::Heading)
-                                .aria_label(title)
-                                .text_size(px(28.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.ink))
-                                .child(title),
-                        )
+                        .child(screen_index::v3_head("Files & results", title, palette))
                         .child(self.button(
                             "companion-page-dock",
                             "Show in side panel",
@@ -1662,10 +1672,9 @@ impl Desktop {
                             super::Action::Companion(Action::FullChanges),
                         )),
                 )
-                .child(content)
-        } else {
-            content
-        };
+                .child(content);
+            return scroll_panel("files-results-page", page).track_focus(&self.companion.focus);
+        }
         let sender = self.sender.clone();
         let system = window.text_system().clone();
         let mut style = window.text_style();
@@ -1693,7 +1702,7 @@ impl Desktop {
                 narrow: !full && available < 400.,
                 width: available,
                 tab_menu: self.companion.tab_menu,
-                running: self.companion_running(),
+                running: self.running_tab_available(),
                 review_count: crate::view::displayable(
                     &self.state.chat.requests,
                     &self.state.connection,
@@ -5308,6 +5317,7 @@ fn context_history_chart(
         body = body.child(
             div()
                 .id("companion-compaction-detail")
+                .scene_probe("companion-compaction-detail")
                 .role(Role::Status)
                 .text_size(px(12.))
                 .text_color(rgb(palette.secondary_ink))
@@ -6282,17 +6292,10 @@ pub(super) fn partial_line(line: &str, palette: presentation::ShellPalette) -> D
         Some(b'-') if !line.starts_with("--- ") => Kind::Removed,
         _ => Kind::Context,
     };
-    div()
+    diff_well(div(), kind, palette)
         .w_full()
         .px_1()
-        .bg(rgb(diff_well(kind, palette)))
         .text_color(rgb(diff_color(kind, palette)))
-        .when(matches!(kind, Kind::Added), |row| {
-            row.scene_probe("reading-diff-added")
-        })
-        .when(matches!(kind, Kind::Removed), |row| {
-            row.scene_probe("reading-diff-removed")
-        })
         .child(line.to_owned())
 }
 
@@ -6408,10 +6411,9 @@ pub(super) fn diff_row(
                 Kind::Added => '+',
                 Kind::Removed => '−',
             };
-            div()
+            diff_well(div(), cell.kind, palette)
                 .flex()
                 .w_full()
-                .bg(rgb(diff_well(cell.kind, palette)))
                 .when(numbers, |line| {
                     line.child(diff_line_number(old))
                         .child(diff_line_number(new))
@@ -6445,8 +6447,7 @@ fn diff_line_number(cell: Option<Cell<'_>>) -> Div {
 fn diff_cell(cell: Option<Cell<'_>>, numbers: bool, palette: presentation::ShellPalette) -> Div {
     let mut body = div().flex().w_full().min_w_0();
     if let Some(cell) = cell {
-        body = body
-            .bg(rgb(diff_well(cell.kind, palette)))
+        body = diff_well(body, cell.kind, palette)
             .when(numbers, |line| line.child(diff_line_number(Some(cell))))
             .child(
                 div()
@@ -6459,11 +6460,15 @@ fn diff_cell(cell: Option<Cell<'_>>, numbers: bool, palette: presentation::Shell
     body
 }
 
-fn diff_well(kind: Kind, palette: presentation::ShellPalette) -> u32 {
+fn diff_well(row: Div, kind: Kind, palette: presentation::ShellPalette) -> Div {
     match kind {
-        Kind::Context => palette.recess,
-        Kind::Added => palette.success_tonal,
-        Kind::Removed => palette.danger_tonal,
+        Kind::Context => row.bg(rgb(palette.recess)),
+        Kind::Added => row
+            .bg(rgb(palette.success_tonal))
+            .scene_probe("reading-diff-added"),
+        Kind::Removed => row
+            .bg(rgb(palette.danger_tonal))
+            .scene_probe("reading-diff-removed"),
     }
 }
 

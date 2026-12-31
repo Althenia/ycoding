@@ -1,4 +1,5 @@
 use super::{
+    builtin::memory::findings::Signal,
     context::Context,
     registry::{Entry, Failure},
 };
@@ -100,7 +101,7 @@ impl Hooks {
         entry: &Entry,
         input: JsonValue,
         context: Context,
-    ) -> Result<ToolOutput, Failure> {
+    ) -> Result<(ToolOutput, Option<Signal>), Failure> {
         let before = self
             .run_before(BeforeEvent {
                 tool: name.into(),
@@ -124,6 +125,10 @@ impl Hooks {
             ),
             Err(error) => return Err(error),
         };
+        let signal = output
+            .as_ref()
+            .and_then(|output| Signal::capture(name, entry, &context, &before.input, output));
+        let original = signal.as_ref().map(|_| (output.clone(), result.clone()));
         let after = self
             .run_after(AfterEvent {
                 tool: name.into(),
@@ -148,11 +153,15 @@ impl Hooks {
             };
             return Err(Failure::message(message));
         }
+        let signal = signal.filter(|_| {
+            original
+                .is_some_and(|(output, result)| output == after.output && result == after.result)
+        });
         let output = after
             .output
             .ok_or_else(|| Failure::message(format!("Tool {name} returned no output")))?;
         entry.tool.validate_output(&output)?;
-        Ok(output)
+        Ok((output, signal))
     }
 }
 pub struct HookRegistration {
@@ -200,6 +209,7 @@ pub struct Settlement {
     pub error: Option<session_error::Error>,
 }
 pub struct Materialization {
+    pub(crate) ranking: Option<crate::resources::decision::engine::DecisionEngine>,
     pub definitions: Vec<ToolDefinition>,
     pub(crate) direct: BTreeMap<String, Entry>,
     pub(crate) hooks: Arc<Hooks>,
@@ -243,11 +253,36 @@ impl Materialization {
                 Box::pin(async move { progress(update).await })
             }));
         }
+        let history =
+            name == "session_control" && crate::session::readable::history_action(&before.input);
+        if history || name == "execute" {
+            context
+                .history
+                .set_output(self.resources.limits(self.configuration.as_deref()));
+        }
         let pending = entry
             .tool
             .settle(before.input.clone(), context.clone())
             .await;
         let settlement = match pending {
+            Ok(output)
+                if history
+                    && output.content.is_empty()
+                    && crate::session::readable::history_action(&output.structured) =>
+            {
+                let result = output.result();
+                if !context.history.fits_output(&result.to_text()) {
+                    return failed(Failure::message(
+                        "History cannot fit the configured output limit",
+                    ));
+                }
+                Settlement {
+                    result,
+                    output: Some(output),
+                    output_paths: Vec::new(),
+                    error: None,
+                }
+            }
             Ok(mut output) => {
                 output.content = normalize_images(output.content, self.image_limits);
                 let bounded = self
@@ -264,8 +299,13 @@ impl Materialization {
             }
             Err(error) => failed(error)?,
         };
+        let signal = settlement
+            .output
+            .as_ref()
+            .and_then(|output| Signal::capture(name, entry, &context, &before.input, output));
         let original_output = settlement.output.clone();
         let original_result = settlement.result.clone();
+        let delivery = (history || name == "execute").then(|| context.history.clone());
         let mut after = self
             .hooks
             .run_after(AfterEvent {
@@ -315,6 +355,20 @@ impl Materialization {
                 .map_err(Error::Storage)?;
             after.result = bounded.output.result();
             after.output_paths.extend(bounded.output_paths);
+        }
+        let unchanged = after.output_paths.is_empty()
+            && after.result == original_result
+            && after.output == original_output
+            && !matches!(after.result, ToolResultValue::Error(_));
+        if let Some(delivery) = delivery {
+            delivery.finish_output(unchanged.then_some(&after.result));
+        }
+        if let Some(signal) = signal
+            && unchanged
+        {
+            signal
+                .observe(self.direct.get("memory"), self.ranking.as_ref())
+                .await;
         }
         Ok(Settlement {
             result: after.result,

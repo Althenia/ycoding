@@ -20,6 +20,7 @@ It does not own wire messages or operation descriptors (`protocol/ycoding/v5`, b
 | `src/schema.rs`, `src/money.rs` | Numeric, path and money brands |
 | `src/identifier.rs`, `src/*_id.rs` | The shared ID generator and the branded Session, message, Project, Workspace and integration IDs |
 | `src/event.rs` | Event envelope, definitions, `latest` and `durable_map` helpers |
+| `src/recall.rs`, `src/feature_value.rs`, `src/usage_dashboard.rs` | [Recall receipts](../../docs/cue-retrieval.md#receipts-and-restore) and [prepared feature evidence](../../docs/runtime.md#features-and-learning). Preserve missing counters, separate component ranks from final order, and never store reference bodies. |
 | `src/session_event.rs` | Session event inventories, including `durable_definitions` and `public_durable_definitions` |
 | `src/event_manifest.rs`, `src/durable_event_manifest.rs` | Complete event type manifest and the versioned durable Session manifest |
 | `src/meeting.rs` | Google Meet codes, participation modes, the default Join mode and lifecycle phases. |

@@ -229,7 +229,7 @@ pub(super) fn load_with_shell_jobs<E>(
         if before != current {
             continue;
         }
-        let tasks = tasks
+        let mut tasks = tasks
             .iter()
             .map(|row| {
                 let mut task = orchestration::task_from_row(row)?;
@@ -238,7 +238,8 @@ pub(super) fn load_with_shell_jobs<E>(
             })
             .collect::<Result<Vec<_>, Error>>()
             .map_err(LoadError::Store)?;
-        return render(capture, &tasks, current, shell_jobs).map_err(LoadError::Store);
+        let partial = recent_outcomes(&snapshot, id, &mut tasks).map_err(LoadError::Store)?;
+        return render(capture, &tasks, current, shell_jobs, partial).map_err(LoadError::Store);
     }
     Err(LoadError::Store(Error::Domain {
         kind: "live_state.unstable",
@@ -246,11 +247,55 @@ pub(super) fn load_with_shell_jobs<E>(
     }))
 }
 
+fn recent_outcomes(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    tasks: &mut Vec<session_orchestration::Task>,
+) -> Result<bool, Error> {
+    let mut partial = false;
+    for state in orchestration::TERMINAL {
+        let prefix = tuple_key(&[
+            KeyPart::String(id.as_lossless()),
+            KeyPart::String(&state.into()),
+        ]);
+        let page = crate::skip::index_page::<TaskTable>(
+            snapshot,
+            "session_task_parent_state_updated_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Descending,
+                after: None,
+                limit: orchestration::MAX_OBSERVED_TERMINAL_CHILDREN + 1,
+            },
+            STAGE,
+        )?;
+        partial |= page.next.is_some() || page.skipped > 0;
+        for mut row in page.records {
+            let Some(session) =
+                crate::skip::get::<SessionTable>(snapshot, &key(&row.session_id), STAGE)?
+            else {
+                continue;
+            };
+            if session.time_archived.is_some() || session.time_removed.is_some() {
+                continue;
+            }
+            if let Some(model) = session.model {
+                row.model = model;
+            }
+            tasks.push(orchestration::task_from_row(&row)?);
+        }
+    }
+    Ok(partial)
+}
+
 fn render(
     capture: DatabaseCapture,
     tasks: &[session_orchestration::Task],
     guardrails: Source,
     shell_jobs: Option<&JsonValue>,
+    partial: bool,
 ) -> Result<LiveState, Error> {
     let state = object([
         (
@@ -284,11 +329,7 @@ fn render(
     .collect::<Vec<_>>()
     .join("\n\n");
     let team_view = (!tasks.is_empty() || shell_jobs.is_some()).then(|| {
-        orchestration::render_team_observation_with_shells(
-            tasks,
-            TEAM_OBSERVATION_BYTES,
-            shell_jobs,
-        )
+        orchestration::render_observation(tasks, TEAM_OBSERVATION_BYTES, shell_jobs, partial)
     });
     let mut rendered = Message::system(text.as_str());
     rendered.volatile = true;
@@ -341,12 +382,19 @@ fn read(
         IndexOrder::Ascending,
         usize::MAX,
     )?;
-    let mut tasks = reader.range::<TaskTable>(
-        "session_task_parent_state_updated_idx",
-        &prefix,
-        IndexOrder::Ascending,
-        usize::MAX,
-    )?;
+    let mut tasks = Vec::new();
+    for state in super::completion::ACTIVE_TASKS {
+        let active = tuple_key(&[
+            KeyPart::String(id.as_lossless()),
+            KeyPart::String(&state.into()),
+        ]);
+        tasks.extend(reader.range::<TaskTable>(
+            "session_task_parent_state_updated_idx",
+            &active,
+            IndexOrder::Ascending,
+            usize::MAX,
+        )?);
+    }
     tasks.sort_by(|left, right| left.session_id.cmp(&right.session_id));
     for task in &mut tasks {
         if let Some(model) = reader

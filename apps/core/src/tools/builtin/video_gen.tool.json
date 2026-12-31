@@ -1,0 +1,103 @@
+{
+  "description": "Start one background subscription video job or manage an existing job in this Session. Supply only the requested brief and selected media, in order. Auto uses Google Flow in the paired Chrome profile because native ACP video generation is unverified. Honor an explicit route; never fall back or resubmit after an uncertain result. Use status, cancel or resume with just the returned jobID. Use save with that jobID and a new savePath to copy the original without generating again. Never send credentials, URLs, scripts or encoded media.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "operation": {"type":"string", "enum":["generate","animate","reference","edit","extend","status","cancel","resume","save"], "description":"generate uses text only. animate takes first then optionally last. reference takes 1–3 reference images. edit and extend take a source video first, then 0–3 reference images."},
+      "prompt": {"type":"string", "pattern":"\\S", "description":"Required for a new job. At most 16 KiB of UTF-8 after trimming."},
+      "route": {"type":"string", "enum":["auto","flow","acp"], "default":"auto", "description":"An explicit acp request fails locally while native video generation is unavailable."},
+      "model": {"type":"string", "enum":["omni_flash_1_2","veo_3_1_lite"], "default":"omni_flash_1_2", "description":"Veo 3.1 Lite cannot edit or extend video."},
+      "inputs": {
+        "type":"array", "maxItems":4, "description":"Ordered media. Use exactly one path or attachmentURI per input, or a previous video jobID for a source.",
+        "items": {
+          "type":"object",
+          "properties": {
+            "role":{"type":"string", "enum":["first","last","reference","source"]},
+            "path":{"type":"string", "minLength":1, "description":"A permitted local file."},
+            "attachmentURI":{"type":"string", "pattern":"^ycoding-attachment://sha256/[a-f0-9]{64}$"},
+            "jobID":{"type":"string", "pattern":"^vid_[a-f0-9]{32}$", "description":"A completed source video from this Session."}
+          },
+          "required":["role"], "additionalProperties":false,
+          "oneOf":[
+            {"properties":{"path":{"type":"string"}}, "required":["path"]},
+            {"properties":{"attachmentURI":{"type":"string"}}, "required":["attachmentURI"]},
+            {"properties":{"jobID":{"type":"string"}}, "required":["jobID"]}
+          ],
+          "if":{"required":["jobID"]}, "then":{"properties":{"role":{"const":"source"}}}
+        }
+      },
+      "duration":{"type":"integer", "minimum":3, "maximum":15, "description":"Length in seconds, normally 6. Veo supports 4, 6 or 8; Veo references always use 8. Omit for extend."},
+      "extendBy":{"type":"integer", "minimum":3, "maximum":10, "description":"Required only for extend. Seconds to add, not the final length."},
+      "aspectRatio":{"type":"string", "enum":["16:9","9:16"], "default":"16:9"},
+      "resolution":{"type":"string", "enum":["360p","720p"], "default":"720p", "description":"Veo supports only 720p."},
+      "audio":{"type":"boolean", "description":"Omit to keep the observed audio setting."},
+      "outputs":{"type":"integer", "minimum":1, "maximum":1, "description":"Exactly one video per job."},
+      "jobID":{"type":"string", "pattern":"^vid_[a-f0-9]{32}$", "description":"Required only for status, cancel, resume or save. For edit and extend, put the earlier jobID in the source input."},
+      "savePath":{"type":"string", "minLength":1, "description":"A new local file for the original MP4. Optional with a new job, required for save."}
+    },
+    "required":["operation"], "additionalProperties":false,
+    "allOf":[
+      {"if":{"properties":{"operation":{"enum":["status","cancel","resume","save"]}}},
+       "then":{"required":["jobID"], "properties":{"prompt":false,"route":false,"model":false,"inputs":false,"duration":false,"extendBy":false,"aspectRatio":false,"resolution":false,"audio":false,"outputs":false}},
+       "else":{"required":["prompt"], "properties":{"jobID":false}}},
+      {"if":{"properties":{"operation":{"const":"save"}}}, "then":{"required":["savePath"]}},
+      {"if":{"properties":{"operation":{"enum":["status","cancel","resume"]}}}, "then":{"properties":{"savePath":false}}},
+      {"if":{"properties":{"operation":{"const":"extend"}}}, "then":{"required":["extendBy"],"properties":{"duration":false}}, "else":{"properties":{"extendBy":false}}},
+      {"if":{"properties":{"operation":{"const":"generate"}}}, "then":{"properties":{"inputs":{"maxItems":0}}}},
+      {"if":{"properties":{"operation":{"const":"animate"}}}, "then":{"required":["inputs"],"properties":{"inputs":{"minItems":1,"maxItems":2,"prefixItems":[{"properties":{"role":{"const":"first"}}},{"properties":{"role":{"const":"last"}}}]}}}},
+      {"if":{"properties":{"operation":{"const":"reference"}}}, "then":{"required":["inputs"],"properties":{"inputs":{"minItems":1,"maxItems":3,"items":{"properties":{"role":{"const":"reference"}}}}}}},
+      {"if":{"properties":{"operation":{"enum":["edit","extend"]}}}, "then":{"required":["inputs"],"properties":{"inputs":{"minItems":1,"prefixItems":[{"properties":{"role":{"const":"source"}}}],"items":{"properties":{"role":{"const":"reference"}}}}}}},
+      {"if":{"required":["model"],"properties":{"model":{"const":"veo_3_1_lite"}}},
+       "then":{"properties":{"operation":{"enum":["generate","animate","reference"]},"resolution":{"const":"720p"},"duration":{"enum":[4,6,8]}},"if":{"properties":{"operation":{"const":"reference"}}},"then":{"properties":{"duration":{"const":8}}}}}
+    ]
+  },
+  "outputSchema": {
+    "type":"object",
+    "properties": {
+      "video": {
+        "type":"object",
+        "properties": {
+          "jobID":{"type":"string","pattern":"^vid_[a-f0-9]{32}$"},
+          "revision":{"type":"integer","minimum":1},
+          "route":{"type":"string","enum":["flow"]},
+          "operation":{"type":"string","enum":["generate","animate","reference","edit","extend"]},
+          "model":{"type":"string","enum":["omni_flash_1_2","veo_3_1_lite"]},
+          "aspectRatio":{"type":"string","enum":["16:9","9:16"]},
+          "duration":{"type":"integer","minimum":3,"maximum":15},
+          "resolution":{"type":"string","enum":["360p","720p"]},
+          "audio":{"type":"boolean"},
+          "stage":{"type":"string","enum":["queued","preparing","submitting","generating","paused","downloading","verifying","completed","uncertain","interrupted","cancelled","failed"]},
+          "progress":{"type":"integer","minimum":0,"maximum":100},
+          "estimatedCredits":{"type":"integer","minimum":0},
+          "confirmedCredits":{"type":"integer","minimum":0},
+          "remoteMayContinue":{"type":"boolean"},
+          "code":{"type":"string"},
+          "parentJobID":{"type":"string","pattern":"^vid_[a-f0-9]{32}$"},
+          "export":{"type":"string","enum":["saved","failed"]},
+          "original":{
+            "type":"object", "properties":{
+              "artifactID":{"type":"string","pattern":"^video:vid_[a-f0-9]{32}:original$"},
+              "mime":{"type":"string","enum":["video/mp4"]},
+              "bytes":{"type":"integer","minimum":1,"maximum":134217728},
+              "digest":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+              "width":{"type":"integer","minimum":1}, "height":{"type":"integer","minimum":1},
+              "durationMs":{"type":"integer","minimum":1}, "audio":{"type":"boolean"}
+            }, "required":["artifactID","mime","bytes","digest","width","height","durationMs","audio"], "additionalProperties":false
+          },
+          "poster":{
+            "type":"object", "properties":{
+              "artifactID":{"type":"string","pattern":"^video:vid_[a-f0-9]{32}:poster$"},
+              "mime":{"type":"string","enum":["image/jpeg"]},
+              "bytes":{"type":"integer","minimum":1,"maximum":1048576},
+              "digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}
+            }, "required":["artifactID","mime","bytes","digest"], "additionalProperties":false
+          }
+        },
+        "required":["jobID","revision","route","operation","model","aspectRatio","duration","resolution","stage"],
+        "additionalProperties":false,
+        "if":{"properties":{"stage":{"const":"completed"}}}, "else":{"properties":{"original":false,"poster":false}}
+      }
+    },
+    "required":["video"], "additionalProperties":false
+  }
+}

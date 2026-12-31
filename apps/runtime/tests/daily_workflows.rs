@@ -283,7 +283,7 @@ fn restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resumi
 }
 
 const SWITCH_SESSIONS: [&str; 3] = ["ses_switch_first", "ses_switch_off", "ses_switch_again"];
-const SWITCH_ON: &str = r#","harness":{"mode":"parallel"}"#;
+const SWITCH_ON: &str = r#","harness":{"enabled":true,"mode":"parallel"}"#;
 const SWITCH_OFF: &str = r#","harness":{"mode":"disabled"}"#;
 const SWITCH_TASK: &str = "Fix the flaky shell test";
 const SWITCH_ITEM: &str = "Run the focused test first.";
@@ -293,6 +293,15 @@ fn switching_harness_mode_off_and_on_across_sessions_keeps_the_stored_data() {
     isolated(
         "switching_harness_mode_off_and_on_across_sessions_keeps_the_stored_data",
         &["on-first", "off", "on-again"],
+        |phase, root| run(|host| Box::pin(switch_flow(host, root, phase.to_owned()))),
+    );
+}
+
+#[test]
+fn legacy_adaptive_does_not_enable_learning_or_mutate_existing_lessons() {
+    isolated(
+        "legacy_adaptive_does_not_enable_learning_or_mutate_existing_lessons",
+        &["legacy"],
         |phase, root| run(|host| Box::pin(switch_flow(host, root, phase.to_owned()))),
     );
 }
@@ -379,9 +388,10 @@ async fn switch_flow(host: &production_owner::Host, root: PathBuf, phase: String
         "off" => (SWITCH_OFF, SWITCH_SESSIONS[1]),
         "on-again" => (SWITCH_ON, SWITCH_SESSIONS[2]),
         "unset" => ("", SWITCH_SESSIONS[0]),
+        "legacy" => (r#","harness":{"mode":"adaptive"}"#, SWITCH_SESSIONS[0]),
         other => panic!("unknown phase {other}"),
     };
-    let first = phase == "on-first" || phase == "unset";
+    let first = matches!(phase.as_str(), "on-first" | "unset" | "legacy");
     if first {
         assert!(
             Command::new("git")

@@ -1,4 +1,7 @@
-use super::{App, Content, Detail, Do, Editor, Field, Key, Next, Row, preferences::key, title};
+use super::{
+    App, Command, Content, Detail, Do, Editor, Field, Key, Next, Row, preferences::key, title,
+};
+use crate::atelier::Intent;
 use crate::{
     chrome::{ACTIVE, ERROR, INFO, LABEL, NOTE, SUBDUED, SUCCESS, TEXT, TOOL, WARNING},
     style::Color,
@@ -124,7 +127,18 @@ pub(super) fn content(detail: &Detail, app: &App) -> Content {
             Row::link("Timeline",key(app,"view_timeline"),"timeline").describe("Follow the prompts and events in the current Session."),
             Row::link("Meetings",key(app,"view_meetings"),"meet").describe("Review your source before starting or joining a meeting."),
             Row::fact("Next action","Tab").describe("Shift+Tab returns to the previous action. Enter selects the focused item."),
-            Row::new("Return","Esc",Do::Back),Row::link("Keyboard shortcuts","Edit","setshortcuts"),
+            Row::new("Return","Esc",Do::Back),
+            Row::new("Toggle sidebar",key(app,"workspace_index"),Do::Shortcut(Intent::Run(Command::WorkspaceIndex))).describe("In navigation, switch between labels and icons. From Home, return to Chat with the sidebar open."),
+            Row::new("Fold or restore landscape",key(app,"landscape_toggle"),Do::Shortcut(Intent::Run(Command::Landscape))).describe("Home and sidebar keep their own settings."),
+            Row::new(if app.settings.landscape("motion"){"Pause landscapes"}else{"Resume landscapes"},key(app,"landscape_motion"),Do::Shortcut(Intent::Run(Command::LandscapeMotion))).describe("The same motion setting applies to both landscapes."),
+            Row::link("New conversation",key(app,"chat_new"),"home"),
+            Row::new("Return to Chat",key(app,"chat_return"),Do::Shortcut(Intent::ReturnChat)),
+            if app.id.is_some() { Row::new("Recorded searches",key(app,"chat_history"),Do::Shortcut(Intent::Run(Command::RecordedHistory))) } else { Row::link("Recorded searches","Choose a Session","focus").describe("Open a Session first.") },
+            Row::link("Team & shells",key(app,"chat_team"),"team"),
+            Row::link("Usage",key(app,"chat_usage"),"usage"),
+            Row::new("Terminal graphics",app.settings.graphics_mode(),Do::Shortcut(Intent::ToggleGraphics)).describe("Toggle images or text fallback. Press g in this guide."),
+            Row::command("Commands",key(app,"command_search"),Command::Commands),
+            Row::link("Keyboard shortcuts","Edit","setshortcuts"),
         ]),
         "docs"=>Content::new("Documentation",[
             Row::link("Quick start","Open","home").describe("Choose a folder and write your first prompt. No work starts until you send it."),

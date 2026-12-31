@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 use ycoding_runtime::launch::{
     EXIT_FAILURE, EXIT_OK, EXIT_USAGE, HarnessOperation, LaunchError, Mode, Parsed, USAGE,
-    parse_launch, record_startup_error, run_inherited,
+    parse_launch, record_startup_error, run_inherited, trials,
 };
 
 mod harness_report;
@@ -64,6 +64,10 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    if data.is_some() && args.first().is_some_and(|group| group == "harness") {
+        eprintln!("Harness operations cannot attach a parent plugin");
+        return ExitCode::from(EXIT_USAGE);
+    }
     let parsed = match parse_launch(&args, |name| std::env::var(name).ok()) {
         Ok(parsed) => parsed,
         Err(error @ LaunchError::Usage(_)) => {
@@ -117,6 +121,30 @@ fn main() -> ExitCode {
                 ExitCode::from(EXIT_FAILURE)
             }
         },
+        Parsed::HarnessTrial { roots, action } => {
+            let start = matches!(action, trials::Action::Start(_));
+            match trials::execute(&roots, action) {
+                Ok((text, code)) => {
+                    println!("{text}");
+                    ExitCode::from(code)
+                }
+                Err(error) => {
+                    eprintln!("Harness trial: {error}");
+                    if start
+                        && matches!(
+                            error,
+                            ycoding_core::session::refinement::Stop::Storage
+                                | ycoding_core::session::refinement::Stop::Interrupted
+                        )
+                    {
+                        eprintln!(
+                            "Check `ycoding-runtime harness results` before another start; a trial may already have been recorded."
+                        );
+                    }
+                    ExitCode::from(EXIT_FAILURE)
+                }
+            }
+        }
         Parsed::HarnessLessons { roots, restore } => match harness_lessons(&roots, restore) {
             Ok(text) => {
                 println!("{text}");
@@ -239,6 +267,7 @@ fn harness_lessons(
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as i64;
     let mut sections = Vec::new();
+    let current = (!restore).then(trials::repository).and_then(Result::ok);
     for directory in repositories(&roots.data)? {
         let ledger = Ledger::new(&directory);
         let repository = directory
@@ -279,7 +308,14 @@ fn harness_lessons(
                 ));
             }
         } else {
-            sections.push(format!("{repository}\n{}", ledger.status()?.report(now)));
+            let status = ledger.status()?;
+            sections.push(format!("{repository}\n{}", status.report(now)));
+            if current.as_deref() == Some(repository.as_str())
+                && let Some(row) =
+                    ycoding_core::feature_value::lesson_comparison(&status.comparison)
+            {
+                sections.push(trials::comparison(&row));
+            }
         }
     }
     if !restore {
@@ -290,6 +326,7 @@ fn harness_lessons(
             "helper decisions\n{}",
             ycoding_core::resources::decision::feedback::Feedback::saved_report(&roots.data)?
         ));
+        sections.push(trials::status(roots, current.as_deref()));
     }
     Ok(if sections.is_empty() {
         "there are no archived lesson files".into()

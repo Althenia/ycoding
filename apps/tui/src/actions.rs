@@ -1253,7 +1253,7 @@ mod tests {
     use super::*;
     use crate::{
         launch::Selection,
-        testing::{compare, encode, fixture},
+        testing::{encode, fixture},
         view,
     };
     use ycoding_client::Location;
@@ -1306,11 +1306,7 @@ mod tests {
 
     fn check(name: &str, app: &App, size: (usize, usize)) -> Option<String> {
         let name = format!("actions-{name}-{}x{}", size.0, size.1);
-        compare(
-            &name,
-            &fixture(&format!("{name}.panel")),
-            &render(app, size),
-        )
+        crate::testing::shell::check(&name, &render(app, size))
     }
 
     fn typed(app: &mut App, text: &str, size: (usize, usize)) -> Option<Op> {
@@ -1915,7 +1911,9 @@ mod tests {
             assert_eq!(panel.y, (size.1 - panel.lines.len()).div_ceil(2));
             let before = fork_highlight(&app, size).unwrap();
             app.press(Key::Down, size);
-            assert_ne!(fork_highlight(&app, size).as_deref(), Some(before.as_str()));
+            let after = fork_highlight(&app, size).expect("Down must move the selected band");
+            assert_ne!(after, before);
+            assert!(after.starts_with("Now ship it"), "{after}");
             assert!(fork_render(&app, size).contains("Fork session"));
         }
     }
@@ -1977,7 +1975,7 @@ mod tests {
         let lines = render.lines().collect::<Vec<_>>();
         lines
             .windows(2)
-            .find(|pair| pair[1].contains("73e3bd/2a2b38"))
+            .find(|pair| pair[1].contains("73e3bd/262835"))
             .map(|pair| {
                 pair[0]
                     .trim_start_matches(['|', ' ', '▌'])

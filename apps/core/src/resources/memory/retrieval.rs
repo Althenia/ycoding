@@ -113,3 +113,106 @@ pub(super) fn project(
         },
     }
 }
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Passage {
+    pub start: usize,
+    pub end: usize,
+    pub digest: String,
+    pub chunk: String,
+    pub headings: Vec<String>,
+}
+
+impl Passage {
+    pub(crate) fn select(concept: &Concept, query: &str, winner: Option<&str>) -> Option<Self> {
+        use crate::resources::recall::{analysis::normalize, evidence::words, markdown};
+        let document = project(concept, Scope::Repository, None);
+        let parsed = markdown::parse(&document);
+        let query = normalize(query);
+        let terms = words(&query).into_iter().collect::<BTreeSet<_>>();
+        let base = concept.content.len().checked_sub(concept.body.len())?;
+        if concept.content.get(base..)? != concept.body {
+            return None;
+        }
+        let mut best = None;
+        for chunk in parsed.chunks {
+            if winner.is_some_and(|key| key != chunk.hash) {
+                continue;
+            }
+            let Some(span) = chunk.section else { continue };
+            let Some(heading) = chunk.heading_path.last() else {
+                continue;
+            };
+            let text = concept.body.get(span.clone())?;
+            let rest = concept.body.get(span.end..)?;
+            let next = rest
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start()
+                .trim_start_matches('#')
+                .trim();
+            let next = normalize(next);
+            let guarded = |heading: &str| {
+                [
+                    "caution",
+                    "danger",
+                    "warning",
+                    "exceptions",
+                    "exception",
+                    "constraints",
+                    "limitations",
+                    "exclusions",
+                    "prerequisites",
+                    "requirements",
+                    "safety",
+                    "security",
+                    "คำเตือน",
+                    "ข้อจำกัด",
+                    "ข้อยกเว้น",
+                ]
+                .iter()
+                .any(|marker| heading.starts_with(marker))
+            };
+            if guarded(&next)
+                || chunk.heading_path.len() > 1 && !next.is_empty() && rest.starts_with("###")
+            {
+                continue;
+            }
+            let heading = normalize(heading);
+            let exact = heading == query;
+            let overlap = |s: &str| {
+                words(s)
+                    .into_iter()
+                    .filter(|w| terms.contains(w))
+                    .collect::<BTreeSet<_>>()
+                    .len()
+            };
+            let matched = overlap(text);
+            if winner.is_none() && !exact && (matched < 2 || matched * 2 < terms.len()) {
+                continue;
+            }
+            let rank = (exact, overlap(&heading), matched, overlap(&chunk.text));
+            if best.as_ref().is_some_and(|(old, _)| *old >= rank) {
+                continue;
+            }
+            best = Some((
+                rank,
+                Self {
+                    start: base + span.start,
+                    end: base + span.end,
+                    chunk: chunk.hash,
+                    digest: super::format::sha256(text),
+                    headings: chunk.heading_path,
+                },
+            ));
+        }
+        best.map(|(_, passage)| passage)
+    }
+
+    pub(crate) fn resolve(&self, content: &str) -> Option<String> {
+        let slice = content.get(self.start..self.end)?;
+        (!slice.is_empty() && super::format::sha256(slice) == self.digest).then(|| slice.to_owned())
+    }
+}

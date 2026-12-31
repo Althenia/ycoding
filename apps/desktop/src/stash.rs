@@ -97,15 +97,16 @@ fn parse_pick(value: &Value, text: &str) -> Option<MentionPick> {
     }
 }
 
-fn pick_json(pick: &MentionPick) -> Value {
-    match pick {
+fn pick_json(pick: &MentionPick) -> Option<Value> {
+    Some(match pick {
+        MentionPick::Image { .. } => return None,
         MentionPick::File { display, uri } => {
             json!({"kind": "file", "display": display, "uri": uri})
         }
         MentionPick::Agent { display, name } => {
             json!({"kind": "agent", "display": display, "name": name})
         }
-    }
+    })
 }
 
 pub fn to_json(entries: &[Stash]) -> Value {
@@ -119,7 +120,7 @@ pub fn to_json(entries: &[Stash]) -> Value {
                     value["directory"] = json!(directory);
                 }
                 if !entry.picks.is_empty() {
-                    value["picks"] = entry.picks.iter().map(pick_json).collect();
+                    value["picks"] = entry.picks.iter().filter_map(pick_json).collect();
                 }
                 if !entry.pastes.is_empty() {
                     value["pasted"] = json!(entry.pastes);

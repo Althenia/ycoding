@@ -73,6 +73,14 @@ impl Drop for Cancel {
 
 impl ProcessAttempt for ProcessProvider {
     fn attempt(&self, input: ProcessInput) -> AttemptFuture<'_> {
+        self.attempt_observed(input, None)
+    }
+
+    fn attempt_observed(
+        &self,
+        input: ProcessInput,
+        on_enqueue: Option<crate::platform::process::OnEnqueue>,
+    ) -> AttemptFuture<'_> {
         Box::pin(async move {
             let grant =
                 families::grant(&self.shared, v6::CapabilityFamily::Providers, &self.package)
@@ -119,7 +127,7 @@ impl ProcessAttempt for ProcessProvider {
             }
             let (request, receive) = self
                 .shared
-                .provider_attempt(attempt)
+                .provider_attempt(attempt, on_enqueue)
                 .await
                 .map_err(provider_error)?;
             let mut cancel = Cancel {

@@ -302,3 +302,25 @@ fn task_input_requires_one_to_one_hundred_distinct_session_ids() {
         assert!(TaskInput::decode(&json(&invalid)).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn partial_attempt_coverage_is_explicit_and_never_supplies_a_complete_total() {
+    for (priced, unpriced, partial) in [(0, 1, 1), (1, 2, 2), (3, 4, 1)] {
+        let value = json(&format!(
+            r#"{{"known":0,"pricedRequests":{priced},"unpricedRequests":{unpriced},"partialRequests":{partial},"provenance":"recorded"}}"#
+        ));
+        let cost = Cost::decode(&value)
+            .expect("priced attempts may belong to an incompletely priced request");
+        assert!(same(&cost.encode(), &value));
+        assert!(cost.total.is_none());
+    }
+    for invalid in [
+        r#"{"total":0,"known":0,"pricedRequests":0,"unpricedRequests":1,"partialRequests":1,"provenance":"recorded"}"#,
+        r#"{"known":0,"pricedRequests":1,"unpricedRequests":1,"partialRequests":2,"provenance":"recorded"}"#,
+        r#"{"pricedRequests":0,"unpricedRequests":1,"partialRequests":1}"#,
+        r#"{"known":0,"pricedRequests":0,"unpricedRequests":1,"partialRequests":0,"provenance":"recorded"}"#,
+        r#"{"known":0,"pricedRequests":1,"unpricedRequests":1,"partialRequests":0.5,"provenance":"recorded"}"#,
+    ] {
+        assert!(Cost::decode(&json(invalid)).is_err(), "{invalid}");
+    }
+}

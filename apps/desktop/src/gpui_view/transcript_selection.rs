@@ -501,6 +501,8 @@ pub struct TranscriptUi {
     pub(super) studio: super::composition::Studio,
     pub(super) open_tools: Rc<RefCell<std::collections::HashSet<String>>>,
     pub(crate) inspect: Option<Rc<dyn Fn(String)>>,
+    pub(crate) reuse_image: Option<Rc<dyn Fn(ui::ImageSelection)>>,
+    pub(crate) video: Option<(crate::video::Selection, gpui::NativeView)>,
     pub(crate) previews: Rc<RefCell<ManagedImages>>,
     scroll: ScrollHandle,
     model: Rc<RefCell<Model>>,
@@ -525,6 +527,8 @@ impl TranscriptUi {
     pub fn new(scroll: ScrollHandle) -> Self {
         Self {
             inspect: None,
+            reuse_image: None,
+            video: None,
             studio: Default::default(),
             open_tools: Rc::default(),
             previews: Rc::default(),

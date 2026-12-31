@@ -136,6 +136,36 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn refresh_tasks(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.dirty = true;
+        self.loading = false;
+        self.error = None;
+        self.cache_dirty = true;
+        self.cache_loading = false;
+        self.locating = None;
+    }
+    pub(crate) fn tasks_ready(&self) -> bool {
+        !self.dirty && !self.loading && self.error.is_none()
+    }
+    pub(crate) fn task_error(&self) -> Option<&str> {
+        self.error.as_ref().map(|(_, message)| message.as_str())
+    }
+    pub(crate) fn forget_child(&mut self, id: &str) {
+        if let Some(page) = &mut self.page {
+            page.tasks
+                .retain(|task| field(task, "sessionID") != Some(id));
+        }
+        self.cache.remove(id);
+        self.recovery.remove(id);
+        if self.selected.as_deref() == Some(id) {
+            self.selected = None;
+        }
+        if self.armed.as_deref() == Some(id) {
+            self.armed = None;
+        }
+        self.removed.retain(|(_, child)| child != id);
+    }
     pub(crate) fn session_parents(&self) -> impl Iterator<Item = (&str, &str)> {
         self.page
             .iter()
@@ -1322,13 +1352,7 @@ pub(crate) fn seed_warm(state: &mut State, page: Page, cache: BTreeMap<String, f
 
 pub(crate) fn invalidate(app: &mut App) {
     let state = &mut app.composer;
-    state.generation += 1;
-    state.loading = false;
-    state.dirty = true;
-    state.cache_loading = false;
-    state.cache_dirty = true;
-    state.error = None;
-    state.locating = None;
+    state.refresh_tasks();
     for reply in state.side.replies.values_mut() {
         if reply.sending {
             reply.sending = false;
@@ -1457,7 +1481,13 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                     .any(|task| field(task, "sessionID") == app.id.as_deref());
             app.composer.page = Some(Page {
                 parent: parent.clone(),
-                tasks: tasks.into_iter().take(PAGE_LIMIT).collect(),
+                tasks: tasks
+                    .into_iter()
+                    .take(PAGE_LIMIT)
+                    .filter(|row| {
+                        field(row, "sessionID").is_none_or(|id| !crate::switcher::deleted(app, id))
+                    })
+                    .collect(),
                 summary: page["summary"].take(),
                 older: field(&page["cursor"], "next").map(str::to_owned),
                 top: top || newer.is_none(),
@@ -2472,6 +2502,13 @@ pub(crate) fn active_agents(app: &App) -> usize {
 }
 
 impl Page {
+    pub(crate) fn has_page(&self, older: bool) -> bool {
+        if older {
+            self.older.is_some()
+        } else {
+            self.newer.is_some()
+        }
+    }
     pub(crate) fn active_count(&self) -> usize {
         let shown = self
             .tasks
@@ -3128,7 +3165,7 @@ mod tests {
     use super::*;
     use crate::{
         launch::Selection,
-        testing::{self, compare, encode, fixture, rgb},
+        testing::{self, encode, rgb},
         view,
     };
     use ycoding_client::Location;
@@ -3798,11 +3835,7 @@ mod tests {
         let mut failures = Vec::new();
         let check = |name: &str, app: &App, size: (usize, usize)| {
             let name = format!("actions-{name}-{}x{}", size.0, size.1);
-            compare(
-                &name,
-                &fixture(&format!("{name}.panel")),
-                &render(app, size),
-            )
+            crate::testing::shell::check(&name, &render(app, size))
         };
         for size in [(110, 50), (80, 24)] {
             let mut app = app();
@@ -3841,9 +3874,8 @@ mod tests {
                 .any(|line| line.text.contains("No side chats"))
         );
         let name = "actions-subagents-right2-110x50";
-        failures.extend(compare(
+        failures.extend(crate::testing::shell::check(
             name,
-            &fixture(&format!("{name}.panel")),
             &encode(&page, (0, 0, SIZE.0, SIZE.1)),
         ));
         let mut app = self::app();

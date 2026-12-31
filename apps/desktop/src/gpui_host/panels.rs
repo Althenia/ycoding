@@ -4,7 +4,7 @@ use super::*;
 use presentation::ShellPalette;
 
 mod session_library;
-pub(super) use session_library::{LibraryFilter, RAIL_SEARCH_FIELD};
+pub(super) use session_library::{LibraryFilter, RAIL_SEARCH_FIELD, page_rail_width};
 
 const MONO: &str = crate::fonts::MONO_FAMILY;
 

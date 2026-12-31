@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+subscription-media = []
+
 [dependencies]
 arc-swap.workspace = true
 async-broadcast.workspace = true

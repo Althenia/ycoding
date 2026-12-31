@@ -17,7 +17,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 
 const BACKGROUND: Color = crate::chrome::BACKGROUND;
 const SURFACE: Color = crate::dialog::PANEL;
-pub(crate) const PROMPT: Color = chrome::SHEET;
+const PROMPT: Color = chrome::PROMPT;
 const TEXT: Color = chrome::BACKGROUND_TEXT;
 const SUBDUED: Color = crate::chrome::SUBDUED;
 const INFO: Color = crate::chrome::INFO;
@@ -2450,16 +2450,38 @@ pub(crate) fn user(
     now: u64,
     still: bool,
 ) -> Vec<Line> {
-    user_as(
-        false, text, files, skills, receipt, width, theme, now, still,
-    )
+    user_as(None, text, files, skills, receipt, width, theme, now, still)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Prompt {
+    pub continuation: bool,
+    pub position: Option<(usize, usize)>,
+    pub selected: bool,
+    pub feedback: Option<bool>,
+    pub minute: Option<i64>,
+    pub speaker: Option<&'static str>,
+}
+
+pub(crate) fn displayed_minute(app: &App, message: &Value) -> Option<i64> {
+    let ms = message["time"]["created"].as_i64()?;
+    let offset = app
+        .transcript
+        .zone
+        .unwrap_or_else(|| crate::fork::local_offset(ms));
+    Some((ms.div_euclid(1_000) + offset).div_euclid(60))
+}
+
+pub(crate) fn clock(minute: i64) -> String {
+    let minutes = minute.rem_euclid(1440);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 const TWIG_MIN_WIDTH: usize = 90;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn user_as(
-    focus: bool,
+    prompt: Option<Prompt>,
     text: &str,
     files: &[Value],
     skills: &[Value],
@@ -2486,6 +2508,8 @@ pub(crate) fn user_as(
     if text.trim().is_empty() && files.is_empty() {
         return frame.lines;
     }
+    let focus = prompt.is_some();
+    let group = prompt.unwrap_or_default();
     if !focus {
         frame.blank();
     }
@@ -2639,6 +2663,13 @@ pub(crate) fn user_as(
     let inset = if focus { 0 } else { left + 2 };
     let edge = |canvas: &mut Canvas, open: &str, close: &str| {
         if focus {
+            let fill = if group.selected {
+                chrome::PROMPT_SELECTED
+            } else {
+                PROMPT
+            };
+            canvas.paint(0, width + 4, fill);
+            canvas.at(0, &glyphs("▏", chrome::PROMPT_EDGE, false));
             return;
         }
         canvas.fill(left, right + 1, SURFACE);
@@ -2648,17 +2679,59 @@ pub(crate) fn user_as(
     let mut top = frame.canvas();
     edge(&mut top, "╭", "╮");
     if focus {
-        top.at(0, &glyphs("▰", chrome::LABEL, false));
-        top.put(0, "You", TEXT, true);
+        top.paint(0, width + 4, PROMPT);
+        top.at(1, &glyphs("♙", chrome::PROMPT_LABEL, false));
+        let mut end = top.put(
+            0,
+            group.speaker.unwrap_or("You"),
+            chrome::PROMPT_LABEL,
+            true,
+        );
+        if let Some(minute) = group.minute {
+            end = top.put(end + 2, &clock(minute), chrome::PROMPT_TIME, false);
+        }
+        if let Some((index, count)) = group.position {
+            let end = top.put(
+                end + 2,
+                &format!("{index} / {count}"),
+                chrome::PROMPT_LABEL,
+                true,
+            );
+            if end + 14 < right {
+                top.put(right - 10, "Esc  Clear", HINT, false);
+            }
+        } else {
+            end = top.put(
+                end + 2,
+                &receipt.label,
+                if receipt.label == "✓✓" {
+                    chrome::PROMPT_LABEL
+                } else {
+                    receipt.color
+                },
+                false,
+            );
+            if receipt.retry {
+                top.put(end + 1, "· Retry send", INFO, false);
+            }
+        }
     } else {
         top.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
     }
     let mut top = top.line();
     top.selectable = terminal::SelectionArea::None;
-    frame.lines.push(top);
-    if focus && width >= 80 {
-        frame.blank();
+    if !group.continuation {
+        frame.lines.push(top);
+        if focus && width >= 80 {
+            let mut gap = frame.canvas();
+            edge(&mut gap, "", "");
+            gap.paint(0, width + 4, PROMPT);
+            let mut line = gap.line();
+            line.selectable = terminal::SelectionArea::None;
+            frame.lines.push(line);
+        }
     }
+    let first_body = frame.lines.len();
     let action = if receipt.retry { " · Retry send" } else { "" };
     let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
     let label = terminal::trim_cells(&terminal::safe(&receipt.label), action_start);
@@ -2687,13 +2760,21 @@ pub(crate) fn user_as(
             }
             let end = x + terminal::cell_width(&text);
             if in_skill {
-                canvas.paint(x, end, if focus { PROMPT } else { BACKGROUND });
+                canvas.paint(x, end, if focus { chrome::INFO_TONE } else { BACKGROUND });
                 if text == "$" {
                     ranges.push((x..end, true));
                 }
             }
             x = end;
-            visible.push((text, color, bold));
+            visible.push((
+                text,
+                if focus && color == TEXT {
+                    chrome::PROMPT_TEXT
+                } else {
+                    color
+                },
+                bold,
+            ));
         }
         canvas.glyphs(inset, &visible);
         canvas.add_links(inset, &row.links);
@@ -2725,6 +2806,7 @@ pub(crate) fn user_as(
                 .enumerate()
                 .map(|(index, (picture, name))| crate::graphics::Slice {
                     picture: picture.clone(),
+                    generated: None,
                     label: Arc::from(terminal::safe(name).as_str()),
                     col: (inset + ORIGIN + index * step) as u16,
                     row: row as u16,
@@ -2794,11 +2876,70 @@ pub(crate) fn user_as(
         bottom.selectable = terminal::SelectionArea::None;
         frame.lines.push(bottom);
     }
-    let mut canvas = frame.canvas();
-    status(&mut canvas);
-    let mut line = canvas.line();
-    line.selectable = terminal::SelectionArea::None;
-    frame.lines.push(line);
+    if !focus {
+        let mut canvas = frame.canvas();
+        status(&mut canvas);
+        let mut line = canvas.line();
+        line.selectable = terminal::SelectionArea::None;
+        frame.lines.push(line);
+        return frame.lines;
+    }
+    if let Some(line) = frame.lines.get_mut(first_body) {
+        let (dot, ink, fill) = if group.selected {
+            ("›", chrome::PROMPT_LABEL, chrome::PROMPT_SELECTED)
+        } else {
+            ("·", chrome::PROMPT_DOT, PROMPT)
+        };
+        *line = crate::atelier::overlay(line, width + 4, 1, dot, style(ink, fill, true));
+    }
+    if group.selected && !text.trim().is_empty() {
+        let (label, ink) = match group.feedback {
+            Some(true) => ("Copied", SUCCESS),
+            Some(false) => ("Copy failed", ERROR),
+            None => ("Copy", chrome::PROMPT_LABEL),
+        };
+        let mut details = group
+            .minute
+            .map_or_else(String::new, |when| format!("{}  ", clock(when)));
+        details.push_str(&receipt.label);
+        details.push_str(action);
+        let copy_col = width.saturating_sub(label.len());
+        let detail_col = copy_col.saturating_sub(3 + terminal::cell_width(&details));
+        if detail_col >= ORIGIN {
+            let line = if frame.lines.get(first_body).is_some_and(|line| {
+                line.images.is_empty()
+                    && terminal::cell_width(line.text.trim_end()) + 2 <= detail_col
+            }) {
+                &mut frame.lines[first_body]
+            } else {
+                let mut canvas = frame.canvas();
+                edge(&mut canvas, "", "");
+                let mut line = canvas.line();
+                line.selectable = terminal::SelectionArea::None;
+                frame.lines.push(line);
+                frame.lines.last_mut().unwrap()
+            };
+            *line = crate::atelier::overlay(
+                line,
+                width + 4,
+                detail_col,
+                &details,
+                style(chrome::PROMPT_TIME, chrome::PROMPT_SELECTED, false),
+            );
+            *line = crate::atelier::overlay(
+                line,
+                width + 4,
+                copy_col,
+                label,
+                style(ink, chrome::PROMPT_SELECTED, true),
+            );
+            line.hit = Some(Hit::Toggle {
+                message: String::new(),
+                part: label.into(),
+                target: "prompt-copy".into(),
+            });
+        }
+    }
     frame.lines
 }
 
@@ -3324,6 +3465,9 @@ fn input_of(part: &Value) -> Value {
 }
 
 pub(crate) fn output_of(part: &Value) -> Option<String> {
+    if let Some(summary) = crate::attachment::media_summary(part) {
+        return Some(summary);
+    }
     let state = &part["state"];
     if part["name"] == "decision" {
         return None;
@@ -4434,6 +4578,121 @@ fn tool_output(frame: &mut Frame, output: &str, error: bool, part: &str) {
 
 const TOOL_IMAGES: usize = 4;
 
+fn image_activity(frame: &mut Frame, part: &Value, session: &str) {
+    let nested = part["name"] == "execute";
+    if nested {
+        let life = tool_lifecycle(
+            part,
+            None,
+            part["state"]["structured"]["error"] == true,
+            frame.now,
+        );
+        let label = crate::attachment::image_route(&part["state"]).map_or_else(
+            || "Code Mode".into(),
+            |route| format!("Code Mode · {route}"),
+        );
+        frame.activity(
+            (life.marker(), life.color),
+            &glyphs(&label, TEXT, false),
+            &life.status(),
+        );
+    }
+    let mut shown = 0;
+    let message = frame.message;
+    for call in crate::attachment::image_calls(part, session, message) {
+        let status = field(call.state, "status").unwrap_or("streaming");
+        let failed = call.failed();
+        let life = if nested {
+            lifecycle(
+                status,
+                (None, None, None),
+                &call.state["error"],
+                None,
+                failed.then_some(("failed", ERROR)),
+                frame.now,
+            )
+        } else {
+            tool_lifecycle(part, None, failed, frame.now)
+        };
+        frame.activity(
+            (life.marker(), life.color),
+            &glyphs(&call.label(), TEXT, false),
+            &life.status(),
+        );
+        if let Some(detail) = call.detail() {
+            let tone = if life.errored() || call.state["structured"]["export"] == "failed" {
+                WARNING
+            } else {
+                SUBDUED
+            };
+            frame.text(4, &detail, tone);
+        }
+        let Some(image) = call
+            .original
+            .filter(|_| !session.is_empty() && shown < TOOL_IMAGES)
+        else {
+            continue;
+        };
+        shown += 1;
+        let image = Arc::new(image);
+        let cols = frame.span().saturating_sub(4).clamp(1, 20);
+        for mut slice in crate::graphics::Slice::rows(
+            crate::graphics::Picture::Attachment(image.digest.clone()),
+            &image.name,
+            (ORIGIN + 4) as u16,
+            cols as u16,
+            crate::pictures::THUMB_ROWS as u16,
+            rgb_of(BACKGROUND),
+        ) {
+            slice.generated = Some(Arc::clone(&image));
+            let mut line = frame
+                .canvas()
+                .line()
+                .with_images(frame.width + 4, vec![slice]);
+            line.selectable = terminal::SelectionArea::None;
+            frame.lines.push(line);
+        }
+    }
+}
+
+fn video_activity(frame: &mut Frame, part: &Value, cards: &[crate::video::Card]) {
+    for card in crate::video::inline(part, cards) {
+        let from = frame.lines.len();
+        for (index, (label, tone)) in card.lines.iter().enumerate() {
+            if index == 0 && card.poster {
+                let cols = frame.span().saturating_sub(4).clamp(1, 28);
+                for slice in crate::graphics::Slice::rows(
+                    crate::graphics::Picture::Missing("Loading…".into()),
+                    "Video poster",
+                    (ORIGIN + 4) as u16,
+                    cols as u16,
+                    4,
+                    rgb_of(BACKGROUND),
+                ) {
+                    let mut line = frame
+                        .canvas()
+                        .line()
+                        .with_images(frame.width + 4, vec![slice]);
+                    line.selectable = terminal::SelectionArea::None;
+                    frame.lines.push(line);
+                }
+            }
+            for text in label.lines() {
+                frame.text(if index == 0 { 2 } else { 4 }, text, *tone);
+            }
+        }
+        if let Some(id) = card.id {
+            let hit = frame.hit(
+                field(part, "id").unwrap_or_default(),
+                &format!("video:{id}"),
+            );
+            for line in &mut frame.lines[from..] {
+                line.hit = Some(hit.clone());
+            }
+        }
+    }
+}
+
 fn tool_images(frame: &mut Frame, part: &Value) {
     if protected_tool(part) {
         return;
@@ -4911,6 +5170,11 @@ fn execute_label(part: &Value, width: usize) -> String {
         let input = &call["input"];
         let name = field(call, "name").unwrap_or(tool);
         let label = match name {
+            "session_control" | "tools.session_control"
+                if crate::session::recorded_history::history_input(input) =>
+            {
+                "Session history".to_owned()
+            }
             "interaction" => interaction_label(input),
             "decision" if state == "failed" => "Decision".into(),
             "decision" => decision_label(input),
@@ -4944,6 +5208,9 @@ fn metadata(part: &Value) -> Value {
 }
 
 pub(crate) fn tool_label(part: &Value) -> String {
+    if let Some(summary) = crate::attachment::media_summary(part) {
+        return summary;
+    }
     let name = field(part, "name").unwrap_or("tool");
     let state = &part["state"];
     let input = &state["input"];
@@ -5330,6 +5597,7 @@ fn structured_patches_completed(part: &Value) -> Vec<Patch> {
 
 pub(crate) struct Assistant<'a> {
     pub app: &'a App,
+    pub videos: &'a [crate::video::Card],
     pub active_find: Option<&'a crate::find::Match>,
     pub markdown_cache: &'a mut MarkdownCache,
     pub root: bool,
@@ -5401,6 +5669,7 @@ pub(crate) fn clock_sample(
 }
 
 enum Row<'a> {
+    History(&'a Value, &'a crate::session::recorded_history::Summary),
     Text(Cow<'a, str>, usize),
     Reasoning(Vec<&'a Value>),
     Explore(Vec<&'a Value>, bool),
@@ -5467,7 +5736,19 @@ fn finished_without_text(context: &Assistant, message: &Value) -> bool {
     settled && (failed || (finished && context.closing && !context.waiting))
 }
 
-pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) -> Vec<Line> {
+#[cfg(test)]
+fn assistant(context: &mut Assistant, message: &Value, width: usize) -> Vec<Line> {
+    let rows =
+        crate::session::recorded_history::project(&[message], context.app.settings.grouping());
+    assistant_rows(context, message, width, rows[0].as_deref())
+}
+
+pub(crate) fn assistant_rows(
+    context: &mut Assistant,
+    message: &Value,
+    width: usize,
+    history: Option<&crate::session::recorded_history::Rows>,
+) -> Vec<Line> {
     let mut frame = Frame {
         width,
         lines: Vec::new(),
@@ -5483,7 +5764,17 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
     };
     let mut rows: Vec<Row> = Vec::new();
     let mut texts = 0;
-    for part in message["content"].as_array().into_iter().flatten() {
+    for (position, part) in message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(summaries) = history.and_then(|rows| rows.at(position)) {
+            complete(&mut rows);
+            rows.extend(summaries.iter().map(|summary| Row::History(part, summary)));
+            continue;
+        }
         match field(part, "type").unwrap_or_default() {
             "text" => {
                 let index = texts;
@@ -5546,9 +5837,31 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
             Row::Text(..) => Some(Node::Reply),
             Row::Reasoning(_) => None,
             Row::Explore(..) => Some(Node::Tool),
+            Row::History(part, _) => Some(tool_node(part)),
             Row::Tool(part) => Some(tool_node(part)),
         };
         match row {
+            Row::History(part, summary) => {
+                frame.blank();
+                let (label, status, ink) = summary.text();
+                let marker = if ink == ERROR { "!!" } else { "›" };
+                let start = frame.lines.len();
+                frame.activity(
+                    (marker, ink),
+                    &glyphs(
+                        &label,
+                        if ink == ERROR { ERROR } else { chrome::BODY },
+                        false,
+                    ),
+                    &glyphs(&status, ink, false),
+                );
+                if let Some(id) = field(part, "id") {
+                    let nested = summary.nested.map(|n| n.to_string()).unwrap_or_default();
+                    let hit = frame.hit(id, &format!("history:{nested}"));
+                    frame.lines[start].hit = Some(hit);
+                    frame.highlight(start, id);
+                }
+            }
             Row::Text(text, index) => {
                 frame.blank();
                 if !headed {
@@ -5569,6 +5882,15 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                 ) {
                     let first = frame.lines.len();
                     frame.linked_row(0, row);
+                    for line in &mut frame.lines[first..] {
+                        for (style, _) in &mut line.spans {
+                            if style.foreground_color == Some(TEXT)
+                                && !style.attributes.has(crate::style::Attribute::Bold)
+                            {
+                                style.foreground_color = Some(chrome::BODY);
+                            }
+                        }
+                    }
                     if let Some(block) = &row.block {
                         if row.explore {
                             for line in wrap(
@@ -5647,9 +5969,27 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                 }
                 frame.blank();
                 let start = frame.lines.len();
-                tool(&mut frame, part, base);
-                tool_details(&mut frame, part, start);
-                tool_images(&mut frame, part);
+                let video = crate::video::tool(part);
+                if video {
+                    video_activity(&mut frame, part, context.videos);
+                }
+                let image = crate::attachment::image_tool(part);
+                if image {
+                    let owner =
+                        context.app.id.as_deref().filter(|&session| {
+                            message.get("sessionID").is_none_or(|id| id == session)
+                        });
+                    image_activity(&mut frame, part, owner.unwrap_or_default());
+                }
+                if image || video {
+                    if let Some(id) = field(part, "id") {
+                        frame.highlight(start, id);
+                    }
+                } else {
+                    tool(&mut frame, part, base);
+                    tool_details(&mut frame, part, start);
+                    tool_images(&mut frame, part);
+                }
             }
         }
         if let Some(node) = node {
@@ -6377,6 +6717,7 @@ mod tests {
             app: &app,
             active_find: None,
             markdown_cache: &mut cache,
+            videos: &[],
             root: true,
             latest_todo: None,
             closing: false,
@@ -6425,6 +6766,7 @@ mod tests {
             app: &app,
             active_find: None,
             markdown_cache: &mut cache,
+            videos: &[],
             root: true,
             latest_todo: None,
             closing: true,
@@ -6759,6 +7101,7 @@ mod tests {
                 app: &app,
                 active_find: None,
                 markdown_cache: &mut cache,
+                videos: &[],
                 root,
                 latest_todo: super::latest_todo(&app.transcript.messages),
                 closing: false,
@@ -6801,6 +7144,7 @@ mod tests {
             app: &app,
             active_find: None,
             markdown_cache: &mut cache,
+            videos: &[],
             root: false,
             latest_todo: super::latest_todo(&app.transcript.messages),
             closing: false,
@@ -6922,6 +7266,7 @@ mod tests {
             app: &app,
             active_find: None,
             markdown_cache: &mut cache,
+            videos: &[],
             root: true,
             latest_todo: None,
             closing: false,
@@ -6953,6 +7298,7 @@ mod tests {
             app: &app,
             active_find: None,
             markdown_cache: &mut cache,
+            videos: &[],
             root: true,
             latest_todo: None,
             closing: false,
@@ -7010,6 +7356,7 @@ mod tests {
             app: &app,
             active_find: None,
             markdown_cache: &mut cache,
+            videos: &[],
             root: true,
             latest_todo: None,
             closing: false,
@@ -7076,6 +7423,7 @@ mod tests {
             app: &app,
             active_find: None,
             markdown_cache: &mut cache,
+            videos: &[],
             root: true,
             latest_todo: None,
             closing: false,
@@ -8095,6 +8443,7 @@ width boundary|t14
                 app: &app,
                 active_find: None,
                 markdown_cache: &mut cache,
+                videos: &[],
                 root: true,
                 latest_todo: None,
                 closing: true,
@@ -8161,6 +8510,7 @@ width boundary|t14
             app: &app,
             active_find: None,
             markdown_cache: &mut cache,
+            videos: &[],
             root: true,
             latest_todo: None,
             closing: false,

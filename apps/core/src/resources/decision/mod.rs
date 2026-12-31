@@ -1063,7 +1063,7 @@ impl Service {
             if now >= budget.deadline {
                 return Err(Failure::new(Error::Timeout, false));
             }
-            let Some(left) = budget.take() else {
+            let Some(left) = budget.calls.load(Ordering::Relaxed).checked_sub(1) else {
                 return Err(last);
             };
             let inspecting = with_tools && failures == 0 && rounds < MAX_TOOL_ROUNDS && left > 0;
@@ -1091,8 +1091,21 @@ impl Service {
             {
                 return Err(Failure::new(Error::InputTooLarge, false));
             }
-            progress.attempts += 1;
-            let cancellation = Cancellation::default();
+            let deadline = budget.deadline.min(now + ATTEMPT_TIMEOUT);
+            let handoff = ycoding_ai::route::Handoff::new(
+                false,
+                Some(Arc::new({
+                    let budget = budget.clone();
+                    let cancellation = invocation.cancellation.clone();
+                    move || {
+                        Box::pin(std::future::ready(
+                            !cancellation.is_cancelled()
+                                && Instant::now() < deadline
+                                && budget.take().is_some(),
+                        ))
+                    }
+                })),
+            );
             let stream_input = StreamInput {
                 generation: &self.generation,
                 clock: &self.clock,
@@ -1102,50 +1115,35 @@ impl Service {
                 source: "decision",
                 input_id: invocation.input_id,
                 request: model_request,
-                cancellation: &cancellation,
+                cancellation: invocation.cancellation,
                 byte_limit: Some(judgment::BYTE_LIMIT),
                 require_stop: true,
                 attribution: attribution.clone(),
             };
-            let collect = async {
-                if inspecting {
-                    helper::stream_with_tools(&self.store, &self.executor, stream_input).await
-                } else {
-                    helper::stream(&self.store, &self.executor, stream_input).await
-                }
-            };
-            let mut collect = std::pin::pin!(collect.fuse());
-            enum CollectOutcome<T> {
-                Cancelled,
-                TimedOut,
-                Done(T),
+            let streamed = helper::stream_observed(
+                &self.store,
+                &self.executor,
+                stream_input,
+                inspecting,
+                handoff.clone(),
+                Some(deadline),
+            )
+            .await;
+            let sends = handoff.state().sends;
+            progress.attempts += sends as usize;
+            if sends > 0 {
+                budget.record(
+                    streamed
+                        .as_ref()
+                        .map(|result| result.reported_usage)
+                        .unwrap_or_default(),
+                );
             }
-            let outcome = futures_util::select_biased! {
-                _ = invocation.cancellation.cancelled().fuse() => CollectOutcome::Cancelled,
-                _ = crate::exec::sleep(ATTEMPT_TIMEOUT.min(budget.deadline - now)).fuse() => CollectOutcome::TimedOut,
-                result = collect.as_mut() => CollectOutcome::Done(result),
-            };
-            let (streamed, timed_out, interrupted) = match outcome {
-                CollectOutcome::Cancelled => {
-                    cancellation.cancel();
-                    (collect.await, false, true)
-                }
-                CollectOutcome::TimedOut => {
-                    cancellation.cancel();
-                    (collect.await, true, false)
-                }
-                CollectOutcome::Done(result) => (result, false, false),
-            };
-            budget.record(
-                streamed
-                    .as_ref()
-                    .map(|result| result.reported_usage)
-                    .unwrap_or_default(),
-            );
             let streamed = streamed.map_err(|_| Failure::new(Error::ProviderFailed, false))?;
-            if interrupted || (streamed.cancelled && !timed_out) {
+            if streamed.cancelled || invocation.cancellation.is_cancelled() {
                 return Err(Failure::new(Error::Cancelled, false));
             }
+            let timed_out = streamed.timed_out || Instant::now() >= deadline;
             if inspecting
                 && !timed_out
                 && !streamed.tool_calls.is_empty()
@@ -1459,4 +1457,82 @@ fn settled(
     }
     let text = streamed.text.to_utf8().map_err(|_| not_json())?;
     request.read(&text).map_err(violated)
+}
+
+#[cfg(test)]
+mod telemetry_helpers {
+    use super::*;
+    use crate::{
+        session::{projector, recall::replay::telemetry_exposure::Workspace, runner::WallClock},
+        tools::policy::helper::telemetry_helpers::{agents, assert_receipts, models, resolved},
+    };
+    use std::ops::Bound;
+    use ycoding_schema::parse_json;
+    use ycoding_store::session::EventTable;
+
+    #[compio::test]
+    async fn rejected_decision_audits_no_dispatch_and_preserves_the_physical_budget() {
+        let workspace = Workspace::new().await;
+        let models = models(&workspace);
+        let mut catalog = (*models.models.catalog()).clone();
+        catalog
+            .configure(&[parse_json(r#"{"providers":{"openai":{"body":{"input":[]}}}}"#).unwrap()])
+            .unwrap();
+        models.models.replace(catalog).unwrap();
+        let resolved = resolved(&workspace, &models).await;
+        assert!(resolved.model.defaults.http.body.is_some());
+        let service = Service {
+            generation: crate::generation_activity::Service::new(0, 0),
+            clock: Arc::new(WallClock),
+            store: workspace.store.clone(),
+            agents: agents(&workspace),
+            models: Arc::new(models),
+            executor: Arc::new(Executor::default_http()),
+            flights: Default::default(),
+            feedback: Default::default(),
+        };
+        let budget = Budget::single();
+        let input = parse_json(r#"{"provider":"agent","request":{"state":{},"questions":[{"name":"package","type":"predicate","instructions":"Does the first manifest line declare a package?"}]}}"#).unwrap();
+        let result = service
+            .evaluate_with_options(
+                &input,
+                Invocation {
+                    session_id: &workspace.session.id,
+                    input_id: None,
+                    cancellation: &Cancellation::default(),
+                    attribution: Attribution::Unset,
+                    invocation_key: None,
+                },
+                EvalOptions {
+                    budget: Some(budget.clone()),
+                    ..EvalOptions::default()
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(Error::ProviderFailed)));
+        let events = service
+            .store
+            .client
+            .snapshot()
+            .unwrap()
+            .scan::<EventTable>(Bound::Unbounded, Bound::Unbounded, 64)
+            .unwrap();
+        let audits = events
+            .iter()
+            .filter(|event| event.type_.as_str() == Some("session.decision.audited.1"))
+            .collect::<Vec<_>>();
+        assert_eq!(audits.len(), 1);
+        let fields = projector::decode(audits[0]).unwrap().0.data.0;
+        assert_eq!(
+            fields.get(&"attempts".into()),
+            Some(&JsonValue::Number(0.0))
+        );
+        assert_eq!(
+            fields.get(&"outcome".into()),
+            Some(&JsonValue::String("failed".into()))
+        );
+        assert!(!budget.exhausted());
+        assert!(budget.take_usage().is_none());
+        assert_receipts(&workspace, &[("decision", "failed", 0)]);
+    }
 }

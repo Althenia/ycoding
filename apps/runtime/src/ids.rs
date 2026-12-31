@@ -35,6 +35,13 @@ pub fn prefixed(prefix: &str) -> Result<LosslessString, DecodeError> {
     )))
 }
 
+pub fn execution_id(epoch: &str, id: &session::Id, generation: u64) -> String {
+    ycoding_core::session::prompt_cache::sha256(&format!(
+        "{epoch}:{generation}:{}",
+        crate::convert::readable(id.as_lossless())
+    ))
+}
+
 pub fn subscription_id() -> String {
     let mut generator = GENERATOR.lock().unwrap_or_else(PoisonError::into_inner);
     generator

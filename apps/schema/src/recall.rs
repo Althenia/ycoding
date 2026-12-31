@@ -1,6 +1,8 @@
 use crate::{
     DecodeError, DecodeErrorKind, DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString,
-    ObjectDecoder, ObjectEncoder, domain, schema::NonNegativeInt, session_message,
+    ObjectDecoder, ObjectEncoder, domain,
+    schema::{NonNegativeInt, PositiveInt},
+    session_message,
 };
 
 crate::schema::literal_enum_type!(CueKind,{Explicit=>"explicit",Command=>"command",Path=>"path",Symbol=>"symbol",ToolCall=>"tool_call",ToolResult=>"tool_result",ToolError=>"tool_error",Workspace=>"workspace",Lifecycle=>"lifecycle",Compaction=>"compaction",Recovery=>"recovery",MemoryRevision=>"memory_revision",SkillRevision=>"skill_revision"});
@@ -24,12 +26,53 @@ pub fn bounded(
     domain::bounded_string(value, minimum, maximum, path)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+crate::schema::literal_enum_type!(Decision,{Exact=>"exact",Skipped=>"skipped",Unavailable=>"unavailable",Pending=>"pending",Missing=>"missing",Failed=>"failed",Evicted=>"evicted",BelowThreshold=>"below_threshold",Measured=>"measured",Semantic=>"semantic",Fused=>"fused",Excluded=>"excluded"});
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Digest(LosslessString);
+
+impl Digest {
+    pub fn new(value: &str) -> Result<Self, DecodeError> {
+        Self::decode(&JsonValue::String(value.into()))
+    }
+}
+
+impl DomainDecode for Digest {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let text = LosslessString::decode_at(value, path)?;
+        if !text.as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
+            return Err(path.error(DecodeErrorKind::Expected(
+                "a lowercase hexadecimal SHA-256 digest",
+            )));
+        }
+        Ok(Self(text))
+    }
+}
+
+impl DomainEncode for Digest {
+    fn encode(&self) -> JsonValue {
+        self.0.encode()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scores {
     pub bm25: Option<f64>,
     pub semantic: Option<f64>,
     pub rrf: Option<f64>,
     pub rank: Option<NonNegativeInt>,
+    pub bm25_rank: Option<PositiveInt>,
+    pub semantic_rank: Option<PositiveInt>,
+    pub exact_rank: Option<PositiveInt>,
+    pub start_byte: Option<NonNegativeInt>,
+    pub end_byte: Option<PositiveInt>,
+    pub chunk: Option<Digest>,
+    pub digest: Option<Digest>,
+    pub decision: Option<Decision>,
 }
 impl DomainDecode for Scores {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
@@ -39,12 +82,43 @@ impl DomainDecode for Scores {
                 .map(|value| domain::finite_number(&value, &p.key(key)))
                 .transpose()
         };
-        Ok(Self {
+        let scores = Self {
             bm25: finite("bm25")?,
             semantic: finite("semantic")?,
             rrf: finite("rrf")?,
             rank: o.optional("rank")?,
-        })
+            bm25_rank: o.optional("bm25Rank")?,
+            semantic_rank: o.optional("semanticRank")?,
+            exact_rank: o.optional("exactRank")?,
+            start_byte: o.optional("startByte")?,
+            end_byte: o.optional("endByte")?,
+            chunk: o.optional("chunk")?,
+            digest: o.optional("digest")?,
+            decision: o.optional("decision")?,
+        };
+        match (scores.start_byte, scores.end_byte, &scores.digest) {
+            (None, None, None) => {}
+            (Some(start), Some(end), Some(_))
+                if scores.chunk.is_some() && start.get() < end.get() => {}
+            _ => {
+                return Err(p.error(DecodeErrorKind::Expected(
+                    "a complete nonempty passage with chunk and digest",
+                )));
+            }
+        }
+        if scores.semantic_rank.is_some() && scores.semantic.is_none()
+            || scores.bm25_rank.is_some() && scores.bm25.is_none()
+            || scores.decision == Some(Decision::Fused)
+                && (scores.rrf.is_none()
+                    || scores.semantic_rank.is_none()
+                    || scores.bm25_rank.is_none())
+            || scores.decision == Some(Decision::Semantic) && scores.semantic_rank.is_none()
+        {
+            return Err(p.error(DecodeErrorKind::Expected(
+                "recorded evidence for each source rank",
+            )));
+        }
+        Ok(scores)
     }
 }
 impl DomainEncode for Scores {
@@ -54,6 +128,14 @@ impl DomainEncode for Scores {
             .optional("semantic", &self.semantic)
             .optional("rrf", &self.rrf)
             .optional("rank", &self.rank)
+            .optional("bm25Rank", &self.bm25_rank)
+            .optional("semanticRank", &self.semantic_rank)
+            .optional("exactRank", &self.exact_rank)
+            .optional("startByte", &self.start_byte)
+            .optional("endByte", &self.end_byte)
+            .optional("chunk", &self.chunk)
+            .optional("digest", &self.digest)
+            .optional("decision", &self.decision)
             .finish()
     }
 }

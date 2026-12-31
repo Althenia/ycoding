@@ -224,10 +224,11 @@ impl OutputReceiver {
         self.rx.is_closed()
     }
 }
+pub(crate) type OnEnqueue = Box<dyn FnOnce() + Send>;
 enum Request {
     Signal(KillSignal, oneshot::Sender<io::Result<()>>),
     Release(oneshot::Sender<()>),
-    Write(Vec<u8>, oneshot::Sender<io::Result<()>>),
+    Write(Vec<u8>, oneshot::Sender<io::Result<()>>, Option<OnEnqueue>),
     CloseInput(oneshot::Sender<io::Result<()>>),
     Terminate(Termination, oneshot::Sender<io::Result<()>>),
     Timeout(Duration),
@@ -304,9 +305,16 @@ impl Control {
         receive.await.unwrap_or_else(|_| self.settled())
     }
     pub async fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
+        self.write_observed(bytes, None).await
+    }
+    async fn write_observed(
+        &self,
+        bytes: Vec<u8>,
+        on_enqueue: Option<OnEnqueue>,
+    ) -> io::Result<()> {
         let (send, receive) = oneshot::channel();
         self.sender
-            .send(Request::Write(bytes, send))
+            .send(Request::Write(bytes, send, on_enqueue))
             .await
             .map_err(closed)?;
         receive.await.map_err(closed)?
@@ -408,6 +416,13 @@ impl Process {
     }
     pub async fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.control.write(bytes).await
+    }
+    pub(crate) async fn write_observed(
+        &self,
+        bytes: Vec<u8>,
+        on_enqueue: Option<OnEnqueue>,
+    ) -> io::Result<()> {
+        self.control.write_observed(bytes, on_enqueue).await
     }
     pub async fn terminate(&self, reason: Termination) -> io::Result<()> {
         self.control.terminate(reason).await
@@ -1226,14 +1241,16 @@ async fn supervise(
                         };
                         let _ = reply.send(result);
                     }
-                    Ok(Request::Write(bytes, reply)) => {
-                        if let Err(error) = input.try_send(InputRequest::Write(0, bytes, reply))
-                            && let InputRequest::Write(_, _, reply) = error.into_inner()
-                        {
-                            let _ = reply.send(Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "Process input queue full or closed",
-                            )));
+                    Ok(Request::Write(bytes, reply, on_enqueue)) => {
+                        if let Err(error) = input.try_send(InputRequest::Write(0, bytes, reply)) {
+                            if let InputRequest::Write(_, _, reply) = error.into_inner() {
+                                let _ = reply.send(Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "Process input queue full or closed",
+                                )));
+                            }
+                        } else if let Some(enqueued) = on_enqueue {
+                            enqueued();
                         }
                     }
                     Ok(Request::CloseInput(reply)) => {

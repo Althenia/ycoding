@@ -2,6 +2,7 @@ use super::{analysis, candidate::Reason, document::Document};
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, HashMap},
+    sync::Arc,
 };
 
 pub const PIECE_UNITS: usize = 1024;
@@ -38,6 +39,7 @@ pub fn whole_tag(reason: Reason, prompt: &[String]) -> bool {
     reason == Reason::ExactTag && !prompt.iter().all(|word| common(word))
 }
 
+#[derive(Clone)]
 struct Terms {
     names: Vec<Vec<String>>,
     phrases: Vec<Vec<String>>,
@@ -45,11 +47,11 @@ struct Terms {
     all: BTreeSet<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Evidence {
     names: HashMap<String, BTreeSet<String>>,
     documents: HashMap<String, Terms>,
-    frequency: HashMap<String, usize>,
+    postings: HashMap<String, Vec<Arc<str>>>,
 }
 
 impl Evidence {
@@ -64,10 +66,10 @@ impl Evidence {
     pub(crate) fn remove(&mut self, id: &str) {
         if let Some(terms) = self.documents.remove(id) {
             for word in terms.all {
-                if let Some(n) = self.frequency.get_mut(&word) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.frequency.remove(&word);
+                if let Some(ids) = self.postings.get_mut(&word) {
+                    ids.retain(|key| key.as_ref() != id);
+                    if ids.is_empty() {
+                        self.postings.remove(&word);
                     }
                 }
             }
@@ -111,8 +113,12 @@ impl Evidence {
             .flat_map(|text| words(text))
             .chain(heading.iter().cloned())
             .collect::<BTreeSet<_>>();
+        let id: Arc<str> = document.id.as_str().into();
         for word in &all {
-            *self.frequency.entry(word.clone()).or_default() += 1;
+            self.postings
+                .entry(word.clone())
+                .or_default()
+                .push(id.clone());
         }
         for word in &heading {
             self.names
@@ -131,11 +137,27 @@ impl Evidence {
         );
     }
 
-    fn distinctive(&self, word: &str) -> bool {
-        !common(word) && self.frequency.get(word).is_some_and(|count| *count <= RARE)
+    pub(crate) fn distinct_terms<'a>(
+        &self,
+        words: &'a [String],
+        allowed: impl Fn(&str) -> bool,
+    ) -> BTreeSet<&'a str> {
+        let mut terms = words.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        terms.retain(|word| {
+            !common(word)
+                && self.postings.get(*word).is_some_and(|ids| {
+                    let count = ids.iter().filter(|id| allowed(id)).take(RARE + 1).count();
+                    (1..=RARE).contains(&count)
+                })
+        });
+        terms
     }
 
     pub fn strong(&self, id: &str, query: &[String]) -> bool {
+        self.strong_for(id, query, &self.distinct_terms(query, |_| true))
+    }
+
+    pub(crate) fn strong_for(&self, id: &str, query: &[String], distinct: &BTreeSet<&str>) -> bool {
         let Some(terms) = self.documents.get(id) else {
             return false;
         };
@@ -148,23 +170,24 @@ impl Evidence {
         };
         terms.names.iter().any(present)
             || terms.phrases.iter().any(present)
-            || query
+            || distinct
                 .iter()
-                .filter(|word| terms.all.contains(*word) && self.distinctive(word))
-                .collect::<BTreeSet<_>>()
-                .len()
-                >= 2
+                .filter(|word| terms.all.contains(**word))
+                .nth(1)
+                .is_some()
     }
 
     pub fn named(&self, prompt: &str) -> Vec<&str> {
+        self.named_for(prompt, &self.distinct_terms(&words(prompt), |_| true))
+    }
+
+    pub(crate) fn named_for(&self, prompt: &str, distinct: &BTreeSet<&str>) -> Vec<&str> {
         if prompt.split_whitespace().count() > SHORT_WORDS {
             return Vec::new();
         }
-        let query = words(prompt);
-        let mut ids = query
+        let mut ids = distinct
             .iter()
-            .filter(|word| self.distinctive(word))
-            .filter_map(|word| self.names.get(word))
+            .filter_map(|word| self.names.get(*word))
             .flatten()
             .map(String::as_str)
             .collect::<Vec<_>>();

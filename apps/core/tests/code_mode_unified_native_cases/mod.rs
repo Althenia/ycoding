@@ -1,7 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use ycoding_core::tools::registry::Failure;
-use ycoding_schema::{LosslessString, tool_invocation};
+use ycoding_core::{session::store::Service, tools::registry::Failure};
+use ycoding_schema::{LosslessString, session_message, tool_invocation};
+use ycoding_store::session::{Event, NewEvent};
 
 #[path = "../policy_fixture.rs"]
 mod policy_fixture;
@@ -127,7 +128,7 @@ async fn execute_output_limit_does_not_truncate_durable_leaf_structured_value() 
     let receipts = Arc::new(Mutex::new(Vec::new()));
     let observed = receipts.clone();
     let mut ctx = context();
-    ctx.invocation_settled = Some(Arc::new(move |_, _, _, receipt| {
+    ctx.invocation_settled = Some(Arc::new(move |receipt| {
         let observed = observed.clone();
         Box::pin(async move {
             observed.lock().unwrap().push(receipt);
@@ -153,6 +154,266 @@ async fn execute_output_limit_does_not_truncate_durable_leaf_structured_value() 
         receipts[0].structured,
         Some(JsonValue::String(expected.into()))
     );
+}
+
+fn observe_progress(ctx: &mut Context) -> Arc<Mutex<Vec<serde_json::Value>>> {
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let seen = updates.clone();
+    ctx.progress = Some(Arc::new(move |update| {
+        let event = ycoding_schema::stringify_json(&JsonValue::Object(update.structured));
+        seen.lock()
+            .unwrap()
+            .push(serde_json::from_str(&event).unwrap());
+        Box::pin(async {})
+    }));
+    updates
+}
+
+#[compio::test]
+async fn video_progress_is_tied_to_its_running_nested_call_without_exposing_the_private_payload() {
+    use ycoding_core::tools::context::Progress;
+    let registry = registry();
+    let leaf = Arc::new(DynamicTool::new(
+        "Video",
+        JsonValue::Null,
+        None,
+        None,
+        |_, ctx| {
+            Box::pin(async move {
+                let JsonValue::Object(structured) = parse_json(
+                    r#"{"video":{"jobID":"vid_11111111111111111111111111111111","estimatedCredits":9},"private":"not-visible"}"#,
+                ).unwrap() else { panic!() };
+                ctx.report(Progress {
+                    structured,
+                    content: vec![],
+                })
+                .await;
+                Ok(ToolOutput {
+                    structured: JsonValue::Bool(true),
+                    content: vec![],
+                })
+            })
+        },
+    ));
+    let _registration = registry
+        .register(vec![("video_gen".into(), leaf)], Options::default())
+        .unwrap();
+    let mut ctx = context();
+    let updates = observe_progress(&mut ctx);
+    registry
+        .materialize(&[])
+        .invoke(
+            "execute",
+            parse_json(r#"{"code":"return await tools.video_gen({})"}"#).unwrap(),
+            ctx,
+        )
+        .await
+        .unwrap();
+    let events = updates.lock().unwrap();
+    assert!(events.iter().any(|event| {
+        let call = &event["toolCalls"][0];
+        call["name"] == "video_gen"
+            && call["status"] == "running"
+            && call["structured"]["video"]["estimatedCredits"] == 9
+    }));
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.to_string().contains("not-visible"))
+    );
+    assert_eq!(events.last().unwrap()["toolCalls"][0]["structured"], true);
+}
+
+#[compio::test]
+async fn nested_video_progress_isolated_from_search_siblings_and_errors() {
+    use ycoding_core::tools::context::Progress;
+    let registry = registry();
+    let gate = Arc::new(async_lock::Barrier::new(3));
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let dispatched = dispatches.clone();
+    let leaf = Arc::new(DynamicTool::new(
+        "Report a video",
+        JsonValue::Null,
+        None,
+        None,
+        move |input, ctx| {
+            let gate = gate.clone();
+            dispatched.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let JsonValue::Number(n) = input else {
+                    panic!()
+                };
+                let n = n as u32;
+                let update = serde_json::json!({"private":"not-visible", "video":{
+                    "jobID":format!("vid_{n:032x}"), "revision":1, "route":"flow",
+                    "model":"omni_flash_1_2", "operation":"generate", "aspectRatio":"16:9",
+                    "resolution":"720p", "duration":6, "stage":"submitting", "estimatedCredits":n
+                }});
+                let JsonValue::Object(structured) = parse_json(&update.to_string()).unwrap() else {
+                    panic!()
+                };
+                ctx.report(Progress {
+                    structured,
+                    content: vec![],
+                })
+                .await;
+                gate.wait().await;
+                if n == 2 {
+                    return Err(Failure::message("denied"));
+                }
+                Ok(ToolOutput {
+                    structured: JsonValue::Bool(true),
+                    content: vec![],
+                })
+            })
+        },
+    ));
+    let _scope = registry
+        .register(
+            vec![("video_gen".into(), leaf.clone()), ("sibling".into(), leaf)],
+            Options::default(),
+        )
+        .unwrap();
+    let mut ctx = context();
+    let updates = observe_progress(&mut ctx);
+    let input = parse_json(r#"{"code":"await search({query:'video'}); const a=tools.video_gen(1); const b=tools.video_gen(2); const c=tools.sibling(3); try { await b; } catch {} return await Promise.all([a,c])"}"#).unwrap();
+    let result = ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(5),
+        registry.materialize(&[]).invoke("execute", input, ctx),
+    )
+    .await
+    .expect("overlapping calls did not settle")
+    .unwrap();
+    assert_eq!(dispatches.load(Ordering::SeqCst), 3);
+    let updates = updates.lock().unwrap();
+    let mut overlap = false;
+    for update in updates.iter() {
+        assert!(update.get("video").is_none());
+        assert!(!update.to_string().contains("not-visible"));
+        let calls = update["toolCalls"].as_array().unwrap();
+        assert_eq!(calls[0]["tool"], "search");
+        assert!(calls[0].get("structured").is_none());
+        for call in &calls[1..] {
+            if let Some(video) = call["structured"].get("video") {
+                assert_eq!(call["name"], "video_gen");
+                assert_eq!(call["status"], "running");
+                assert_eq!(video["estimatedCredits"], call["input"]);
+                assert_eq!(
+                    video["jobID"],
+                    format!("vid_{:032x}", call["input"].as_u64().unwrap())
+                );
+            }
+        }
+        if calls.len() == 4 && calls[1..].iter().all(|call| call["status"] == "running") {
+            assert_eq!(calls[1]["structured"]["video"]["estimatedCredits"], 1);
+            assert_eq!(calls[2]["structured"]["video"]["estimatedCredits"], 2);
+            assert!(calls[3].get("structured").is_none());
+            overlap = true;
+        }
+    }
+    assert!(overlap, "missing concurrent progress");
+    let output: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &result.output.unwrap().structured,
+    ))
+    .unwrap();
+    assert_eq!(&output, updates.last().unwrap());
+    let calls = &output["toolCalls"];
+    assert_eq!(calls[1]["structured"], true);
+    assert_eq!(calls[2]["status"], "error");
+    assert!(calls[2].get("structured").is_none());
+    assert_eq!(calls[3]["structured"], true);
+}
+
+#[compio::test]
+async fn nested_video_progress_excludes_untrusted_fields_and_ignores_late_updates() {
+    use ycoding_core::tools::context::Progress;
+    let registry = registry();
+    let late = Arc::new(Mutex::new(None));
+    let captured = late.clone();
+    let leaf = Arc::new(DynamicTool::new(
+        "Report a video",
+        JsonValue::Null,
+        None,
+        None,
+        move |_, ctx| {
+            let captured = captured.clone();
+            Box::pin(async move {
+                let job = "vid_11111111111111111111111111111111";
+                for video in [
+                    serde_json::json!({"jobID":job,"estimatedCredits":0}),
+                    serde_json::json!({"jobID":job,"prompt":"not-visible"}),
+                    serde_json::json!({"jobID":job,"code":"not-visible: private failure"}),
+                    serde_json::json!({"jobID":job,"estimatedCredits":{"raw":"not-visible"}}),
+                    serde_json::json!({"jobID":job,"model":"not-visible"}),
+                    serde_json::json!({"jobID":job,"poster":{"url":"not-visible"}}),
+                    serde_json::json!({"jobID":"not-visible","estimatedCredits":2}),
+                    serde_json::json!({"estimatedCredits":8}),
+                ] {
+                    let JsonValue::Object(structured) =
+                        parse_json(&serde_json::json!({"video":video}).to_string()).unwrap()
+                    else {
+                        panic!()
+                    };
+                    ctx.report(Progress {
+                        structured,
+                        content: vec![],
+                    })
+                    .await;
+                }
+                assert!(captured.lock().unwrap().replace(ctx).is_none());
+                Err(Failure::message("denied"))
+            })
+        },
+    ));
+    let _scope = registry
+        .register(vec![("video_gen".into(), leaf)], Options::direct())
+        .unwrap();
+    let mut ctx = context();
+    let updates = observe_progress(&mut ctx);
+    let output = registry
+        .materialize(&[])
+        .invoke(
+            "execute",
+            parse_json(r#"{"code":"return await tools.video_gen({})"}"#).unwrap(),
+            ctx,
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let before = updates.lock().unwrap().len();
+    let late = late.lock().unwrap().take().unwrap();
+    let JsonValue::Object(structured) = parse_json(
+        r#"{"video":{"jobID":"vid_11111111111111111111111111111111","estimatedCredits":7}}"#,
+    )
+    .unwrap() else {
+        panic!()
+    };
+    late.report(Progress {
+        structured,
+        content: vec![],
+    })
+    .await;
+    let updates = updates.lock().unwrap();
+    assert_eq!(updates.len(), before);
+    assert_eq!(
+        updates[0]["toolCalls"][0]["structured"]["video"]["estimatedCredits"],
+        0
+    );
+    for update in updates.iter() {
+        assert!(!update.to_string().contains("not-visible"));
+        let call = &update["toolCalls"][0];
+        if call["status"] == "running" {
+            assert_eq!(call["structured"], updates[0]["toolCalls"][0]["structured"]);
+        }
+    }
+    let settled = &updates.last().unwrap()["toolCalls"][0];
+    assert_eq!(settled["status"], "error");
+    assert!(settled.get("structured").is_none());
+    let final_state: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&output.structured)).unwrap();
+    assert_eq!(final_state["error"], true);
+    assert_eq!(&final_state["toolCalls"][0], settled);
 }
 
 #[compio::test]
@@ -243,7 +504,7 @@ async fn absent_input_and_null_output_remain_distinct() {
     let receipts = Arc::new(Mutex::new(Vec::new()));
     let observed = receipts.clone();
     let mut ctx = context();
-    ctx.invocation_settled = Some(Arc::new(move |_, _, _, receipt| {
+    ctx.invocation_settled = Some(Arc::new(move |receipt| {
         let observed = observed.clone();
         Box::pin(async move {
             observed.lock().unwrap().push(receipt);
@@ -294,7 +555,7 @@ async fn concurrent_leaf_receipts_keep_invocation_order_when_completion_reverses
     let receipts = Arc::new(Mutex::new(Vec::new()));
     let observed = receipts.clone();
     let mut ctx = context();
-    ctx.invocation_settled = Some(Arc::new(move |_, _, _, receipt| {
+    ctx.invocation_settled = Some(Arc::new(move |receipt| {
         let observed = observed.clone();
         let gate = gate.clone();
         Box::pin(async move {
@@ -346,7 +607,7 @@ async fn leaf_continuation_waits_for_durable_receipt_acknowledgement() {
     let first = entered.clone();
     let gate = release.clone();
     let mut ctx = context();
-    ctx.invocation_settled = Some(Arc::new(move |_, _, _, receipt| {
+    ctx.invocation_settled = Some(Arc::new(move |receipt| {
         let first = first.clone();
         let gate = gate.clone();
         Box::pin(async move {
@@ -377,51 +638,27 @@ async fn leaf_continuation_waits_for_durable_receipt_acknowledgement() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
-#[compio::test]
-async fn durable_receipts_survive_later_progress_failure_and_replay() {
-    use ycoding_core::session::{projector, store::Service};
-    use ycoding_schema::session_message;
-    use ycoding_store::session::NewEvent;
-    let source = session_support::store();
-    let service = Service::new(source.client());
+async fn project_execute(service: &Service, updates: &[(&str, &str)]) -> Vec<Event> {
     let mut recorded = Vec::new();
-    for (number, kind, fields) in [
+    for (index, (kind, fields)) in [
         (
-            1,
             "session.step.started",
             r#", "assistantMessageID":"msg_one","agent":"build","model":{"providerID":"local","id":"test"}"#,
         ),
         (
-            2,
             "session.tool.input.started",
             r#", "assistantMessageID":"msg_one","callID":"outer","name":"execute""#,
         ),
         (
-            3,
             "session.tool.called",
             r#", "assistantMessageID":"msg_one","callID":"outer","input":{},"executed":false"#,
         ),
-        (
-            4,
-            "session.tool.invocation-settled",
-            r#", "assistantMessageID":"msg_one","callID":"outer","invocation":{"id":"inner0","index":0,"name":"write","tool":"write","status":"completed","input":{"path":"a"},"structured":{"ok":true}}"#,
-        ),
-        (
-            5,
-            "session.tool.invocation-settled",
-            r#", "assistantMessageID":"msg_one","callID":"outer","invocation":{"id":"inner1","index":1,"name":"read","tool":"read","status":"error","input":null}"#,
-        ),
-        (
-            6,
-            "session.tool.progress",
-            r#", "assistantMessageID":"msg_one","callID":"outer","structured":{"toolCalls":[{"id":"inner0","index":0,"tool":"write","status":"running"}]},"content":[]"#,
-        ),
-        (
-            7,
-            "session.tool.failed",
-            r#", "assistantMessageID":"msg_one","callID":"outer","error":{"type":"unknown","message":"outer failed"},"executed":false"#,
-        ),
-    ] {
+    ]
+    .into_iter()
+    .chain(updates.iter().copied())
+    .enumerate()
+    {
+        let number = index as i64 + 1;
         recorded.push(
             service
                 .publish(NewEvent {
@@ -435,6 +672,32 @@ async fn durable_receipts_survive_later_progress_failure_and_replay() {
                 .unwrap(),
         );
     }
+    recorded
+}
+
+#[compio::test]
+async fn durable_receipts_survive_later_progress_failure_and_replay() {
+    use ycoding_core::session::projector;
+    let source = session_support::store();
+    let service = Service::new(source.client());
+    let recorded = project_execute(&service, &[
+        (
+            "session.tool.invocation-settled",
+            r#", "assistantMessageID":"msg_one","callID":"outer","invocation":{"id":"inner0","index":0,"name":"write","tool":"write","status":"completed","input":{"path":"a"},"structured":{"ok":true}}"#,
+        ),
+        (
+            "session.tool.invocation-settled",
+            r#", "assistantMessageID":"msg_one","callID":"outer","invocation":{"id":"inner1","index":1,"name":"read","tool":"read","status":"error","input":null}"#,
+        ),
+        (
+            "session.tool.progress",
+            r#", "assistantMessageID":"msg_one","callID":"outer","structured":{"toolCalls":[{"id":"inner0","index":0,"tool":"write","status":"running"}]},"content":[]"#,
+        ),
+        (
+            "session.tool.failed",
+            r#", "assistantMessageID":"msg_one","callID":"outer","error":{"type":"unknown","message":"outer failed"},"executed":false"#,
+        ),
+    ]).await;
     let id = session_message::Id::new("msg_one").unwrap();
     let (_, message) = service.message(&id).unwrap().unwrap();
     let session_message::Info::Assistant(assistant) = &message else {
@@ -605,6 +868,7 @@ async fn nested_builtin_write_obeys_permission_and_preserves_direct_use() {
     };
     assert_eq!(metadata.get(&"error".into()), Some(&JsonValue::Bool(true)));
     assert!(!root.join("denied.txt").exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[compio::test]
@@ -693,20 +957,42 @@ async fn nested_file_capture_is_preserved() {
     assert!(output.content.iter().any(|part| matches!(part, ToolContent::File(file) if file.name.as_ref().and_then(|name| name.as_str()) == Some("fixture.txt"))));
 }
 
-#[test]
-fn projection_upserts_trusted_receipts_by_id_and_keeps_unrelated_fields() {
-    use ycoding_core::tools::builtin::execute::merge_settled;
-    use ycoding_schema::{DomainDecode, DomainEncode};
-    let JsonValue::Object(mut metadata) = parse_json(r#"{"error":true,"other":"retained","toolCalls":[{"id":"second","index":1,"name":"leaf","tool":"leaf","status":"running"}]}"#).unwrap() else { panic!() };
+#[compio::test]
+async fn projection_upserts_trusted_receipts_by_id_and_keeps_unrelated_fields() {
+    use ycoding_schema::{DomainDecode, DomainEncode, stringify_json};
+    let source = session_support::store();
+    let service = Service::new(source.client());
     let first = tool_invocation::Settled::decode(&parse_json(r#"{"id":"first","index":0,"name":"leaf","tool":"leaf","status":"completed","input":null,"structured":{"value":3}}"#).unwrap()).unwrap();
     let second = tool_invocation::Settled::decode(
         &parse_json(r#"{"id":"second","index":1,"name":"leaf","tool":"leaf","status":"error"}"#)
             .unwrap(),
     )
     .unwrap();
-    merge_settled(&mut metadata, &second);
-    merge_settled(&mut metadata, &first);
-    merge_settled(&mut metadata, &first);
+    let settled = |receipt: &tool_invocation::Settled| {
+        format!(
+            r#", "assistantMessageID":"msg_one","callID":"outer","invocation":{}"#,
+            stringify_json(&receipt.encode())
+        )
+    };
+    project_execute(&service, &[
+        ("session.tool.progress", r#", "assistantMessageID":"msg_one","callID":"outer","structured":{"error":true,"other":"retained","toolCalls":[{"id":"second","index":1,"name":"leaf","tool":"leaf","status":"running"}]},"content":[]"#),
+        ("session.tool.invocation-settled", &settled(&second)),
+        ("session.tool.invocation-settled", &settled(&first)),
+        ("session.tool.invocation-settled", &settled(&first)),
+    ]).await;
+    let id = session_message::Id::new("msg_one").unwrap();
+    let (_, session_message::Info::Assistant(assistant)) = service.message(&id).unwrap().unwrap()
+    else {
+        panic!()
+    };
+    let [session_message::AssistantContent::Tool(tool)] = assistant.content.as_slice() else {
+        panic!()
+    };
+    assert_eq!(tool.id.as_str(), Some("outer"));
+    let session_message::ToolState::Running(state) = &tool.state else {
+        panic!()
+    };
+    let metadata = &state.structured;
     assert_eq!(metadata.get(&"error".into()), Some(&JsonValue::Bool(true)));
     assert_eq!(
         metadata.get(&"other".into()),
@@ -735,8 +1021,17 @@ async fn receipts_commit_before_continuation_and_keep_identity_and_values() {
                 if input == JsonValue::Bool(true) {
                     assert_eq!(observed.lock().unwrap().len(), 1);
                 }
-                assert_eq!(context.call_id.as_str(), Some("outer_call"));
-                assert_ne!(context.invocation_id.as_ref(), Some(&context.call_id));
+                let assistant = context.assistant().unwrap();
+                assert_eq!(
+                    context.session_id.as_lossless().as_str(),
+                    Some("ses_unified")
+                );
+                assert_eq!(
+                    assistant.message_id.as_lossless().as_str(),
+                    Some("msg_unified")
+                );
+                assert_eq!(assistant.call_id.as_str(), Some("outer_call"));
+                assert_ne!(context.invocation_id, assistant.call_id);
                 Ok(ToolOutput {
                     structured: input,
                     content: vec![],
@@ -748,12 +1043,13 @@ async fn receipts_commit_before_continuation_and_keep_identity_and_values() {
         .register(vec![("leaf".into(), leaf)], Options::default())
         .unwrap();
     let mut context = context();
-    context.invocation_settled = Some(Arc::new(move |session, message, call, receipt| {
+    context.invocation_settled = Some(Arc::new(move |receipt| {
         let committed = committed.clone();
         Box::pin(async move {
-            assert_eq!(session.as_lossless().as_str(), Some("ses_unified"));
-            assert_eq!(message.as_lossless().as_str(), Some("msg_unified"));
-            assert_eq!(call.as_str(), Some("outer_call"));
+            assert_eq!(
+                parse_json(receipt.id.as_str().unwrap()).unwrap(),
+                parse_json(&format!(r#"["ses_unified",{{"type":"tool","messageID":"msg_unified","callID":"outer_call"}},"outer_call",{}]"#, receipt.index.get())).unwrap()
+            );
             committed.lock().unwrap().push(receipt);
             Ok(())
         })
@@ -800,7 +1096,7 @@ async fn leaf_failure_is_receipted_and_can_be_caught() {
         .register(vec![("leaf".into(), leaf)], Options::default())
         .unwrap();
     let mut context = context();
-    context.invocation_settled = Some(Arc::new(move |_, _, _, receipt| {
+    context.invocation_settled = Some(Arc::new(move |receipt| {
         let committed = committed.clone();
         Box::pin(async move {
             committed.lock().unwrap().push(receipt);
@@ -855,8 +1151,8 @@ async fn publication_failure_cannot_be_caught_or_dispatch_another_leaf() {
         .register(vec![("leaf".into(), leaf)], Options::default())
         .unwrap();
     let mut context = context();
-    context.invocation_settled = Some(Arc::new(|_, _, _, _| {
-        Box::pin(async { Err(Failure::Defect("receipt publication failed".into())) })
+    context.invocation_settled = Some(Arc::new(|_| {
+        Box::pin(async { Err("receipt publication failed".into()) })
     }));
     let result = registry.materialize(&[]).invoke("execute", parse_json(r#"{"code":"try { await tools.leaf({}); } catch (e) {} await tools.leaf({}); return 'success'"}"#).unwrap(), context).await;
     assert!(result.is_err());

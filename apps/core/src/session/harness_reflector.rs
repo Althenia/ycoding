@@ -4,9 +4,10 @@ use super::{
 };
 use crate::{
     harness::{Error, Pending, Reflector, Trigger, engine::Reflection},
-    resources::agent,
+    resources::{agent, config::Configuration},
     tools::{code_mode::Cancellation, policy::helper::Role},
 };
+use std::sync::Arc;
 use ycoding_schema::{
     DomainDecode, JsonValue, ObjectEncoder, parse_json, permission, session, stringify_json,
 };
@@ -17,11 +18,20 @@ const PROMPT: &str = include_str!("harness_prompts/reflect.md");
 
 pub struct Service {
     dependencies: Dependencies,
+    configuration: Option<Arc<Configuration>>,
 }
 
 impl Service {
     pub fn new(dependencies: Dependencies) -> Self {
-        Self { dependencies }
+        Self {
+            dependencies,
+            configuration: None,
+        }
+    }
+
+    pub fn with_configuration(mut self, configuration: Arc<Configuration>) -> Self {
+        self.configuration = Some(configuration);
+        self
     }
 
     fn agent(&self, name: &str) -> ycoding_schema::agent::Info {
@@ -132,6 +142,47 @@ fn parse(reply: &str) -> Result<Option<Reflection>, Error> {
 }
 
 impl Reflector for Service {
+    fn current<'a>(
+        &'a self,
+        id: &'a session::Id,
+        family: &'a session::Id,
+        agent: &'a str,
+        repository: &'a str,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move {
+            let dependencies = &self.dependencies;
+            let Some(configuration) = &self.configuration else {
+                return Ok(false);
+            };
+            let Ok(Some(owner)) = dependencies.store.get_async(id).await else {
+                return Ok(false);
+            };
+            let agents = dependencies.agents.snapshot();
+            if owner.location != dependencies.location
+                || agents
+                    .resolve(owner.agent.as_ref())
+                    .and_then(|selected| selected.id.as_str())
+                    != Some(agent)
+            {
+                return Ok(false);
+            }
+            let Some(access) = super::recall::lessons::Access::open(
+                &dependencies.store,
+                &dependencies.memory,
+                &dependencies.permissions,
+                configuration,
+                &owner,
+                &agent.into(),
+            )
+            .await
+            else {
+                return Ok(false);
+            };
+            let scope = access.scope();
+            Ok(scope.repository == repository && scope.family == family)
+        })
+    }
+
     fn request(&self, agent: &str, trigger: &Trigger) -> String {
         let mut object = ObjectEncoder::new()
             .field("agent", agent)

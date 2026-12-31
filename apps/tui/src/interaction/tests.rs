@@ -37,13 +37,17 @@ fn text(app: &App, size: (usize, usize)) -> String {
 }
 
 fn footer_row(app: &App, size: (usize, usize)) -> String {
-    crate::view::frame(app, size)
-        .lines
+    let frame = crate::view::frame(app, size);
+    let (width, height) = size;
+    let start = if width >= 119 && height >= 32 {
+        (width / 5).clamp(25, 39) + 4
+    } else {
+        2
+    };
+    terminal::cells(&frame.lines[height - 3], width)[start..]
         .iter()
-        .rev()
-        .map(|line| line.text.clone())
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or_default()
+        .map(|(_, ch)| ch.as_str())
+        .collect()
 }
 
 fn call(job: &Job) -> (&'static str, &Scope, &Value) {
@@ -119,7 +123,7 @@ fn status_line_names_platform_target_and_pause_at_both_widths() {
     for size in [WIDE, NARROW] {
         let footer = footer_row(&app, size);
         assert!(
-            footer.contains("macOS paused · Stepped back"),
+            footer.starts_with("macOS paused · Stepped back"),
             "missing status at {size:?}\n{footer}"
         );
     }
@@ -305,7 +309,28 @@ fn control(job: &Job) -> &Value {
 fn live_control_panel_names_machine_mode_step_and_outcome() {
     let mut app = session("ses_live");
     read_with(&mut app, attended("active"));
-    assert!(footer_row(&app, WIDE).contains("macOS active · Work with me · Build Mac"));
+    assert!(footer_row(&app, WIDE).starts_with("macOS active · Work with me · Build Mac"));
+    let frame = crate::view::frame(&app, NARROW);
+    let shown = terminal::cells(&frame.lines[21], 80);
+    let label = shown[2..40]
+        .iter()
+        .map(|(_, ch)| ch.as_str())
+        .collect::<String>();
+    assert_eq!(label, "macOS active · Work with me · Build M…");
+    assert_eq!(shown[2].0.foreground_color, Some(INFO));
+    let hit = app
+        .page_spots
+        .borrow()
+        .iter()
+        .find(|spot| {
+            matches!(
+                spot.intent,
+                crate::atelier::Intent::Run(crate::palette::Command::Interaction)
+            )
+        })
+        .cloned()
+        .expect("Live control target");
+    assert_eq!((hit.row, hit.cols), (21, 2..40));
     app.modal = Modal::Interaction;
     for size in [WIDE, NARROW] {
         let frame = text(&app, size);
@@ -482,7 +507,7 @@ fn live_control_footer_omits_idle_voice_and_meeting_badges() {
         }),
     );
     let row = footer_row(&app, (160, 40));
-    assert!(row.contains("macOS active"), "{row}");
+    assert!(row.starts_with("macOS active · studio"), "{row}");
     assert!(!row.contains("Voice: disabled"), "{row}");
     assert!(!row.contains("Meeting: disabled"), "{row}");
 }
@@ -538,7 +563,10 @@ fn live_control_takeover_displays_stepped_back_and_resumes_with_generation() {
     let rendered = text(&app, NARROW);
     assert!(rendered.contains("Resume when ready"), "{rendered}");
     let row = footer_row(&app, (160, 40));
-    assert!(row.contains("Stepped back"), "{row}");
+    assert!(
+        row.starts_with("macOS paused · Stepped back · Work with me · studio"),
+        "{row}"
+    );
     app.press(Key::Char(INTERACTION_RESUME), NARROW);
     let job = due(&mut app).expect("resume job");
     let (op, _, payload) = call(&job);
@@ -578,7 +606,15 @@ fn stop_stays_sendable_after_resume_and_after_a_status_read_fails() {
             result: Err("unreadable".into()),
         },
     );
+    let unavailable = text(&app, WIDE);
+    assert!(unavailable.contains("Status unavailable · unreadable"));
+    assert!(unavailable.contains("x Stop control") && !unavailable.contains("p Pause"));
+    for key in ['r', 'p', 'a', 'c'] {
+        app.press(Key::Char(key), WIDE);
+        assert!(due(&mut app).is_none() && app.interaction.correction.is_none());
+    }
     app.modal = Modal::None;
+    assert!(!footer_row(&app, WIDE).contains("macOS"));
     assert_stop_is_sendable(&mut app);
 }
 

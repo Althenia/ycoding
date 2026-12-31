@@ -196,6 +196,91 @@ impl DraftEditor {
     }
 
     #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn reference_video(
+        &mut self,
+        state: &State,
+        selection: &crate::video::Selection,
+        action: crate::video::Control,
+    ) -> Result<(), &'static str> {
+        let instruction = selection
+            .draft(state, action)
+            .ok_or("Check this video's status in its original Session.")?;
+        if self.locked() {
+            return Err("Wait for the current send to settle.");
+        }
+        if self.text.lines().any(|line| line == instruction) {
+            return Err("This video action is already in the draft.");
+        }
+        let separator = if self.text.is_empty() || self.text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        self.edit(format!("{}{separator}{instruction}", self.text));
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn reference_image(
+        &mut self,
+        state: &State,
+        selection: &crate::ui::ImageSelection,
+    ) -> Result<(), &'static str> {
+        use crate::ui::{ImageStatus, generated_image};
+        let unavailable = "Reopen the image in its Session before using it.";
+        let image = generated_image(
+            state,
+            selection.revision,
+            &selection.message,
+            &selection.digest,
+        )
+        .ok_or(unavailable)?;
+        if self.locked()
+            || state.chat.selected_session.as_ref() != Some(&selection.session)
+            || !matches!(state.chat.image_preview(selection.revision, &selection.message, &selection.digest),
+                Some(preview) if matches!(&preview.status, ImageStatus::Ready { mime, bytes }
+                    if mime == image.mime && bytes.len() as u64 == image.bytes))
+        {
+            return Err(unavailable);
+        }
+        if self
+            .picks
+            .iter()
+            .any(|pick| matches!(pick, MentionPick::Image {digest, ..} if digest == &image.digest))
+        {
+            return Err("This image is already attached.");
+        }
+        if self.images.len()
+            + self
+                .picks
+                .iter()
+                .filter(|pick| !matches!(pick, MentionPick::Agent { .. }))
+                .count()
+            >= 20
+        {
+            return Err("A draft can include at most 20 files.");
+        }
+        let display = (1..)
+            .map(|i| format!("[Image {i}]"))
+            .find(|marker| !self.text.contains(marker))
+            .expect("finite draft text");
+        let space = if self.text.is_empty() || self.text.ends_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        self.edit(format!("{}{space}{display} ", self.text));
+        self.picks.push(MentionPick::Image {
+            display,
+            session: selection.session.clone(),
+            message: selection.message.clone(),
+            digest: image.digest.clone(),
+            extension: image.extension().into(),
+        });
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn paste_image(
         &mut self,
         png: std::sync::Arc<[u8]>,
@@ -232,12 +317,13 @@ impl DraftEditor {
         // Drop files whose marker was in the selection before the new marker is added.
         self.images
             .retain(|image| text.contains(&image.marker) && image.marker != marker);
+        self.picks.retain(|pick| pick.display() != marker);
         self.edit(text);
         self.images.push(DraftImage { marker, png });
         Ok(caret)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn images(&self) -> &[crate::ui::DraftImage] {
         &self.images
     }
@@ -245,6 +331,10 @@ impl DraftEditor {
     #[cfg(target_os = "macos")]
     pub(crate) fn has_images(&self) -> bool {
         !self.images.is_empty()
+            || self
+                .picks
+                .iter()
+                .any(|pick| matches!(pick, MentionPick::Image { .. }))
     }
 
     #[cfg(target_os = "macos")]
@@ -300,6 +390,10 @@ impl DraftEditor {
         text.insert_str(start, &inserted);
         let files = crate::slash::prompt_mentions(&text, &picks)?.0;
         if files.len()
+            + picks
+                .iter()
+                .filter(|pick| matches!(pick, MentionPick::Image { .. }))
+                .count()
             + self
                 .images
                 .iter()
@@ -426,16 +520,25 @@ impl DraftEditor {
     pub(crate) fn followed_by(mut self, later: Self) -> Self {
         let mut text = later.text;
         let mut images = later.images;
-        for image in &mut images {
-            if !self.text.contains(&image.marker) {
+        let mut picks = later.picks;
+        let markers =
+            images
+                .iter_mut()
+                .map(|image| &mut image.marker)
+                .chain(picks.iter_mut().filter_map(|pick| match pick {
+                    MentionPick::Image { display, .. } => Some(display),
+                    _ => None,
+                }));
+        for marker in markers {
+            if !self.text.contains(marker.as_str()) {
                 continue;
             }
             let free = (1..)
                 .map(|index| format!("[Image {index}]"))
                 .find(|marker| !self.text.contains(marker) && !text.contains(marker))
                 .expect("finite draft text");
-            text = text.replace(&image.marker, &free);
-            image.marker = free;
+            text = text.replace(marker.as_str(), &free);
+            *marker = free;
         }
         let mut pastes = later.pastes;
         for paste in &mut pastes {
@@ -462,7 +565,7 @@ impl DraftEditor {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        for pick in later.picks {
+        for pick in picks {
             if !self.picks.contains(&pick) {
                 self.picks.push(pick);
             }
@@ -623,6 +726,29 @@ impl DraftEditor {
     }
 
     pub(crate) fn evidence_problem(&self, state: &State) -> Option<&'static str> {
+        if self.picks.iter().any(|pick| match pick {
+            MentionPick::Image {
+                session,
+                message,
+                digest,
+                display,
+                ..
+            } => {
+                state.chat.selected_session.as_ref() != Some(session)
+                    || self.text.matches(display).count() != 1
+                    || self.text.trim_start().starts_with('/')
+                    || state
+                        .connection
+                        .revision()
+                        .and_then(|revision| {
+                            crate::ui::generated_image(state, revision, message, digest)
+                        })
+                        .is_none()
+            }
+            _ => false,
+        }) {
+            return Some("Reopen the selected image or remove its marker before sending.");
+        }
         if self.evidence.is_empty() {
             return None;
         }
@@ -716,7 +842,7 @@ impl DraftEditor {
         ids: impl FnOnce() -> DraftIds,
     ) -> Option<Intent> {
         if self.unsendable()
-            || (!self.evidence.is_empty() && self.text.trim_start().starts_with('/'))
+            || self.evidence_problem(state).is_some()
             || self.goal().is_some()
             || matches!(composer_slash(&self.text, &[]), SlashAction::Local { .. })
         {
@@ -1836,6 +1962,12 @@ pub fn display_rows(value: &DisplayValue) -> Vec<(String, String)> {
 }
 
 pub(crate) fn format_tool_name(name: &str, executed: Option<bool>) -> (String, &'static str) {
+    if name == "video_gen" {
+        return ("Video".into(), "YCoding");
+    }
+    if name == "image_gen" && executed != Some(true) {
+        return ("Create or edit image".into(), "YCoding");
+    }
     if let Some(rest) = name.strip_prefix("mcp__") {
         let mut parts = rest.split("__");
         if let (Some(server), Some(tool)) = (parts.next(), parts.next())
@@ -1939,6 +2071,7 @@ pub(crate) fn build_tool_item(part: &crate::ui::MessagePart) -> Option<ToolItem>
     else {
         return None;
     };
+    let name = part.image_outcome().unwrap_or(name);
     let (display_name, source) = format_tool_name(name, *executed);
     let duration = format_tool_duration(*time);
     let trimmed_input = input.trim();
@@ -1977,7 +2110,9 @@ pub(crate) fn build_tool_item(part: &crate::ui::MessagePart) -> Option<ToolItem>
     if let Some(args) = &formatted_input {
         copy_parts.push(format!("Arguments:\n```json\n{args}\n```"));
     }
-    if let Some(out) = &output {
+    if let Some(out) = &output
+        && part.image_outcome().is_none()
+    {
         copy_parts.push(out.clone());
     }
     if let Some(strct) = structured
@@ -2164,12 +2299,14 @@ fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<Stri
         MessagePart::Text(text) | MessagePart::Reply { text, .. } => text.clone(),
         MessagePart::Reasoning(part) if thinking => format!("Thinking:\n{}", part.text),
         MessagePart::Reasoning(_)
+        | MessagePart::GeneratedImage(_)
         | MessagePart::Failure { .. }
         | MessagePart::Shortened
         | MessagePart::Unanswered => {
             return None;
         }
         MessagePart::Tool { .. } => build_tool_item(part)?.copy_text,
+        MessagePart::Video(card) => card.job.summary(),
         MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
     })
 }
@@ -2235,6 +2372,7 @@ pub fn transcript_body(message: &crate::ui::Message, thinking: bool) -> String {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum TranscriptBlock {
+    Video(usize),
     Failure(String),
     Text {
         index: usize,
@@ -2269,6 +2407,7 @@ pub(crate) fn transcript_blocks(
         MessagePart::Tool { .. } => 0,
         MessagePart::Reasoning(_) => 1,
         MessagePart::Failure { .. } => 3,
+        MessagePart::Video(_) => 4,
         _ => 2,
     };
     let parts = message
@@ -2278,14 +2417,21 @@ pub(crate) fn transcript_blocks(
         .filter(|(_, part)| match part {
             MessagePart::Text(text) | MessagePart::Reply { text, .. } => !text.trim().is_empty(),
             MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
-            MessagePart::Shortened | MessagePart::Unanswered => false,
+            MessagePart::Shortened | MessagePart::Unanswered | MessagePart::GeneratedImage(_) => {
+                false
+            }
             _ => true,
         })
         .collect::<Vec<_>>();
     let mut blocks = Vec::new();
     for run in parts.chunk_by(|left, right| part_kind(left.1) == part_kind(right.1)) {
         let (start, first) = run[0];
-        if let MessagePart::Failure { message, .. } = first {
+        if matches!(first, MessagePart::Video(_)) {
+            blocks.extend(
+                run.iter()
+                    .map(|(position, _)| TranscriptBlock::Video(*position)),
+            );
+        } else if let MessagePart::Failure { message, .. } = first {
             blocks.push(TranscriptBlock::Failure(message.clone()));
         } else if matches!(first, MessagePart::Tool { .. }) {
             let parts = run.iter().map(|(_, part)| *part).collect::<Vec<_>>();

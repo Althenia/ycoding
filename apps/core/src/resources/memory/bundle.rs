@@ -318,6 +318,7 @@ pub(super) fn refresh(
         false,
         &Hooks::default(),
     );
+    super::recall::changed(state);
     if result.is_err() || graph.is_err() || log.is_err() {
         vec![warning(id, "index-out-of-date")]
     } else {

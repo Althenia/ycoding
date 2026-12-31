@@ -3,13 +3,18 @@ use crate::{
     resources::{
         decision::{
             engine::DecisionEngine,
+            feedback::{Contest, Delivery as RecallDelivery, Observation},
             workflows::{
                 self, RecallAssessmentInput, RecallCandidate, assess_recall_candidates,
                 within_ranking_limit,
             },
         },
         memory::{self, Scope},
-        recall::event::{Delivery, Event, Hit, Lesson, Lessons, PER_EVENT, Reason},
+        recall::event::{
+            Assignment, Delivery, Event, Exclusion, Hit, Lesson, Lessons, PER_EVENT, Reason,
+        },
+        recall::router::{self, Intent, follow_up as ambiguous},
+        recall::{SEARCH_LIMIT, SearchControl, search_blocking},
     },
     tools::{
         code_mode::Cancellation,
@@ -24,14 +29,27 @@ use ycoding_ai::llm;
 use ycoding_schema::{DomainDecode, LosslessString, recall, session, session_message};
 use ycoding_store::analytics::operations::{self, Metric, Outcome, recall::Opportunity};
 
+pub(crate) mod exposure;
+pub(crate) use exposure::{ContextCount, ContextEvidence};
+pub(crate) mod lessons;
 pub(crate) mod replay;
+pub use replay::scrub_legacy;
 
 pub const AUTOMATIC_TOKEN_LIMIT: usize = 2048;
 pub const MEMORY_TOKEN_LIMIT: usize = 768;
 const COMBINED_CAP: usize = AUTOMATIC_TOKEN_LIMIT + MEMORY_TOKEN_LIMIT;
 const EXPANDED_SHARE: usize = 2 * MEMORY_TOKEN_LIMIT;
-const MAX_CANDIDATES: usize = 24;
+const MAX_CANDIDATES: usize = router::SHORTLIST;
 const RANKING_EXCERPT: usize = 600;
+
+#[derive(Default)]
+struct PendingRanking(Cancellation);
+
+impl Drop for PendingRanking {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 pub fn message_tokens(message: &llm::Message) -> usize {
     context_pressure::message_tokens(message) as usize + 8
@@ -41,8 +59,6 @@ pub fn message_tokens(message: &llm::Message) -> usize {
 pub(super) struct ContextTokens {
     pub automatic_skill: usize,
     pub replay: usize,
-    pub delegated: usize,
-    pub fresh_memory: usize,
 }
 
 fn available(request: &llm::Request, limit: i64, cap: usize) -> usize {
@@ -62,27 +78,33 @@ impl ContextTokens {
         if limit == i64::MAX || ordinary < MEMORY_TOKEN_LIMIT {
             return ordinary;
         }
-        let room = COMBINED_CAP.saturating_sub(
-            self.automatic_skill + self.replay + self.delegated + self.fresh_memory,
-        );
+        let room = COMBINED_CAP.saturating_sub(self.automatic_skill + self.replay);
         available(request, limit, room.min(EXPANDED_SHARE))
-    }
-
-    pub fn record(self) {
-        use operations::recall::Context as MetricContext;
-
-        MetricContext::AutomaticSkill.record(self.automatic_skill);
-        MetricContext::Replay.record(self.replay);
-        MetricContext::Delegated.record(self.delegated);
-        MetricContext::FreshMemory.record(self.fresh_memory);
     }
 }
 
+#[cfg(test)]
 pub(super) fn fit_automatic(
     request: &mut llm::Request,
     automatic_skills: &BTreeSet<LosslessString>,
     replayed: &mut BTreeMap<usize, Vec<(String, String)>>,
     input_limit: i64,
+) -> (usize, BTreeSet<LosslessString>, ContextTokens) {
+    fit_context(
+        request,
+        automatic_skills,
+        replayed,
+        input_limit,
+        &mut exposure::Plan::default(),
+    )
+}
+
+pub(super) fn fit_context(
+    request: &mut llm::Request,
+    automatic_skills: &BTreeSet<LosslessString>,
+    replayed: &mut BTreeMap<usize, Vec<(String, String)>>,
+    input_limit: i64,
+    plan: &mut exposure::Plan,
 ) -> (usize, BTreeSet<LosslessString>, ContextTokens) {
     let mut omitted = BTreeSet::new();
     let mut tokens = ContextTokens::default();
@@ -127,7 +149,7 @@ pub(super) fn fit_automatic(
         index = position + 1;
         let recalled = replayed.contains_key(&position);
         let sent = last_response.is_some_and(|index| position < index);
-        let cost = message_tokens(&message);
+        let cost = plan.admission(&message);
         let own = recalled && cost <= MEMORY_TOKEN_LIMIT.saturating_sub(memory);
         let admission = if sent { cost.saturating_sub(8) } else { cost };
         if admission > headroom
@@ -148,7 +170,9 @@ pub(super) fn fit_automatic(
             } else {
                 shared += cost;
             }
-            request.messages.push(message);
+            if plan.admit(&message) {
+                request.messages.push(message);
+            }
         }
     }
     request.messages.extend(mandatory);
@@ -165,6 +189,8 @@ pub struct Appended {
     pub(super) budget: Option<usize>,
     pub(super) searched: Option<String>,
     selection: Option<replay::Block>,
+    assigned: Vec<Assignment>,
+    parts: Vec<exposure::Part>,
 }
 
 impl Appended {
@@ -178,6 +204,8 @@ impl Appended {
             budget: None,
             searched: None,
             selection: None,
+            assigned: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -219,6 +247,8 @@ pub struct Again<'a> {
 }
 
 struct Query<'a> {
+    prompt: Option<&'a session_message::Id>,
+    correction: Option<(&'a session_message::Id, String)>,
     text: String,
     local: Option<String>,
     window: Window,
@@ -310,7 +340,10 @@ async fn parent_references(
         let moved = parent_move(&snapshot, parent)?;
         let mut seen = BTreeSet::new();
         let mut selected = Vec::new();
-        for row in latest_events(&snapshot, parent, "session.recall.recorded.1", 16)? {
+        let mut recent = latest_events(&snapshot, parent, "session.recall.recorded.2", 16)?;
+        recent.extend(latest_events(&snapshot, parent, "session.recall.recorded.1", 16)?);
+        recent.sort_unstable_by_key(|row| std::cmp::Reverse(row.record.seq));
+        for row in recent.into_iter().take(16) {
             if moved.is_some_and(|seq| row.record.seq <= seq) {
                 break;
             }
@@ -354,27 +387,52 @@ async fn repository_state(
     .flatten()
 }
 
-fn ambiguous(task: &str) -> bool {
-    let text = task.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
-    let words = text.split_whitespace().count();
-    words <= 12
-        && text.len() <= 256
-        && !text.contains(['/', '\\', '_', ':', ';', '`'])
-        && (matches!(
-            text.as_str(),
-            "continue"
-                | "go on"
-                | "go ahead"
-                | "try again"
-                | "keep going"
-                | "same issue"
-                | "same problem"
-                | "ทำต่อ"
-                | "ต่อเลย"
-                | "ลองอีกครั้ง"
-                | "ยังเหมือนเดิม"
-        ) || text.starts_with("still ")
-            || text.starts_with("it still "))
+fn correction<'a>(
+    history: &'a [session_message::Info],
+    query: &str,
+) -> Option<(&'a session_message::Id, String)> {
+    if query.len() > 1024 {
+        return None;
+    }
+    let first = query.split([';', ',', '\n']).next()?.trim().to_lowercase();
+    let id = ["wrong ", "not ", "ไม่ใช่ "]
+        .into_iter()
+        .find_map(|prefix| first.strip_prefix(prefix))?
+        .trim_matches([' ', '`', '.', '!', '。']);
+    memory::format::require_id(id).ok()?;
+    let previous = history
+        .iter()
+        .rev()
+        .take(12)
+        .take_while(|message| {
+            !matches!(
+                message,
+                session_message::Info::AgentSelected(_) | session_message::Info::Compaction(_)
+            )
+        })
+        .filter_map(|message| match message {
+            session_message::Info::User(user) => Some(&user.id),
+            _ => None,
+        })
+        .nth(1)?;
+    Some((previous, id.to_owned()))
+}
+
+pub(crate) fn checked_reference(
+    service: &memory::Service,
+    state: &memory::State,
+    id: &str,
+) -> Option<String> {
+    let read = service.read_at(state, id).ok()?;
+    replay::current_memory(id, &read.content, service).then(|| format!("{id}@{}", read.digest))
+}
+
+pub(crate) fn feedback_scope(state: &memory::State, agent: &LosslessString) -> Option<String> {
+    Some(sha256(&format!(
+        "{}\n{}",
+        memory::format::sha256(state.root.as_os_str().as_encoded_bytes()),
+        agent.as_str()?
+    )))
 }
 
 fn follow_up(history: &[session_message::Info], query: &str) -> Option<String> {
@@ -424,7 +482,7 @@ fn follow_up(history: &[session_message::Info], query: &str) -> Option<String> {
                 let trimmed = task.trim();
                 if trimmed.is_empty()
                     || trimmed.contains("<shared-context>")
-                    || ["not ", "revert ", "ignore ", "ไม่ใช่"]
+                    || ["not ", "revert ", "ignore ", "wrong ", "ไม่ใช่"]
                         .iter()
                         .any(|prefix| trimmed.to_lowercase().starts_with(prefix))
                 {
@@ -465,78 +523,64 @@ impl Context {
         query: String,
         searched: &str,
         budget: usize,
-        gathered: (
-            Vec<serde_json::Value>,
-            Vec<(usize, ycoding_schema::recall::Item)>,
-        ),
-    ) -> (
-        Vec<serde_json::Value>,
-        Vec<(usize, ycoding_schema::recall::Item)>,
-    ) {
-        let (groups, mut items) = gathered;
-        let Some(engine) = &self.ranking else {
-            return (groups, items);
-        };
-        if groups.len() < 2
+        gathered: &Gathered,
+        scope: &str,
+    ) -> Option<workflows::Proposal> {
+        let engine = self.ranking.as_ref()?;
+        let groups = &gathered.groups;
+        let items = &gathered.items;
+        if !(2..=MAX_CANDIDATES).contains(&groups.len())
             || items
                 .iter()
                 .filter(|(_, item)| item.rejection.is_none())
                 .all(|(_, item)| item.method == recall::Method::Exact)
-            || (groups.len() <= 5 && message_tokens(&replay::message(false, &groups)) <= budget)
+            || (groups.len() <= 5 && message_tokens(&replay::message(false, groups)) <= budget)
         {
-            return (groups, items);
+            return None;
+        }
+        let pending = PendingRanking::default();
+        let cancellation = &pending.0;
+        if let Some(choices) = &gathered.local {
+            return engine.assess_local_recall(
+                session,
+                workflows::LocalRecall {
+                    scope,
+                    space: self.memory.semantic().map(|model| model.space_id()),
+                    identity: searched,
+                    intent: Intent::classify(&query),
+                    choices,
+                    token_budget: budget,
+                    max_items: groups.len().min(5),
+                },
+                cancellation,
+            );
         }
         let candidates = groups
             .iter()
             .enumerate()
-            .map(|(index, group)| ranked_candidate(index, group, &items))
+            .map(|(index, group)| ranked_candidate(index, group, items))
             .collect();
-        let mut order = ranking(
-            engine,
-            session,
-            RecallAssessmentInput {
-                workflow: workflows::RECALL,
-                query,
-                candidates,
-                token_budget: budget,
-                max_items: groups.len().min(5),
-                invocation_key: Some(format!("recall:{searched}")),
-            },
-        )
-        .await;
-        if order.is_empty()
-            || order.len() > groups.len()
-            || order.iter().any(|index| *index >= groups.len())
-            || order.iter().copied().collect::<BTreeSet<_>>().len() != order.len()
-        {
-            return (groups, items);
-        }
-        let clear = |group: usize| {
-            items.iter().any(|(index, item)| {
-                *index == group && item.method == recall::Method::Exact && item.rejection.is_none()
-            })
+        let request = RecallAssessmentInput {
+            workflow: workflows::RECALL,
+            query,
+            candidates,
+            token_budget: budget,
+            max_items: groups.len().min(5),
+            invocation_key: Some(format!("recall:{searched}")),
         };
-        let mut protected = (0..groups.len()).filter(|i| clear(*i)).collect::<Vec<_>>();
-        order.retain(|i| !clear(*i));
-        protected.extend(order);
-        let mut order = protected;
-        for index in 0..groups.len() {
-            if !order.contains(&index) {
-                order.push(index);
-            }
-        }
-        for (group, _) in &mut items {
-            if let Some(position) = order.iter().position(|index| index == group) {
-                *group = position;
-            }
-        }
-        items.sort_by_key(|(position, _)| *position);
-        let mut groups = groups.into_iter().map(Some).collect::<Vec<_>>();
-        let groups = order
-            .into_iter()
-            .filter_map(|index| groups.get_mut(index)?.take())
-            .collect();
-        (groups, items)
+        let proposal = within_ranking_limit(
+            cancellation,
+            assess_recall_candidates(engine, session, request, cancellation),
+        )
+        .await?
+        .proposal?;
+        let indices = proposal
+            .ranked
+            .iter()
+            .filter_map(|id| id.parse::<usize>().ok())
+            .collect::<BTreeSet<_>>();
+        (proposal.ranked.len() == groups.len() && indices.into_iter().eq(0..groups.len()))
+            .then_some(proposal)
     }
 
     pub async fn restore_delegation(
@@ -787,6 +831,8 @@ impl Context {
             context_tokens,
             budget: Some(remaining),
             searched: None,
+            assigned: Vec::new(),
+            parts: Vec::new(),
             selection: Some(replay::Block::capture(
                 Some(replay::binding(
                     child.id.as_lossless(),
@@ -826,6 +872,8 @@ impl Context {
             Outcome::Ok,
         );
         let query = Query {
+            prompt: Some(&user.id),
+            correction: correction(history, &query),
             local,
             text: query,
             window,
@@ -843,13 +891,26 @@ impl Context {
         again: Again<'_>,
     ) -> Appended {
         let query = Query {
+            prompt: again
+                .history
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    session_message::Info::User(user) => Some(&user.id),
+                    _ => None,
+                }),
+            correction: None,
             local: follow_up(again.history, &again.text),
             text: again.text,
             window: again.window,
             delivered: again.delivered,
             searched: Some(again.searched),
         };
-        self.select(session, agent, request, query).await
+        let mut appended = self.select(session, agent, request, query).await;
+        if let Some(block) = &mut appended.selection {
+            block.notice = true;
+        }
+        appended
     }
 
     async fn select(
@@ -860,6 +921,8 @@ impl Context {
         query: Query<'_>,
     ) -> Appended {
         let Query {
+            prompt,
+            correction,
             text: query,
             local,
             window:
@@ -888,17 +951,19 @@ impl Context {
         if remaining == 0 && seen.is_none() {
             return Appended::skipped(Opportunity::OutOfBudget);
         }
+        let deadline = std::time::Instant::now() + SEARCH_LIMIT;
         let memory_for_status = self.memory.clone();
-        let state =
-            match crate::exec::spawn_blocking(move || memory_for_status.status(Scope::Repository))
-                .await
-            {
-                Ok(Ok(state)) => state,
-                Ok(Err(memory::Error::NotFound | memory::Error::Disabled)) => {
-                    return Appended::skipped(Opportunity::Ineligible);
-                }
-                _ => return Appended::skipped(Opportunity::Failed),
-            };
+        let state = match search_blocking(deadline, move |_| {
+            memory_for_status.status(Scope::Repository)
+        })
+        .await
+        {
+            Some(Ok(state)) => state,
+            Some(Err(memory::Error::NotFound | memory::Error::Disabled)) => {
+                return Appended::skipped(Opportunity::Ineligible);
+            }
+            _ => return Appended::skipped(Opportunity::Failed),
+        };
         let resource: LosslessString = state.root.to_string_lossy().as_ref().into();
         let allowed = || {
             ["memory", "memory_read"]
@@ -920,10 +985,33 @@ impl Context {
                 ..Appended::skipped(Opportunity::Ineligible)
             };
         }
+        if let (Some(engine), Some((previous, id))) = (&self.ranking, correction)
+            && let Some(scope) = feedback_scope(&state, agent)
+        {
+            let memory = self.memory.clone();
+            let approved = state.clone();
+            if let Some(Some(item)) = search_blocking(deadline, move |_| {
+                checked_reference(&memory, &approved, &id)
+            })
+            .await
+                && allowed()
+            {
+                engine.observe_recall(
+                    session,
+                    previous,
+                    Observation::Correction {
+                        scope: &scope,
+                        item: &item,
+                    },
+                );
+            }
+        }
         let memory = self.memory.clone();
         let approved = state.clone();
-        let Ok(Ok(revision)) =
-            crate::exec::spawn_blocking(move || memory.revision_at(&approved)).await
+        let Some(Ok(revision)) = search_blocking(deadline, move |control| {
+            memory.revision_until(&approved, control)
+        })
+        .await
         else {
             return Appended::skipped(Opportunity::Failed);
         };
@@ -953,35 +1041,46 @@ impl Context {
         let memory = self.memory.clone();
         let approved = state.clone();
         let delivered = delivered.to_vec();
+        let ranking_scope = self
+            .ranking
+            .as_ref()
+            .filter(|_| {
+                !query_expanded
+                    && prompt.is_some()
+                    && agent.as_str() != Some(super::analysis::AGENT)
+            })
+            .and_then(|_| feedback_scope(&state, agent));
+        let rank = ranking_scope.is_some();
         let started = std::time::Instant::now();
-        let gathered =
-            crate::exec::spawn_blocking(move || gather(&memory, &approved, &query, &delivered))
-                .await;
+        let gathered = search_blocking(deadline, move |control| {
+            gather(&memory, &approved, &query, &delivered, rank, control)
+        })
+        .await;
         operations::record(
             Metric::RecallMicros,
             started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
-            if matches!(&gathered, Ok(Ok(_))) {
+            if matches!(&gathered, Some(Ok(_))) {
                 Outcome::Ok
             } else {
                 Outcome::Failed
             },
         );
-        let Ok(Ok((items, candidates, empty))) = gathered else {
+        let Some(Ok(gathered)) = gathered else {
             return Appended::skipped(Opportunity::Failed);
         };
         if !allowed() {
             return Appended::skipped(Opportunity::Ineligible);
         }
         let strong = |group: usize| {
-            candidates.iter().any(|(index, item)| {
+            gathered.items.iter().any(|(index, item)| {
                 *index == group
                     && item.rejection.is_none()
                     && matches!(item.method, recall::Method::Exact | recall::Method::Bm25)
             })
         };
         let remaining = if input_limit != i64::MAX
-            && items.len() > 1
-            && (0..items.len())
+            && gathered.groups.len() > 1
+            && (0..gathered.groups.len())
                 .filter(|index| strong(*index))
                 .take(2)
                 .count()
@@ -991,52 +1090,125 @@ impl Context {
         } else {
             remaining.min(MEMORY_TOKEN_LIMIT)
         };
-        let (items, candidates) = if query_expanded {
-            (items, candidates)
+        let proposal = if let Some(scope) = &ranking_scope {
+            let Ok(proposal) = crate::exec::timeout_at(
+                deadline,
+                self.rank(session, task, &searched, remaining, &gathered, scope),
+            )
+            .await
+            else {
+                return Appended::skipped(Opportunity::Failed);
+            };
+            proposal
         } else {
-            self.rank(session, task, &searched, remaining, (items, candidates))
-                .await
+            None
         };
-        let (selection, items) = suffix(items, candidates, remaining);
-        let shown = selection
-            .iter()
-            .filter(|value| value["kind"] == "memory")
-            .flat_map(|value| {
-                let digest = value["sha256"].as_str();
-                value["matches"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(move |found| {
-                        Some((found["id"].as_str()?.to_owned(), digest?.to_owned()))
+        let Gathered {
+            groups: items,
+            items: candidates,
+            empty,
+            ..
+        } = gathered;
+        let mut order = (0..items.len()).collect::<Vec<_>>();
+        let mut fitted = fit(&items, &order, remaining);
+        let mut contest = proposal.and_then(|proposal| {
+            let ranked = proposal
+                .ranked
+                .iter()
+                .map(|id| id.parse::<usize>())
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let alternative = fit(&items, &ranked, remaining);
+            let omitted = |accepted: &Fitted| {
+                candidates
+                    .iter()
+                    .filter_map(|(index, item)| {
+                        if item.rejection.is_some() || accepted.contains_key(index) {
+                            return None;
+                        }
+                        Some(format!(
+                            "{}@{}",
+                            item.id.as_str()?,
+                            items.get(*index)?["sha256"].as_str()?
+                        ))
                     })
+                    .collect()
+            };
+            let contest = Contest {
+                identity: format!("{}:{searched}:{remaining}", proposal.identity),
+                session: session.as_lossless().as_str()?.to_owned(),
+                cohort: proposal.cohort,
+                ranked_out: omitted(&alternative),
+                usual_out: omitted(&fitted),
+            };
+            if proposal.applied {
+                order = ranked;
+                fitted = alternative;
+            }
+            Some(contest)
+        });
+        let check_all = contest.is_some();
+        let recheck = candidates
+            .iter()
+            .filter_map(|(index, item)| {
+                let selected = fitted.contains_key(index);
+                if item.rejection.is_some() || !selected && !check_all {
+                    return None;
+                }
+                Some((
+                    item.id.to_utf8().ok()?,
+                    items.get(*index)?["sha256"].as_str()?.to_owned(),
+                    selected,
+                ))
             })
             .collect::<Vec<_>>();
         let memory_recheck = self.memory.clone();
         let state_recheck = state.clone();
-        let current = crate::exec::spawn_blocking(move || {
+        let current = search_blocking(deadline, move |control| {
             let current = memory_recheck.status(Scope::Repository)?;
-            let unchanged = current == state
-                && shown.iter().all(|(id, digest)| {
-                    memory_recheck.read_at(&current, id).is_ok_and(|read| {
-                        read.digest == *digest
-                            && replay::current_memory(id, &read.content, &memory_recheck)
-                    })
-                });
-            Ok::<_, memory::Error>((current, unchanged))
-        })
-        .await;
-        match current {
-            Ok(Ok((current, unchanged))) if current == state_recheck && allowed() => {
-                if !unchanged {
-                    return Appended::skipped(Opportunity::Failed);
+            if current != state {
+                return Err(memory::Error::NotFound);
+            }
+            let mut comparable = true;
+            let mut shown = Vec::new();
+            for (id, digest, selected) in recheck {
+                if !control.active() {
+                    return Err(memory::Error::Unavailable);
+                }
+                if !memory_recheck.read_at(&current, &id).is_ok_and(|read| {
+                    read.digest == digest
+                        && replay::current_memory(&id, &read.content, &memory_recheck)
+                }) {
+                    if selected {
+                        return Err(memory::Error::StaleContent);
+                    }
+                    comparable = false;
+                } else if selected && check_all {
+                    shown.push(format!("{id}@{digest}"));
                 }
             }
-            Ok(Ok(_) | Err(memory::Error::NotFound | memory::Error::Disabled)) => {
+            Ok::<_, memory::Error>((comparable, shown))
+        })
+        .await;
+        let (comparable, shown) = match current {
+            Some(Ok(validated)) if allowed() => validated,
+            Some(Ok(_) | Err(memory::Error::NotFound | memory::Error::Disabled)) => {
                 return Appended::skipped(Opportunity::Ineligible);
             }
             _ => return Appended::skipped(Opportunity::Failed),
+        };
+        if let (Some(engine), Some(comparison)) = (&self.ranking, &contest)
+            && !order.iter().copied().eq(0..items.len())
+            && !engine.applies(session, &comparison.cohort)
+        {
+            if !comparable {
+                return Appended::skipped(Opportunity::Failed);
+            }
+            order = (0..items.len()).collect();
+            fitted = fit(&items, &order, remaining);
+            contest = None;
         }
+        let (selection, items) = finish_fit(items, candidates, remaining, &order, fitted);
         if selection.is_empty() {
             let opportunity = if items
                 .iter()
@@ -1055,7 +1227,26 @@ impl Context {
         }
         let message = replay::message(false, &selection);
         let context_tokens = message_tokens(&message);
+        if std::time::Instant::now() >= deadline {
+            return Appended::skipped(Opportunity::Failed);
+        }
         request.messages.push(message);
+        if comparable
+            && let (Some(engine), Some(contest), Some(prompt)) = (&self.ranking, contest, prompt)
+            && let (Some(prompt), Some(scope)) = (
+                prompt.as_lossless().as_str(),
+                feedback_scope(&state_recheck, agent),
+            )
+        {
+            engine.recalled(
+                contest,
+                RecallDelivery {
+                    prompt,
+                    scope: &scope,
+                    shown,
+                },
+            );
+        }
         Appended {
             injected: true,
             items,
@@ -1065,6 +1256,8 @@ impl Context {
             budget: Some(remaining),
             searched: Some(searched),
             selection: Some(replay::Block::capture(None, selection)),
+            assigned: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -1075,6 +1268,18 @@ impl Context {
         request: &mut llm::Request,
         step: Step<'_>,
     ) -> Appended {
+        self.append_scoped(session, agent, request, step, None)
+            .await
+    }
+
+    pub(crate) async fn append_scoped(
+        &self,
+        session: &session::Id,
+        agent: &LosslessString,
+        request: &mut llm::Request,
+        step: Step<'_>,
+        source: Option<&lessons::Source>,
+    ) -> Appended {
         let Step {
             events,
             budget,
@@ -1083,33 +1288,45 @@ impl Context {
             shown,
         } = step;
         let budget = budget.min(MEMORY_TOKEN_LIMIT);
-        let (mut selection, mut items) = if request
-            .tools
-            .iter()
-            .any(|tool| tool.name.as_str() == Some("memory"))
-        {
+        let source = source.filter(|source| source.access.matches(self, session, agent));
+        let private = agent.as_str() == Some(super::analysis::AGENT);
+        let (mut selection, mut items) = if private {
+            if !request.tools.is_empty()
+                || request.tool_choice != Some(llm::ToolChoice::None)
+                || !source.is_some_and(|s| s.access.inspected())
+            {
+                return Appended::skipped(Opportunity::Ineligible);
+            }
+            Default::default()
+        } else {
+            if request.tool_choice == Some(llm::ToolChoice::None)
+                || !request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name.as_str() == Some("memory"))
+            {
+                return Appended::skipped(Opportunity::Ineligible);
+            }
             self.event_memories(session, agent, events, budget, delivered)
                 .await
-        } else {
-            Default::default()
         };
-        if let Some(lessons) = lessons {
-            add_lessons(
-                LessonSource {
-                    lessons,
-                    ranking: self
-                        .ranking
-                        .as_ref()
-                        .filter(|_| agent.as_str() != Some(super::analysis::AGENT)),
-                    session,
-                },
-                events,
-                shown,
-                budget,
-                &mut selection,
-                &mut items,
-            )
-            .await;
+        let mut assigned = Vec::new();
+        let mut opportunity = None;
+        if let Some(source) = source {
+            let started = std::time::Instant::now();
+            let scoped = LessonSource {
+                source,
+                ranking: self.ranking.as_ref().filter(|_| !private),
+                session,
+            };
+            assigned = add_lessons(scoped, events, shown, budget, &mut selection, &mut items).await;
+            operations::record(
+                Metric::HarnessPrepareMicros,
+                started.elapsed().as_micros() as u64,
+                Outcome::Ok,
+            );
+        } else if lessons.is_some() {
+            opportunity = Some(Opportunity::Ineligible);
         }
         if selection.iter().any(|source| source["kind"] == "memory")
             && !self.still_current(session, agent, &selection).await
@@ -1122,21 +1339,19 @@ impl Context {
                     .is_some_and(|id| id.starts_with("harness:"))
             });
         }
-        if selection.iter().all(|source| source["kind"] == "withheld") {
-            return Appended {
-                items,
-                selection: (!selection.is_empty()).then(|| replay::Block::capture(None, selection)),
-                ..Appended::none()
-            };
+        let (context_tokens, parts) = exposure::parts(&selection, false, false);
+        let injected = !parts.is_empty();
+        if injected {
+            request.messages.push(replay::message(false, &selection));
         }
-        let message = replay::message(false, &selection);
-        let context_tokens = message_tokens(&message);
-        request.messages.push(message);
         Appended {
-            injected: true,
+            injected,
             items,
+            assigned,
+            parts,
+            opportunity,
             context_tokens,
-            selection: Some(replay::Block::capture(None, selection)),
+            selection: (!selection.is_empty()).then(|| replay::Block::capture(None, selection)),
             ..Appended::none()
         }
     }
@@ -1253,15 +1468,16 @@ async fn ranking(
     session: &session::Id,
     input: RecallAssessmentInput,
 ) -> Vec<usize> {
-    let cancellation = Cancellation::default();
+    let pending = PendingRanking::default();
+    let cancellation = &pending.0;
     let usual = input
         .candidates
         .iter()
         .filter_map(|candidate| candidate.id.parse().ok())
         .collect();
     let Some(outcome) = within_ranking_limit(
-        &cancellation,
-        assess_recall_candidates(engine, session, input, &cancellation),
+        cancellation,
+        assess_recall_candidates(engine, session, input, cancellation),
     )
     .await
     else {
@@ -1275,7 +1491,7 @@ async fn ranking(
 }
 
 struct LessonSource<'a> {
-    lessons: &'a dyn Lessons,
+    source: &'a lessons::Source,
     ranking: Option<&'a DecisionEngine>,
     session: &'a session::Id,
 }
@@ -1287,24 +1503,17 @@ impl LessonSource<'_> {
         matched: Vec<(Lesson, Hit)>,
         budget: usize,
     ) -> Vec<(Lesson, Hit)> {
-        let Some(engine) = self.ranking else {
+        let Some(engine) = self.ranking.filter(|_| matched.len() > 1) else {
             return matched;
         };
-        let open = matched
+        let revisions = matched
             .iter()
-            .enumerate()
-            .filter(|(_, (lesson, _))| !lesson.withheld)
-            .map(|(place, _)| place)
-            .collect::<Vec<_>>();
-        let revisions = open
-            .iter()
-            .map(|place| &matched[*place].0)
-            .map(|lesson| format!("{}@{}", lesson.id, lesson.revision))
+            .map(|(lesson, _)| format!("{}@{}", lesson.id, lesson.revision))
             .collect::<Vec<_>>()
             .join("\n");
-        let candidates = open
+        let candidates = matched
             .iter()
-            .map(|place| (place, &matched[*place]))
+            .enumerate()
             .map(|(place, (lesson, hit))| RecallCandidate {
                 id: place.to_string(),
                 keys: Vec::new(),
@@ -1336,7 +1545,7 @@ impl LessonSource<'_> {
                 query,
                 candidates,
                 token_budget: budget,
-                max_items: open.iter().filter(|place| **place < PER_EVENT).count(),
+                max_items: matched.len().min(PER_EVENT),
                 invocation_key: Some(format!(
                     "lessons:{}",
                     sha256(&format!("{}\n{revisions}", event.call))
@@ -1345,18 +1554,16 @@ impl LessonSource<'_> {
         )
         .await;
         let mut matched = matched.into_iter().map(Some).collect::<Vec<_>>();
-        let mut ranked = order.into_iter();
-        (0..matched.len())
-            .filter_map(|place| {
-                let source = if open.contains(&place) {
-                    ranked.next()?
-                } else {
-                    place
-                };
-                matched.get_mut(source)?.take()
-            })
+        order
+            .into_iter()
+            .filter_map(|place| matched.get_mut(place)?.take())
             .collect()
     }
+}
+
+fn lesson_value(lesson: &Lesson, withheld: bool) -> serde_json::Value {
+    let kind = if withheld { "withheld" } else { "lesson" };
+    serde_json::json!({"kind":kind,"id":lesson.id,"revision":lesson.revision,"title":lesson.title,"text":lesson.text})
 }
 
 async fn add_lessons(
@@ -1366,44 +1573,67 @@ async fn add_lessons(
     budget: usize,
     selection: &mut Vec<serde_json::Value>,
     items: &mut Vec<ycoding_schema::recall::Item>,
-) {
-    for event in events {
-        let mut matched = source
-            .lessons
-            .candidates(event)
+) -> Vec<Assignment> {
+    let access = &source.source.access;
+    let scope = access.scope();
+    let lessons = &source.source.lessons;
+    let mut shadow = selection.clone();
+    let mut assigned = Vec::new();
+    for event in &access.events(events).await {
+        if !access.current().await {
+            break;
+        }
+        let mut matched = lessons
+            .eligible(scope, event)
             .await
             .into_iter()
+            .filter(|lesson| {
+                !lesson.withheld && !lesson.id.is_empty() && !lesson.revision.is_empty()
+            })
             .filter_map(|lesson| lesson.matches(event).map(|hit| (lesson, hit)))
-            .filter(|(lesson, _)| !seen.contains(&lesson.id))
+            .take(MAX_CANDIDATES)
             .collect::<Vec<_>>();
+        if matched.is_empty() {
+            continue;
+        }
+        let mut unique = BTreeSet::new();
+        let count = matched.len();
+        matched
+            .retain(|(lesson, _)| !seen.contains(&lesson.id) && unique.insert(lesson.id.clone()));
+        if count != matched.len() {
+            lessons.exclude(scope, event, Exclusion::Duplicate).await;
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        if !access.current().await {
+            break;
+        }
         matched.sort_by_key(|(_, hit)| !hit.same_path);
         let matched = source.ranked(event, matched, budget).await;
+        if !access.current().await {
+            break;
+        }
+        let before = shadow.len();
+        let mut fitting = Vec::new();
         let mut deliveries = Vec::new();
-        for (lesson, hit) in matched.into_iter().take(PER_EVENT) {
-            seen.insert(lesson.id.clone());
-            let delivery = Delivery {
-                id: lesson.id.clone(),
-                revision: lesson.revision.clone(),
-                reason: hit.reason,
-                withheld: lesson.withheld,
-            };
-            if lesson.withheld {
-                selection.push(serde_json::json!({"kind":"withheld","id":lesson.id}));
-                deliveries.push(delivery);
-                continue;
+        for (lesson, hit) in matched {
+            if deliveries.len() == PER_EVENT || shadow.len() >= MAX_CANDIDATES {
+                lessons.exclude(scope, event, Exclusion::Limit).await;
+                break;
             }
             let reason = match hit.reason {
                 Reason::ToolError => "tool-error",
                 Reason::Path => "path",
             };
-            selection.push(serde_json::json!({"kind":"lesson","id":lesson.id,"revision":lesson.revision,"title":lesson.title,"text":lesson.text}));
-            let fits = message_tokens(&replay::message(false, selection)) <= budget;
+            shadow.push(lesson_value(&lesson, false));
+            let fits = message_tokens(&replay::message(false, &shadow)) <= budget;
             let mut item = super::activation::memory_item(
                 &format!("lesson/{}", lesson.id),
                 &lesson.revision,
                 reason,
                 1.0,
-                items.len(),
+                items.len() + fitting.len(),
                 &lesson.text,
             );
             item.method = recall::Method::Exact;
@@ -1413,20 +1643,50 @@ async fn add_lessons(
                 revision: lesson.revision.as_str().into(),
             };
             if fits {
-                items.push(super::activation::delivered(item, budget));
-                deliveries.push(delivery);
+                deliveries.push(Delivery {
+                    id: lesson.id.clone(),
+                    revision: lesson.revision.clone(),
+                    reason: hit.reason,
+                    withheld: false,
+                });
+                fitting.push((lesson, item));
             } else {
-                selection.pop();
+                shadow.pop();
+                lessons.exclude(scope, event, Exclusion::OverBudget).await;
                 items.push(super::activation::refused(
                     item,
                     recall::Rejection::OverBudget,
                 ));
             }
         }
-        if !deliveries.is_empty() {
-            source.lessons.delivered(event, &deliveries).await;
+        if deliveries.is_empty() {
+            continue;
+        }
+        if !access.current().await {
+            break;
+        }
+        let drawn = lessons.assign(scope, event, &deliveries).await;
+        if drawn.len() != deliveries.len()
+            || drawn.iter().zip(&deliveries).any(|(assignment, delivery)| {
+                assignment.id != delivery.id
+                    || assignment.revision != delivery.revision
+                    || assignment.trial.is_empty()
+            })
+        {
+            shadow.truncate(before);
+            lessons.exclude(scope, event, Exclusion::Stale).await;
+            continue;
+        }
+        for ((lesson, item), assignment) in fitting.into_iter().zip(drawn) {
+            seen.insert(lesson.id.clone());
+            if !assignment.withheld {
+                items.push(super::activation::delivered(item, budget));
+            }
+            selection.push(lesson_value(&lesson, assignment.withheld));
+            assigned.push(assignment);
         }
     }
+    assigned
 }
 
 type Found = (
@@ -1485,29 +1745,38 @@ fn gather_events(
     Ok((sources, candidates))
 }
 
-type Gathered = (
-    Vec<serde_json::Value>,
-    Vec<(usize, ycoding_schema::recall::Item)>,
-    Opportunity,
-);
+struct Gathered {
+    groups: Vec<serde_json::Value>,
+    items: Vec<(usize, recall::Item)>,
+    empty: Opportunity,
+    local: Option<Vec<router::Evidence>>,
+}
 
 fn gather(
     memory: &memory::Service,
     state: &memory::State,
     query: &str,
     delivered: &[(String, String)],
+    rank: bool,
+    control: SearchControl<'_>,
 ) -> Result<Gathered, memory::Error> {
     let origin = &state.repository.as_ref().ok_or(memory::Error::NotFound)?.id;
-    let result = memory.prompt_candidates(state, query, MAX_CANDIDATES, delivered)?;
+    let result =
+        memory.prompt_candidates_until(state, query, MAX_CANDIDATES, delivered, control)?;
     let mut empty = if result.hits.is_empty() {
         Opportunity::NoMatch
     } else {
         Opportunity::BelowThreshold
     };
-    let mut groups = BTreeMap::<String, (Vec<serde_json::Value>, String)>::new();
-    let mut order = Vec::new();
+    let mut groups = BTreeMap::<String, serde_json::Value>::new();
+    let mut positions = Vec::new();
+    let mut shortlist = Vec::new();
+    let mut passages = BTreeMap::new();
     let mut hits = Vec::new();
-    for hit in result.hits {
+    for hit in &result.hits {
+        if !control.active() {
+            return Err(memory::Error::Unavailable);
+        }
         let Some(candidate) = hit.automatic.as_ref() else {
             continue;
         };
@@ -1551,25 +1820,98 @@ fn gather(
             ));
             continue;
         }
-        hits.push((read.digest.clone(), item));
-        let group = groups.entry(read.digest.clone()).or_insert_with(|| {
-            order.push(read.digest);
-            (Vec::new(), read.content)
+        let group=groups.entry(read.digest.clone()).or_insert_with(||{
+            let mut source=serde_json::json!({"kind":"memory","scope":"repository","origin":origin,"matches":[],"sha256":read.digest,"content":read.content});
+            if message_tokens(&replay::references(false, std::iter::once(&source))) > MEMORY_TOKEN_LIMIT
+                && let Ok(concept) = memory::format::parse(&read.id,&read.content,memory.now())
+                && let Some(passage)=memory::retrieval::Passage::select(&concept,query,candidate.winning_chunk.as_deref())
+                && let Some(content)=passage.resolve(&read.content)
+            {
+                source.as_object_mut().unwrap().shift_remove("content");
+                source["passage"]=serde_json::json!(passage);
+                source["content"]=content.into();
+            }
+            source
         });
-        group.0.push(
-            serde_json::json!({"id":read.id,"mode":match candidate.method {
+        if let Some(raw) = group.get("passage") {
+            let passage: memory::retrieval::Passage =
+                serde_json::from_value(raw.clone()).map_err(|_| memory::Error::StaleContent)?;
+            let scores = item.scores.get_or_insert_with(Default::default);
+            scores.start_byte = Some(
+                ycoding_schema::schema::NonNegativeInt::new(passage.start as i64)
+                    .map_err(|_| memory::Error::StaleContent)?,
+            );
+            scores.end_byte = Some(
+                ycoding_schema::schema::PositiveInt::new(passage.end as i64)
+                    .map_err(|_| memory::Error::StaleContent)?,
+            );
+            scores.chunk =
+                Some(recall::Digest::new(&passage.chunk).map_err(|_| memory::Error::StaleContent)?);
+            scores.digest = Some(
+                recall::Digest::new(&passage.digest).map_err(|_| memory::Error::StaleContent)?,
+            );
+            if *passages
+                .entry(passage.digest)
+                .or_insert(&hit.summary.digest)
+                != &hit.summary.digest
+            {
+                hits.push((
+                    String::new(),
+                    super::activation::refused(item, recall::Rejection::Duplicate),
+                ));
+                continue;
+            }
+        }
+        hits.push((read.digest.clone(), item));
+        if let Some(matches) = group["matches"].as_array_mut() {
+            if matches.is_empty() {
+                positions.push(read.digest.clone());
+                shortlist.push((hit, candidate));
+            }
+            matches.push(
+                serde_json::json!({"id":read.id,"mode":match candidate.method {
                 crate::resources::recall::candidate::Method::Semantic => "semantic",
                 crate::resources::recall::candidate::Method::Rrf => "hybrid",
                 _ => "lexical",
             },"reason":reason}),
-        );
+            );
+        }
     }
-    let positions = order.clone();
-    let items = order.into_iter().filter_map(|digest| {
-        let (matches,content)=groups.remove(&digest)?;
-        Some(serde_json::json!({"kind":"memory","scope":"repository","origin":origin,"matches":matches,"sha256":digest,"content":content}))
-    }).collect();
-    let candidates = hits
+    let groups = positions
+        .iter()
+        .filter_map(|digest| groups.remove(digest))
+        .collect::<Vec<_>>();
+    let anchor = shortlist.first().is_some_and(|(hit, _)| {
+        result
+            .hits
+            .first()
+            .is_some_and(|first| first.summary.id == hit.summary.id)
+    });
+    let local = (rank
+        && (2..=MAX_CANDIDATES).contains(&groups.len())
+        && shortlist.iter().any(|(hit, candidate)| {
+            anchor && hit.linked_to_first
+                || candidate
+                    .contribution(crate::resources::recall::candidate::Method::Semantic)
+                    .is_some()
+        }))
+    .then(|| {
+        let terms = router::Terms::new(query);
+        shortlist
+            .iter()
+            .zip(&groups)
+            .map(|((hit, candidate), group)| {
+                terms.evidence(
+                    candidate,
+                    hit.summary.meta.title.as_deref().unwrap_or(&hit.summary.id),
+                    anchor && hit.linked_to_first,
+                    hit.summary.signals.trust != memory::okf::Trust::Unverified,
+                    message_tokens(&replay::references(false, std::iter::once(group))),
+                )
+            })
+            .collect()
+    });
+    let items = hits
         .into_iter()
         .filter_map(|(digest, item)| {
             if item.stage == ycoding_schema::recall::Stage::Rejected {
@@ -1579,7 +1921,12 @@ fn gather(
             }
         })
         .collect();
-    Ok((items, candidates, empty))
+    Ok(Gathered {
+        groups,
+        items,
+        empty,
+        local,
+    })
 }
 
 fn ranked_candidate(
@@ -1679,27 +2026,68 @@ fn suffix(
     candidates: Vec<(usize, ycoding_schema::recall::Item)>,
     budget: usize,
 ) -> (Vec<serde_json::Value>, Vec<ycoding_schema::recall::Item>) {
+    let order = (0..items.len()).collect::<Vec<_>>();
+    let fitted = fit(&items, &order, budget);
+    finish_fit(items, candidates, budget, &order, fitted)
+}
+
+type Fitted = BTreeMap<usize, usize>;
+
+fn fit(items: &[serde_json::Value], order: &[usize], budget: usize) -> Fitted {
     let mut selected = Vec::new();
     let mut fitted = BTreeMap::new();
     let mut previous = 0;
-    for (group, item) in items.into_iter().enumerate() {
-        selected.push(item);
-        let message = replay::message(false, &selected);
-        let tokens = message_tokens(&message);
-        if selected.len() <= 5 && tokens <= budget {
+    for &group in order {
+        if selected.len() == 5 {
+            break;
+        }
+        selected.push(&items[group]);
+        let tokens = message_tokens(&replay::references(false, selected.iter().copied()));
+        if tokens <= budget {
             fitted.insert(group, tokens.saturating_sub(previous));
             previous = tokens;
         } else {
             selected.pop();
         }
     }
+    fitted
+}
+
+fn finish_fit(
+    mut items: Vec<serde_json::Value>,
+    mut candidates: Vec<(usize, recall::Item)>,
+    budget: usize,
+    order: &[usize],
+    mut fitted: Fitted,
+) -> (Vec<serde_json::Value>, Vec<recall::Item>) {
+    let selected = order
+        .iter()
+        .filter(|group| fitted.contains_key(*group))
+        .map(|index| items[*index].take())
+        .collect();
+    if !order.iter().copied().eq(0..items.len()) {
+        candidates.sort_by_key(|(group, _)| {
+            order
+                .iter()
+                .position(|id| id == group)
+                .unwrap_or(usize::MAX)
+        });
+    }
     let candidates: Vec<recall::Item> = candidates
         .into_iter()
-        .map(|(group, item)| {
+        .map(|(group, mut item)| {
+            if let Some(scores) = item.scores.as_mut()
+                && group != usize::MAX
+            {
+                scores.rank = order
+                    .iter()
+                    .position(|n| *n == group)
+                    .and_then(|n| ycoding_schema::schema::NonNegativeInt::new(n as i64).ok());
+            }
             if item.stage == ycoding_schema::recall::Stage::Rejected {
                 item
             } else if let Some(tokens) = fitted.get_mut(&group) {
-                let mut item = super::activation::delivered(item, budget);
+                item = super::activation::delivered(item, budget);
                 item.tokens =
                     ycoding_schema::schema::NonNegativeInt::new(std::mem::take(tokens) as i64).ok();
                 item

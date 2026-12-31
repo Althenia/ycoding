@@ -1629,6 +1629,7 @@ pub struct Chat {
     pub directories: Read<AtRevision<Vec<Directory>>>,
     pub outbox: Vec<OutboxMessage>,
     pub image_previews: Vec<ImagePreview>,
+    pub(crate) videos: crate::video::Deck,
     pub artifact: Option<crate::artifact::ViewerState>,
 }
 
@@ -1644,6 +1645,52 @@ impl Chat {
                 .is_none_or(|session| session == &item.session_id)
                 && !messages.iter().any(|message| message.id == item.id)
         })
+    }
+
+    pub(crate) fn prepare_image(
+        &mut self,
+        revision: u64,
+        session: &str,
+        message: &str,
+        digest: &str,
+    ) {
+        let Read::Ready(rows) = &self.transcript else {
+            return;
+        };
+        let ordinary = image_targets(&rows.value);
+        let mut available = DraftImage::MAX_TOTAL_BYTES as u64;
+        let mut slots = GENERATED_PREVIEWS;
+        let generated = |message: &str, digest: &str| {
+            rows.value
+                .iter()
+                .find(|row| row.id == message && !row.from_user)
+                .and_then(|row| row.generated(digest))
+        };
+        if let Some(next) = generated(message, digest) {
+            available -= next.bytes;
+            slots -= 1;
+        }
+        self.image_previews.reverse();
+        self.image_previews.retain(|preview| {
+            if preview.revision != revision
+                || preview.session_id != session
+                || preview.message_id == message && preview.digest == digest
+            {
+                return false;
+            }
+            if let Some(image) = generated(&preview.message_id, &preview.digest) {
+                if slots == 0 || image.bytes > available {
+                    return false;
+                }
+                available -= image.bytes;
+                slots -= 1;
+                return true;
+            }
+            ordinary.iter().any(|target| {
+                target.message == preview.message_id && target.digest == preview.digest
+            })
+        });
+        self.image_previews.reverse();
     }
 
     pub(crate) fn image_preview(
@@ -1663,6 +1710,87 @@ impl Chat {
 
 pub const IMAGE_PREVIEW_MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub const IMAGE_PREVIEW_MAX_PIXELS: u64 = 16 * 1000 * 1000;
+pub(crate) const GENERATED_PREVIEWS: usize = 4;
+pub(crate) const SAVED_ORIGINAL: &str = "Saved original";
+pub(crate) const IMAGE_LIMIT: &str = "Image quota or rate limit reached";
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ImageSelection {
+    pub revision: u64,
+    pub session: String,
+    pub message: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GeneratedImage {
+    pub(crate) tool: String,
+    pub(crate) digest: String,
+    pub(crate) mime: &'static str,
+    pub(crate) bytes: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) label: String,
+}
+
+impl GeneratedImage {
+    pub(crate) fn matches(&self, asset: &crate::client::AttachmentAsset) -> bool {
+        if asset.mime != self.mime || asset.bytes.len() as u64 != self.bytes {
+            return false;
+        }
+        let data = &asset.bytes;
+        let dimensions = match self.mime {
+            "image/png" => png_dimensions(data),
+            "image/jpeg" => jpeg_dimensions(data),
+            "image/webp" => image_webp::WebPDecoder::new(std::io::Cursor::new(data))
+                .ok()
+                .filter(|decoder| !decoder.is_animated())
+                .map(|decoder| decoder.dimensions()),
+            _ => None,
+        };
+        dimensions == Some((self.width, self.height))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn extension(&self) -> &'static str {
+        match self.mime {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            _ => "png",
+        }
+    }
+}
+
+pub(crate) fn image_owner<'a>(state: &'a State, revision: u64, message: &str) -> Option<&'a str> {
+    let history = current_pages(state)?;
+    let session = &history.page.session;
+    (history.revision == revision
+        && history.page.holds(message)
+        && state.chat.transcript_refresh_error.is_none()
+        && history.error.is_none()
+        && state
+            .chat
+            .session
+            .as_ref()
+            .is_some_and(|row| row.id == *session && !row.removed)
+        && (!history.page.unverified || !history.page.above_gap().contains(message)))
+    .then_some(session.as_str())
+}
+
+pub(crate) fn generated_image<'a>(
+    state: &'a State,
+    revision: u64,
+    message: &str,
+    digest: &str,
+) -> Option<&'a GeneratedImage> {
+    image_owner(state, revision, message)?;
+    let rows = crate::view::visible(&state.chat.transcript, Some(revision))?;
+    let row = rows
+        .iter()
+        .find(|row| row.id == message && !row.from_user)?;
+    row.generated(digest)
+}
 
 pub fn previewable_image(mime: &str, bytes: u64) -> bool {
     matches!(mime, "image/png" | "image/jpeg") && bytes > 0 && bytes <= IMAGE_PREVIEW_MAX_BYTES
@@ -1745,7 +1873,7 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if !bytes.starts_with(&[0xff, 0xd8]) {
         return None;
     }
@@ -2218,6 +2346,13 @@ pub struct Message {
 }
 
 impl Message {
+    pub(crate) fn generated(&self, digest: &str) -> Option<&GeneratedImage> {
+        self.parts.iter().find_map(|part| match part {
+            MessagePart::GeneratedImage(image) if image.digest == digest => Some(image),
+            _ => None,
+        })
+    }
+
     pub(crate) fn shortened(&self) -> bool {
         self.parts.contains(&MessagePart::Shortened)
     }
@@ -2333,8 +2468,27 @@ pub enum MessagePart {
         digest: String,
         bytes: u64,
     },
+    GeneratedImage(GeneratedImage),
+    Video(Box<crate::video::Card>),
     Shortened,
     Unanswered,
+}
+
+impl MessagePart {
+    pub(crate) fn image_outcome(&self) -> Option<&str> {
+        let Self::Tool { name, content, .. } = self else {
+            return None;
+        };
+        match content.as_slice() {
+            [label]
+                if name == "image_gen"
+                    && matches!(label.as_str(), SAVED_ORIGINAL | IMAGE_LIMIT) =>
+            {
+                Some(label)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2799,6 +2953,7 @@ pub enum Intent {
         digest: String,
     },
     Artifact(crate::artifact::Command),
+    Video(crate::video::Command),
     Connect(Selection),
     RetryConnection,
     Disconnect,

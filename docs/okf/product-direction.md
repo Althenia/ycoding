@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-30T10:53:01+00:00'
+  at: '2026-12-31T02:36:52+00:00'
 verified: []
 ---
 
@@ -53,7 +53,7 @@ The four records are Session history, OKF memory, Recall, and Harness² guidance
 
 The macOS Desktop app is a Rust GPUI application published as an Apple silicon release asset.[^product-dir]
 
-The two Apple Silicon archives share one signed runtime. The opt-in prereleases 0.5.0-alpha.1 through 0.5.0-alpha.5 are for Apple Silicon only. Alpha.2 includes terminal navigation and fixes for reading long replies. Alpha.3 includes voice steering and scopes repeat approvals to the selected command or window. Alpha.4 adds private engineering review in Meetings. Subagents have no deadline unless one is set. Alpha.5 lets you load a skill directly from an MCP server and steer a background Mac window by voice. The web client shares the version without a site deployment.[^product-dir]
+The two Apple Silicon archives share one signed runtime. The opt-in prereleases 0.5.0-alpha.1 through 0.5.0-alpha.6 are for Apple Silicon only. Alpha.2 includes terminal navigation and fixes for reading long replies. Alpha.3 includes voice steering and scopes repeat approvals to the selected command or window. Alpha.4 adds private engineering review in Meetings. Subagents have no deadline unless one is set. Alpha.5 lets you load a skill directly from an MCP server and steer a background Mac window by voice. Alpha.6 adds finished-agent removal, feature outcomes and Recall detail. Learning remains opt-in. The web client shares the version without a site deployment.[^product-dir]
 
 A change that affects Sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.[^product-dir]
 
@@ -80,6 +80,8 @@ Project ownership uses recorded ownership, dependency waits, and task receipts, 
 The Master tracks one-time assignments, standing responsibilities and explicit recurring checks from chat. Members perform Board tasks; the Master checks results against the requested outcome. Follow-up needs the local runtime, not an open client.[^product-dir]
 
 Answers Auto reconsiders live waits, not questions already deferred to Review.[^product-dir]
+
+The [Usage view](./provider-usage.md) distinguishes activity and delivery from verified outcomes. Uncertain evidence does not justify a policy change. Recorded subscription media belongs to the originating Session; viewing results and retrying a local export do not start a new paid operation.[^product-dir]
 
 ## Compatibility and Provider Efficiency
 

@@ -435,7 +435,7 @@ struct Inspector(gpui::Entity<Root>);
 
 impl Render for Inspector {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        start_frame();
+        start_frame(window);
         motion::begin_frame();
         let palette = presentation::shell_palette("dark", true);
         gpui_view::begin_frame(palette, false);

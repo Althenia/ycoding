@@ -11,6 +11,7 @@ mod domain_json;
 pub mod durable_event_manifest;
 pub mod event;
 pub mod event_manifest;
+pub mod feature_value;
 pub mod identifier;
 pub mod integration;
 pub mod integration_id;

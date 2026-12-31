@@ -1,6 +1,6 @@
 use super::store::Service;
 use crate::resources::attachment_store;
-use ycoding_schema::{LosslessString, session};
+use ycoding_schema::{LosslessString, prompt::FileAttachment, session};
 use ycoding_store::{Error, session::attachment};
 
 pub const MAX_READ_BYTES: i64 = 10 * 1024 * 1024;
@@ -20,6 +20,15 @@ pub enum ReadError {
 }
 
 impl Service {
+    pub fn generated_attachment(
+        &self,
+        id: &session::Id,
+        digest: &LosslessString,
+    ) -> Result<Option<(FileAttachment, LosslessString)>, ReadError> {
+        let snapshot = self.client.snapshot().map_err(ReadError::Store)?;
+        attachment::generated(&snapshot, id.as_lossless(), digest).map_err(ReadError::Store)
+    }
+
     pub fn attachment_read(
         &self,
         attachments: &attachment_store::Store,
@@ -41,10 +50,15 @@ impl Service {
         let file = attachment::find(&snapshot, id.as_lossless(), digest)
             .map_err(ReadError::Store)?
             .ok_or(ReadError::NotFound)?;
-        drop(snapshot);
-        if file.content.bytes.get() > MAX_READ_BYTES {
+        if file.content.bytes.get() > MAX_READ_BYTES
+            && (file.content.bytes.get() > attachment_store::MAX_BYTES as i64
+                || attachment::generated(&snapshot, id.as_lossless(), digest)
+                    .map_err(ReadError::Store)?
+                    .is_none())
+        {
             return Err(ReadError::TooLarge);
         }
+        drop(snapshot);
         let bytes = attachments.read(&file.content).map_err(|error| {
             tracing::warn!(reason = %error, "Managed Session attachment unavailable");
             ReadError::NotFound

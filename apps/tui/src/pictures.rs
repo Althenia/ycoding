@@ -23,7 +23,7 @@ pub(crate) const THUMB_GAP: usize = 2;
 #[derive(Clone, Debug)]
 pub(crate) enum Remote {
     Loading,
-    Deferred,
+    Deferred(u64),
     Ready(Image),
     Failed(String),
 }
@@ -38,7 +38,7 @@ impl Entry {
     fn bytes(&self) -> u64 {
         match &self.state {
             Remote::Ready(image) => image.bytes().len() as u64,
-            Remote::Loading | Remote::Deferred | Remote::Failed(_) => 0,
+            Remote::Loading | Remote::Deferred(_) | Remote::Failed(_) => 0,
         }
     }
 }
@@ -47,6 +47,24 @@ impl Entry {
 pub(crate) enum Source {
     Draft(usize),
     Picture(Picture, String),
+    Generated(Arc<crate::attachment::Generated>),
+}
+
+impl Source {
+    pub(crate) fn from_slice(slice: &Slice) -> Self {
+        match &slice.generated {
+            Some(image) => Self::Generated(Arc::clone(image)),
+            None => Self::Picture(slice.picture.clone(), slice.label.to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Save {
+    Pending(u64),
+    Saved(String),
+    Unconfirmed,
+    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +73,7 @@ pub(crate) struct Preview {
     pub zoom: u8,
     pub original: bool,
     pub center: (u16, u16),
+    pub save: Option<Save>,
 }
 
 impl Preview {
@@ -64,6 +83,7 @@ impl Preview {
             zoom: 0,
             original: false,
             center: (500, 500),
+            save: None,
         }
     }
 }
@@ -115,7 +135,7 @@ impl Pictures {
                 Some(Remote::Failed(error)) => {
                     *picture = Picture::Missing(Arc::from(error.as_str()));
                 }
-                Some(Remote::Deferred) => {
+                Some(Remote::Deferred(_)) => {
                     *picture = Picture::Missing(Arc::from(Refusal::Exhausted.to_string()));
                 }
                 Some(Remote::Loading) | None => {}
@@ -128,10 +148,21 @@ impl Pictures {
         if let Some(entry) = found {
             entry.touched.set(self.tick);
         }
-        if found.is_none_or(|entry| matches!(entry.state, Remote::Deferred)) {
+        if found.is_none_or(|entry| matches!(entry.state, Remote::Deferred(_))) {
             self.wanted.borrow_mut().insert(digest.to_owned());
         }
         found.map(|entry| &entry.state)
+    }
+
+    pub(crate) fn retry(&mut self, digest: &str) {
+        if self
+            .remote
+            .get(digest)
+            .is_some_and(|entry| matches!(entry.state, Remote::Failed(_)))
+        {
+            self.remote.remove(digest);
+            self.wanted.borrow_mut().insert(digest.into());
+        }
     }
 
     pub(crate) fn scope(&mut self, session: Option<&str>) {
@@ -141,6 +172,12 @@ impl Pictures {
             self.sizes.borrow_mut().clear();
             graphics::retire();
         }
+    }
+
+    pub(crate) fn disconnected(&mut self) {
+        self.remote
+            .retain(|_, entry| !matches!(entry.state, Remote::Loading));
+        self.wanted.borrow_mut().clear();
     }
 
     pub(crate) fn loaded_for(
@@ -182,24 +219,31 @@ impl Pictures {
 
     pub(crate) fn take_wanted(&mut self) -> Vec<String> {
         self.tick += 1;
-        self.evict(REMOTE_BYTES - 1);
+        let wanted = std::mem::take(&mut *self.wanted.borrow_mut());
+        let required = wanted
+            .iter()
+            .filter_map(|digest| match self.remote.get(digest)?.state {
+                Remote::Deferred(bytes) => Some(bytes),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        self.evict(REMOTE_BYTES.saturating_sub(required));
         let loading = self
             .remote
             .values()
             .filter(|entry| matches!(entry.state, Remote::Loading))
             .count();
-        let room = self.held() < REMOTE_BYTES;
-        let wanted = std::mem::take(&mut *self.wanted.borrow_mut());
+        let remaining = REMOTE_BYTES.saturating_sub(self.held());
         let mut slots = LOADING.saturating_sub(loading);
         let mut next = Vec::new();
         for digest in wanted {
-            if self
-                .remote
-                .get(&digest)
-                .is_some_and(|entry| !matches!(entry.state, Remote::Deferred))
-            {
-                continue;
-            }
+            let required = match self.remote.get(&digest).map(|entry| &entry.state) {
+                Some(Remote::Deferred(bytes)) => *bytes,
+                Some(_) => continue,
+                None => 1,
+            };
+            let room = remaining >= required;
             let state = if room && slots > 0 {
                 slots -= 1;
                 next.push(digest.clone());
@@ -207,7 +251,7 @@ impl Pictures {
             } else if room {
                 continue;
             } else {
-                Remote::Deferred
+                Remote::Deferred(required)
             };
             self.remote.insert(
                 digest,
@@ -221,8 +265,20 @@ impl Pictures {
     }
 
     pub(crate) fn loaded(&mut self, digest: String, result: std::io::Result<Vec<u8>>) {
+        self.remote.remove(&digest);
         let state = match result {
-            Ok(bytes) => Remote::Ready(Image::new(Arc::from(bytes))),
+            Ok(bytes) if bytes.len() as u64 > Limits::DEFAULT.encoded => {
+                Remote::Failed("Image exceeds the attachment limit".into())
+            }
+            Ok(bytes) => {
+                let length = bytes.len() as u64;
+                self.evict(REMOTE_BYTES.saturating_sub(length));
+                if self.held() + length > REMOTE_BYTES {
+                    Remote::Deferred(length)
+                } else {
+                    Remote::Ready(Image::new(Arc::from(bytes)))
+                }
+            }
             Err(error) => Remote::Failed(error.to_string()),
         };
         self.remote.insert(
@@ -437,6 +493,43 @@ mod tests {
         }
         assert!(matches!(pictures.remote("extra"), Some(Remote::Loading)));
         assert!(pictures.held() <= REMOTE_BYTES);
+    }
+
+    #[test]
+    fn generated_image_rejects_remote_bytes_past_the_cache_budget() {
+        let mut pictures = Pictures::default();
+        pictures.scope(Some("ses_a"));
+        let size = Limits::DEFAULT.encoded as usize;
+        for digest in ["a", "b", "c", "d"] {
+            pictures.remote(digest);
+        }
+        assert_eq!(pictures.take_wanted(), ["a", "b", "c", "d"]);
+        for digest in ["a", "b", "c", "d"] {
+            assert!(pictures.loaded_for("ses_a", digest.into(), Ok(vec![0; size])));
+            assert!(pictures.held() <= REMOTE_BYTES);
+        }
+        assert!(matches!(pictures.remote("d"), Some(Remote::Deferred(_))));
+        assert!(pictures.take_wanted().is_empty());
+        pictures.remote("d");
+        assert_eq!(pictures.take_wanted(), ["d"]);
+    }
+
+    #[test]
+    fn generated_image_disconnect_drops_the_lost_read_not_an_existing_original() {
+        let mut pictures = Pictures::default();
+        pictures.scope(Some("ses_a"));
+        pictures.remote("first");
+        pictures.remote("second");
+        assert_eq!(pictures.take_wanted(), ["first", "second"]);
+        let bytes = png_bytes(&solid(2, 2, [1, 2, 3, 255]));
+        assert!(pictures.loaded_for("ses_a", "first".into(), Ok(bytes.clone())));
+        pictures.disconnected();
+        assert!(
+            matches!(pictures.remote("first"),Some(Remote::Ready(image)) if image.bytes()==bytes)
+        );
+        assert!(pictures.remote("second").is_none());
+        assert_eq!(pictures.take_wanted(), ["second"]);
+        assert!(pictures.take_wanted().is_empty());
     }
 
     #[test]

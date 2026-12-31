@@ -39,6 +39,11 @@ pub(crate) enum Op {
         session: String,
         digest: String,
     },
+    SaveImage {
+        serial: u64,
+        name: String,
+        image: Image,
+    },
     /// The task files the messages of a Session name.
     Tasks {
         serial: u64,
@@ -80,6 +85,23 @@ pub(crate) async fn perform(client: &Client, op: Op) -> (u64, io::Result<Domain>
                 .await
                 .map(Domain::Bytes),
         ),
+        Op::SaveImage {
+            serial,
+            name,
+            image,
+        } => {
+            let result = compio::runtime::spawn_blocking(move || {
+                write_copy(&downloads(), &name, image.bytes()).map(|path| {
+                    crate::wire::encode(json!(
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ))
+                })
+            })
+            .await
+            .map_err(io::Error::from)
+            .and_then(|result| result);
+            (serial, result)
+        }
         Op::Tasks { serial, session } => {
             let mut found = Vec::new();
             let result = crate::whole::read(client, &session, |step| {
@@ -118,11 +140,14 @@ pub(crate) struct FileRef {
     pub(crate) path: String,
     pub name: String,
     pub(crate) digest: Option<String>,
+    pub(crate) generated: Option<Arc<crate::attachment::Generated>>,
 }
 
 impl FileRef {
     pub(crate) fn source(&self) -> &str {
-        if self.digest.is_some() {
+        if self.generated.is_some() {
+            "Generated image"
+        } else if self.digest.is_some() {
             "Attachment"
         } else {
             self.path
@@ -136,6 +161,7 @@ impl FileRef {
 enum Target {
     Place(Place),
     File(FileRef),
+    Video(String),
     Result { message: String, call: String },
     Prompt,
     More(String),
@@ -222,6 +248,7 @@ enum Pending {
 #[derive(Debug)]
 pub(crate) struct State {
     stack: Vec<Level>,
+    pub(crate) video: Option<crate::video::Viewer>,
     viewer: Option<Viewer>,
     prompt: Option<String>,
     notice: Option<(String, bool)>,
@@ -230,7 +257,7 @@ pub(crate) struct State {
     interactive: bool,
 }
 
-fn downloads() -> PathBuf {
+pub(super) fn downloads() -> PathBuf {
     std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join("Downloads"))
         .filter(|path| path.is_dir())
@@ -278,6 +305,7 @@ pub(crate) fn open(app: &mut App) {
     ];
     app.modal = Modal::Files(Box::new(State {
         stack: vec![root],
+        video: None,
         viewer: None,
         prompt: None,
         notice: None,
@@ -287,12 +315,47 @@ pub(crate) fn open(app: &mut App) {
     }));
 }
 
+pub(crate) fn video(app: &App) -> Option<&crate::video::Viewer> {
+    let Modal::Files(state) = &app.modal else {
+        return None;
+    };
+    state.video.as_ref()
+}
+
+pub(crate) fn video_mut(app: &mut App) -> Option<&mut crate::video::Viewer> {
+    let Modal::Files(state) = &mut app.modal else {
+        return None;
+    };
+    state.video.as_mut()
+}
+
+pub(crate) fn open_video(app: &mut App, id: &str) {
+    if let Some(video) = crate::video::Viewer::open(app, id) {
+        open(app);
+        if let Modal::Files(state) = &mut app.modal {
+            state.video = Some(video);
+        }
+    } else {
+        app.status("Video unavailable in this Session", true);
+    }
+}
+
+pub(crate) fn close_video(app: &mut App) {
+    if let Modal::Files(state) = &mut app.modal {
+        state.video = None;
+        if state.stack.len() == 1 {
+            app.modal = Modal::None;
+        }
+    }
+}
+
 pub(crate) fn open_path(app: &mut App, path: &str) -> Option<Op> {
     let file = FileRef {
         session: session_id(app),
         name: base_name(path),
         path: path.to_owned(),
         digest: None,
+        generated: None,
     };
     open_file(app, file)
 }
@@ -300,6 +363,10 @@ pub(crate) fn open_path(app: &mut App, path: &str) -> Option<Op> {
 pub(crate) fn open_document(app: &mut App, file: &FileRef) -> Option<Op> {
     if app.id.as_ref() != Some(&file.session) || !documents(app).contains(file) {
         app.status("That document is no longer in this Session", true);
+        return None;
+    }
+    if let Some(image) = &file.generated {
+        crate::image_view::open(app, crate::pictures::Source::Generated(Arc::clone(image)));
         return None;
     }
     open_file(app, file.clone())
@@ -319,7 +386,7 @@ fn text(value: &Value, key: &str) -> Option<String> {
     value[key].as_str().map(str::to_owned)
 }
 
-fn size_label(size: Option<u64>) -> String {
+pub(crate) fn size_label(size: Option<u64>) -> String {
     match size {
         None => "size unknown".into(),
         Some(size) if size < 1024 => format!("{size} B"),
@@ -345,6 +412,9 @@ fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     match value {
         Value::String(text) => out.push(text),
         Value::Array(values) => values.iter().for_each(|value| strings(value, out)),
+        Value::Object(_)
+            if value["type"] == "tool"
+                && (crate::attachment::image_tool(value) || crate::video::tool(value)) => {}
         Value::Object(values) => values.values().for_each(|value| strings(value, out)),
         _ => {}
     }
@@ -392,6 +462,7 @@ fn task_entries<'a>(refs: impl Iterator<Item = &'a str>, owner: &str) -> Vec<Ent
                 path: full,
                 name: first.to_owned(),
                 digest: None,
+                generated: None,
             })
         };
         entries.push(Entry {
@@ -419,7 +490,21 @@ fn parts(messages: &[Value]) -> impl Iterator<Item = (&Value, &Value)> {
 }
 
 pub(crate) fn documents(app: &App) -> Vec<FileRef> {
-    linked(&session_id(app), &app.transcript.messages)
+    let mut files = linked(&session_id(app), &app.transcript.messages);
+    if let Some(session) = app.image_session() {
+        for message in &app.transcript.messages {
+            files.extend(
+                crate::attachment::generated(session, message).map(|image| FileRef {
+                    session: session.into(),
+                    name: image.name.clone(),
+                    path: image.name.clone(),
+                    digest: Some(image.digest.clone()),
+                    generated: Some(Arc::new(image)),
+                }),
+            );
+        }
+    }
+    files
 }
 
 pub(crate) fn linked(session: &str, messages: &[Value]) -> Vec<FileRef> {
@@ -430,6 +515,7 @@ pub(crate) fn linked(session: &str, messages: &[Value]) -> Vec<FileRef> {
             path: name.clone(),
             name,
             digest: Some(digest),
+            generated: None,
         })
         .collect::<Vec<_>>();
     let mut paths = std::collections::BTreeSet::new();
@@ -454,6 +540,7 @@ pub(crate) fn linked(session: &str, messages: &[Value]) -> Vec<FileRef> {
             name: base_name(path),
             path: path.to_owned(),
             digest: None,
+            generated: None,
         });
     }
     entries
@@ -464,7 +551,9 @@ fn artifact_entries(app: &App) -> Vec<Entry> {
         .into_iter()
         .map(|file| Entry {
             name: file.name.clone(),
-            meta: if file.digest.is_some() {
+            meta: if file.generated.is_some() {
+                "generated image"
+            } else if file.digest.is_some() {
                 "attachment"
             } else {
                 "written by this Session"
@@ -472,6 +561,15 @@ fn artifact_entries(app: &App) -> Vec<Entry> {
             .into(),
             target: Target::File(file),
         })
+        .chain(
+            crate::video::entries(app)
+                .into_iter()
+                .map(|(id, name, meta)| Entry {
+                    name,
+                    meta,
+                    target: Target::Video(id),
+                }),
+        )
         .collect()
 }
 
@@ -487,7 +585,11 @@ fn output(part: &Value) -> String {
 
 fn result_entries(app: &App) -> Vec<Entry> {
     let mut entries: Vec<Entry> = parts(&app.transcript.messages)
-        .filter(|(_, part)| part["state"]["status"] == "completed")
+        .filter(|(_, part)| {
+            part["state"]["status"] == "completed"
+                && !crate::attachment::image_tool(part)
+                && !crate::video::tool(part)
+        })
         .filter_map(|(message, part)| {
             Some(Entry {
                 name: text(part, "name")?,
@@ -619,6 +721,7 @@ impl State {
                     path: title.clone(),
                     name: title,
                     digest: None,
+                    generated: None,
                 })
             },
             body: Body::Text(body),
@@ -712,6 +815,17 @@ impl State {
 
     fn resolve(&mut self, app: &App, file: FileRef, purpose: Purpose) -> Option<Op> {
         self.notice = None;
+        if file
+            .generated
+            .as_ref()
+            .is_some_and(|image| !image.current(app))
+        {
+            self.notice = Some((
+                "This image is no longer available in this Session".into(),
+                true,
+            ));
+            return None;
+        }
         if purpose == Purpose::View {
             self.viewer = Some(Viewer {
                 meta: Meta::unknown(file.clone()),
@@ -876,7 +990,13 @@ impl State {
         let value = match result {
             Ok(value) => value,
             Err(error) => {
-                self.fail(pending, error.to_string());
+                let message = match &pending {
+                    Pending::Attachment { file, .. } if file.generated.is_some() => {
+                        "Could not read the original image".into()
+                    }
+                    _ => error.to_string(),
+                };
+                self.fail(pending, message);
                 return None;
             }
         };
@@ -885,9 +1005,24 @@ impl State {
                 self.notice = Some(("Invalid attachment response".into(), true));
                 return None;
             };
+            if let Some(original) = &file.generated
+                && (!original.current(app)
+                    || !original.matches(app, &Image::new(Arc::from(bytes.as_slice()))))
+            {
+                self.fail(
+                    Pending::Attachment { file, purpose },
+                    "The original image changed. Choose it again.".into(),
+                );
+                return None;
+            }
             let meta = Meta {
                 size: Some(bytes.len() as u64),
                 kind: "attachment".into(),
+                mime: file
+                    .generated
+                    .as_ref()
+                    .map_or("unknown", |image| image.mime())
+                    .into(),
                 ..Meta::unknown(file)
             };
             match purpose {
@@ -979,6 +1114,7 @@ impl State {
                                             path,
                                             name,
                                             digest: None,
+                                            generated: None,
                                         }),
                                     }
                                 })
@@ -1016,6 +1152,7 @@ impl State {
                                         path: child,
                                         name: name.clone(),
                                         digest: None,
+                                        generated: None,
                                     }),
                                     name,
                                 }
@@ -1216,7 +1353,30 @@ impl State {
     }
 
     fn copy(&mut self, app: &App) -> Option<Op> {
+        if matches!(
+            self.pending,
+            Some((
+                _,
+                Pending::Attachment {
+                    purpose: Purpose::Save,
+                    ..
+                }
+            ))
+        ) {
+            return None;
+        }
         let file = self.file()?;
+        if file
+            .generated
+            .as_ref()
+            .is_some_and(|image| !image.current(app))
+        {
+            self.notice = Some((
+                "This image is no longer available in this Session".into(),
+                true,
+            ));
+            return None;
+        }
         if let Some(viewer) = &self.viewer
             && let Some(bytes) = viewer.bytes.clone()
         {
@@ -1236,6 +1396,13 @@ impl State {
         match self.selected()?.target.clone() {
             Target::Place(place) => self.enter(app, place),
             Target::File(file) => self.resolve(app, file, Purpose::View),
+            Target::Video(id) => {
+                self.video = crate::video::Viewer::open(app, &id);
+                if self.video.is_none() {
+                    self.notice = Some(("Video unavailable in this Session".into(), true));
+                }
+                None
+            }
             Target::Prompt => {
                 self.prompt = Some(String::new());
                 None
@@ -1307,6 +1474,9 @@ impl State {
 
     fn handle(&mut self, app: &App, key: Key, size: (usize, usize)) -> (bool, Option<Op>) {
         let key = match key {
+            Key::Repeat(key) if matches!(*key, Key::Char('s' | 'o')) && self.prompt.is_none() => {
+                return (true, None);
+            }
             Key::Repeat(key) if *key != Key::Enter => *key,
             key => key,
         };
@@ -1330,6 +1500,7 @@ impl State {
                         name: base_name(&path),
                         path,
                         digest: None,
+                        generated: None,
                     };
                     return (true, self.resolve(app, file, Purpose::View));
                 }
@@ -1512,7 +1683,28 @@ pub(crate) fn list_directory(path: &str) -> (u64, Op) {
     )
 }
 
+pub(crate) fn save_image(preview: &mut crate::pictures::Preview, name: String, image: Image) -> Op {
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+    preview.save = Some(crate::pictures::Save::Pending(serial));
+    Op::SaveImage {
+        serial,
+        name,
+        image,
+    }
+}
+
 pub(crate) fn settle(app: &mut App, serial: u64, result: io::Result<Domain>) -> Option<Op> {
+    if let Modal::Image(preview) = &mut app.modal {
+        use crate::pictures::Save;
+        if preview.save == Some(Save::Pending(serial)) {
+            preview.save = Some(match result.and_then(crate::wire::decode) {
+                Ok(Value::String(name)) => Save::Saved(name),
+                Ok(_) => Save::Unconfirmed,
+                Err(error) => Save::Failed(format!("Could not save: {}", error.kind())),
+            });
+        }
+        return None;
+    }
     if matches!(app.modal, Modal::Tool(_)) {
         app.settle_folder(serial, result);
         return None;
@@ -1629,6 +1821,9 @@ fn empty_message(place: &Place) -> &'static str {
 }
 
 pub(crate) fn frame(app: &App, state: &State, (width, height): (usize, usize)) -> Frame {
+    if let Some(video) = &state.video {
+        return crate::video::frame(app, video, (width, height));
+    }
     let background = chrome::BACKGROUND;
     let mut lines: Vec<Line> = (0..height).map(|_| chrome::empty(width)).collect();
     if height < 6 || width < 20 {
@@ -1862,6 +2057,20 @@ fn view(
 ) {
     let background = chrome::BACKGROUND;
     let meta = &viewer.meta;
+    if meta
+        .file
+        .generated
+        .as_ref()
+        .is_some_and(|image| !image.current(app))
+    {
+        lines[3] = row(
+            "This image is no longer available in this Session",
+            chrome::ERROR,
+            background,
+            width,
+        );
+        return;
+    }
     let summary = if meta.kind == "app result" {
         "MCP app · Completed tool result".to_owned()
     } else {
@@ -2265,6 +2474,34 @@ mod tests {
             press(&mut app, Key::Char('f')),
             Some(Op::Launch("/work/app".into()))
         );
+    }
+
+    #[test]
+    fn generated_video_never_presents_provider_data_as_task_files_or_app_results() {
+        let message = json!({"type":"assistant","content":[
+            {"type":"text","text":"/home/me/.ycoding/data/tasks/ses_files/brief.md"},
+            {"type":"tool","id":"private","name":"video_gen","state":{"status":"completed",
+                "input":{"savePath":"/home/me/.ycoding/data/tasks/ses_files/private-copy.mp4"}}},
+            {"type":"tool","id":"private-call","name":"execute","state":{"status":"completed",
+                "input":{"code":"tools.video_gen('/home/me/.ycoding/data/tasks/ses_files/private-frame.png')"}}}
+        ]});
+        let mut found = Vec::new();
+        super::task_refs(&message, "ses_files", &mut found);
+        assert_eq!(found, ["brief.md"]);
+        let mut app = app(json!([message]));
+        assert!(root(&mut app, 3).is_none());
+        both(&app, &["No completed tool results"]);
+    }
+
+    #[test]
+    fn generated_image_does_not_publish_reference_paths_in_task_folders() {
+        let mut entries = Vec::new();
+        let message = json!({"type":"assistant","content":[
+            {"type":"tool","name":"read","state":{"input":{"path":"/u/.ycoding/data/tasks/ses_a/visible.txt"}}},
+            {"type":"tool","name":"image_gen","state":{"input":{"savePath":"/u/.ycoding/data/tasks/ses_a/private.png"}}}
+        ]});
+        super::task_refs(&message, "ses_a", &mut entries);
+        assert_eq!(entries, ["visible.txt"]);
     }
 
     #[test]

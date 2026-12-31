@@ -3,7 +3,7 @@ use super::engine::{
     EscalationPolicy, ExecutionPath, TypedAnswer, ValidatedAnswer,
 };
 use super::operations::Operation;
-use crate::tools::code_mode::Cancellation;
+use crate::{resources::recall::router, tools::code_mode::Cancellation};
 use futures_util::FutureExt;
 use ycoding_schema::{JsonValue, ObjectEncoder, session};
 
@@ -42,7 +42,113 @@ pub struct RecallAssessmentInput {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Proposal {
+    pub identity: String,
+    pub cohort: super::feedback::Cohort,
+    pub ranked: Vec<String>,
+    pub applied: bool,
+}
+
+pub(crate) struct LocalRecall<'a> {
+    pub scope: &'a str,
+    pub space: Option<&'a str>,
+    pub identity: &'a str,
+    pub intent: router::Intent,
+    pub choices: &'a [router::Evidence],
+    pub token_budget: usize,
+    pub max_items: usize,
+}
+
+pub(super) fn assess_local_recall(
+    feedback: &std::sync::Arc<super::feedback::Feedback>,
+    session: &session::Id,
+    input: LocalRecall<'_>,
+    cancellation: &Cancellation,
+) -> Option<Proposal> {
+    use super::feedback::{Decision, Settlement};
+    use crate::observability::retrieval::{LocalRerank, local_rerank};
+    let started = std::time::Instant::now();
+    let record = |status| local_rerank(started, input.choices.len(), status);
+    let skip = |status| {
+        record(status);
+        None
+    };
+    let Some(owner) = session.as_lossless().as_str() else {
+        return skip(LocalRerank::Fallback(router::Fallback::Invalid));
+    };
+    let cohort = feedback.local_recall_cohort(input.scope, input.space, input.intent);
+    if cancellation.is_cancelled() {
+        return skip(LocalRerank::Cancelled);
+    }
+    if feedback.off(&cohort) {
+        return skip(LocalRerank::PolicyOff);
+    }
+    if super::engine::in_decision_call() {
+        return skip(LocalRerank::Nested);
+    }
+    let deadline = started + router::LOCAL_LIMIT.min(RANKING_LIMIT);
+    let order = router::rerank(
+        input.intent,
+        input.choices,
+        input.token_budget,
+        input.max_items,
+        deadline,
+    );
+    let identity = format!(
+        "{}:{}:{}",
+        input.identity, input.token_budget, input.max_items
+    );
+    let settlement = match &order {
+        _ if cancellation.is_cancelled() => Settlement::Cancelled,
+        Err(router::Fallback::Timeout) => Settlement::Cancelled,
+        Err(router::Fallback::Invalid) => Settlement::Failed,
+        Err(_) => Settlement::Abstained,
+        Ok(_) => Settlement::Answered,
+    };
+    feedback.record(Decision {
+        identity: identity.clone(),
+        session: owner.to_owned(),
+        cohort: cohort.clone(),
+        settlement,
+        cached: false,
+        latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+        validation_failures: u32::from(settlement == Settlement::Failed),
+        escalated: false,
+        tokens: Some(0),
+        tokens_complete: true,
+    });
+    feedback.save_later();
+    let order = match order {
+        Ok(order) => order,
+        Err(reason) => return skip(LocalRerank::Fallback(reason)),
+    };
+    let applied = feedback.applies(owner, &cohort);
+    if cancellation.is_cancelled() {
+        return skip(LocalRerank::Cancelled);
+    }
+    if std::time::Instant::now() >= deadline {
+        return skip(LocalRerank::Fallback(router::Fallback::Timeout));
+    }
+    if feedback.off(&cohort) {
+        return skip(LocalRerank::PolicyOff);
+    }
+    let proposal = Proposal {
+        identity,
+        cohort,
+        applied,
+        ranked: order.into_iter().map(|index| index.to_string()).collect(),
+    };
+    record(if applied {
+        LocalRerank::Selected
+    } else {
+        LocalRerank::Shadow
+    });
+    Some(proposal)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecallAssessmentOutcome {
+    pub(crate) proposal: Option<Proposal>,
     pub selected_ids: Vec<String>,
     pub path: ExecutionPath,
     pub abstained: bool,
@@ -60,6 +166,7 @@ pub async fn assess_recall_candidates(
         .map(|candidate| candidate.id.clone())
         .collect::<Vec<_>>();
     let settled = |path, abstained| RecallAssessmentOutcome {
+        proposal: None,
         selected_ids: retrieved.clone(),
         path,
         abstained,
@@ -159,39 +266,29 @@ pub async fn assess_recall_candidates(
     if outcome.answers.values().any(ValidatedAnswer::uncertain) {
         return settled(ExecutionPath::Abstained, true);
     }
-    let ranking = json_string_vec(ranking);
-    let left_out = |order: &mut dyn Iterator<Item = &RecallCandidate>| {
-        let mut remaining = remaining;
-        let mut places = places;
-        let mut keys = Vec::new();
-        for item in order {
-            if places > 0 && item.estimated_tokens <= remaining {
-                places -= 1;
-                remaining -= item.estimated_tokens;
-            } else {
-                keys.extend(item.keys.iter().cloned());
-            }
+    let ranked = clear
+        .into_iter()
+        .map(|item| item.id)
+        .chain(json_string_vec(ranking))
+        .collect::<Vec<_>>();
+    let proposal = (input.workflow == RECALL).then(|| {
+        let cohort = basis.cohort(outcome.model.as_ref());
+        Proposal {
+            identity: basis.identity().to_owned(),
+            applied: engine.applies(session_id, &cohort),
+            cohort,
+            ranked: ranked.clone(),
         }
-        keys
-    };
-    let ranked_out = left_out(
-        &mut ranking
-            .iter()
-            .filter_map(|id| borderline.iter().find(|item| item.id == *id)),
-    );
-    let usual_out = left_out(&mut borderline.iter());
-    if input.workflow == RECALL
-        && !engine.ranks(session_id, &basis, &outcome, ranked_out, usual_out)
-    {
-        return settled(ExecutionPath::Deterministic, false);
-    }
+    });
+    let apply = proposal.as_ref().is_none_or(|value| value.applied);
     RecallAssessmentOutcome {
-        selected_ids: clear
-            .into_iter()
-            .map(|item| item.id)
-            .chain(ranking)
-            .collect(),
-        path: outcome.path,
+        proposal,
+        selected_ids: if apply { ranked } else { retrieved },
+        path: if apply {
+            outcome.path
+        } else {
+            ExecutionPath::Deterministic
+        },
         abstained: false,
     }
 }
@@ -711,4 +808,125 @@ fn json_string_vec(values: &[JsonValue]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use crate::resources::{
+        decision::feedback::{Feedback, Policy},
+        memory::document_snapshot,
+        recall::{
+            candidate::Query,
+            hybrid::{Calibration, Retriever},
+            index::Entry,
+            router::Intent,
+        },
+    };
+    use std::{
+        path::Path,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn local_recall_is_a_scoped_idempotent_shadow_without_a_provider() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/okf")
+            .canonicalize()
+            .unwrap();
+        let docs = document_snapshot(&source, Default::default(), chrono::Utc::now()).unwrap();
+        let target = docs.iter().find(|doc| doc.id == "memory").unwrap();
+        let index = Retriever::open(
+            None,
+            None,
+            Calibration {
+                bm25_floor: 0.0,
+                ..Default::default()
+            },
+        );
+        let entries = docs
+            .iter()
+            .map(|doc| Entry {
+                scope: doc.scope,
+                kind: doc.kind,
+                id: doc.id.clone(),
+                hash: doc.source.content_hash.clone(),
+            })
+            .collect::<Vec<_>>();
+        index
+            .sync(
+                &entries,
+                |entry| docs.iter().find(|doc| doc.id == entry.id).cloned(),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+        let result = index.search(&Query {
+            text: target.id.clone(),
+            limit: router::SHORTLIST,
+            ..Default::default()
+        });
+        let terms = router::Terms::new(&target.id);
+        let choices = result
+            .candidates
+            .iter()
+            .map(|c| {
+                let doc = docs.iter().find(|doc| doc.id == c.id).unwrap();
+                terms.evidence(
+                    c,
+                    &doc.fields.title,
+                    target.fields.relationships.contains(&c.id),
+                    false,
+                    doc.fields.body.len(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(choices.len() > 2 && choices.iter().any(router::Evidence::local));
+        let feedback = Arc::new(Feedback::default());
+        let intent = Intent::Relationship;
+        let scope = &target.source.content_hash;
+        let cohort = feedback.local_recall_cohort(scope, None, intent);
+        assert_ne!(
+            cohort,
+            feedback.local_recall_cohort(scope, None, Intent::Natural)
+        );
+        assert_ne!(
+            cohort,
+            feedback.local_recall_cohort(scope, Some(router::LOCAL_REVISION), intent)
+        );
+        assert_ne!(
+            cohort,
+            feedback.local_recall_cohort(&docs[0].source.content_hash, None, intent)
+        );
+        let session = session::Id::new(crate::platform::identifier("ses_").unwrap()).unwrap();
+        let input = || LocalRecall {
+            scope,
+            space: None,
+            identity: scope,
+            intent,
+            choices: &choices,
+            token_budget: usize::MAX,
+            max_items: 2,
+        };
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        assert!(assess_local_recall(&feedback, &session, input(), &cancelled).is_none());
+        assert!(feedback.rows().is_empty());
+        for _ in 0..2 {
+            if let Some(proposal) =
+                assess_local_recall(&feedback, &session, input(), &Cancellation::default())
+            {
+                assert!(!proposal.applied);
+                assert_eq!(proposal.cohort, cohort);
+                assert_eq!(proposal.ranked[0], "0");
+            }
+        }
+        let rows = feedback.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].decisions, 1);
+        assert_eq!(rows[0].policy, Policy::Trial);
+        assert_eq!(rows[0].ranked.sessions, 0);
+        assert_eq!(rows[0].tokens, 0);
+        assert!(!feedback.report().contains(scope));
+    }
 }

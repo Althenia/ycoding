@@ -61,6 +61,7 @@ pub struct UsageData {
     pub source_revision: String,
     pub as_of: NonNegativeInt,
     pub(super) aggregates: Arc<UsageAggregates>,
+    pub(super) feature_digest: Option<[u8; 32]>,
 }
 
 impl std::ops::Deref for UsageData {
@@ -92,6 +93,7 @@ pub struct UsageCost {
     pub tokens: [Decimal; 5],
     pub known: Decimal,
     pub priced: i64,
+    pub partial: i64,
     pub unpriced: i64,
     pub catalog: bool,
 }
@@ -125,6 +127,7 @@ impl Default for UsageData {
             source_revision: String::new(),
             as_of: NonNegativeInt::new(0).expect("nonnegative time"),
             aggregates: Arc::default(),
+            feature_digest: None,
         }
     }
 }
@@ -507,6 +510,16 @@ impl Stage {
         self.candidate = Some((build, fence, UsageData::default()));
         Ok(build)
     }
+    pub(super) fn features(&mut self, build: UsageBuild, digest: [u8; 32]) -> Result<(), Error> {
+        let (_, _, data) = self
+            .candidate
+            .as_mut()
+            .filter(|(id, _, _)| *id == build)
+            .ok_or(Error::Invalid)?;
+        data.feature_digest = Some(digest);
+        Ok(())
+    }
+
     pub(super) fn reuse(&mut self, build: UsageBuild) -> Result<bool, Error> {
         let next = self.candidate(build)?;
         let Some(active) = &self.active else {
@@ -661,10 +674,36 @@ impl Stage {
                 .digests = Some(hashes);
         }
         let (source, pricing) = data.digests.as_ref().ok_or(Error::Invalid)?;
-        let source = format!(
-            "native-usage-4-{}-{}-{source}",
-            fence.delivery.source_generation, fence.delivery.order
-        );
+        let bound = data.feature_digest.map(|feature_digest| {
+            let mut digest = crate::digest::Digest::new();
+            digest.update(source.as_bytes());
+            digest.update(&feature_digest);
+            digest.finish()
+        });
+        let source = if let Some(previous) = &self.active
+            && previous.revocation == revocation
+            && previous.fence.delivery.privacy == fence.delivery.privacy
+            && previous.fence.delivery.source_generation == fence.delivery.source_generation
+            && previous.data.feature_digest == data.feature_digest
+            && previous
+                .data
+                .digests
+                .as_ref()
+                .is_some_and(|(old, _)| old == source)
+            && previous
+                .fence
+                .source_versions
+                .same_accounting_inputs(&fence.source_versions)
+        {
+            previous.data.source_revision.clone()
+        } else {
+            format!(
+                "native-usage-4-{}-{}-{}",
+                fence.delivery.source_generation,
+                fence.delivery.order,
+                bound.as_ref().unwrap_or(source)
+            )
+        };
         data.revision = format!("{source}-{pricing}").into();
         data.source_revision = source;
         data.as_of = NonNegativeInt::new(now).map_err(|_| Error::Invalid)?;

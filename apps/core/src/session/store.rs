@@ -34,6 +34,14 @@ pub struct Service {
 }
 
 impl Service {
+    pub fn for_refinement(client: Client) -> Self {
+        Self {
+            index: SessionIndex::for_client(&client),
+            pipeline: ReadPipeline::for_refinement(&client),
+            client,
+        }
+    }
+
     pub fn new(client: Client) -> Self {
         let index = SessionIndex::for_client(&client);
         let pipeline = ReadPipeline::for_client(&client);
@@ -155,6 +163,14 @@ impl Service {
                         );
                     }
                     return Ok(existing);
+                }
+                if let Some(target) = &row.target_session_id
+                    && ycoding_store::session::deleted(tx, target)?
+                {
+                    return Err(tx.reject(Error::Domain {
+                        kind: "aggregate_deleted",
+                        message: "The target Session was deleted",
+                    }));
                 }
                 ExternalInvocationTable::insert(tx, &row)?;
                 Ok(row)
@@ -444,9 +460,120 @@ impl Service {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use futures_util::FutureExt as _;
+
+    pub(crate) async fn refinement_session() -> (ycoding_store::Store, Service, session::Info) {
+        use crate::platform::{git, project_identity};
+        use ycoding_store::{Metadata, Options, Store, native, project::Project};
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new(crate::platform::random().unwrap(), 1),
+        )
+        .unwrap();
+        let trial = Service::for_refinement(store.client());
+        let id = session::Id::new(crate::platform::identifier("ses_").unwrap()).unwrap();
+        let repository = crate::exec::spawn_blocking(|| {
+            project_identity::resolve(
+                &git::Service::new(1024 * 1024),
+                &std::env::current_dir().unwrap(),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let project = ycoding_schema::project::Id::new(repository.id).unwrap();
+        let location = ycoding_schema::location::Ref {
+            directory: ycoding_schema::schema::AbsolutePath::new(
+                repository.directory.to_str().unwrap(),
+            )
+            .unwrap(),
+            workspace_id: None,
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        trial
+            .record_project(
+                Project {
+                    id: project.as_lossless().clone(),
+                    worktree: location.directory.as_lossless().clone(),
+                    vcs: repository.vcs.map(|vcs| vcs.kind.as_str().into()),
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: now,
+                    time_updated: now,
+                    time_initialized: None,
+                    sandboxes: Vec::new(),
+                    commands: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let created = trial
+            .create(NewEvent {
+                id: crate::platform::identifier("evt_").unwrap().into(),
+                aggregate_id: id.as_lossless().clone(),
+                created: now,
+                type_: "session.created.2".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", &id)
+                    .field("projectID", &project)
+                    .field("scope", &session::Scope::Bound)
+                    .field("location", &location)
+                    .field("title", "Harness² local refinement")
+                    .field("created", &(now as f64))
+                    .finish(),
+            })
+            .await
+            .unwrap();
+        (store, trial, created)
+    }
+
+    #[compio::test]
+    async fn refinement_shares_committed_session_state_without_booting_read_maintenance() {
+        let (store, trial, created) = refinement_session().await;
+        let id = created.id.clone();
+        assert_eq!(trial.get_async(&id).await.unwrap(), Some(created));
+        assert!(
+            trial
+                .change(&id, crate::session::lifecycle::Change::Archive)
+                .await
+                .unwrap()
+        );
+        assert!(trial.get_cached(&id).unwrap().unwrap().archived);
+        assert!(trial.pipeline.sync().await.is_err());
+        assert!(trial.pipeline.reconcile_directories().await.is_err());
+        assert!(trial.pipeline.workspaces().unwrap().is_none());
+        let ordinary = Service::new(store.client());
+        assert!(Arc::ptr_eq(&ordinary.index, &trial.index));
+        assert!(Arc::ptr_eq(
+            &ordinary.pipeline,
+            &ReadPipeline::for_client(&store.client())
+        ));
+        assert!(
+            !Arc::ptr_eq(&ordinary.pipeline, &trial.pipeline),
+            "trial attached the ordinary projection worker"
+        );
+        assert!(trial.pipeline.workspaces().unwrap().is_none());
+        assert!(ordinary.get_cached(&id).unwrap().unwrap().archived);
+        assert!(
+            trial
+                .change(&id, crate::session::lifecycle::Change::RemoveFromWorkspace)
+                .await
+                .unwrap()
+        );
+        let archived = ordinary.get_cached_async(&id).await.unwrap().unwrap();
+        assert!(archived.archived && archived.removed.is_some());
+        assert_eq!(
+            trial.get_async(&id).await.unwrap().as_ref(),
+            Some(&archived.info)
+        );
+        store.shutdown().unwrap();
+    }
 
     #[compio::test]
     async fn async_point_lookup_reuses_the_index_and_rejects_a_closed_store() {
