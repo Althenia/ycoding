@@ -607,10 +607,18 @@ impl Desktop {
                     view::visible(&state.system, state.connection.revision()),
                 );
                 let name = crate::model_picker::display_name(&catalog.items, item);
+                if item.identity.provider_id == "grok" {
+                    return view::safe_text(&name);
+                }
                 view::safe_text(&format!("{provider}/{name}"))
             })
             .or_else(|| {
                 choice.map(|choice| {
+                    if choice.identity.provider_id == "grok" {
+                        return view::safe_text(&ycoding_schema::model::grok_display_name(
+                            &choice.identity.id,
+                        ));
+                    }
                     let provider = management::provider_display_name(
                         &choice.identity.provider_id,
                         view::visible(&state.system, state.connection.revision()),

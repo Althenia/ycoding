@@ -4596,7 +4596,29 @@ async fn window_loop(
                                 view.priority_managing.remove(&(revision, session_id, kind));
                                 continue;
                             }
+                            if kind == PriorityControl::Delete {
+                                view.cancel_refresh(&mut pending_reads);
+                                view.cancel_image();
+                                view.cancel_artifact();
+                                view.pending_input_request =
+                                    view.pending_input_request.wrapping_add(1);
+                                view.attachment_request = view.attachment_request.wrapping_add(1);
+                                if let Some(job) = view.attachment_job.take() {
+                                    job.abort();
+                                }
+                                view.selected = None;
+                                lock(&view.live_overlay).clear_session(&session_id);
+                                view.scenario_epoch
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                pending_reads.rail = true;
+                                pending_reads.page = true;
+                            }
                             update(&snapshot, |state| {
+                                if kind == PriorityControl::Delete {
+                                    clear_chat(state);
+                                    clear_session_action(state);
+                                    state.page = ui::Page::Sessions;
+                                }
                                 state.session_action.note = None;
                                 state.session_action.started =
                                     state.session_action.started.wrapping_add(1);
@@ -5069,15 +5091,19 @@ async fn window_loop(
                             let state = snapshot.edit(&mut current);
                             if !same_source {
                                 state.deleted.clear();
+                                state.deleting.clear();
                             }
-                            let interrupted = std::mem::take(&mut state.deleting);
+                            for pending in state.deleting.values_mut() {
+                                pending.revision = ready.revision;
+                            }
+                            let interrupted = state.deleting.keys().cloned().collect::<Vec<_>>();
                             if !interrupted.is_empty() {
                                 state.notice = Some("Deletion unconfirmed after reconnect.".into());
                             }
                             interrupted
                         };
                         if same_source {
-                            for session_id in uncertain.into_keys() {
+                            for session_id in uncertain {
                                 check_deleted(&workspace, &mut jobs, ready.revision, session_id);
                             }
                         }
@@ -6268,7 +6294,9 @@ async fn window_loop(
                                     WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_)
                                 );
                                 update(&snapshot, |state| {
-                                    restore_deleting(state, revision, &session_id);
+                                    if !uncertain {
+                                        restore_deleting(state, revision, &session_id);
+                                    }
                                     state.notice = Some(if uncertain {
                                         format!("Deletion unconfirmed: {error}")
                                     } else {
@@ -6277,6 +6305,15 @@ async fn window_loop(
                                 });
                                 if uncertain {
                                     check_deleted(&workspace, &mut jobs, revision, session_id);
+                                } else if view.selected.is_none()
+                                    && lock(&snapshot).page == ui::Page::Sessions
+                                {
+                                    open_session(
+                                        &mut view,
+                                        &snapshot,
+                                        &mut pending_reads,
+                                        session_id,
+                                    );
                                 }
                             }
                         }
@@ -6435,6 +6472,13 @@ async fn window_loop(
                     session_id,
                     removed,
                 })) => {
+                    if removed.is_none() && workspace.revision() == Some(revision) {
+                        update(&snapshot, |state| {
+                            if state.deleting.contains_key(&session_id) {
+                                state.notice = Some("Deletion unconfirmed. Reconnect to check the original Session. No new deletion was sent.".into());
+                            }
+                        });
+                    }
                     if let Some(permanent) = removed
                         && workspace.revision() == Some(revision)
                     {
@@ -7988,7 +8032,12 @@ fn open_session_with_project(
 ) {
     let deletion_started = {
         let state = lock(snapshot);
-        state.deleted.contains(&session_id) || state.deleting.contains_key(&session_id)
+        state.deleted.contains(&session_id)
+            || state.deleting.contains_key(&session_id)
+            || state
+                .deleting
+                .values()
+                .any(|pending| pending.rows.iter().any(|(_, row)| row.id == session_id))
     };
     if deletion_started {
         return;
@@ -10261,8 +10310,6 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.connection.phase = phase;
         state.connection.cause = cause;
         if !reconnecting {
-            state.deleted.clear();
-            state.deleting.clear();
             state.sessions = ui::Read::Unavailable;
             state.sessions_boundary = None;
             state.sessions_error = None;
@@ -13353,6 +13400,13 @@ fn finish_deleting(view: &mut View, snapshot: &Snapshot, revision: Revision, id:
         }
         let own = state.deleting.contains_key(id);
         retire_deleted(state, revision, id);
+        if own
+            && state.notice.as_deref().is_some_and(|notice| {
+                notice == "Deleting Session…" || notice.starts_with("Deletion unconfirmed")
+            })
+        {
+            state.notice = Some("Session deleted.".into());
+        }
         let gone = |id: &str| state.deleted.iter().any(|key| key == id);
         if state
             .companion

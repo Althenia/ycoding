@@ -126,9 +126,8 @@ fn failure(error: Error) -> Failure {
         Error::InvalidConsent => Failure::Invalid("Invalid telemetry consent".into()),
         Error::InvalidCursor => Failure::InvalidCursor("Invalid telemetry cursor".into()),
         Error::InvalidLimit => Failure::Invalid("Invalid telemetry limit".into()),
-        Error::Storage | Error::Derived => {
-            Failure::Unavailable("Telemetry store unavailable".into())
-        }
+        Error::Storage => Failure::Unavailable("Telemetry store unavailable".into()),
+        Error::Derived => Failure::Unavailable("Telemetry analytics unavailable".into()),
     }
 }
 fn invalid_sample() -> Failure {

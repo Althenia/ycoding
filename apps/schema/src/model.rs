@@ -27,6 +27,44 @@ fn headers(v: &JsonValue, p: &JsonPath) -> Result<crate::JsonObject, DecodeError
 pub type Id = LosslessString;
 pub type VariantId = LosslessString;
 pub type Family = LosslessString;
+
+pub fn grok_display_name(id: &str) -> String {
+    let Some(rest) = id.strip_prefix("grok-") else {
+        return id.to_owned();
+    };
+    let (version, suffix) = rest.split_once('-').unwrap_or((rest, ""));
+    if rest.ends_with('-')
+        || version
+            .split('.')
+            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return id.to_owned();
+    }
+    let mut label = format!("Grok {version}");
+    for part in suffix.split_terminator('-') {
+        let word = match part {
+            "fast" => "Fast",
+            "mini" => "Mini",
+            "latest" => "Latest",
+            "beta" => "Beta",
+            "reasoning" => "Reasoning",
+            "non" => "Non",
+            "multi" => "Multi",
+            "agent" if label.ends_with(" Multi") => {
+                label.push_str("-Agent");
+                continue;
+            }
+            date if matches!(date.len(), 2 | 4 | 8) && date.bytes().all(|b| b.is_ascii_digit()) => {
+                date
+            }
+            _ => return id.to_owned(),
+        };
+        label.push(' ');
+        label.push_str(word);
+    }
+    label
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Daybreak(pub LosslessString);
 #[derive(Clone, Debug, PartialEq)]

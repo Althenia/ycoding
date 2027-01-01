@@ -71,6 +71,61 @@ async fn empty_host_reports_disabled_media_fails_closed_and_releases_without_cyc
     let weak = host.inner_weak();
 
     assert!(!host.capabilities().private_playback);
+    assert!(!host.has_system_voice());
+    assert!(!host.has_active_call());
+    assert!(!host.has_active_private_call());
+    let diag = host.diagnostics();
+    assert!(!diag.private_playback);
+    assert!(!diag.system_voice);
+    assert_eq!(diag.media_owner, None);
+    assert_eq!(diag.private_meet_tab.status, "no_private_output");
+    assert!(!diag.visible_meet_bot.available);
+    assert_eq!(diag.visible_meet_bot.status, "not_configured");
+    assert_eq!(diag.discord_voice.status, "missing_helper");
+    assert_eq!(diag.active_call_id, None);
+    assert!(host.cached_partials().is_empty());
+    assert!(host.last_outcome().is_none());
+    assert_eq!(
+        host.register_private_media("", None, None)
+            .err()
+            .map(|err| err.code),
+        Some("media_owner")
+    );
+    assert_eq!(
+        host.register_private_media("client-a", None, None)
+            .err()
+            .map(|err| err.code),
+        Some("media_empty")
+    );
+    let mut tab_profile = Profile::system();
+    tab_profile.id = "google_default".into();
+    tab_profile.provider = "google".into();
+    tab_profile.model = "gemini-4-live".into();
+    tab_profile.voice = "Charon".into();
+    tab_profile.account = "default".into();
+    tab_profile.kind = "builtin".into();
+    tab_profile.preferences.language = "en".into();
+    let tab_request = RouteRequest {
+        surface: SurfaceMode::PrivateMeetTab,
+        participation: ParticipationMode::Copilot,
+        audience: Audience::Private,
+        target: Target::Tab,
+        profile: tab_profile,
+        consent: ConsentGrant {
+            processing: ScopeGrant::granted(now_ms() + 600_000),
+            ..ConsentGrant::default()
+        },
+        reviewed: true,
+        reviewed_context: String::new(),
+        owner_allowed_all_speech: false,
+        meeting_id: None,
+    };
+    assert_eq!(
+        host.prepare_route(tab_request.clone())
+            .err()
+            .map(|e| e.code),
+        Some("host_unavailable")
+    );
     assert_eq!(host.pending_room(), None);
     assert!(!host.has_pending_room().unwrap());
     assert_eq!(host.event_cursor(), 0);
@@ -188,8 +243,143 @@ async fn empty_host_reports_disabled_media_fails_closed_and_releases_without_cyc
     );
 
     host.shutdown().unwrap();
+    let stopped = host.diagnostics();
+    assert_eq!(stopped.private_meet_tab.status, "shutdown");
+    assert_eq!(stopped.visible_meet_bot.status, "shutdown");
+    assert_eq!(stopped.discord_voice.status, "shutdown");
+    assert!(!stopped.private_playback);
+    assert!(!stopped.system_voice);
+    assert_eq!(stopped.media_owner, None);
+    assert_eq!(
+        host.register_private_media("client-a", None, None)
+            .err()
+            .map(|err| err.code),
+        Some("shutdown")
+    );
+    assert_eq!(
+        host.prepare_route(tab_request).err().map(|e| e.code),
+        Some("shutdown")
+    );
     drop(host);
     assert_eq!(weak.strong_count(), 0);
+    store.shutdown().unwrap();
+}
+
+#[compio::test]
+async fn diagnostics_distinguish_unconfigured_relative_and_incomplete_routes() {
+    struct UnavailableSink {
+        cancelled: Arc<AtomicBool>,
+    }
+    impl PrivateAudioSink for UnavailableSink {
+        fn write(&self, _pcm: &[i16], _cancel: &Cancellation) -> Result<()> {
+            Err(Error::new("host_unavailable", "No local audio device."))
+        }
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    let dir = TempDir::new("diagnostics");
+    let db = open_meeting_db(dir.path());
+    let (store, creds) = open_empty_cred_store();
+
+    let options = Options {
+        meet: Some(yecho_sdk::meet::Config::default()),
+        discord: Some(yecho_sdk::discord::Config {
+            helper_dir: Some(PathBuf::from("relative/discord-voice")),
+            ..yecho_sdk::discord::Config::default()
+        }),
+    };
+
+    let host = YechoHost::open_with(
+        dir.path().to_path_buf(),
+        db.clone(),
+        Some(creds),
+        None,
+        None,
+        options,
+    )
+    .unwrap();
+
+    let diag = host.diagnostics();
+    assert!(!diag.visible_meet_bot.available);
+    assert_eq!(diag.visible_meet_bot.status, "missing_credential");
+    assert!(!diag.discord_voice.available);
+    assert_eq!(diag.discord_voice.status, "invalid_helper_path");
+
+    let empty_helper = dir.path().join("discord-empty");
+    fs::create_dir(&empty_helper).unwrap();
+    host.configure(Options {
+        meet: Some(yecho_sdk::meet::Config::default()),
+        discord: Some(yecho_sdk::discord::Config {
+            helper_dir: Some(empty_helper),
+            ..yecho_sdk::discord::Config::default()
+        }),
+    })
+    .unwrap();
+    let diag = host.diagnostics();
+    assert!(!diag.discord_voice.available);
+    assert_eq!(diag.discord_voice.status, "missing_helper");
+
+    let unverified_helper = dir.path().join("discord-unverified");
+    fs::create_dir_all(unverified_helper.join("src")).unwrap();
+    for rel in [
+        DISCORD_NODE,
+        "SHA256SUMS.json",
+        "src/cli.ts",
+        "package.json",
+    ] {
+        fs::write(unverified_helper.join(rel), b"").unwrap();
+    }
+    let unverified_cfg = yecho_sdk::discord::Config {
+        helper_dir: Some(unverified_helper),
+        ..yecho_sdk::discord::Config::default()
+    };
+    host.configure(Options {
+        meet: Some(yecho_sdk::meet::Config::default()),
+        discord: Some(unverified_cfg.clone()),
+    })
+    .unwrap();
+    let diag = host.diagnostics();
+    assert!(!diag.discord_voice.available);
+    assert_eq!(diag.discord_voice.status, "present_unprobed");
+    assert!(host.probe_discord(&unverified_cfg).is_err());
+    let diag = host.diagnostics();
+    assert!(!diag.discord_voice.available);
+    assert_eq!(diag.discord_voice.status, "probe_failed");
+
+    host.configure(Options::default()).unwrap();
+    let diag = host.diagnostics();
+    assert_eq!(diag.visible_meet_bot.status, "not_configured");
+    assert_eq!(diag.discord_voice.status, "missing_helper");
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let sink = Arc::new(UnavailableSink {
+        cancelled: cancelled.clone(),
+    });
+    let lease = host
+        .register_private_media("client-a", Some(sink.clone()), None)
+        .unwrap();
+    assert!(host.capabilities().private_playback);
+    assert_eq!(host.diagnostics().private_meet_tab.status, "ready");
+    assert_eq!(host.diagnostics().media_owner.as_deref(), Some("client-a"));
+    assert_eq!(
+        host.register_private_media("client-b", Some(sink), None)
+            .err()
+            .map(|e| e.code),
+        Some("media_busy")
+    );
+    lease.release();
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(!host.capabilities().private_playback);
+    assert_eq!(
+        host.diagnostics().private_meet_tab.status,
+        "no_private_output"
+    );
+    assert_eq!(host.diagnostics().media_owner, None);
+
+    host.shutdown().unwrap();
+    db.close().await.unwrap();
     store.shutdown().unwrap();
 }
 
@@ -428,6 +618,70 @@ fn route_validation_rejects_system_voice_public_tab_and_missing_consent() {
         expect_route_err(validate_route(expired_retention)).code,
         "retention_expired"
     );
+
+    let mut bad_meet = system_tab.clone();
+    bad_meet.surface = SurfaceMode::VisibleMeetBot;
+    bad_meet.target = Target::Meet {
+        url: "https://meet.google.com/not-a-valid-code".into(),
+    };
+    assert_eq!(expect_route_err(validate_route(bad_meet)).code, "meet_url");
+
+    let mut bad_discord = system_tab.clone();
+    bad_discord.surface = SurfaceMode::DiscordVoice;
+    bad_discord.target = Target::Discord {
+        guild_id: "12345678901234567".into(),
+        channel_id: "12345678901234567".into(),
+    };
+    assert_eq!(
+        expect_route_err(validate_route(bad_discord)).code,
+        "discord_target"
+    );
+
+    let mut unreviewed_meet = system_tab.clone();
+    unreviewed_meet.surface = SurfaceMode::VisibleMeetBot;
+    unreviewed_meet.target = Target::Meet {
+        url: "https://meet.google.com/abc-defg-hij".into(),
+    };
+    assert_eq!(
+        expect_route_err(validate_route(unreviewed_meet)).code,
+        "review_required"
+    );
+
+    let mut private_audience_discord = system_tab.clone();
+    private_audience_discord.surface = SurfaceMode::DiscordVoice;
+    private_audience_discord.participation = ParticipationMode::AddressedParticipant;
+    private_audience_discord.audience = Audience::Private;
+    private_audience_discord.reviewed = true;
+    private_audience_discord.target = Target::Discord {
+        guild_id: "12345678901234567".into(),
+        channel_id: "12345678901234568".into(),
+    };
+    assert_eq!(
+        expect_route_err(validate_route(private_audience_discord)).code,
+        "audience_mismatch"
+    );
+
+    let mut all_speech = system_tab.clone();
+    all_speech.surface = SurfaceMode::VisibleMeetBot;
+    all_speech.participation = ParticipationMode::AllEligibleParticipant;
+    all_speech.audience = Audience::PublicRoom;
+    all_speech.reviewed = true;
+    all_speech.target = Target::Meet {
+        url: "https://meet.google.com/abc-defg-hij".into(),
+    };
+    assert_eq!(
+        expect_route_err(validate_route(all_speech)).code,
+        "addressed_only_required"
+    );
+
+    assert!(looks_like_discord_target("discord:12345678901234567"));
+    assert!(looks_like_discord_target(
+        "https://discord.com/channels/12345678901234567/12345678901234568"
+    ));
+    assert!(looks_like_discord_target("12345678901234567"));
+    assert!(!looks_like_discord_target(
+        "https://meet.google.com/abc-defg-hij"
+    ));
 }
 
 #[compio::test]

@@ -12,6 +12,32 @@ gate = runpy.run_path(str(Path(__file__).with_name("feature-coverage.py")))
 
 
 class CombinedRegistries(unittest.TestCase):
+    def test_real_journey_rollups_distinguish_session_removal_from_other_deletes(self):
+        inventory, tables = gate["discover"]()
+        self.assertEqual(inventory.errors, [])
+        operations = gate["wire_operations"]()
+        rows = gate["reconciliation_rows"](inventory, tables, operations)
+        rules = dict(gate["JOURNEY_RULES"])
+        for key, expected in {
+            "v5.session.remove": True, "session.remove": True, "web.dialog.delete_session": True,
+            "desktop.palette.session_delete": True, "tui.binding.session_delete": True,
+            "v5.session.archive": False, "tui.binding.input_delete": False,
+            "v5.session.delete_message": False, "action.memory.delete": False,
+        }.items():
+            self.assertIn(key, inventory.features)
+            with self.subTest(feature=key):
+                self.assertEqual(gate["matches_journey"](key, rules["delete"]), expected)
+        for key, name in [("v5.session.archive", "archive"), ("v5.session.unarchive", "archive"),
+                          ("action.video_gen.cancel", "media"), ("tool.image_gen", "media"),
+                          ("action.subagent_control.cancel", "orchestration"), ("session.older", "history")]:
+            self.assertIn(key, inventory.features)
+            self.assertTrue(gate["matches_journey"](key, rules[name]), key)
+        families = [row for row in rows if row[0] == "journey_group"]
+        self.assertEqual(sum(int(row[2]) for row in families), len(inventory.features))
+        for i, state in enumerate(("instrumented", "unknown", "uninstrumented"), 3):
+            self.assertEqual(sum(int(row[i]) for row in families),
+                             sum(item.coverage == state for item in inventory.features.values()))
+
     def scan(self, *names):
         inventory = gate["Inventory"]()
         for name in names:

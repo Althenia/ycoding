@@ -1390,11 +1390,15 @@ pub(crate) fn empty_model(
     provider: provider::Id,
     id: LosslessString,
 ) -> Result<model::Info, models_dev::Error> {
+    let name = match (provider.0.as_str(), id.as_str()) {
+        (Some(auth::grok::INTEGRATION), Some(id)) => model::grok_display_name(id).encode(),
+        _ => id.encode(),
+    };
     Ok(model::Info::decode(&object(&[
         ("providerID", provider.encode()),
         ("id", id.encode()),
         ("modelID", id.encode()),
-        ("name", id.encode()),
+        ("name", name),
         (
             "capabilities",
             object(&[

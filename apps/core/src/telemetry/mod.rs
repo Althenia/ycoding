@@ -252,6 +252,9 @@ impl Service {
                         Bound::Unbounded,
                         excess.min(128),
                     )?;
+                    if page.is_empty() {
+                        return Err(ycoding_store::Error::Rejected("inconsistent latency count"));
+                    }
                     for row in &page {
                         resources::LatencyTable::expire(
                             tx,
@@ -324,9 +327,9 @@ impl Service {
         }
         self.store
             .analytics()
-            .map_err(|_| Error::Storage)?
+            .map_err(|error| Error::from(PruningError::Analytics(error)))?
             .fence(snapshot)
-            .map_err(|_| Error::Storage)?;
+            .map_err(|error| Error::from(PruningError::Analytics(error)))?;
         Ok(page)
     }
     pub async fn prune(&self) -> Result<(), PruningError> {

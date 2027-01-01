@@ -111,6 +111,10 @@ fn server_reason(error: &v5::TypedPayload) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+fn missing_session(error: &v5::TypedPayload) -> bool {
+    error.type_name == "ycoding.v5.SessionNotFoundError" && refused_change(error)
+}
+
 fn refused_change(error: &v5::TypedPayload) -> bool {
     matches!(
         error.type_name.strip_prefix("ycoding.v5."),
@@ -513,6 +517,7 @@ struct Connection {
     live: [Vec<String>; 2],
     pending: HashSet<(Revision, &'static str, String, String)>,
     deletions: std::collections::BTreeMap<String, String>,
+    deletion_source: Option<(url::Url, String)>,
 }
 
 pub(crate) struct PendingClaim<'a> {
@@ -595,15 +600,13 @@ impl Workspace {
         if revision <= state.revision {
             return Err(WorkspaceError::NotSent(CHANGED));
         }
-        if client.snapshot_source().is_none()
-            || state
-                .lease
-                .as_ref()
-                .and_then(|old| old.client.snapshot_source())
-                != client.snapshot_source()
-        {
+        let source = client
+            .snapshot_source()
+            .map(|(origin, epoch)| (origin.clone(), epoch.to_owned()));
+        if source.is_none() || source != state.deletion_source {
             state.deletions.clear();
         }
+        state.deletion_source = source;
         if let Some(previous) = state.lease.take() {
             previous.cancel.cancel();
         }
@@ -889,6 +892,11 @@ impl Workspace {
         let success = match result.outcome {
             Some(v5::result::Outcome::Success(success)) => success,
             Some(v5::result::Outcome::Error(error))
+                if matching && name == "session.remove" && missing_session(&error) =>
+            {
+                return Err(WorkspaceError::SessionRemoved);
+            }
+            Some(v5::result::Outcome::Error(error))
                 if matching && (name.starts_with("meeting.") || name == "session.switchAgent") =>
             {
                 let payload = domain_json::decode(&error.type_name, &error.payload)
@@ -903,9 +911,7 @@ impl Workspace {
                 )));
             }
             Some(v5::result::Outcome::Error(error))
-                if matching
-                    && name == "session.get"
-                    && error.type_name == "ycoding.v5.SessionNotFoundError" =>
+                if matching && name == "session.get" && missing_session(&error) =>
             {
                 return Err(WorkspaceError::SessionRemoved);
             }
@@ -1465,13 +1471,19 @@ impl Workspace {
                 state.deletions.remove(id);
             }
         }
-        result
+        match result {
+            Err(WorkspaceError::SessionRemoved) => Ok(()),
+            other => other,
+        }
     }
 
     pub(crate) async fn session_removed(&self, revision: u64, id: &str) -> Option<bool> {
         let lease = self.lease(Some(revision), false).ok()?;
         match self.session_at(&lease, id).await {
-            Ok(record) if record.item.removed.is_some() => Some(false),
+            Ok(record) if record.item.removed.is_some() => {
+                let state = self.lock();
+                (current(&state, &lease) && !state.deletions.contains_key(id)).then_some(false)
+            }
             Err(WorkspaceError::SessionRemoved) => {
                 let mut state = self.lock();
                 if !current(&state, &lease) {

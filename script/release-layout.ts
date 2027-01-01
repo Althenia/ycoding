@@ -18,6 +18,14 @@ export const interactionApplication = {
   identifier: "app.ycoding.interaction",
   displayName: "YCoding Interaction",
 } as const
+export const discordVoiceDirectory = "discord-voice"
+export const discordVoiceManifest = "SHA256SUMS.json"
+export const discordVoiceRelativeBackend = `backend/${discordVoiceDirectory}`
+export const discordVoiceTargets = {
+  "darwin-arm64": "darwin-arm64",
+  "linux-x64": "linux-x64",
+  "windows-x64": "win32-x64",
+} as const
 
 function layoutLevel(version: string) {
   const match = /^([0-9]+)[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
@@ -43,7 +51,7 @@ export function predatesLinuxRelease(version: string) {
 }
 
 export function includesLinuxArchive(version: string) {
-  if (["0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8"].includes(version) || predatesLinuxRelease(version)) return false
+  if (["0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.9"].includes(version) || predatesLinuxRelease(version)) return false
   const level = layoutLevel(version)
   const minor = Number(version.split(".")[1])
   return level === 16 && (!version.startsWith("0.") || minor <= 6 || minor >= 17)

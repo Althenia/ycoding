@@ -120,8 +120,19 @@ pub(crate) fn titlecase(value: &str) -> String {
 pub(crate) fn model_label(model: &Value, catalog: &[Value], providers: &[Value]) -> Option<String> {
     let provider = field(model, "providerID")?;
     let id = field(model, "id")?;
-    let name = catalog_model(catalog, provider, id)
-        .and_then(|item| crate::model::display_name(item, catalog))
+    let display = catalog_model(catalog, provider, id)
+        .and_then(|item| crate::model::display_name(item, catalog));
+    if provider == "grok" {
+        return Some(
+            display
+                .filter(|name| !name.is_empty() && *name != id)
+                .map_or_else(
+                    || ycoding_schema::model::grok_display_name(id),
+                    str::to_owned,
+                ),
+        );
+    }
+    let name = display
         .map(str::to_owned)
         .unwrap_or_else(|| titlecase(&id.replace('-', " ")));
     let entry = providers

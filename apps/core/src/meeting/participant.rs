@@ -572,6 +572,15 @@ impl Coordinator {
         if self
             .runtime
             .yecho()
+            .is_some_and(|yecho| yecho.has_active_call())
+        {
+            return Err(Error::Conflict(
+                "Leave the active YEcho voice call before starting another meeting",
+            ));
+        }
+        if self
+            .runtime
+            .yecho()
             .is_some_and(|yecho| yecho.pending_room().is_some())
         {
             return Err(OUTSTANDING);
@@ -717,9 +726,31 @@ impl Coordinator {
                 "Live Translate requires private Copilot mode with public speaking off. Select a speech profile for public voice.",
             ));
         }
-        let meet = attendee::meet_url(&input.meet).ok_or(Error::Invalid(
-            "Expected a Google Meet code or canonical HTTPS URL",
-        ))?;
+        if self
+            .runtime
+            .yecho()
+            .is_some_and(|yecho| yecho.has_active_call())
+        {
+            return Err(Error::Conflict(
+                "Leave the active YEcho voice call before joining a Meet participant",
+            ));
+        }
+        if self
+            .runtime
+            .yecho()
+            .is_some_and(|yecho| yecho.pending_room().is_some())
+        {
+            return Err(OUTSTANDING);
+        }
+        let meet = attendee::meet_url(&input.meet).ok_or_else(|| {
+            if super::yecho::looks_like_discord_target(&input.meet) {
+                Error::Unavailable(
+                    "Discord voice cannot be joined through the Google Meet participant route; configure a verified Discord voice helper and use a distinct Discord route.",
+                )
+            } else {
+                Error::Invalid("Expected a Google Meet code or canonical HTTPS URL")
+            }
+        })?;
         if input.source == Some(CaptureSource::SystemAudio)
             && !super::capture::native_capture_supported()
         {
@@ -843,16 +874,14 @@ impl Coordinator {
         }
         if matches!(
             action,
-            Control::EnableSpeaking(true) | Control::Speak { .. }
-        ) && self.runtime.yecho().is_some_and(|yecho| {
-            let snap = yecho.snapshot();
-            snap.call_id.is_some()
-                && (snap.mode == yecho_sdk::Mode::Copilot
-                    || snap
-                        .profile
-                        .as_ref()
-                        .is_some_and(|p| p.model == "gemini-4-live-translate"))
-        }) {
+            Control::EnableSpeaking(true)
+                | Control::Speak { .. }
+                | Control::Mode(Mode::WhenAddressed | Mode::Active)
+        ) && self
+            .runtime
+            .yecho()
+            .is_some_and(|yecho| yecho.has_active_private_call())
+        {
             return Err(Error::Conflict(
                 "Public speaking is disabled during a private YEcho Copilot or Live Translate call",
             ));

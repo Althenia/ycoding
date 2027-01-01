@@ -180,7 +180,11 @@ impl Private {
         if result.stdout.is_empty() {
             assert!(matches!(
                 op,
-                "session.shell" | "session.archive" | "session.rename"
+                "session.shell"
+                    | "session.archive"
+                    | "session.unarchive"
+                    | "session.remove"
+                    | "session.rename"
             ));
             return Value::Null;
         }
@@ -321,13 +325,17 @@ struct Terminal {
 }
 
 impl Terminal {
-    fn start(mut command: Command) -> Self {
+    fn start(command: Command) -> Self {
+        Self::at_size(command, 168, 48)
+    }
+
+    fn at_size(mut command: Command, cols: u16, rows: u16) -> Self {
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
-            ws_col: 168,
-            ws_row: 48,
-            ws_xpixel: 1680,
-            ws_ypixel: 1008,
+            ws_col: cols,
+            ws_row: rows,
+            ws_xpixel: cols * 10,
+            ws_ypixel: rows * 21,
         };
         assert_eq!(
             unsafe {
@@ -371,7 +379,7 @@ impl Terminal {
             tty,
             slave,
             initial,
-            parser: vt100::Parser::new(48, 168, 0),
+            parser: vt100::Parser::new(rows, cols, 0),
             output: Vec::new(),
             parsed: 0,
             clock: Instant::now(),
@@ -709,6 +717,125 @@ impl Terminal {
         assert_eq!(restored.c_cflag, self.initial.c_cflag);
         assert_eq!(restored.c_cc, self.initial.c_cc);
     }
+}
+
+#[test]
+fn empty_home_finder_dismissal_matches_clean_pty_after_resize() {
+    let private = Private::new();
+    let (server, origin) = private.runtime();
+    let file = private.home.join("config/ycoding/cli.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let start = |cols, rows| {
+        let mut command = private.command(cli());
+        command.args(["--server", &origin]);
+        let mut terminal = Terminal::at_size(command, cols, rows);
+        terminal.until("", "empty Home", |s| {
+            let text = s.contents();
+            header(s, "New session")
+                && !text.contains("Loading recent Sessions")
+                && !text.contains("Default agent")
+                && !text.contains("Approval: ?")
+        });
+        terminal
+    };
+    let mut colors = Vec::new();
+    for mode in ["dark", "light"] {
+        fs::write(
+            &file,
+            json!({"theme":{"mode":mode,"name":"ycoding"},"animations":false}).to_string(),
+        )
+        .unwrap();
+        let mut terminal = start(168, 48);
+        colors.push(terminal.parser.screen().cell(0, 37).unwrap().bgcolor());
+        for (cols, rows) in [(80, 24), (110, 50), (120, 42), (160, 48), (209, 58)] {
+            terminal.show("\x1bOQ", "ALL SCREENS");
+            terminal.resize(cols, rows);
+            terminal.until("", "resized finder", |s| {
+                s.size() == (rows, cols) && s.contents().contains("157 / 157")
+            });
+            terminal.until("\x1b", "back to Home", |s| header(s, "New session"));
+            let clean = start(cols, rows);
+            let actual = terminal.parser.screen();
+            let expected = clean.parser.screen();
+            let differences: Vec<_> = (0..rows)
+                .flat_map(|y| (0..cols).map(move |x| (y, x)))
+                .filter(|&(y, x)| actual.cell(y, x) != expected.cell(y, x))
+                .collect();
+            assert!(
+                differences.is_empty(),
+                "{mode} {cols}x{rows}: {} changed cells, first {:?}",
+                differences.len(),
+                differences.first()
+            );
+            assert_eq!(actual.hide_cursor(), expected.hide_cursor());
+            clean.terminate();
+        }
+        terminal.terminate();
+    }
+    assert_ne!(colors[0], colors[1]);
+    assert!(
+        private.api(&origin, "session.list", &[])["data"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    server.stop();
+}
+
+#[test]
+fn empty_session_removal_survives_restart() {
+    let private = Private::new();
+    let (server, origin) = private.runtime();
+    let created = private.api(&origin, "session.create", &[]);
+    let id = created["data"]["id"].as_str().unwrap();
+    let selector = format!("sessionID={id}");
+    let target = ["--param", &selector];
+    let fork = private.api(
+        &origin,
+        "session.fork",
+        &["--param", &selector, "--data", "{}"],
+    );
+    let independent = fork["data"]["id"].as_str().unwrap();
+    assert_ne!(id, independent);
+    private.api(
+        &origin,
+        "session.archive",
+        &["--param", &selector, "--data", r#"{"removed":true}"#],
+    );
+    let archived = private.api(&origin, "session.get", &target);
+    assert!(archived["data"]["time"]["archived"].is_number());
+    assert!(archived["data"]["time"]["removed"].is_number());
+    private.api(&origin, "session.unarchive", &target);
+    let restored = private.api(&origin, "session.get", &target);
+    assert_eq!(restored["data"]["id"], id);
+    assert!(restored["data"]["time"].get("archived").is_none());
+    assert!(restored["data"]["time"].get("removed").is_none());
+    let command = format!("commandID={id}");
+    let remove = ["--param", &selector, "--param", &command];
+    private.api(&origin, "session.remove", &remove);
+    let verify = |origin: &str| {
+        let result = private
+            .command(cli())
+            .args(["api", "session.get", "--server", origin])
+            .args(target)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("SessionNotFound"));
+        let other = private.api(
+            origin,
+            "session.get",
+            &["--param", &format!("sessionID={independent}")],
+        );
+        assert_eq!(other["data"]["id"], independent);
+    };
+    verify(&origin);
+    server.stop();
+    let (server, origin) = private.runtime();
+    verify(&origin);
+    private.api(&origin, "session.remove", &remove);
+    verify(&origin);
+    server.stop();
 }
 
 #[test]

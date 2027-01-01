@@ -285,7 +285,10 @@ fn dialog_state(app: &crate::session::App, screen: (usize, usize)) -> Option<Pic
                 && let Pick::Model(model) = &choice.pick
             {
                 preview = Some((
-                    field(model, "providerID").unwrap_or_default().to_owned(),
+                    match field(model, "providerID") {
+                        Some("grok") => "Grok".into(),
+                        other => other.unwrap_or_default().to_owned(),
+                    },
                     field(model, "id").unwrap_or_default().to_owned(),
                     context_window(model, None),
                 ));
@@ -942,6 +945,14 @@ pub(crate) async fn catalog_reads(
     };
     let ((mut models, configured), (mut providers, _), limits) =
         futures_util::try_join!(read("model.list"), read("provider.list"), limits)?;
+    for model in &mut models {
+        if model["providerID"] == "grok"
+            && let Some(id) = field(model, "id")
+            && field(model, "name").is_none_or(|name| name.is_empty() || name == id)
+        {
+            model["name"] = Value::String(ycoding_schema::model::grok_display_name(id));
+        }
+    }
     for entry in &mut providers {
         let ids = configured
             .iter()
@@ -1093,7 +1104,7 @@ fn catalog_rows(
                 let model = families[&(provider, id)].1;
                 let title = model_title(provider, id, display_name(model, models).unwrap_or(id));
                 let display = provider_name(providers, provider);
-                let mut row = if category == "Favorites" {
+                let mut row = if category == "Favorites" && provider != "grok" {
                     OptionRow::new(format!("{display}/{title}"), Pick::Model(model.clone()))
                 } else {
                     let mut row = OptionRow::new(title, Pick::Model(model.clone()));
@@ -1113,14 +1124,14 @@ fn catalog_rows(
         let name = provider_name(providers, provider);
         let title = model_title(provider, id, model_name);
         let mut row = OptionRow::new(
-            if searching {
+            if searching || provider == "grok" {
                 title.clone()
             } else {
                 format!("{name}/{title}")
             },
             Pick::Model(model.clone()),
         );
-        if searching {
+        if searching || provider == "grok" {
             row.description = Some(name.clone());
         }
         row.category = if matches!(name.as_str(), "Recent" | "Favorites")
@@ -2049,6 +2060,26 @@ mod tests {
     }
 
     #[test]
+    fn grok_historical_reference_uses_bundled_display_name_without_a_catalog() {
+        let snapshot: Value = serde_json::from_slice(include_bytes!(
+            "../../runtime/assets/models-dev.snapshot.json"
+        ))
+        .unwrap();
+        let record = &snapshot["openrouter"]["models"]["x-ai/grok-4.7"];
+        let id = record["id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("x-ai/")
+            .unwrap();
+        let selection = json!({"providerID":"grok", "id":id, "variant":"medium"});
+        assert_eq!(
+            crate::chrome::model_label(&selection, &[], &[]).as_deref(),
+            record["name"].as_str()
+        );
+        assert_eq!(selection["id"], "grok-4.7");
+    }
+
+    #[test]
     fn grok_subscription_lists_the_model_and_all_reported_efforts() {
         let levels = ["low", "medium", "high", "xhigh"];
         let model = json!({
@@ -2059,7 +2090,8 @@ mod tests {
         let models = [model.clone()];
         let list = options(&models, &Stage::List, "", None, &[]);
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].title, "Grok/Grok 4.7");
+        assert_eq!(list[0].title, "Grok 4.7");
+        assert_eq!(list[0].description.as_deref(), Some("Grok"));
         for profile in [None, Some("work".to_owned())] {
             let stage = Stage::Variant(model.clone(), profile);
             let rows = options(&models, &stage, "", None, &[]);

@@ -19,7 +19,7 @@ import { sessionWorking, transcriptRows, type TranscriptRow } from "./transcript
 import { LoadingPlaceholder } from "./loading"
 import { createRowVirtualizer, sameKeys } from "./virtual-rows"
 import { transcriptSelectionText } from "./transcript-copy"
-import { JumpControls, PromptRail, followState, type FolioDot, jumpBehavior, navigationTargets, pillClearance, pillObstacles, promptTicks, type PromptTick, promptsInView, sameSet } from "./transcript-rail"
+import { JumpControls, PromptRail, followState, shouldHoldScrollExit, type FollowIntent, type FolioDot, jumpBehavior, navigationTargets, pillClearance, pillObstacles, promptTicks, type PromptTick, promptsInView, sameSet } from "./transcript-rail"
 import { spineLive, spineMark } from "./focus-spine"
 import { SpineNode } from "./spine-node"
 import { createDocumentVisibility } from "./visibility"
@@ -72,7 +72,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     if (props.active === false || state.activeDeviceID !== target.deviceID || state.activeSessionID !== target.sessionID ||
       state.generation !== target.generation || previewBlocked(state)) setPreview(undefined)
   })
-  const [intent, setIntent] = createSignal<"following" | "leaving" | "reading">("following")
+  const [intent, setIntent] = createSignal<FollowIntent>("following")
   const following = () => intent() === "following"
   const setFollowing = (value: boolean) => setIntent(value ? "following" : "reading")
   const away = () => !following()
@@ -261,7 +261,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     overscan: 8,
     scrollPaddingStart: 12,
     scrollEndThreshold: 48,
-    layout: historyHeader,
+    layout: () => [historyHeader(), finding() && active(), screenNotice()],
     compensate: () => !following(),
     retainWindow: () => !active(),
     pinnedKey: () => placed()?.key,
@@ -353,7 +353,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       visibility.maybeExecute()
       return
     }
-    if (distance() <= 1 && (intent() === "leaving" || !following() && document.activeElement?.closest(".native-card"))) {
+    if (shouldHoldScrollExit({ intent: intent(), distance: distance(), readingComponent: Boolean(document.activeElement?.closest(".native-card")) })) {
       setScrollTop(scrollRoot.scrollTop)
       visibility.maybeExecute()
       return

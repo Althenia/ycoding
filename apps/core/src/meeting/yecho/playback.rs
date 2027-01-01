@@ -1,7 +1,8 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-use yecho_sdk::{Cancellation, PrivateAudio, Result};
+use yecho_sdk::{Cancellation, Error, PrivateAudio, Result};
 
 pub const PRIVATE_READ_CHUNK: usize = 960;
 const EMPTY_WAIT: Duration = Duration::from_millis(5);
@@ -20,6 +21,8 @@ pub trait PrivateAudioSink: Send + Sync {
     fn finish(&self) -> Result<()> {
         Ok(())
     }
+    /// Flush or silence buffered output immediately on interruption, detach, or failure.
+    fn cancel(&self) {}
 }
 
 pub trait SystemVoice: Send + Sync {
@@ -40,23 +43,44 @@ pub fn rms_level(pcm: &[i16]) -> f32 {
     (sum_sq / pcm.len() as f64).sqrt().clamp(0.0, 1.0) as f32
 }
 
-pub fn drive_private_audio(
+pub fn drive_private_audio_with_lease(
     audio: &PrivateAudio,
     sink: &dyn PrivateAudioSink,
     cancel: &Cancellation,
+    lease_cancelled: &AtomicBool,
     level: &mut dyn FnMut(f32),
     recorded: &Mutex<PlaybackStats>,
 ) -> Result<()> {
     let mut local = PlaybackStats::default();
+    let check_active = || -> Result<()> {
+        cancel.check()?;
+        if lease_cancelled.load(Ordering::Acquire) {
+            return Err(Error::new(
+                "host_unavailable",
+                "The selected private audio output disconnected.",
+            ));
+        }
+        Ok(())
+    };
     loop {
-        if let Err(err) = cancel.check() {
+        if let Err(err) = check_active() {
+            sink.cancel();
             local.cancelled = true;
             merge_stats(recorded, local);
             return Err(err);
         }
         match audio.read(PRIVATE_READ_CHUNK) {
             None => {
+                if let Err(err) = check_active() {
+                    sink.cancel();
+                    local.cancelled = true;
+                    merge_stats(recorded, local);
+                    return Err(err);
+                }
                 if let Err(err) = sink.finish() {
+                    sink.cancel();
+                    local.cancelled =
+                        cancel.check().is_err() || lease_cancelled.load(Ordering::Acquire);
                     merge_stats(recorded, local);
                     return Err(err);
                 }
@@ -68,10 +92,24 @@ pub fn drive_private_audio(
                 thread::park_timeout(EMPTY_WAIT);
             }
             Some(chunk) => {
+                if let Err(err) = check_active() {
+                    sink.cancel();
+                    local.cancelled = true;
+                    merge_stats(recorded, local);
+                    return Err(err);
+                }
                 let current_level = rms_level(&chunk);
                 level(current_level);
-                if let Err(err) = cancel.check().and_then(|()| sink.write(&chunk, cancel)) {
-                    local.cancelled = cancel.check().is_err();
+                if let Err(err) = check_active() {
+                    sink.cancel();
+                    local.cancelled = true;
+                    merge_stats(recorded, local);
+                    return Err(err);
+                }
+                if let Err(err) = sink.write(&chunk, cancel) {
+                    sink.cancel();
+                    local.cancelled =
+                        cancel.check().is_err() || lease_cancelled.load(Ordering::Acquire);
                     merge_stats(recorded, local);
                     return Err(err);
                 }

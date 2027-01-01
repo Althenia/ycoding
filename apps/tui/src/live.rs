@@ -132,10 +132,17 @@ pub(crate) fn rows(app: &App, width: usize, hits: &mut Vec<Hotspot>) -> Vec<Line
         None => tone,
     };
     let running = app.transcript.running;
+    let delayed = app
+        .transcript
+        .last_progress
+        .filter(|_| running && width >= 55 && app.transcript.info["model"]["providerID"] == "grok")
+        .map(|last| last.elapsed().as_secs())
+        .filter(|seconds| *seconds >= 15)
+        .map(|seconds| format!("Grok · no progress for {seconds}s"));
     let label = if app.transcript.waiting_for_space() {
         "Waiting for disk space"
     } else if running {
-        "Working"
+        delayed.as_deref().unwrap_or("Working")
     } else {
         "Background"
     };

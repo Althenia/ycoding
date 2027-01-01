@@ -3,11 +3,21 @@ import { Icon } from "../../ui/icon"
 import { recordedPrompt } from "../view-model"
 import "./transcript-nav.css"
 
+export type FollowIntent = "following" | "leaving" | "reading"
+
 export function followState(following: boolean, event: { readonly kind: "scroll" | "content" | "jump" | "top" | "session"; readonly distance: number }): boolean {
   if (event.kind === "top") return false
   if (event.kind === "session" || event.kind === "jump") return true
   if (event.kind === "content") return following
   return event.distance <= (following ? 48 : 1)
+}
+
+export function shouldHoldScrollExit(input: {
+  readonly intent: FollowIntent
+  readonly distance: number
+  readonly readingComponent: boolean
+}): boolean {
+  return input.distance <= 1 && (input.intent === "leaving" || input.intent === "reading" && input.readingComponent)
 }
 
 export function navigationTargets(scrollTop: number, following: boolean) {

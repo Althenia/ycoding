@@ -52,6 +52,7 @@ pub enum Error {
     ProfileUnavailable,
     ClaudeCliUnavailable,
     UnsupportedPackage,
+    GrokUnverified,
     InvalidSettings,
 }
 impl fmt::Display for Error {
@@ -63,11 +64,26 @@ impl fmt::Display for Error {
             Self::ProfileUnavailable => "Selected profile is unavailable; select the profile again",
             Self::ClaudeCliUnavailable => super::auth::claude::CLI_REQUIRED,
             Self::UnsupportedPackage => "Unsupported provider package",
+            Self::GrokUnverified => super::auth::grok::UNVERIFIED,
             Self::InvalidSettings => "Invalid provider settings",
         })
     }
 }
 impl std::error::Error for Error {}
+
+fn check_grok_access(
+    info: &model::Info,
+    value: Option<&ycoding_schema::credential::Value>,
+) -> Result<(), Error> {
+    use super::auth::grok;
+    if (info.provider_id.0.as_str() == Some(grok::INTEGRATION)
+        || info.package.as_ref().and_then(|id| id.as_str()) == Some(ycoding_ai::grok::PACKAGE))
+        && !grok::subscription_verified(info, value)
+    {
+        return Err(Error::GrokUnverified);
+    }
+    Ok(())
+}
 
 #[derive(Clone, PartialEq)]
 pub struct Resolved {

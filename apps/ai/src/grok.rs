@@ -36,6 +36,10 @@ const WIRE_FIELDS: &[&str] = &[
     "stream",
 ];
 
+pub fn is_route(id: &str) -> bool {
+    matches!(id, ROUTE_ID | WEBSOCKET_ROUTE_ID)
+}
+
 pub struct Config {
     pub credential: Credential,
     pub base_url: Option<String>,
@@ -114,6 +118,14 @@ impl Protocol for GrokResponses {
             include.push(s(ENCRYPTED_REASONING));
         }
         json::set(&mut body, "include", JsonValue::Array(include));
+        Ok(body)
+    }
+    fn wire_body(&self, _request: &Request, body: JsonValue) -> Result<JsonValue, Error> {
+        if get(&body, "store") != Some(&JsonValue::Bool(false))
+            || get(&body, "previous_response_id").is_some()
+        {
+            return Err(Error::invalid("Grok requires stateless Responses"));
+        }
         Ok(body)
     }
     fn parser(&self, request: &Request) -> Box<dyn StreamParser> {
@@ -207,13 +219,82 @@ fn normalize_arguments(value: &mut JsonValue) {
     }
 }
 
+#[test]
+fn decimal_counts_keep_exact_measured_file_lengths() {
+    let bytes = include_bytes!("grok.rs").len();
+    let mut fields = JsonObject::new();
+    fields.insert("bytes".into(), s(bytes.to_string()));
+    optional_counts(&mut fields, &["bytes"]);
+    assert_eq!(
+        fields.get(&"bytes".into()),
+        Some(&JsonValue::Number(bytes as f64))
+    );
+}
+
+#[test]
+#[ignore = "requires YCODING_TEST_GROK_USAGE, a redacted counters-only usage object"]
+fn recorded_grok_usage_preserves_reported_counts() {
+    let path = std::path::PathBuf::from(std::env::var_os("YCODING_TEST_GROK_USAGE").unwrap());
+    assert!(path.is_absolute());
+    let info = path.symlink_metadata().unwrap();
+    assert!(info.is_file() && info.len() <= 65536);
+    let bytes = std::fs::read_to_string(path).unwrap();
+    let raw: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+    let mut normalized = ycoding_schema::parse_json(&bytes).unwrap();
+    let JsonValue::Object(fields) = &mut normalized else {
+        panic!("expected a usage object");
+    };
+    normalize_usage(fields);
+    let usage = crate::openai_shared::usage(&normalized, false, false, None);
+    let counter = |path: &str| {
+        let value = raw.pointer(path)?;
+        let n = value.as_u64().or_else(|| {
+            let s = value.as_str()?;
+            let n = s.parse::<u64>().ok()?;
+            (n.to_string() == s).then_some(n)
+        })?;
+        (n < 1 << 53).then_some(n as f64)
+    };
+    let input = counter("/input_tokens");
+    let output = counter("/output_tokens");
+    assert!(input.is_some() && output.is_some());
+    assert_eq!(usage.input_tokens, input);
+    assert_eq!(usage.output_tokens, output);
+    assert_eq!(
+        usage.cache_read_input_tokens,
+        counter("/input_tokens_details/cached_tokens")
+    );
+    assert_eq!(
+        usage.cache_write_input_tokens,
+        counter("/input_tokens_details/cache_write_tokens")
+    );
+    assert_eq!(
+        usage.reasoning_tokens,
+        counter("/output_tokens_details/reasoning_tokens")
+    );
+    assert_eq!(
+        usage.total_tokens,
+        counter("/total_tokens").or_else(|| input.zip(output).map(|(a, b)| a + b))
+    );
+}
+
 fn optional_counts(fields: &mut JsonObject, keys: &[&str]) {
     for key in keys {
         let key = (*key).into();
-        if fields
-            .get(&key)
-            .is_some_and(|value| !matches!(value, JsonValue::Number(_)))
+        let Some(value) = fields.get_mut(&key) else {
+            continue;
+        };
+        if let JsonValue::String(text) = value
+            && let Some(text) = text.as_str()
+            && text.len() <= 16
+            && (text == "0" || !text.starts_with('0'))
+            && text.bytes().all(|byte| byte.is_ascii_digit())
+            && let Ok(count) = text.parse::<u64>()
+            && count <= 9_007_199_254_740_991
         {
+            *value = JsonValue::Number(count as f64);
+        }
+        if crate::openai_options::safe_integer(Some(value)).is_none() {
             fields.remove(&key);
         }
     }
@@ -256,16 +337,8 @@ fn tolerant(event: &JsonValue) -> JsonValue {
             event = json::remove(&event, &[key]);
         }
     }
-    for key in ["content_index", "summary_index"] {
-        if let Some(index) = get(&event, key)
-            .and_then(json::text)
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            json::set(&mut event, key, JsonValue::Number(index.into()));
-        }
-        if get(&event, key).is_some_and(|value| !matches!(value, JsonValue::Number(_))) {
-            event = json::remove(&event, &[key]);
-        }
+    if let JsonValue::Object(fields) = &mut event {
+        optional_counts(fields, &["output_index", "content_index", "summary_index"]);
     }
     if let Some(item) = get(&event, "item").cloned() {
         let item = tolerant_item(&item);
@@ -280,18 +353,22 @@ fn tolerant(event: &JsonValue) -> JsonValue {
             }
         }
         if let Some(JsonValue::Object(usage)) = response.get_mut(&"usage".into()) {
-            optional_counts(usage, &["input_tokens", "output_tokens", "total_tokens"]);
-            if let Some(JsonValue::Object(input)) = usage.get_mut(&"input_tokens_details".into()) {
-                optional_counts(input, &["cached_tokens", "cache_write_tokens"]);
-            }
-            if let Some(JsonValue::Object(output)) = usage.get_mut(&"output_tokens_details".into())
-            {
-                optional_counts(output, &["reasoning_tokens"]);
-            }
+            normalize_usage(usage);
         }
     }
     event
 }
+
+fn normalize_usage(usage: &mut JsonObject) {
+    optional_counts(usage, &["input_tokens", "output_tokens", "total_tokens"]);
+    if let Some(JsonValue::Object(input)) = usage.get_mut(&"input_tokens_details".into()) {
+        optional_counts(input, &["cached_tokens", "cache_write_tokens"]);
+    }
+    if let Some(JsonValue::Object(output)) = usage.get_mut(&"output_tokens_details".into()) {
+        optional_counts(output, &["reasoning_tokens"]);
+    }
+}
+
 /// Coerce a single output item so the strict item validator never trips on an xAI-only field type.
 fn tolerant_item(item: &JsonValue) -> JsonValue {
     let JsonValue::Object(_) = item else {
@@ -344,7 +421,7 @@ impl StreamParser for GrokParser {
             self.model = Some(model.clone());
         }
         let mut frame = tolerant(event);
-        if let Some(index) = crate::openai_options::safe_integer(get(event, "output_index")) {
+        if let Some(index) = crate::openai_options::safe_integer(get(&frame, "output_index")) {
             let kind = get(event, "type").and_then(json::text).unwrap_or_default();
             if kind == "response.output_item.added" {
                 if let Some(id) = get(&frame, "item")

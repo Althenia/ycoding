@@ -279,7 +279,49 @@ struct Timing {
     waiting: Option<std::time::Instant>,
     retry_wait: std::time::Duration,
 }
+struct GrokAttempt {
+    started: std::time::Instant,
+    correlation: u64,
+    attempt: u32,
+    handoff: ycoding_ai::route::Handoff,
+    transport: &'static str,
+    opened_ms: Option<u64>,
+    first_progress_ms: Option<u64>,
+    first_text_ms: Option<u64>,
+    last_progress_ms: Option<u64>,
+    text_bytes: u64,
+    events: u64,
+    calls: u64,
+    terminal: bool,
+    failure: Option<provider_error::Reason>,
+    status: Option<u16>,
+}
+
+impl GrokAttempt {
+    fn observe(&mut self, event: &llm::Event, output: bool) {
+        self.events = self.events.saturating_add(1);
+        self.terminal |= event.terminal();
+        if !output {
+            return;
+        }
+        let ms = self.started.elapsed().as_millis() as u64;
+        self.first_progress_ms.get_or_insert(ms);
+        self.last_progress_ms = Some(ms);
+        match event {
+            llm::Event::TextDelta(delta) => {
+                self.first_text_ms.get_or_insert(ms);
+                if let Some(text) = delta.text.as_str() {
+                    self.text_bytes = self.text_bytes.saturating_add(text.len() as u64);
+                }
+            }
+            llm::Event::ToolCall(_) => self.calls = self.calls.saturating_add(1),
+            _ => (),
+        }
+    }
+}
+
 struct EndOnExit {
+    grok: Option<GrokAttempt>,
     work: Arc<Work>,
     clock: Arc<dyn Clock>,
     outcome: super::generation_meter::Outcome,
@@ -294,6 +336,30 @@ impl Drop for EndOnExit {
             .as_mut()
         {
             meter.settle(self.outcome, self.clock.nanos());
+        }
+        if let Some(trace) = &self.grok {
+            let send = trace.handoff.state();
+            tracing::debug!(
+                correlation = trace.correlation,
+                attempt = trace.attempt,
+                transport = trace.transport,
+                sends = send.sends,
+                rejected = send.rejected,
+                confirmed = send.confirmed,
+                opened_ms = trace.opened_ms,
+                first_progress_ms = trace.first_progress_ms,
+                first_text_ms = trace.first_text_ms,
+                last_progress_ms = trace.last_progress_ms,
+                elapsed_ms = trace.started.elapsed().as_millis() as u64,
+                text_bytes = trace.text_bytes,
+                events = trace.events,
+                calls = trace.calls,
+                terminal = trace.terminal,
+                status = trace.status,
+                failure = ?trace.failure,
+                outcome = self.outcome.as_str(),
+                "Grok provider attempt ended"
+            );
         }
     }
 }
@@ -1123,6 +1189,21 @@ impl Local {
             connection,
             binding,
         } = selected;
+        let grok = selection.provider_id.0.as_str()
+            == Some(crate::resources::auth::grok::INTEGRATION)
+            || resolved
+                .info
+                .package
+                .as_ref()
+                .and_then(LosslessString::as_str)
+                == Some(ycoding_ai::grok::PACKAGE);
+        if grok && !crate::resources::auth::grok::registered() {
+            return Err(Unresolved::model(
+                selection,
+                model::Error::GrokUnverified,
+                resolved.info.package.as_ref(),
+            ));
+        }
         if let Some(state) = &self.0.standalone {
             let selected = super::standalone::Selected {
                 resolved,
@@ -1162,10 +1243,11 @@ impl Local {
             }
             None => providers,
         };
-        if let Some(mut model) = providers
-            .language_model(&resolved.info)
-            .await
-            .map_err(|cause| Unresolved::other(ai_error(cause)))?
+        if !grok
+            && let Some(mut model) = providers
+                .language_model(&resolved.info)
+                .await
+                .map_err(|cause| Unresolved::other(ai_error(cause)))?
         {
             model.supports_temperature &= resolved.supports_temperature;
             return Ok(Resolution {
@@ -1188,15 +1270,23 @@ impl Local {
         } else {
             match &connection {
                 Some(connection) => {
-                    let prepared = preparation
-                        .prepare_value(
-                            &services.credentials,
-                            connection.clone(),
-                            services.clock.now(),
-                            services.claude.as_ref().map(|host| &host.accounts),
-                        )
-                        .await
-                        .map_err(|_| {
+                    let prepare = preparation.prepare_value(
+                        &services.credentials,
+                        connection.clone(),
+                        services.clock.now(),
+                        services.claude.as_ref().map(|host| &host.accounts),
+                    );
+                    let prepared = if grok {
+                        let seconds = services.configuration.as_ref().map_or(600, |c| c.stall_timeout_seconds());
+                        crate::exec::timeout(std::time::Duration::from_secs(seconds), prepare)
+                            .await
+                            .map_err(|_| Unresolved::other(error(
+                                "model.profile",
+                                "Grok profile check timed out. Check the original sign-in before retrying. No inference was sent.",
+                            )))?
+                    } else {
+                        prepare.await
+                    }.map_err(|_| {
                             Unresolved::other(error(
                                 "model.profile",
                                 if connection.integration_id().as_str() == Some("anthropic") {
@@ -5540,6 +5630,9 @@ impl Local {
                     return Err(error);
                 }
                 Err(AttemptError::Provider { failure, stream }) => {
+                    if ycoding_ai::grok::is_route(&current.model.route.id) {
+                        return Err(ai_error(failure));
+                    }
                     if analysis
                         && (stream
                             || !matches!(
@@ -5804,18 +5897,15 @@ impl Local {
             .ok_or_else(|| {
                 AttemptError::Local(error("unknown", "Provider attempt has no request record"))
             })?;
+        let grok = ycoding_ai::grok::is_route(&request.model.route.id);
+        let seconds = services
+            .configuration
+            .as_ref()
+            .map_or(600, |configuration| configuration.stall_timeout_seconds());
         let stall = if self.0.standalone.is_some() {
             None
         } else {
-            stall::Stall::new(
-                &services.store,
-                &publisher.session,
-                services
-                    .configuration
-                    .as_ref()
-                    .map_or(600, |configuration| configuration.stall_timeout_seconds()),
-            )
-            .await?
+            stall::Stall::new(&services.store, &publisher.session, seconds).await?
         };
         if let Some(fence) = project {
             match fence
@@ -5850,18 +5940,42 @@ impl Local {
             model.id.to_utf8().unwrap_or_default()
         );
         let clock = services.clock.clone();
+        let attempt = work
+            .attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        let trace = grok.then(|| {
+            let id = request_id.as_lossless().as_str().unwrap_or_default();
+            let digest = ring::digest::digest(&ring::digest::SHA256, id.as_bytes());
+            GrokAttempt {
+                started: std::time::Instant::now(),
+                correlation: u64::from_be_bytes(digest.as_ref()[..8].try_into().unwrap()),
+                attempt,
+                handoff: handoff.clone(),
+                transport: "opening",
+                opened_ms: None,
+                first_progress_ms: None,
+                first_text_ms: None,
+                last_progress_ms: None,
+                text_bytes: 0,
+                events: 0,
+                calls: 0,
+                terminal: false,
+                failure: None,
+                status: None,
+            }
+        });
         let mut meter = services.generation.start(
             publisher.session.clone(),
             request_id,
-            work.attempts
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .saturating_add(1),
+            attempt,
             model,
             Arc::new(move || clock.nanos()),
         );
         meter.waiting(services.clock.nanos());
         *work.meter.lock().unwrap_or_else(|error| error.into_inner()) = Some(meter);
         let mut ended = EndOnExit {
+            grok: trace,
             work: work.clone(),
             clock: services.clock.clone(),
             outcome: super::generation_meter::Outcome::Cancelled,
@@ -5880,18 +5994,45 @@ impl Local {
                 fitted = changed;
                 &fitted
             };
-            let opening = Box::pin(services.executor.stream_observed(request, handoff));
+            let opening = Box::pin(services.executor.stream_observed(request, handoff.clone()));
             let mut async_shells = work.async_shells.clone();
+            let started = std::time::Instant::now();
+            let idle = std::time::Duration::from_secs(seconds);
+            let mut progress = started;
             let provider_stalled = async || {
-                let stall = stall.as_ref().expect("goal stall enabled");
-                stall.record("provider.stalled", &model_unit).await?;
-                Ok::<_, AttemptError>(ycoding_ai::Error::transport(format!("Provider stream stalled: no events for {} seconds", stall.seconds), "read"))
+                if let Some(stall) = &stall {
+                    stall.record("provider.stalled", &model_unit).await?;
+                }
+                if grok {
+                    let sent = handoff.state().sends > 0;
+                    tracing::warn!(route = %request.model.route.id, sent, elapsed_ms = started.elapsed().as_millis() as u64, "Grok attempt deadline reached");
+                    let (message, kind) = if sent {
+                        ("Grok did not finish before the deadline. The request may have reached the provider. Check the outcome before retrying.", "unknown-outcome")
+                    } else {
+                        ("Grok did not connect before the deadline. No request was sent. Check the connection and retry.", "open")
+                    };
+                    return Ok(ycoding_ai::Error::transport(message, kind));
+                }
+                Ok::<_, AttemptError>(ycoding_ai::Error::transport(format!("Provider stream stalled: no events for {seconds} seconds"), "read"))
             };
             let mut stream = match &stall {
+                _ if grok => match crate::exec::timeout(idle, opening).await {
+                    Ok(result) => result.map_err(AttemptError::opening)?,
+                    Err(_) => return Err(AttemptError::opening(provider_stalled().await?)),
+                },
                 Some(stall) => match stall::Activity::new(services.clock.clone()).watch(opening, stall.seconds.saturating_mul(1000), || std::future::ready(Ok(false)), None).await? { Some(result) => result.map_err(AttemptError::opening)?, None => return Err(AttemptError::opening(provider_stalled().await?)) },
                 None => opening.await.map_err(AttemptError::opening)?,
             };
+            if let Some(trace) = &mut ended.grok {
+                trace.opened_ms = Some(trace.started.elapsed().as_millis() as u64);
+                trace.transport = stream.transport_name();
+            }
             loop {
+                let remaining = idle.saturating_sub(progress.elapsed())
+                    .min(idle.saturating_mul(4).saturating_sub(started.elapsed()));
+                if grok && remaining.is_zero() {
+                    return Err(AttemptError::Provider { failure: provider_stalled().await?, stream: true });
+                }
                 let next_event = async {
                     let mut next = std::pin::pin!(stream.next());
                     while let Some(delay) = publisher.pending_flush_delay_ms(services.clock.now()) {
@@ -5910,6 +6051,10 @@ impl Local {
                     Ok(next.await)
                 };
                 let event = match &stall {
+                    _ if grok => match crate::exec::timeout(remaining, next_event).await {
+                        Ok(result) => result?,
+                        Err(_) => Err(provider_stalled().await?),
+                    },
                     Some(stall) => match stall::Activity::new(services.clock.clone())
                         .watch(
                             next_event,
@@ -5957,7 +6102,13 @@ impl Local {
                         llm::Event::ToolCall(_) => true,
                         _ => false,
                     };
+                    if let Some(trace) = &mut ended.grok {
+                        trace.observe(&event, output);
+                    }
                     if output {
+                        if grok {
+                            progress = std::time::Instant::now();
+                        }
                         timing
                             .first_output
                             .get_or_insert_with(std::time::Instant::now);
@@ -6320,6 +6471,12 @@ impl Local {
             Ok(())
         }
         .await;
+        if let Some(trace) = &mut ended.grok
+            && let Err(AttemptError::Provider { failure, .. }) = &result
+        {
+            trace.failure = Some(failure.reason);
+            trace.status = failure.status;
+        }
         ended.outcome = if result.is_ok() {
             super::generation_meter::Outcome::Completed
         } else {
@@ -6574,13 +6731,19 @@ impl Local {
         tried: &[ycoding_schema::model::Ref],
         saved: &[credential::Info],
     ) -> Option<ycoding_schema::model::Ref> {
-        if self.0.standalone.is_some() {
+        if self.0.standalone.is_some()
+            || [primary, attempted].iter().any(|selection| {
+                selection.provider_id.0.as_str() == Some(crate::resources::auth::grok::INTEGRATION)
+            })
+        {
             return None;
         }
         let chain = fallback_chain(self.0.services.configuration.as_ref()?, primary);
         let primary_subscription = self.is_subscription_selection(primary, saved);
         chain.into_iter().find(|candidate| {
             candidate != attempted
+                && candidate.provider_id.0.as_str()
+                    != Some(crate::resources::auth::grok::INTEGRATION)
                 && !tried.contains(candidate)
                 && (!primary_subscription || self.is_subscription_selection(candidate, saved))
         })
@@ -7623,6 +7786,10 @@ fn model_resolution_error(
                     "",
                 ),
             },
+        ),
+        model::Error::GrokUnverified => (
+            "model.profile",
+            crate::resources::auth::grok::UNVERIFIED.into(),
         ),
         model::Error::InvalidSettings => (
             "model.unavailable",

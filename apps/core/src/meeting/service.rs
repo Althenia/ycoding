@@ -56,6 +56,9 @@ pub struct ServiceOptions {
     pub mcp: Option<Arc<dyn Mcp>>,
     pub catalog: Option<Catalog>,
     pub yecho_credentials: Option<credential::Service>,
+    pub yecho_audio_sink: Option<Arc<dyn super::yecho::PrivateAudioSink>>,
+    pub yecho_system_voice: Option<Arc<dyn super::yecho::SystemVoice>>,
+    pub yecho_options: yecho_sdk::Options,
     pub assets: ViewAssets,
     pub heartbeat_timeout: Duration,
     pub expiry_interval: Duration,
@@ -74,6 +77,9 @@ impl ServiceOptions {
             mcp: None,
             catalog: None,
             yecho_credentials: None,
+            yecho_audio_sink: None,
+            yecho_system_voice: None,
+            yecho_options: yecho_sdk::Options::default(),
             assets: ViewAssets::default(),
             heartbeat_timeout: HEARTBEAT_TIMEOUT,
             expiry_interval: EXPIRY_INTERVAL,
@@ -304,7 +310,15 @@ impl MeetingService {
         let directory = options.directory.clone();
         let db = database.clone();
         let yecho = match crate::exec::spawn_blocking(move || {
-            YechoHost::open(directory, db, options.yecho_credentials).map_err(failed)
+            YechoHost::open_with(
+                directory,
+                db,
+                options.yecho_credentials,
+                options.yecho_audio_sink,
+                options.yecho_system_voice,
+                options.yecho_options,
+            )
+            .map_err(failed)
         })
         .await
         .map_err(|_| failed("Meeting voice initialization interrupted"))
@@ -328,12 +342,15 @@ impl MeetingService {
                 mcp: options.mcp.clone(),
             },
             options.generator,
-            yecho,
+            yecho.clone(),
         )
         .await
         {
             Ok(runtime) => runtime,
             Err(error) => {
+                if let Some(host) = yecho {
+                    let _ = crate::exec::spawn_blocking(move || host.shutdown()).await;
+                }
                 let _ = database.close().await;
                 return Err(failed(error));
             }

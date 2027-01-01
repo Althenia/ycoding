@@ -1,4 +1,4 @@
-import { readModelRef, type ModelRefView } from "./projection"
+import { grokDisplayName, readModelRef, type ModelRefView } from "./projection"
 
 export type CatalogTarget = { readonly sessionID: string } | { readonly workspaceID: string }
 
@@ -25,6 +25,7 @@ export type ModelOption = {
 }
 
 export function modelDisplayName(models: readonly ModelOption[], option: ModelOption): string {
+  if (option.providerID === "grok" && option.name === option.id) return grokDisplayName(option.id)
   const baseID = option.speed?.base
   if (baseID === undefined) return option.name
   const base = models.find((item) => item.providerID === option.providerID && item.id === baseID && !item.speed)
@@ -98,7 +99,7 @@ export function modelDisplayLabel(model: ModelRefView, catalog?: CatalogView): s
   const models = catalog?.status === "ready" ? catalog.models : undefined
   const option = models?.find((item) => item.providerID === model.providerID && item.id === model.id)
   const name = option && models ? modelDisplayName(models, option) : model.id.replaceAll("-", " ").replace(/\b\w/g, (letter) => letter.toUpperCase())
-  const label = `${model.providerID}/${name}`
+  const label = model.providerID === "grok" ? option ? name : grokDisplayName(model.id) : `${model.providerID}/${name}`
   if (model.profile === undefined) return label
   const unavailable = models !== undefined && !option?.profiles?.some((item) => item.name === model.profile)
   return `${label} · profile ${unavailable ? `unavailable: ${model.profile}` : model.profile}`
@@ -147,7 +148,7 @@ export function readCatalog(value: unknown): CatalogView | undefined {
         ...(speedView === undefined ? {} : { speed: speedView }),
         ...(typeof entry.enabled === "boolean" ? { enabled: entry.enabled } : {}),
         ...(profiles === undefined ? {} : { profiles }),
-        ...(text(entry.providerName) === undefined ? {} : { providerName: text(entry.providerName) }) }]
+        ...(entry.providerID === "grok" ? { providerName: "Grok" } : text(entry.providerName) === undefined ? {} : { providerName: text(entry.providerName) }) }]
     }),
     commands: commands.flatMap((item) => {
       const entry = record(item)

@@ -59,6 +59,29 @@ export function compensatesSizeChange(change: { readonly cached: boolean; readon
   return change.reflow || !change.cached ? change.start < change.offset : change.end <= change.offset
 }
 
+export function nextMarginCompensation(state: {
+  readonly measured: boolean
+  readonly previous: number
+  readonly next: number
+  readonly scrollTop: number
+  readonly compensate?: boolean
+}): { readonly measured: true; readonly changed: boolean; readonly targetTop?: number } {
+  if (state.next === state.previous) return { measured: true, changed: false }
+  const shouldShift = state.measured && (state.compensate ?? state.scrollTop > state.previous)
+  if (!shouldShift) return { measured: true, changed: true }
+  return { measured: true, changed: true, targetTop: state.scrollTop + state.next - state.previous }
+}
+
+export function shouldReapplyAnchoredOffset(input: {
+  readonly previousKeys: readonly string[]
+  readonly nextKeys: readonly string[]
+  readonly compensate?: boolean
+}): boolean {
+  if (input.previousKeys.length === 0 || input.compensate === false) return false
+  if (input.previousKeys[0] === input.nextKeys[0] && (input.previousKeys.length === input.nextKeys.length || input.compensate !== true)) return false
+  return true
+}
+
 export function resolveRenderedKeys(input: {
   readonly previous: readonly string[]
   readonly items: readonly string[]
@@ -229,10 +252,17 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
     setGap(Number.isFinite(rowGap) ? rowGap : 0)
     const next = Math.round(list.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop)
     const previous = untrack(margin)
-    if (next === previous) return
+    const step = nextMarginCompensation({
+      measured: measuredMargin,
+      previous,
+      next,
+      scrollTop: root.scrollTop,
+      compensate: input.compensate?.(),
+    })
+    measuredMargin = step.measured
+    if (!step.changed) return
     setMargin(next)
-    if (measuredMargin && (input.compensate?.() ?? root.scrollTop > previous)) write(root, root.scrollTop + next - previous)
-    measuredMargin = true
+    if (step.targetTop !== undefined) write(root, step.targetTop)
   }
 
   onMount(() => {
@@ -280,8 +310,8 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
     previousKeys = next
     const root = input.scroller()
     const anchored = untrack(() => virtualizer.scrollOffset)
-    if (!root || frozen() || anchored === null || previous.length === 0) return
-    if (previous[0] === next[0] && (previous.length === next.length || input.compensate?.() !== true)) return
+    if (!root || frozen() || anchored === null) return
+    if (!shouldReapplyAnchoredOffset({ previousKeys: previous, nextKeys: next, compensate: input.compensate?.() })) return
     write(root, anchored)
   })
 

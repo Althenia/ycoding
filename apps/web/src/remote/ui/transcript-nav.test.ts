@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
 import { estimateRowHeight, isProgrammaticScrollEcho, nextRestoreSettle } from "./transcript-nav"
-import { folioSummary, followState, navigationTargets, pillClearance, promptPreview, promptTicks, promptsInView, sameSet } from "./transcript-rail"
+import { folioSummary, followState, navigationTargets, pillClearance, promptPreview, promptTicks, promptsInView, sameSet, shouldHoldScrollExit } from "./transcript-rail"
 
 test("Atelier Focus map gains a quiet sheet edge and emphasizes the current prompt without recoloring it on hover", async () => {
   const sheet = await readStylesheet("../remote/ui/transcript-nav.css")
@@ -118,4 +118,13 @@ test("isProgrammaticScrollEcho ignores delayed native scroll events at the resto
   expect(isProgrammaticScrollEcho(724.4, 724)).toBe(true)
   expect(isProgrammaticScrollEcho(725, 724)).toBe(false)
   expect(isProgrammaticScrollEcho(724, undefined)).toBe(false)
+})
+
+test("shouldHoldScrollExit keeps leaving and component-reading states unpinned within 1px of bottom", () => {
+  expect(shouldHoldScrollExit({ intent: "leaving", distance: 0, readingComponent: false })).toBe(true)
+  expect(shouldHoldScrollExit({ intent: "leaving", distance: 1, readingComponent: false })).toBe(true)
+  expect(shouldHoldScrollExit({ intent: "leaving", distance: 2, readingComponent: false })).toBe(false)
+  expect(shouldHoldScrollExit({ intent: "reading", distance: 0.5, readingComponent: true })).toBe(true)
+  expect(shouldHoldScrollExit({ intent: "reading", distance: 0.5, readingComponent: false })).toBe(false)
+  expect(shouldHoldScrollExit({ intent: "following", distance: 0, readingComponent: true })).toBe(false)
 })

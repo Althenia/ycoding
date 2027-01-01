@@ -45,9 +45,15 @@ export function readModelRef(value: unknown): ModelRefView | undefined {
   return { id, providerID, ...(variant === undefined ? {} : { variant }), ...(profile === undefined ? {} : { profile }) }
 }
 
+export function grokDisplayName(id: string): string {
+  if (!/^grok-\d+(?:\.\d+)*(?:-(?:fast|mini|latest|beta|non|reasoning|multi-agent|\d{2}|\d{4}|\d{8}))*$/.test(id)) return id
+  return id.replace(/^grok-/, "Grok ").replaceAll("-multi-agent", " Multi-Agent").replace(/-([a-z0-9])/g, (_, first: string) => " " + first.toUpperCase())
+}
+
 /** Display form of a model reference: `provider/model` plus an optional `#variant`. */
 export function modelLabel(model: ModelRefView | undefined): string | undefined {
   if (model === undefined) return undefined
+  if (model.providerID === "grok") return grokDisplayName(model.id) + (model.variant ? " (" + model.variant + ")" : "") + (model.profile ? " · profile " + model.profile : "")
   return `${model.providerID}/${model.id}${model.variant === undefined ? "" : `#${model.variant}`}${model.profile === undefined ? "" : ` · profile ${model.profile}`}`
 }
 

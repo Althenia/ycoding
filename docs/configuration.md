@@ -1670,6 +1670,12 @@ only within their provider. See the
 
 ### Grok subscription
 
+**Access is unavailable in this build.** The shared OAuth client does not establish provider approval
+for YCoding. Production sign-in and refresh require a reviewed registration. Inference also requires
+proof that the selected profile and model are covered by subscription-only billing. There is no
+reviewed client and eligibility check in this build. A saved profile or a listed model is not proof.
+Do not retry sign-in until provider coverage has been confirmed and integrated. Removal remains available.
+
 The `grok` provider connects a Grok subscription with one method, **Subscription (OAuth)**
 (`subscription`), which works from a remote client. It needs no configuration, reads no
 `XAI_API_KEY` or other API key, and never falls back to another credential. The retired `xai`
@@ -1689,8 +1695,10 @@ the provider does not rotate it.
 Models are discovered per profile with the profile's bearer token from
 `GET https://api.x.ai/v1/models`, described by `GET https://api.x.ai/v1/language-models`. A listed
 model appears when a described model matches its ID or an alias and produces text; YCoding keeps no
-allowlist. Context limits and prices stay unknown. If either call fails, the profile offers no models.
-Tool support is assumed for every discovered model because the API does not report it.
+model allowlist. Exact IDs take precedence over unambiguous aliases. The display name preserves
+the version text, for example **Grok 4.20**, without changing the routing ID. Positive profile metadata
+supplies context and output limits; absent limits and prices stay unknown. Tool use requires an explicit
+positive function-calling capability. If either call fails, the profile offers no models.
 
 Run `ycoding api model.list` to check the variants offered by your Grok profile. For `grok-4.7`, `grok-4.6`, `grok-4.5` and `grok-4.20-multi-agent`, choose `low`, `medium`, `high` or `xhigh` as the reasoning variant. `grok-4.3` also offers `none`. Leaving the variant unset uses the provider default. Selecting `none` explicitly sends `reasoning.effort: "none"`.
 

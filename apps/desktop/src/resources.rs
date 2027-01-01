@@ -801,6 +801,44 @@ mod tests {
     use ring::rand::{SecureRandom, SystemRandom};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    #[test]
+    #[ignore = "requires an extracted local inspection tree and its independently built runtime"]
+    fn extracted_desktop_backend_matches_cli_and_pinned_voice_inventory() {
+        let stage = PathBuf::from(std::env::var_os("YCODING_TEST_MAC_STAGE").unwrap());
+        let original = PathBuf::from(std::env::var_os("YCODING_TEST_MAC_RUNTIME").unwrap());
+        assert!(stage.is_absolute() && original.is_absolute());
+        let version = std::env::var("YCODING_TEST_MAC_VERSION").unwrap();
+        let bundle = Bundle::new(stage.join("desktop"), version);
+        let verified = bundle.verify_inventory().unwrap();
+        let cli = stage.join("bin/ycoding-runtime");
+        let backend = verified.executable();
+        for runtime in [cli.as_path(), backend] {
+            assert!(executable(&open_file(runtime).unwrap()).unwrap());
+            let voice = runtime.with_file_name("discord-voice");
+            assert!(executable(&open_file(&voice.join("node")).unwrap()).unwrap());
+            let pins: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../vendor/yecho-v2/extensions/discord-voice/platforms.json"
+            ))
+            .unwrap();
+            let bytes = fs::read(voice.join("SHA256SUMS.json")).unwrap();
+            let hash = ring::digest::digest(&SHA256, &bytes);
+            let digest = pins["darwin-arm64"]["manifest_sha256"].as_str().unwrap();
+            assert_eq!(digest.len(), 64);
+            for (i, byte) in hash.as_ref().iter().enumerate() {
+                assert_eq!(&digest[2 * i..2 * i + 2], format!("{byte:02x}"));
+            }
+            assert!(
+                std::process::Command::new("/usr/bin/cmp")
+                    .arg("-s")
+                    .arg(runtime)
+                    .arg(&original)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+
     struct Fixture(PathBuf);
 
     impl Fixture {

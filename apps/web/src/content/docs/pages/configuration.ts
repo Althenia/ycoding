@@ -716,7 +716,7 @@ Report concrete defects with file and symbol evidence.`,
           },
           {
             kind: "paragraph",
-            text: "For Grok, choose `Subscription (OAuth)` and sign in. Run `ycoding api model.list` to see which models your profile offers. If `grok-4.7` is listed, choose `low`, `medium`, `high`, or `xhigh` in the model picker.",
+            text: "Grok uses `Subscription (OAuth)`. This build cannot confirm YCoding registration and subscription-only billing, so sign-in and inference are unavailable. For existing profiles, `ycoding api model.list` shows discovered models and supported variants. A listing for `grok-4.7` with `low`, `medium`, `high` or `xhigh` does not establish access.",
           },
         ],
       },

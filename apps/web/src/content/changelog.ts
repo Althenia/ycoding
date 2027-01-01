@@ -22,6 +22,38 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.5.0-alpha.9",
+    date: "2027-01-02",
+    title: "Pre-release: Grok access checks and Desktop deletion on Apple Silicon",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "The terminal shows a delayed response notice when a Grok request takes longer than expected.",
+      },
+      {
+        tag: "Changed",
+        text: "Grok sign-in and inference require verified YCoding registration and subscription-only access, which this build cannot confirm.",
+      },
+      {
+        tag: "Fixed",
+        text: "Grok 4.7 appears by name without a repeated provider prefix, while saved model IDs stay unchanged.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop leaves the conversation immediately on deletion and keeps it hidden while checking an uncertain result.",
+      },
+      {
+        tag: "Fixed",
+        text: "Voice checks microphone access again before opening the audio device on macOS.",
+      },
+      {
+        tag: "Fixed",
+        text: "Grok accepts whole token counts reported as decimal strings without treating missing counts as zero.",
+      },
+    ],
+  },
+  {
     version: "0.5.0-alpha.8",
     date: "2027-01-01",
     title: "Pre-release: Grok subscriptions and reasoning controls on Apple Silicon",

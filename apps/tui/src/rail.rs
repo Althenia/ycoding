@@ -1215,7 +1215,10 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         builder.row(
             "Provider",
             &fit(
-                field(model, "providerID").unwrap_or_default(),
+                match field(model, "providerID") {
+                    Some("grok") => "Grok",
+                    other => other.unwrap_or_default(),
+                },
                 "Provider".len(),
             ),
             TEXT,
@@ -1530,6 +1533,14 @@ fn model_label(model: &Value) -> String {
 
 fn spend_label(model: &Value) -> String {
     let label = match field(model, "providerID") {
+        Some("grok") => {
+            let name =
+                ycoding_schema::model::grok_display_name(field(model, "id").unwrap_or_default());
+            match field(model, "variant") {
+                Some(variant) => format!("{name} · {variant}"),
+                None => name,
+            }
+        }
         Some(provider) => format!(
             "{}/{}",
             crate::connect::provider_label(provider),

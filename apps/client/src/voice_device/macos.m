@@ -426,14 +426,10 @@ void *yc_voice_open_output(void) {
 }
 
 void *yc_voice_open(int *issue) {
-    return open_audio(24000, CaptureSlots, NO, 512, nil, issue);
+    return open_audio(24000, CaptureSlots, NO, 512, ^int { return yc_voice_permission(); }, issue);
 }
 
 void *yc_voice_open_live(int *issue) {
-    return open_audio(48000, LiveSlots, YES, 480, nil, issue);
-}
-
-void *yc_voice_open_live_granted(int *issue) {
     return open_audio(48000, LiveSlots, YES, 480, ^int { return yc_voice_permission(); }, issue);
 }
 

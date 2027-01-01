@@ -3,7 +3,7 @@ import { commandPreview, composition } from "@ycoding-ai/remote/atelier"
 import { marked, type Tokens } from "marked"
 import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type JSX } from "solid-js"
 import { nextApprovalMode, nextExecutionMode } from "../../autonomy"
-import { modelDisplayName } from "../../catalog"
+import { modelDisplayLabel, modelDisplayName } from "../../catalog"
 import { keepAwakeView } from "../../keep-awake"
 import { boardLive } from "../../live-control"
 import { contextWindowDisplay, formatPartDuration, generationSpeedDisplay, visibleTranscriptMessages, type RemoteMessageView } from "../../projection"
@@ -437,6 +437,7 @@ export function RunDetails(props: PanelProps) {
     const options = desk.catalog()?.models ?? []
     const option = options.find(item => item.id === current.id && item.providerID === current.providerID)
     const name = option ? modelDisplayName(options, option) : current.id
+    if (current.providerID === "grok") return [option ? name : modelDisplayLabel({ providerID: current.providerID, id: current.id }), current.variant, current.profile].filter(Boolean).join(" · ")
     return [`${option?.providerName ?? current.providerID}/${name}`, current.profile, current.variant && effortLabel(current.variant)].filter(Boolean).join(" · ")
   })
   return <>

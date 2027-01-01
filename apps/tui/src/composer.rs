@@ -2889,6 +2889,14 @@ fn metadata(app: &App, entry: &Entry, budget: usize, now: u64) -> String {
     let model = field(model, "providerID")
         .zip(field(model, "id"))
         .map(|(provider, id)| {
+            if provider == "grok" {
+                let name = crate::chrome::model_label(model, &app.models, &app.providers)
+                    .unwrap_or_default();
+                return terminal::safe(&match field(model, "variant") {
+                    Some(variant) => format!("{name} · {variant}"),
+                    None => name,
+                });
+            }
             let variant = field(model, "variant").map_or_else(String::new, |v| format!("#{v}"));
             terminal::safe(&format!("{provider}/{id}{variant}"))
         });

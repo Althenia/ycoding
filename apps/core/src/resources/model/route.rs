@@ -150,6 +150,7 @@ pub fn from_catalog_model_with_claude_context(
     context: Option<crate::tools::context::Context>,
 ) -> Result<Model, Error> {
     use super::super::auth::claude;
+    super::check_grok_access(info, value)?;
     if info.package.as_ref().and_then(|value| value.as_str()) == Some(claude::sdk::PACKAGE) {
         let selected = selected
             .filter(|selected| super::super::catalog::credential_matches_model(info, selected))
@@ -280,6 +281,7 @@ pub fn from_catalog_model(
     info: &model::Info,
     credential: Option<&credential::Value>,
 ) -> Result<Model, Error> {
+    super::check_grok_access(info, credential)?;
     if info.provider_id.is_retired_route() {
         return Err(Error::ProviderRetired);
     }

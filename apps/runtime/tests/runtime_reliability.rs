@@ -157,36 +157,214 @@ fn run_from_log(log: &str, pid: u32) -> Option<String> {
     })
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn live_and_reaped_processes_have_distinct_metrics() {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new("/bin/cat");
+    let descriptors = std::fs::read_dir("/dev/fd")
+        .unwrap()
+        .map(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .parse::<i32>()
+                .unwrap()
+        })
+        .filter(|fd| *fd > 2)
+        .collect::<Vec<_>>();
+    unsafe {
+        command.pre_exec(move || {
+            for &fd in &descriptors {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::EBADF) {
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut echoed = [0; 4];
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&pid.to_ne_bytes())
+        .unwrap();
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut echoed)
+        .unwrap();
+    let live = process_metrics(pid);
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let reaped = process_metrics(pid);
+    assert_eq!(u32::from_ne_bytes(echoed), pid);
+    assert!(reaped.starts_with("unavailable:"), "{reaped}");
+    assert!(live.starts_with(&format!("pid={pid} rss_bytes=")), "{live}");
+    assert!(live.contains(" threads=1 "), "{live}");
+    assert!(live.ends_with(" fds=3"), "{live}");
+}
+
 fn process_metrics(pid: u32) -> String {
-    let ps = Command::new("ps")
-        .args(["-o", "rss=,pcpu=", "-p", &pid.to_string()])
-        .output()
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .unwrap_or_default();
-    let fds = Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-a", "-p", &pid.to_string()])
-        .output()
-        .ok()
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .count()
-                .saturating_sub(1)
-        })
-        .unwrap_or(0);
-    let threads = Command::new("ps")
-        .args(["-M", "-p", &pid.to_string()])
-        .output()
-        .ok()
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .count()
-                .saturating_sub(1)
-        })
-        .unwrap_or(0);
-    format!("ps=({ps}) threads={threads} fds={fds}")
+    measured_process(pid)
+        .unwrap_or_else(|| format!("unavailable: incomplete process probe for {pid}"))
+}
+
+#[cfg(target_os = "macos")]
+fn measured_process(pid: u32) -> Option<String> {
+    use std::mem::{MaybeUninit, size_of};
+    let target = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    let sample = || {
+        let mut data = MaybeUninit::<libc::proc_taskallinfo>::zeroed();
+        let size = size_of::<libc::proc_taskallinfo>() as i32;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                target,
+                libc::PROC_PIDTASKALLINFO,
+                0,
+                data.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if read != size {
+            return None;
+        }
+        let info = unsafe { data.assume_init() };
+        (info.pbsd.pbi_pid == pid
+            && info.pbsd.pbi_status != libc::SZOMB
+            && info.ptinfo.pti_threadnum > 0
+            && info.ptinfo.pti_resident_size > 0)
+            .then_some(info)
+    };
+    let before = sample()?.pbsd;
+    let mut descriptors = vec![
+        libc::proc_fdinfo {
+            proc_fd: -1,
+            proc_fdtype: 0
+        };
+        256
+    ];
+    let fds = loop {
+        let size = std::mem::size_of_val(descriptors.as_slice()) as i32;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                target,
+                libc::PROC_PIDLISTFDS,
+                0,
+                descriptors.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if read <= 0 || read > size || read % libc::PROC_PIDLISTFD_SIZE != 0 {
+            return None;
+        }
+        if read < size {
+            let rows = &descriptors[..(read / libc::PROC_PIDLISTFD_SIZE) as usize];
+            if rows.iter().any(|entry| entry.proc_fd < 0) {
+                return None;
+            }
+            break rows
+                .iter()
+                .map(|entry| entry.proc_fd)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+        }
+        if descriptors.len() >= 1 << 20 {
+            return None;
+        }
+        descriptors.resize(
+            descriptors.len() * 2,
+            libc::proc_fdinfo {
+                proc_fd: -1,
+                proc_fdtype: 0,
+            },
+        );
+    };
+    let after = sample()?;
+    if before.pbi_start_tvsec != after.pbsd.pbi_start_tvsec
+        || before.pbi_start_tvusec != after.pbsd.pbi_start_tvusec
+    {
+        return None;
+    }
+    let task = after.ptinfo;
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+    }
+    let mut scale = Timebase { numer: 0, denom: 0 };
+    if unsafe { mach_timebase_info(&mut scale) } != 0 || scale.numer == 0 || scale.denom == 0 {
+        return None;
+    }
+    let ticks = task.pti_total_user.checked_add(task.pti_total_system)?;
+    let cpu = u128::from(ticks) * u128::from(scale.numer) / u128::from(scale.denom);
+    Some(format!(
+        "pid={pid} rss_bytes={} cpu_ns={cpu} threads={} fds={fds}",
+        task.pti_resident_size, task.pti_threadnum
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn measured_process(pid: u32) -> Option<String> {
+    let root = PathBuf::from("/proc").join(pid.to_string());
+    let sample = || {
+        let stat = std::fs::read_to_string(root.join("stat")).ok()?;
+        let (head, rest) = stat.rsplit_once(") ")?;
+        if head.split_whitespace().next()?.parse::<u32>().ok()? != pid {
+            return None;
+        }
+        let fields = rest.split_whitespace().collect::<Vec<_>>();
+        let number = |i: usize| fields.get(i)?.parse::<u64>().ok();
+        if matches!(*fields.first()?, "Z" | "X") {
+            return None;
+        }
+        Some((
+            number(19)?,
+            number(21)?,
+            number(11)?.checked_add(number(12)?)?,
+            number(17)?,
+        ))
+    };
+    let identity = sample()?.0;
+    let fds = std::fs::read_dir(root.join("fd"))
+        .ok()?
+        .map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .collect::<Option<std::collections::BTreeSet<_>>>()?
+        .len();
+    let (start, pages, ticks, threads) = sample()?;
+    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    if start != identity || threads == 0 || hz == 0 || page_size == 0 {
+        return None;
+    }
+    let rss = pages.checked_mul(page_size)?;
+    let cpu = u128::from(ticks) * 1_000_000_000 / u128::from(hz);
+    Some(format!(
+        "pid={pid} rss_bytes={rss} cpu_ns={cpu} threads={threads} fds={fds}"
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn measured_process(_: u32) -> Option<String> {
+    None
 }
 
 fn read_marker(directory: &Directory) -> JsonValue {
@@ -302,6 +480,8 @@ fn managed_service_logs_exact_signal_reason() {
     let (mut runtime, _url, _password, _id, pid, version) = start_real_service(&directory);
     let marker_before = marker_raw(&directory);
     let metrics_before = process_metrics(pid);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert!(!metrics_before.starts_with("unavailable:"));
     runtime.signal("-TERM");
     assert!(runtime.wait().success());
     let marker_after = marker_raw(&directory);
@@ -341,6 +521,8 @@ fn managed_service_records_clean_stop_unexpected_kill_and_crash_loop() {
     let (mut runtime, url, password, id, pid1, version) = start_real_service(&directory);
     let cold_ms = t0.elapsed().as_millis();
     let metrics_1 = process_metrics(pid1);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert!(!metrics_1.starts_with("unavailable:"));
     let clean_marker_running = marker_raw(&directory);
     let stop_body = format!(r#"{{"instanceID":"{id}"}}"#);
     assert_eq!(
@@ -433,6 +615,8 @@ fn managed_service_records_clean_stop_unexpected_kill_and_crash_loop() {
     let (mut runtime, url, password, id, pid_loop, loop_version) = start_real_service(&directory);
     assert_eq!(loop_version, version);
     let metrics_after_loop = process_metrics(pid_loop);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert!(!metrics_after_loop.starts_with("unavailable:"));
     let marker_in_loop = marker_raw(&directory);
     let life = lifecycle_log(&directory);
     assert!(

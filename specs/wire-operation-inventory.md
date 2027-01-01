@@ -52,6 +52,8 @@ The [runtime](../apps/runtime/src/catalog_ops.rs) includes eligible `antigravity
 
 For a Grok subscription, `model.list` reports only models discovered for the connected profiles. The [model and profile variants](../apps/runtime/src/catalog_convert.rs) describe reasoning choices. Use the selected profile’s list rather than borrowing a variant from another profile. The [effort mapping](../apps/core/src/resources/catalog/accounts.rs) does not add models to the catalog.
 
+For Grok, the human-readable model name is independent of the provider ID, model ID, profile and variant. Displaying `Grok 4.7` never rewrites `grok-4.7`. A discovered model is not an assertion of subscription billing coverage. No wire field changes.
+
 The `model.list` result carries `configured`, the provider ID and model ID of every model listed under `providers.<id>.models` in the Location's configuration, including ones absent from `data`. Custom model pickers in the Mac app and the terminal list them; a peer that predates the field sends none.
 
 ### Model speed metadata

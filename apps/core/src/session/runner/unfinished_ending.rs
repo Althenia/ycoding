@@ -135,7 +135,8 @@ pub(super) fn classify(
 }
 
 pub(super) fn can_retry_stream(request: &llm::Request, publisher: &Publisher) -> bool {
-    !matches!(request.model.route.transport, Transport::Language(_))
+    !ycoding_ai::grok::is_route(&request.model.route.id)
+        && !matches!(request.model.route.transport, Transport::Language(_))
         && (request.tool_choice == Some(llm::ToolChoice::None)
             || request.tools.iter().all(|tool| tool.native.is_none()))
         && !publisher.continuation

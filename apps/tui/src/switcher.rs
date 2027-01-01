@@ -1180,7 +1180,11 @@ pub(crate) fn workload(app: &App) -> Option<Workload> {
 }
 
 fn route_label(model: &Value) -> Option<String> {
-    let mut route = format!("{}/{}", field(model, "providerID")?, field(model, "id")?);
+    let id = field(model, "id")?;
+    let mut route = match field(model, "providerID")? {
+        "grok" => ycoding_schema::model::grok_display_name(id),
+        provider => format!("{provider}/{id}"),
+    };
     for key in ["variant", "profile"] {
         if let Some(value) = field(model, key) {
             route.push_str(" · ");

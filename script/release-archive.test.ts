@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { publishRelease, releaseArchives } from "./release-archive"
 import { copyChromeExtension } from "./chrome-extension"
+import { verifyStagedMac } from "./local-macos"
 import { listedManifests, suiteRecords } from "./linux/suite-fixture"
 
 const script = path.join(import.meta.dir, "release-archive.ts")
@@ -21,6 +22,20 @@ const splitVersion = "0.14.0-rc.1"
 const runtimeBytes = "synthetic signed Rust runtime\n"
 const runtimePath = "backend/ycoding-runtime"
 const sha256 = (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex")
+
+const macStage = process.env.YCODING_TEST_MAC_STAGE
+test.skipIf(!macStage)("extracted local Mac package binds the full Desktop backend to the CLI", async () => {
+  if (!macStage || !path.isAbsolute(macStage)) throw new Error("Expected an absolute inspection path")
+  const resources = path.join(macStage, "desktop/Contents/Resources")
+  const backend = path.join(resources, "backend")
+  const manifest = await Bun.file(path.join(resources, "backend-manifest.json")).json()
+  const files = (await fs.readdir(backend, { recursive: true, withFileTypes: true }))
+    .filter((entry) => entry.isFile()).map((entry) => path.relative(resources, path.join(entry.parentPath, entry.name)))
+  expect(Object.keys(manifest.files).sort()).toEqual(files.sort())
+  expect(files).toContain("backend/discord-voice/SHA256SUMS.json")
+  expect(manifest.version).toBe(process.env.YCODING_TEST_MAC_VERSION)
+  expect(await verifyStagedMac(macStage)).toBe(await fs.realpath(macStage))
+})
 
 test("native Desktop packaging declares why it accesses the microphone and system audio", async () => {
   const producer = await Bun.file(path.join(import.meta.dir, "build-desktop-release.sh")).text()
@@ -116,7 +131,7 @@ async function prepareNativeCli(root: string, release: string) {
   expect(cli.exitCode, cli.stderr.toString()).toBe(0)
 }
 
-test.each([splitVersion, "0.1.0", "0.1.1", "0.1.2", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8"])("v%s checksums both native archives only with identical runtime bytes", async (releaseVersion) => {
+test.each([splitVersion, "0.1.0", "0.1.1", "0.1.2", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.9"])("v%s checksums both native archives only with identical runtime bytes", async (releaseVersion) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-split-archive-"))
   try {
     await prepareNativeCli(root, releaseVersion)
@@ -801,7 +816,7 @@ test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.4", "0.4.3-alpha.30", "0.4.3-a
   expect(result.stderr.toString()).toContain(`YCoding ${release} has no Linux build. Linux x64 releases start at 0.4.3-alpha.2`)
 })
 
-test.each(["0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8"])("%s selects only Apple Silicon without changing adjacent releases", (version) => {
+test.each(["0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.9"])("%s selects only Apple Silicon without changing adjacent releases", (version) => {
   expect(releaseArchives(version)).toEqual([`ycoding-${version}-darwin-arm64.tar.gz`, `YCoding-Desktop-v${version}-darwin-arm64.zip`])
   expect(execute(import.meta.dir, ["executable", "darwin-arm64", version]).stdout.toString()).toBe("ycoding-native\n")
   for (const target of ["darwin-x64", "linux-x64", "windows-x64"]) {
@@ -1031,7 +1046,7 @@ test("finalize-joint refuses a Desktop runtime that differs from the Mac CLI run
   }
 })
 
-test.each(["0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8"])("the Mac-only %s refuses joint publication and finalizes exactly four ordered checksums", async (release) => {
+test.each(["0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.9"])("the Mac-only %s refuses joint publication and finalizes exactly four ordered checksums", async (release) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-mac-only-"))
   try {
     const prepared = await jointSet(root, release)

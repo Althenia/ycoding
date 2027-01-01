@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { firstLinuxVersion, includesLinuxArchive, isLinuxAlpha, predatesLinuxRelease, interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, includesDesktopArchive, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout, usesSplitLayout } from "./release-layout"
+import { discordVoiceDirectory, discordVoiceManifest, discordVoiceRelativeBackend, discordVoiceTargets, firstLinuxVersion, includesLinuxArchive, isLinuxAlpha, predatesLinuxRelease, interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, includesDesktopArchive, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout, usesSplitLayout } from "./release-layout"
 
 const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "windows-x64"] as const
 type Target = typeof targets[number]
@@ -99,7 +99,7 @@ const helperBinary = `${helpers}${interactionApplication.name}/Contents/MacOS/${
 const nativeInteractionPayload = [...nativeSpeechPayload, helpers, ...helperPayload(interactionApplication, true).map(entry => `${helpers}${entry}`)].sort()
 const nativeLayout = (entries: string[]) => [nativeDesktopPayload, nativeSpeechPayload, nativeInteractionPayload].some((expected) => JSON.stringify(entries) === JSON.stringify(expected))
 
-function nativeDesktopDigest(manifest: string, plist: string, version: string) {
+function nativeDesktopDigest(manifest: string, plist: string, version: string, voice: Record<string, string>) {
   const dictionary = /^(?:<\?xml version="1\.0" encoding="UTF-8"\?>\s*)?(?:<!DOCTYPE plist PUBLIC "-\/\/Apple\/\/DTD PLIST 1\.0\/\/EN" "http:\/\/www\.apple\.com\/DTDs\/PropertyList-1\.0\.dtd">\s*)?<plist version="1\.0">\s*<dict>([\s\S]*?)<\/dict>\s*<\/plist>\s*$/.exec(plist)?.[1]
   const property = /<key>([A-Za-z0-9]+)<\/key>\s*<string>([^<>&]*)<\/string>/g
   if (dictionary === undefined || dictionary.replace(property, "").trim()) throw new Error("Invalid desktop release payload: Info.plist")
@@ -111,11 +111,21 @@ function nativeDesktopDigest(manifest: string, plist: string, version: string) {
     ["CFBundleVersion", core], ["CFBundleShortVersionString", core], ["YCodingReleaseVersion", version]] as const)
     if (values.get(key) !== value) throw new Error(`Invalid desktop release payload: ${key}`)
 
-  const object = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
+  return verifyBackendManifest(manifest, version, voice)
+}
+
+const object = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
+
+function verifyBackendManifest(manifest: string, version: string, voice: Record<string, string>) {
+  if (Buffer.byteLength(manifest) > 1024 * 1024) throw new Error("Invalid desktop release payload: backend manifest size")
+  const count = 1 + Object.keys(voice).length
   const parsed: unknown = (() => { try { return JSON.parse(manifest) } catch { return undefined } })()
-  if (!object(parsed) || Object.keys(parsed).length !== 2 || parsed.version !== version || !object(parsed.files) || Object.keys(parsed.files).length !== 1 ||
-    [...manifest.matchAll(/"(?:[^"\\]|\\.)*"([ \t\n\r]*:)?/gs)].filter((match) => match[1] !== undefined).length !== 3)
+  if (!object(parsed) || Object.keys(parsed).length !== 2 || parsed.version !== version || !object(parsed.files) || Object.keys(parsed.files).length !== count ||
+    [...manifest.matchAll(/"(?:[^"\\]|\\.)*"([ \t\n\r]*:)?/gs)].filter((match) => match[1] !== undefined).length !== count + 2)
     throw new Error("Invalid desktop release payload: backend manifest")
+  for (const [file, sha] of Object.entries(voice)) {
+    if (parsed.files[file] !== sha) throw new Error("Invalid desktop release payload: backend helper digest mismatch")
+  }
   const digest = parsed.files[backendRuntime]
   if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid desktop release payload: backend manifest runtime digest")
   return digest
@@ -146,12 +156,97 @@ async function archiveDigest(command: string[]) {
   return hash.digest("hex")
 }
 
-async function tree(directory: string, prefix = ""): Promise<string[]> {
+const desktopDiscordVoicePrefix = `${desktopApplication}/Contents/Resources/${discordVoiceRelativeBackend}/`
+const cliDiscordVoicePrefix = `${discordVoiceDirectory}/`
+const discordVoiceNode = (target: Target) => target === "windows-x64" ? "node.exe" : "node"
+const discordVoiceCoreFiles = (target: Target) => [discordVoiceManifest, discordVoiceNode(target), "src/cli.ts", "package.json"]
+
+function discordVoiceTarget(target: Target) {
+  return target === "darwin-arm64" || target === "linux-x64" || target === "windows-x64"
+    ? discordVoiceTargets[target]
+    : undefined
+}
+
+function checkDiscordVoiceWithSdk(args: string[], label: string) {
+  const result = Bun.spawnSync(["python3", "-B", path.join(import.meta.dir, "yecho-sdk.py"), ...args], {
+    stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 60_000,
+  })
+  if (result.exitCode !== 0) {
+    throw new Error(`${label}: ${result.stderr.toString().trim() || result.stdout.toString().trim() || "unverified Discord voice helper"}`)
+  }
+  return result.stdout.toString()
+}
+
+async function verifyDiscordVoiceDirectory(directory: string, target: Target) {
+  const yechoTarget = discordVoiceTarget(target)
+  if (!yechoTarget) throw new Error(`Invalid release payload: Discord voice helper is unsupported for ${target}`)
+  checkDiscordVoiceWithSdk(["--check-helper", directory, "--target", yechoTarget], "Invalid release payload: Discord voice helper")
+  return fileDigest(path.join(directory, discordVoiceManifest))
+}
+
+async function desktopVoiceFiles(directory: string): Promise<Record<string, string>> {
+  const digest = await verifyDiscordVoiceDirectory(directory, "darwin-arm64")
+  const manifest = await fs.readFile(path.join(directory, discordVoiceManifest))
+  if (createHash("sha256").update(manifest).digest("hex") !== digest) throw new Error("Discord helper manifest changed")
+  const entries: unknown = JSON.parse(manifest.toString("utf8"))
+  if (!object(entries)) throw new Error("Invalid Discord helper inventory")
+  const files: Record<string, string> = { [discordVoiceRelativeBackend + "/" + discordVoiceManifest]: digest }
+  for (const [name, value] of Object.entries(entries)) {
+    if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) throw new Error("Invalid helper checksum")
+    files[discordVoiceRelativeBackend + "/" + name] = value
+  }
+  return files
+}
+
+export async function desktopBackendManifest(resources: string, version: string) {
+  const files = await fs.readdir(path.join(resources, "backend"))
+  if (files.some((file) => file !== runtimeExecutable && file !== discordVoiceDirectory)) throw new Error("Unexpected Desktop backend file")
+  const voice = files.includes(discordVoiceDirectory) ? await desktopVoiceFiles(path.join(resources, discordVoiceRelativeBackend)) : {}
+  const runtime = await fileDigest(path.join(resources, backendRuntime))
+  const manifest = JSON.stringify({ version, files: { [backendRuntime]: runtime, ...voice } }) + "\n"
+  verifyBackendManifest(manifest, version, voice)
+  return manifest
+}
+
+function verifyDiscordVoiceRelative(runtime: string, target: Target) {
+  const yechoTarget = discordVoiceTarget(target)
+  if (!yechoTarget) throw new Error(`Invalid release payload: Discord voice helper is unsupported for ${target}`)
+  checkDiscordVoiceWithSdk(["--check-relative", runtime, "--target", yechoTarget], "Invalid release payload: Discord voice relative lookup")
+}
+
+function splitDiscordVoiceEntries(entries: readonly string[], prefix: string, target: Target, version: string) {
+  const rootEntry = prefix.slice(0, -1)
+  if (entries.includes(rootEntry)) throw new Error("Invalid release archive entries: discord-voice must be a directory")
+  const voice = entries.filter((entry) => entry.startsWith(prefix))
+  if (voice.length === 0) return { rest: [...entries], voice: [] as string[] }
+  if (!usesSplitLayout(version)) throw new Error(`Invalid release archive entries: discord-voice requires split layout (${version})`)
+  if (!discordVoiceTarget(target)) throw new Error(`Invalid release archive entries: discord-voice is unsupported for ${target}`)
+  if (voice.length > 8192) throw new Error("Invalid release archive entries: discord-voice exceeds entry limit")
+  const seen = new Set<string>()
+  const required = new Set(discordVoiceCoreFiles(target).map((name) => `${prefix}${name}`))
+  for (const name of voice) {
+    const trimmed = name.replace(/\/$/, "")
+    if (["*", "?", "[", "]"].some((char) => trimmed.includes(char)))
+      throw new Error("Invalid release archive entries: wildcard in discord-voice path")
+    if (!trimmed || trimmed.startsWith("/") || trimmed.includes("//") || trimmed.includes("\\") || /[\x00-\x1f\x7f]/.test(trimmed) || /(?:^|\/)\.\.?(?:\/|$)/.test(trimmed))
+      throw new Error(`Invalid release archive entries: unsafe discord-voice path ${name}`)
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) throw new Error(`Invalid release archive entries: duplicate discord-voice path ${name}`)
+    seen.add(key)
+    required.delete(name)
+  }
+  if (required.size > 0)
+    throw new Error(`Invalid release archive entries: discord-voice missing ${[...required].join(", ")}`)
+  return { rest: entries.filter((entry) => !entry.startsWith(prefix)), voice }
+}
+
+async function tree(directory: string, prefix = "", allowEmptyUnder?: string): Promise<string[]> {
   return (await Promise.all((await fs.readdir(directory)).map(async (name) => {
     const relative = `${prefix}${name}`
     const info = await fs.lstat(path.join(directory, name))
-    if (info.isDirectory()) return [`${relative}/`, ...await tree(path.join(directory, name), `${relative}/`)]
-    if (!info.isFile() || info.isSymbolicLink() || info.size === 0) throw new Error(`Invalid release payload: ${relative}`)
+    if (info.isDirectory()) return [`${relative}/`, ...await tree(path.join(directory, name), `${relative}/`, allowEmptyUnder)]
+    const allowEmpty = allowEmptyUnder !== undefined && relative.startsWith(allowEmptyUnder)
+    if (!info.isFile() || info.isSymbolicLink() || (!allowEmpty && info.size === 0)) throw new Error(`Invalid release payload: ${relative}`)
     return [relative]
   }))).flat().sort()
 }
@@ -159,8 +254,9 @@ async function tree(directory: string, prefix = ""): Promise<string[]> {
 async function validatePayload(directory: string, target: Target, version: string) {
   const withApplication = target.startsWith("darwin")
   const app = usesInteractionLayout(version) ? interactionApplication : computerUseApplication
-  const entries = await tree(directory)
-  if (JSON.stringify(entries) !== JSON.stringify(payload(executable(target), withApplication, version, entries.includes(interactionAgent))))
+  const entries = await tree(directory, "", cliDiscordVoicePrefix)
+  const split = splitDiscordVoiceEntries(entries, cliDiscordVoicePrefix, target, version)
+  if (JSON.stringify(split.rest.sort()) !== JSON.stringify(payload(executable(target), withApplication, version, split.rest.includes(interactionAgent))))
     throw new Error("Invalid release payload: unexpected or missing entries")
   for (const file of [target === "windows-x64" ? undefined : "ycoding", withApplication ? `${app.name}/Contents/MacOS/${app.executable}` : undefined].filter((file) => file !== undefined))
     if (((await fs.stat(path.join(directory, file))).mode & 0o111) === 0) throw new Error(`Invalid release payload: ${file} is not executable`)
@@ -168,13 +264,18 @@ async function validatePayload(directory: string, target: Target, version: strin
     throw new Error(`Invalid release payload: ${runtimeExecutable} has an invalid executable mode`)
   if (usesChromeHostLayout(version) && ((await fs.stat(path.join(directory, interactionChromeHostExecutable))).mode & 0o7122) !== 0o100)
     throw new Error(`Invalid release payload: ${interactionChromeHostExecutable} has an invalid executable mode`)
-  if (!withApplication) return
+  if (split.voice.length > 0) {
+    await verifyDiscordVoiceDirectory(path.join(directory, discordVoiceDirectory), target)
+    verifyDiscordVoiceRelative(path.join(directory, runtimeExecutable), target)
+  }
+  if (!withApplication) return split.voice.length > 0
   const plist = await Bun.file(path.join(directory, app.name, "Contents/Info.plist")).text()
   for (const [key, value] of [["CFBundleIdentifier", app.identifier], ["CFBundleDisplayName", app.displayName], ["CFBundleIconFile", "YCoding.icns"]])
     if (!plist.includes(`<key>${key}</key><string>${value}</string>`)) throw new Error(`Invalid release payload: ${key}`)
+  return split.voice.length > 0
 }
 
-async function validateArchive(file: string, target: Target, version: string) {
+async function validateArchive(file: string, target: Target, version: string): Promise<string | undefined> {
   const info = await fs.lstat(file)
   if (!info.isFile() || info.isSymbolicLink() || info.size === 0) throw new Error("Invalid release archive file")
   const binary = archiveExecutable(target, version)
@@ -186,17 +287,28 @@ async function validateArchive(file: string, target: Target, version: string) {
       const name = /^Path = (.+)$/m.exec(entry)?.[1]
       const folder = /^Folder = \+$/m.test(entry) || /^Attributes = D/m.test(entry)
       if (!name || /^Symbolic Link =|^Hard Link =|^Attributes = .*\blrwx/m.test(entry) ||
-        !folder && !/^Size = [1-9]\d*$/m.test(entry)) throw new Error("Invalid release archive entry")
+        !folder && !/^Size = [1-9]\d*$/m.test(entry) && !name.replaceAll("\\", "/").startsWith(cliDiscordVoicePrefix))
+        throw new Error("Invalid release archive entry")
       return `${name.replaceAll("\\", "/").replace(/\/$/, "")}${folder ? "/" : ""}`
     })
-    if (JSON.stringify(entries.sort()) !== JSON.stringify(payload(binary, includesApplication(target, version), version, false))) throw new Error("Invalid release archive entries")
+    const split = splitDiscordVoiceEntries(entries.sort(), cliDiscordVoicePrefix, target, version)
+    if (JSON.stringify(split.rest.sort()) !== JSON.stringify(payload(binary, includesApplication(target, version), version, false))) throw new Error("Invalid release archive entries")
     run(["7z", "t", file])
-    return
+    if (split.voice.length === 0) return undefined
+    const temp = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-discord-voice-verify-"))
+    try {
+      run(["7z", "x", "-y", `-o${temp}`, file, `${discordVoiceDirectory}/*`])
+      return await verifyDiscordVoiceDirectory(path.join(temp, discordVoiceDirectory), target)
+    } finally {
+      await fs.rm(temp, { recursive: true, force: true })
+    }
   }
   const names = run(zip ? ["unzip", "-Z1", file] : ["tar", "-tzf", file]).replace(/\n$/, "").split("\n")
-  if (JSON.stringify([...names].sort()) !== JSON.stringify(payload(binary, includesApplication(target, version), version, names.includes(interactionAgent)))) throw new Error("Invalid release archive entries")
+  const split = splitDiscordVoiceEntries(names, cliDiscordVoicePrefix, target, version)
+  if (JSON.stringify([...split.rest].sort()) !== JSON.stringify(payload(binary, includesApplication(target, version), version, split.rest.includes(interactionAgent)))) throw new Error("Invalid release archive entries")
   const modes = run(zip ? ["unzip", "-Z", "-l", file] : ["tar", "-tzvf", file]).split("\n").filter((line) => /^[bcdhlps-][rwx-]/.test(line))
   if (modes.length !== names.length) throw new Error("Invalid release archive modes")
+  const voiceNode = `${cliDiscordVoicePrefix}${discordVoiceNode(target)}`
   for (const [index, name] of names.entries()) {
     const mode = modes[index]!.split(/\s/)[0]!
     if (mode[0] !== (name.endsWith("/") ? "d" : "-")) throw new Error("Invalid release archive entry type")
@@ -205,28 +317,43 @@ async function validateArchive(file: string, target: Target, version: string) {
       const fields = modes[index]!.split(/\s+/)
       if (!runtimeMode.test(mode) || !(Number(fields[1]?.includes("/") ? fields[2] : fields[4]) > 0)) throw new Error("Invalid release archive executable mode or empty runtime")
     }
-    if (zip && !name.endsWith("/") && !(Number(modes[index]!.trim().split(/\s+/)[3]) > 0)) throw new Error("Invalid release archive empty entry")
+    if (!zip && name === voiceNode && !runtimeMode.test(mode)) throw new Error("Invalid release archive executable mode for discord-voice/node")
+    if (zip && !name.endsWith("/") && !name.startsWith(cliDiscordVoicePrefix) && !(Number(modes[index]!.trim().split(/\s+/)[3]) > 0)) throw new Error("Invalid release archive empty entry")
   }
   if (zip) run(["unzip", "-t", file])
+  if (split.voice.length === 0) return undefined
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-discord-voice-verify-"))
+  try {
+    if (zip) run(["unzip", "-q", file, `${cliDiscordVoicePrefix}*`, "-d", temp])
+    else run(["tar", "-xzf", file, "-C", temp, discordVoiceDirectory])
+    return await verifyDiscordVoiceDirectory(path.join(temp, discordVoiceDirectory), target)
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true })
+  }
 }
 
 async function validateDesktopPayload(app: string, version: string) {
   if (path.basename(app) !== desktopApplication) throw new Error("Invalid desktop release payload: application name")
   if (!(await fs.lstat(app)).isDirectory()) throw new Error("Invalid desktop release payload: application directory")
   const contents = path.join(app, "Contents")
-  const entries = [`${desktopApplication}/`, ...(await tree(app)).map((entry) => `${desktopApplication}/${entry}`)].sort()
+  const entries = [`${desktopApplication}/`, ...(await tree(app, "", `Contents/Resources/${discordVoiceRelativeBackend}/`)).map((entry) => `${desktopApplication}/${entry}`)].sort()
   if (usesSplitLayout(version)) {
-    if (!nativeLayout(entries)) throw new Error("Invalid desktop release payload: unexpected or missing entries")
+    const split = splitDiscordVoiceEntries(entries, desktopDiscordVoicePrefix, "darwin-arm64", version)
+    if (!nativeLayout(split.rest.sort())) throw new Error("Invalid desktop release payload: unexpected or missing entries")
     const speech = await fs.lstat(path.join(app, speechLibrary)).catch(() => undefined)
     if (!speech?.isFile() || speech.size === 0) throw new Error("Invalid desktop release payload: speech library")
     const resources = path.join(contents, "Resources")
     const runtime = path.join(resources, backendRuntime)
     for (const file of [path.join(contents, "MacOS", desktopExecutable), runtime, ...(entries.includes(helperBinary) ? [path.join(path.dirname(app), helperBinary)] : [])])
       if (((await fs.stat(file)).mode & 0o7122) !== 0o100) throw new Error("Invalid desktop release payload: executable mode")
-    const digest = nativeDesktopDigest(await Bun.file(path.join(resources, backendManifest)).text(), await Bun.file(path.join(contents, "Info.plist")).text(), version)
+    const voice = split.voice.length ? await desktopVoiceFiles(path.join(resources, discordVoiceRelativeBackend)) : {}
+    const digest = nativeDesktopDigest(await Bun.file(path.join(resources, backendManifest)).text(), await Bun.file(path.join(contents, "Info.plist")).text(), version, voice)
     const hash = createHash("sha256")
     for await (const chunk of Bun.file(runtime).stream()) hash.update(chunk)
     if (hash.digest("hex") !== digest) throw new Error("Invalid desktop release payload: backend runtime digest mismatch")
+    if (split.voice.length > 0) {
+      verifyDiscordVoiceRelative(runtime, "darwin-arm64")
+    }
     return
   }
   const hash = desktopHash(await Bun.file(path.join(contents, "Resources/metadata.json")).text().catch(() => ""), await Bun.file(path.join(contents, "Info.plist")).text().catch(() => ""))
@@ -234,7 +361,7 @@ async function validateDesktopPayload(app: string, version: string) {
   if (((await fs.stat(path.join(contents, "MacOS/launcher"))).mode & 0o111) === 0) throw new Error("Invalid desktop release payload: launcher is not executable")
 }
 
-async function validateDesktopArchive(file: string, version: string) {
+async function validateDesktopArchive(file: string, version: string): Promise<{ runtimeDigest?: string; discordVoiceDigest?: string }> {
   const info = await fs.lstat(file)
   if (!info.isFile() || info.isSymbolicLink() || info.size === 0) throw new Error("Invalid desktop release archive file")
   const names = run(["unzip", "-Z1", file]).replace(/\n$/, "").split("\n")
@@ -242,25 +369,38 @@ async function validateDesktopArchive(file: string, version: string) {
   const zipContents = `${desktopApplication}/Contents`
   const zipRuntime = `${zipContents}/Resources/${backendRuntime}`
   const sorted = [...names].sort()
-  if (native ? !nativeLayout(sorted) : JSON.stringify(sorted) !== JSON.stringify(desktopPayload(desktopHash(run(["unzip", "-p", file, `${zipContents}/Resources/metadata.json`]), run(["unzip", "-p", file, `${zipContents}/Info.plist`])))))
+  const split = native ? splitDiscordVoiceEntries(sorted, desktopDiscordVoicePrefix, "darwin-arm64", version) : { rest: sorted, voice: [] as string[] }
+  if (native ? !nativeLayout(split.rest.sort()) : JSON.stringify(sorted) !== JSON.stringify(desktopPayload(desktopHash(run(["unzip", "-p", file, `${zipContents}/Resources/metadata.json`]), run(["unzip", "-p", file, `${zipContents}/Info.plist`])))))
     throw new Error("Invalid desktop release archive entries")
   const modes = run(["unzip", "-Z", "-l", file]).split("\n").filter((line) => /^[bcdhlps-][rwx-]/.test(line))
   if (modes.length !== names.length) throw new Error("Invalid desktop release archive modes")
+  const voiceNode = `${desktopDiscordVoicePrefix}${discordVoiceNode("darwin-arm64")}`
   for (const [index, name] of names.entries()) {
     const mode = modes[index]!.split(/\s/)[0]!
     if (mode[0] !== (name.endsWith("/") ? "d" : "-")) throw new Error("Invalid desktop release archive entry type")
     if (name.endsWith("/MacOS/launcher") && !mode.includes("x")) throw new Error("Invalid desktop release archive executable mode")
     if (native && !name.endsWith("/")) {
-      if (!(Number(modes[index]!.split(/\s+/)[3]) > 0)) throw new Error("Invalid desktop release archive empty entry")
-      if ((name === `${zipContents}/MacOS/${desktopExecutable}` || name === zipRuntime || name === helperBinary) && !runtimeMode.test(mode))
+      if (!name.startsWith(desktopDiscordVoicePrefix) && !(Number(modes[index]!.split(/\s+/)[3]) > 0)) throw new Error("Invalid desktop release archive empty entry")
+      if ((name === `${zipContents}/MacOS/${desktopExecutable}` || name === zipRuntime || name === helperBinary || name === voiceNode) && !runtimeMode.test(mode))
         throw new Error("Invalid desktop release archive executable mode")
     }
   }
   run(["unzip", "-t", file])
-  if (!native) return
-  const digest = nativeDesktopDigest(run(["unzip", "-p", file, `${zipContents}/Resources/${backendManifest}`]), run(["unzip", "-p", file, `${zipContents}/Info.plist`]), version)
+  if (!native) return {}
+  const voice: Record<string, string> = {}
+  if (split.voice.length > 0) {
+    const temp = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-desktop-voice-verify-"))
+    try {
+      run(["unzip", "-q", file, `${desktopDiscordVoicePrefix}*`, "-d", temp])
+      const extractedVoice = path.join(temp, desktopApplication, "Contents/Resources", discordVoiceRelativeBackend)
+      Object.assign(voice, await desktopVoiceFiles(extractedVoice))
+    } finally {
+      await fs.rm(temp, { recursive: true, force: true })
+    }
+  }
+  const digest = nativeDesktopDigest(run(["unzip", "-p", file, `${zipContents}/Resources/${backendManifest}`]), run(["unzip", "-p", file, `${zipContents}/Info.plist`]), version, voice)
   if (await archiveDigest(["unzip", "-p", file, zipRuntime]) !== digest) throw new Error("Invalid desktop release archive backend runtime digest mismatch")
-  return digest
+  return { runtimeDigest: digest, discordVoiceDigest: voice[discordVoiceRelativeBackend + "/" + discordVoiceManifest] }
 }
 
 async function createDesktop(version: string, app: string, output: string) {
@@ -274,7 +414,7 @@ async function createDesktop(version: string, app: string, output: string) {
 }
 
 async function create(target: Target, version: string, directory: string, output: string) {
-  await validatePayload(directory, target, version)
+  const hasDiscordVoice = await validatePayload(directory, target, version)
   await fs.mkdir(output, { recursive: true })
   const file = path.join(output, filename(target, version))
   if (await Bun.file(file).exists()) throw new Error("Release archive already exists")
@@ -282,6 +422,7 @@ async function create(target: Target, version: string, directory: string, output
   const binary = archiveExecutable(target, version)
   const entries = [...(usesSplitLayout(version) ? [runtimeExecutable] : []),
     ...(usesChromeHostLayout(version) ? [interactionChromeHostExecutable] : []),
+    ...(hasDiscordVoice ? [discordVoiceDirectory] : []),
     interactionExtensionDirectory, ...(includesApplication(target, version) ? [app.name] : [])]
   const ownership = target !== "linux-x64" ? []
     : process.platform === "linux" ? ["--owner=root:0", "--group=root:0"]
@@ -452,6 +593,53 @@ async function validateLinuxPrograms(archive: string, version: string) {
   }
 }
 
+async function verifyExtractedPackage(target: Target, version: string, archive: string) {
+  const voiceDigest = await validateArchive(archive, target, version)
+  if (!usesSplitLayout(version)) {
+    console.log(`Extracted ${target} ${version}: verified (split layout not used; Discord voice helper not applicable)`)
+    return
+  }
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-package-verify-"))
+  try {
+    if (target === "windows-x64") {
+      if (process.platform === "win32") run(["7z", "x", "-y", `-o${temp}`, archive])
+      else run(["unzip", "-q", archive, "-d", temp])
+    } else {
+      run(["tar", "-xzf", archive, "-C", temp])
+    }
+    const runtime = path.join(temp, runtimeExecutable)
+    if (voiceDigest) {
+      verifyDiscordVoiceRelative(runtime, target)
+      console.log(`Discord voice route: ready (${target} helper at ${discordVoiceDirectory} beside ${runtimeExecutable}; manifest ${voiceDigest})`)
+    } else {
+      console.log(`Discord voice route: unavailable (discord_helper: missing ${discordVoiceDirectory} beside ${runtimeExecutable}). Google Meet tab and Attendee routes are unaffected.`)
+    }
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true })
+  }
+}
+
+async function verifyExtractedDesktop(version: string, archive: string) {
+  const desktop = await validateDesktopArchive(archive, version)
+  if (!usesSplitLayout(version)) {
+    console.log(`Extracted Desktop ${version}: verified (split layout not used; Discord voice helper not applicable)`)
+    return
+  }
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-desktop-verify-"))
+  try {
+    run(["unzip", "-q", archive, "-d", temp])
+    const runtime = path.join(temp, desktopApplication, "Contents/Resources", backendRuntime)
+    if (desktop.discordVoiceDigest) {
+      verifyDiscordVoiceRelative(runtime, "darwin-arm64")
+      console.log(`Discord voice route: ready (Desktop helper at Contents/Resources/${discordVoiceRelativeBackend} beside ${backendRuntime}; manifest ${desktop.discordVoiceDigest})`)
+    } else {
+      console.log(`Discord voice route: unavailable (discord_helper: missing Contents/Resources/${discordVoiceRelativeBackend} beside ${backendRuntime}). Google Meet tab and Attendee routes are unaffected.`)
+    }
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true })
+  }
+}
+
 async function finalize(version: string, directory: string, output: string, linux?: { proof: string; sourceList: string }) {
   const linuxArchive = filename("linux-x64", version)
   const expected = [...releaseArchives(version), ...(linux && version !== firstLinuxVersion ? [linuxArchive] : [])]
@@ -463,11 +651,17 @@ async function finalize(version: string, directory: string, output: string, linu
     ...expected.map((name) => ({ name, source: path.join(directory, name) })),
     ...["LICENSE", "NOTICE"].map((name) => ({ name, source: path.join(import.meta.dir, "..", name) })),
   ].map(async (input) => ({ ...input, digest: await fileDigest(input.source) })))
-  for (const target of releaseTargets(version)) await validateArchive(path.join(directory, filename(target, version)), target, version)
+  let cliDiscordVoiceDigest: string | undefined
+  for (const target of releaseTargets(version)) {
+    const voiceDigest = await validateArchive(path.join(directory, filename(target, version)), target, version)
+    if (target === "darwin-arm64") cliDiscordVoiceDigest = voiceDigest
+  }
   if (includesDesktopArchive(version)) {
-    const desktopDigest = await validateDesktopArchive(path.join(directory, desktopFilename(version)), version)
-    if (usesSplitLayout(version) && await archiveDigest(["tar", "-xOzf", path.join(directory, filename("darwin-arm64", version)), runtimeExecutable]) !== desktopDigest)
+    const desktop = await validateDesktopArchive(path.join(directory, desktopFilename(version)), version)
+    if (usesSplitLayout(version) && await archiveDigest(["tar", "-xOzf", path.join(directory, filename("darwin-arm64", version)), runtimeExecutable]) !== desktop.runtimeDigest)
       throw new Error("CLI and Desktop runtime digests do not match")
+    if (usesSplitLayout(version) && cliDiscordVoiceDigest !== desktop.discordVoiceDigest)
+      throw new Error("CLI and Desktop Discord voice helper digests do not match")
   }
   if (linux && version !== firstLinuxVersion) await validateArchive(path.join(directory, linuxArchive), "linux-x64", version)
   if (linux || version === firstLinuxVersion) await validateLinuxPrograms(path.join(directory, linuxArchive), version)
@@ -486,9 +680,9 @@ if (import.meta.main) await main()
 
 async function main() {
   const args = process.argv.slice(2)
-  const version = args[args[0] === "create" || args[0] === "executable" ? 2 : 1]
+  const version = args[args[0] === "create" || args[0] === "executable" || args[0] === "verify-extracted" ? 2 : 1]
   if (!version || !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/.test(version)) throw new Error("Invalid release version")
-  if ((args[0] === "create" && args.length === 5) || (args[0] === "executable" && args.length === 3)) {
+  if ((args[0] === "create" && args.length === 5) || (args[0] === "executable" && args.length === 3) || (args[0] === "verify-extracted" && args.length === 4)) {
     const target = targets.find((target) => target === args[1])
     if (!target) throw new Error("Invalid release target")
     if (target === "linux-x64" && predatesLinuxRelease(version))
@@ -496,7 +690,17 @@ async function main() {
     if (!releaseTargets(version).includes(target) && !(target === "linux-x64" && includesLinuxArchive(version)))
       throw new Error(version === firstLinuxVersion ? `YCoding ${version} release archives are Linux x64 only` : `YCoding ${version} release archives are Apple Silicon only`)
     if (args[0] === "executable") console.log(archiveExecutable(target, version))
+    else if (args[0] === "verify-extracted") await verifyExtractedPackage(target, version, path.resolve(args[3]!))
     else await create(target, version, path.resolve(args[3]!), path.resolve(args[4]!))
+    return
+  }
+  if (args[0] === "backend-manifest" && args.length === 3) {
+    process.stdout.write(await desktopBackendManifest(path.resolve(args[2]!), version))
+    return
+  }
+  if (args[0] === "verify-desktop" && args.length === 3) {
+    if (version === firstLinuxVersion) throw new Error(`YCoding ${version} release archives are Linux x64 only`)
+    await verifyExtractedDesktop(version, path.resolve(args[2]!))
     return
   }
   if (args[0] === "create-desktop" && args.length === 4) {
@@ -513,5 +717,5 @@ async function main() {
     await finalize(version, path.resolve(args[2]!), path.resolve(args[3]!), { proof: path.resolve(args[4]!), sourceList: path.resolve(args[5]!) })
     return
   }
-  throw new Error("Use executable <target> <version>, create <target> <version> <source> <output>, create-desktop <version> <application> <output>, finalize <version> <source> <output> or finalize-joint <version> <source> <output> <proof file> <source list>")
+  throw new Error("Use executable <target> <version>, create <target> <version> <source> <output>, create-desktop <version> <application> <output>, verify-extracted <target> <version> <archive>, verify-desktop <version> <archive>, finalize <version> <source> <output> or finalize-joint <version> <source> <output> <proof file> <source list>")
 }

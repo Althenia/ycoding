@@ -110,6 +110,15 @@ impl MeetingRuntime {
         retry: bool,
     ) -> Result<(), Error> {
         let _turn = self.control_turn.lock().await;
+        if self
+            .yecho
+            .as_ref()
+            .is_some_and(|yecho| yecho.has_active_call())
+        {
+            return Err(Error::Conflict(
+                "Leave the active YEcho voice call before capturing a meeting",
+            ));
+        }
         let capture = uuid().map_err(|_| UNAVAILABLE)?;
         let key = self
             .state()

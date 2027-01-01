@@ -19,7 +19,7 @@ import { groupAssistantParts, summarizeToolGroup } from "../tool-grouping"
 import { transcriptSelectionText } from "../transcript-copy"
 import type { ResolvedFileReference } from "../transcript-links"
 import { estimateRowHeight, isProgrammaticScrollEcho, nextRestoreSettle, type TranscriptPosition } from "../transcript-nav"
-import { followState } from "../transcript-rail"
+import { followState, shouldHoldScrollExit, type FollowIntent } from "../transcript-rail"
 import { noAnswer, sessionWorking, transcriptRows, unansweredID, type TranscriptRow } from "../transcript-rows"
 import { workspaceDisplay } from "../workspace-display"
 import { createRowVirtualizer, sameKeys } from "../virtual-rows"
@@ -261,7 +261,9 @@ function Reader(props: PanelProps & { readonly sessionID: string }) {
   const ids = createMemo(() => rows().map(row => row.id), [], { equals: sameKeys })
   const initial = source.anchor ?? (source.target.messageID ? { top: 0, key: source.target.messageID, callID: source.target.callID } : undefined)
   const [position, place] = createSignal(initial)
-  const [following, follow] = createSignal(!initial)
+  const [mode, setMode] = createSignal<FollowIntent>(initial ? "reading" : "following")
+  const following = () => mode() === "following"
+  const follow = (value: boolean) => setMode(value ? "following" : "reading")
   const [scrolled, setScrolled] = createSignal(false)
   const [jumpSlot, setJumpSlot] = createSignal<HTMLElement>()
   const [problem, setProblem] = createSignal<string>()
@@ -407,6 +409,10 @@ function Reader(props: PanelProps & { readonly sessionID: string }) {
     if (virtual.writing() || position() || isProgrammaticScrollEcho(pane.scrollTop, written)) return
     written = undefined
     const distance = pane.scrollHeight - pane.scrollTop - pane.clientHeight
+    if (shouldHoldScrollExit({ intent: mode(), distance, readingComponent: readingComponent() })) {
+      measure()
+      return
+    }
     follow(!readingComponent() && followState(following(), { kind: "scroll", distance }))
     measure()
     if (pane.scrollTop < 96 && !following() && history()?.status === "idle") older()
@@ -423,10 +429,11 @@ function Reader(props: PanelProps & { readonly sessionID: string }) {
     written = undefined
     if (event instanceof TouchEvent) {
       const y = event.touches.length === 1 ? event.touches[0]?.clientY : undefined
-      if (event.type === "touchmove" && y !== undefined && touchY !== undefined && y > touchY) follow(false)
+      if (event.type === "touchmove" && y !== undefined && touchY !== undefined && y > touchY) setMode("leaving")
       touchY = y
     }
-    if (event instanceof WheelEvent && event.deltaY < 0 && !event.ctrlKey || event instanceof KeyboardEvent && ["ArrowUp", "PageUp", "Home"].includes(event.key)) follow(false)
+    if (event instanceof WheelEvent && event.deltaY < 0 && !event.ctrlKey && !event.metaKey) setMode("leaving")
+    if (event instanceof KeyboardEvent && ["ArrowUp", "PageUp", "Home"].includes(event.key) && !(event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable='true'], [role='slider'], [role='combobox'], [role='listbox'], [role='menu']"))) setMode("leaving")
   }
   const readingComponent = () => document.activeElement?.closest("[data-component]")?.closest(".phone-transcript") === list
   const inspectComponent = () => {

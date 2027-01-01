@@ -184,6 +184,7 @@ export function autoModelLabel(models: readonly ModelOption[], using: ModelRefVi
 }
 
 export function footerModelName(selected: ModelRefView | undefined, base: ModelOption | undefined): string {
+  if (base?.providerID === "grok") return modelDisplayName([base], base)
   if (base) return `${base.providerName ?? base.providerID}/${base.name}`
   return selected ? modelDisplayLabel({ providerID: selected.providerID, id: selected.id }) : "Model"
 }

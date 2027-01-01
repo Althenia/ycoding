@@ -37,7 +37,6 @@ unsafe extern "C" {
     fn yc_voice_request_permission();
     fn yc_voice_open(issue: *mut i32) -> *mut c_void;
     fn yc_voice_open_live(issue: *mut i32) -> *mut c_void;
-    fn yc_voice_open_live_granted(issue: *mut i32) -> *mut c_void;
     fn yc_voice_open_output() -> *mut c_void;
     fn yc_voice_running(handle: *mut c_void) -> bool;
     fn yc_voice_mute(handle: *mut c_void, muted: bool);
@@ -92,11 +91,7 @@ impl Audio {
             mic.open();
             return Ok(None);
         }
-        Self::from(match capture.access {
-            MicrophoneAccess::GrantedOnly => yc_voice_open_live_granted,
-            MicrophoneAccess::RequestIfNeeded => yc_voice_open_live,
-        })
-        .map(Some)
+        Self::from(yc_voice_open_live).map(Some)
     }
 
     fn from(open: unsafe extern "C" fn(*mut i32) -> *mut c_void) -> Result<Self, String> {

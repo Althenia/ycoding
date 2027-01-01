@@ -7907,16 +7907,125 @@ def discover():
     return inventory, tables
 
 
+SUMMARY_HEADER = "scope\tkey\ttotal\tinstrumented\tunknown\tuninstrumented\textra"
+JOURNEY_GROUPS = {
+    "start_and_recover_runtime": "runtime service environment installer storage projection",
+    "connect_and_select_model": "auth catalog inference provider route",
+    "configure_workspace": "setting setting_value instruction",
+    "compose_and_run": "prompt command context run agent",
+    "manage_session_history": "session",
+    "coordinate_work": "goal subagent team",
+    "review_and_authorize": "decision guardrail policy",
+    "retrieve_context": "cue memory skill",
+    "inspect_and_improve": "advice harness learning refinement",
+    "call_tools_and_integrations": "action tool tools integration lsp mcp extension platform",
+    "participate_in_meetings": "meeting",
+    "talk_while_coding": "voice",
+    "create_and_review_media": "image media",
+    "monitor_usage_and_cost": "analytics usage",
+    "connect_clients": "dots native relay transport v5",
+    "work_in_terminal": "cli tui",
+    "work_in_desktop": "desktop",
+    "work_in_browser": "chrome web",
+    "work_on_phone": "mobile",
+}
+
+JOURNEY_RULES = (
+    ("runtime", "runtime|service"),
+    ("delete", "exact:session.remove v5.session.remove mcp.control.session_remove desktop.binding.delete "
+               "desktop.command.delete desktop.palette.session_delete tui.binding.session_delete "
+               "tui.switcher.delete tui.destination.delete mobile.destination.delete web.dialog.delete_session "
+               "web.dialog.project.delete_session"),
+    ("archive", "exact:v5.session.archive v5.session.unarchive mcp.control.session_archive mcp.control.session_unarchive "
+                "desktop.binding.archive desktop.binding.unarchive desktop.command.archive desktop.command.unarchive "
+                "desktop.palette.session_archive desktop.palette.session_unarchive tui.atelier.remove_session "
+                "tui.binding.session_archive tui.switcher.archive tui.switcher.unarchive tui.destination.archive mobile.destination.archive"),
+    ("compact", "compact|compaction"),
+    ("history", "history|older|snapshot|transcript|messages"),
+    ("orchestration", "team|subagent|subagents|coordination"),
+    ("skill", "skill|skills"),
+    ("decision", "decision|decisions"),
+    ("voice", "voice"),
+    ("media", "media|image|video"),
+    ("meeting", "meeting|meetings"),
+    ("quota", "quota|quotas"),
+    ("telemetry", "telemetry"),
+    ("latency", "latency"),
+)
+
+
+def matches_journey(key: str, rule: str) -> bool:
+    if rule.startswith("exact:"):
+        return key in rule.removeprefix("exact:").split()
+    return not set(rule.split("|")).isdisjoint(re.split(r"[._]", key))
+
+
+def reconciliation_rows(inventory, tables, operations):
+    features = inventory.features
+    states = Counter(feature.coverage for feature in features.values())
+    rows = [("total", "all", str(len(features)), str(states["instrumented"]),
+             str(states["unknown"]), str(states["uninstrumented"]),
+             "source_coverage_only;not_completion_score")]
+    by_family = defaultdict(Counter)
+    by_contract = defaultdict(Counter)
+    by_client = defaultdict(Counter)
+    for key, feature in features.items():
+        by_family[key.partition(".")[0]][feature.coverage] += 1
+        by_contract[feature.contract][feature.coverage] += 1
+        for client in feature.clients.split(","):
+            by_client[client][feature.coverage] += 1
+    for family in sorted(by_family):
+        counts = by_family[family]
+        layer = "runtime_embedded" if family in RUNTIME_FAMILIES else "non_runtime"
+        rows.append(("family", family, str(sum(counts.values())), str(counts["instrumented"]),
+                     str(counts["unknown"]), str(counts["uninstrumented"]), layer))
+    assigned = Counter(family for group in JOURNEY_GROUPS.values() for family in group.split())
+    if assigned != Counter(by_family.keys()):
+        raise ValueError("journey groups must cover each source family exactly once")
+    for group, members in JOURNEY_GROUPS.items():
+        counts = sum((by_family[family] for family in members.split()), Counter())
+        rows.append(("journey_group", group, str(sum(counts.values())), str(counts["instrumented"]),
+                     str(counts["unknown"]), str(counts["uninstrumented"]), f"source_families={members}"))
+    for contract in sorted(by_contract):
+        counts = by_contract[contract]
+        rows.append(("contract", contract, str(sum(counts.values())), str(counts["instrumented"]),
+                     str(counts["unknown"]), str(counts["uninstrumented"]), "measurement_contract"))
+    for client in sorted(by_client):
+        counts = by_client[client]
+        rows.append(("client", client, str(sum(counts.values())), str(counts["instrumented"]),
+                     str(counts["unknown"]), str(counts["uninstrumented"]), "overlapping_client_tag"))
+    for name, rule in JOURNEY_RULES:
+        counts = Counter(feature.coverage for key, feature in features.items() if matches_journey(key, rule))
+        rows.append(("journey", name, str(sum(counts.values())), str(counts["instrumented"]),
+                     str(counts["unknown"]), str(counts["uninstrumented"]),
+                     f"overlapping_id_match;{rule}"))
+    latency_rows = tables["latency"][2]
+    latency_states = Counter(row[2] for row in latency_rows)
+    for state in sorted(latency_states):
+        rows.append(("layer_latency", state, str(latency_states[state]), "-", "-", "-",
+                     "client_latency_enum_state"))
+    mapped_v5 = {row[3] for row in latency_rows if row[3].startswith("v5.")}
+    unmapped_v5 = sum(1 for op in operations if f"v5.{snake(op)}" not in mapped_v5)
+    rows.append(("layer_latency", "v5_unmapped_in_latency", str(unmapped_v5), "-", "-", "-",
+                 f"v5_ops_total={len(operations)};mapped={len(mapped_v5)}"))
+    metric_states = Counter(row[1] for row in tables["metrics"][2])
+    for state in sorted(metric_states):
+        rows.append(("layer_metrics", state, str(metric_states[state]), "-", "-", "-",
+                     "operational_metric_state"))
+    return rows
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--emit", choices=("labels", "runtime", "sources", "metrics", "latency"),
+    parser.add_argument("--emit", choices=("labels", "runtime", "sources", "metrics", "latency", "summary"),
                         help="Print a source-derived table for review, not a coverage verdict")
     args = parser.parse_args()
     try:
         inventory, tables = discover()
-        if not args.emit:
+        if not args.emit or args.emit == "summary":
             for path, header, expected in tables.values():
                 inventory.errors += check_table(path, header, expected)
+            summary = reconciliation_rows(inventory, tables, wire_operations())
     except (ValueError, OSError, KeyError, IndexError) as error:
         print(f"feature coverage: {error}", file=sys.stderr)
         return 1
@@ -7925,6 +8034,11 @@ def main() -> int:
             print(error, file=sys.stderr)
         print(f"feature coverage: {len(inventory.errors)} error(s)", file=sys.stderr)
         return 1
+    if args.emit == "summary":
+        print(SUMMARY_HEADER)
+        for row in summary:
+            print("\t".join(row))
+        return 0
     if args.emit:
         _, header, rows = tables[args.emit]
         print(header)

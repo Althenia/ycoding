@@ -55,6 +55,16 @@ extension_backed_up=false
 extension_installed=false
 chrome_host_candidate=
 chrome_host_backup=
+discord_voice_name=discord-voice
+discord_voice_required=false
+discord_voice_desktop_present=false
+discord_voice_candidate=
+discord_voice_backup=
+discord_voice_backed_up=false
+discord_voice_installed=false
+discord_voice_pin=
+discord_voice_cli_sha=
+discord_voice_desktop_sha=
 binary_installed=false
 runtime_installed=false
 chrome_host_backed_up=false
@@ -171,6 +181,9 @@ cleanup() {
     if [ "$extension_installed" = true ] || [ "$extension_backed_up" = true ]; then
       rm -rf "$install_dir/$extension_name" || restore_status=1
     fi
+    if [ "$discord_voice_installed" = true ] || [ "$discord_voice_backed_up" = true ]; then
+      rm -rf "$install_dir/$discord_voice_name" || restore_status=1
+    fi
     if [ -n "$computer_use_backup" ] && [ -d "$computer_use_backup/$computer_use_app" ]; then
       if ! mv -f "$computer_use_backup/$computer_use_app" "$install_dir/$computer_use_app"; then
         printf 'ycoding installer: Computer Use app backup retained at %s\n' "$computer_use_backup/$computer_use_app" >&2
@@ -184,6 +197,16 @@ cleanup() {
       else
         printf 'ycoding installer: Chrome extension backup retained at %s\n' "$extension_backup" >&2
         printf 'ycoding installer: Move that backup to %s before retrying\n' "$install_dir/$extension_name" >&2
+        restore_status=1
+      fi
+    fi
+    if [ "$discord_voice_backed_up" = true ]; then
+      if mv -f "$discord_voice_backup" "$install_dir/$discord_voice_name"; then
+        discord_voice_backed_up=false
+        discord_voice_backup=
+      else
+        printf 'ycoding installer: Discord voice helper backup retained at %s\n' "$discord_voice_backup" >&2
+        printf 'ycoding installer: Move that backup to %s before retrying\n' "$install_dir/$discord_voice_name" >&2
         restore_status=1
       fi
     fi
@@ -221,6 +244,8 @@ cleanup() {
   if [ -n "$legacy_helper_backup" ] && [ "$legacy_helper_backed_up" = false ]; then rm -f "$legacy_helper_backup"; fi
   if [ -n "$extension_candidate" ]; then rm -rf "$extension_candidate"; fi
   if [ -n "$extension_backup" ] && [ "$extension_backed_up" = false ]; then rm -rf "$extension_backup"; fi
+  if [ -n "$discord_voice_candidate" ]; then rm -rf "$discord_voice_candidate"; fi
+  if [ -n "$discord_voice_backup" ] && [ "$discord_voice_backed_up" = false ]; then rm -rf "$discord_voice_backup"; fi
   if [ -n "$chrome_host_candidate" ]; then rm -f "$chrome_host_candidate"; fi
   if [ -n "$chrome_host_backup" ] && [ "$chrome_host_backed_up" = false ]; then rm -f "$chrome_host_backup"; fi
   if [ -n "$desktop_stage" ]; then rm -rf "$desktop_stage"; fi
@@ -449,6 +474,88 @@ verify_desktop() {
     links=$(find "$1" -type l -print) && [ -z "$links" ] &&
     /usr/bin/codesign --verify --deep --strict -R "=identifier \"app.ycoding.desktop\" and certificate leaf = H\"$signer\"" "$1" ||
     fail "Desktop signature verification failed for $1"
+}
+
+# Pins match vendor/yecho-v2/extensions/discord-voice/platforms.json.
+discord_voice_pin_for() {
+  case "$1" in
+    darwin-arm64) printf '%s\n' 417479794e60996f95c0f3fea3e26835bf6bf1750611976de16e43b17a47cb2e ;;
+    linux-x64) printf '%s\n' d0d821f87e674f321add767dc0423d7977b14a647c41c610bf706e8d8130f012 ;;
+    *) return 1 ;;
+  esac
+}
+
+verify_discord_voice_dir() {
+  dv_dir=$1
+  dv_expected_pin=$2
+  [ -d "$dv_dir" ] && [ ! -L "$dv_dir" ] && [ -O "$dv_dir" ] ||
+    fail "Discord voice helper must be an owned directory: $dv_dir"
+  dv_bad=$(find "$dv_dir" ! -type f ! -type d -print) || fail "Failed to inspect Discord voice helper"
+  [ -z "$dv_bad" ] || fail "Discord voice helper contains unexpected file types"
+  dv_manifest="$dv_dir/SHA256SUMS.json"
+  [ -f "$dv_manifest" ] && [ ! -L "$dv_manifest" ] && [ -O "$dv_manifest" ] && [ -s "$dv_manifest" ] ||
+    fail "Discord voice helper manifest is missing or invalid"
+  [ "$(wc -c < "$dv_manifest")" -le 1048576 ] || fail "Discord voice helper manifest exceeds size limit"
+  dv_actual_pin=$(sha256 "$dv_manifest") || fail "Failed to hash Discord voice helper manifest"
+  [ "$dv_actual_pin" = "$dv_expected_pin" ] || fail "Discord voice helper manifest does not match the pinned platform"
+  for dv_core in node src/cli.ts package.json; do
+    [ -f "$dv_dir/$dv_core" ] && [ ! -L "$dv_dir/$dv_core" ] && [ -O "$dv_dir/$dv_core" ] ||
+      fail "Discord voice helper is missing $dv_core"
+  done
+  [ -s "$dv_dir/src/cli.ts" ] || fail "Discord voice helper entry script is empty"
+  [ -x "$dv_dir/node" ] || fail "Discord voice helper runtime is not executable"
+  dv_pairs=$(LC_ALL=C awk '
+    function next_tok(   t) {
+      while (1) {
+        sub(/^[ \t\r\n]+/, "", rest)
+        if (rest != "") break
+        if ((getline rest) <= 0) return ""
+      }
+      if (!match(rest, /^([{},:]|"[^"\\[:cntrl:]]*")/)) exit 1
+      t = substr(rest, 1, RLENGTH)
+      rest = substr(rest, RLENGTH + 1)
+      return t
+    }
+    function unquote(s) {
+      if (substr(s, 1, 1) != "\"" || substr(s, length(s), 1) != "\"") exit 1
+      return substr(s, 2, length(s) - 2)
+    }
+    BEGIN {
+      if (next_tok() != "{") exit 1
+      tok = next_tok()
+      if (tok == "}") exit 1
+      while (1) {
+        key = unquote(tok)
+        if (index(key, "*") || index(key, "?") || index(key, "[") || index(key, "]")) exit 1
+        if (key == "" || key ~ /^\// || key ~ /\/$/ || key ~ /\/\// || key ~ /\\/ || key ~ /(^|\/)\.\.?(\/|$)/ || key == "SHA256SUMS.json") exit 1
+        lkey = tolower(key)
+        if (seen[lkey]++) exit 1
+        if (next_tok() != ":") exit 1
+        val = unquote(next_tok())
+        if (val !~ /^[0-9a-f]{64}$/) exit 1
+        printf "%s\t%s\n", val, key
+        count++
+        tok = next_tok()
+        if (tok == "}") break
+        if (tok != ",") exit 1
+        tok = next_tok()
+      }
+      if (next_tok() != "" || count == 0) exit 1
+    }
+  ' "$dv_manifest") || fail "Discord voice helper manifest is invalid"
+  dv_expected_files=$(printf '%s\n' "$dv_pairs" | LC_ALL=C awk -F '\t' '{ print $2 }' | { cat; printf 'SHA256SUMS.json\n'; } | LC_ALL=C sort)
+  dv_actual_files=$(cd "$dv_dir" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) ||
+    fail "Failed to list Discord voice helper files"
+  [ "$dv_actual_files" = "$dv_expected_files" ] || fail "Unexpected Discord voice helper inventory"
+  dv_tab=$(printf '\t')
+  printf '%s\n' "$dv_pairs" | while IFS="$dv_tab" read -r dv_sha dv_rel; do
+    dv_file="$dv_dir/$dv_rel"
+    [ -f "$dv_file" ] && [ ! -L "$dv_file" ] && [ -O "$dv_file" ] || exit 1
+    [ "$(sha256 "$dv_file")" = "$dv_sha" ] || exit 1
+  done || fail "Discord voice helper file digest mismatch"
+  dv_node_mode=$(ls -ld "$dv_dir/node" | LC_ALL=C awk '{ print $1 }')
+  printf '%s\n' "$dv_node_mode" | LC_ALL=C grep -Eq '^-[r-][w-]x[r-]-[x-][r-]-[x-]([+@.]?)$' ||
+    fail "Discord voice helper runtime has an invalid executable mode"
 }
 
 verify_active_desktop() {
@@ -702,6 +809,7 @@ allowed_rollback_entry() {
     "$install_dir"/.ycoding-computer-helper-legacy-app-backup.?*|\
     "$install_dir"/.ycoding-computer-use-backup.?*|\
     "$install_dir"/.ycoding-chrome-extension-backup.?*|\
+    "$install_dir"/.ycoding-discord-voice-backup.?*|\
     "$applications"/.ycoding-desktop.?*)
       return 0 ;;
     *) return 1 ;;
@@ -858,7 +966,8 @@ write_rollback_manifest() {
     "$legacy_app_backup" \
     "$computer_use_backup" \
     "$legacy_helper_backup" \
-    "$extension_backup"; do
+    "$extension_backup" \
+    "$discord_voice_backup"; do
     if [ -n "$backup_entry" ] && [ -e "$backup_entry" ] && [ ! -L "$backup_entry" ] && allowed_rollback_entry "$backup_entry"; then
       if backup_id=$(entry_identity "$backup_entry"); then
         manifest_entries="${manifest_entries}entry=${backup_entry}
@@ -1274,7 +1383,7 @@ case "$target" in
 esac
 
 case "$version" in
-  "$mac_alpha" | 0.5.0-alpha.2 | 0.5.0-alpha.3 | 0.5.0-alpha.4 | 0.5.0-alpha.5 | 0.5.0-alpha.6 | 0.5.0-alpha.7 | 0.5.0-alpha.8)
+  "$mac_alpha" | 0.5.0-alpha.2 | 0.5.0-alpha.3 | 0.5.0-alpha.4 | 0.5.0-alpha.5 | 0.5.0-alpha.6 | 0.5.0-alpha.7 | 0.5.0-alpha.8 | 0.5.0-alpha.9)
     [ "$target" = darwin-arm64 ] || fail "YCoding $version is available only for Apple Silicon."
     ;;
 esac
@@ -1393,11 +1502,23 @@ fi
 tar -tzf "$temporary/$asset" >"$temporary/entries" || fail "Failed to inspect $asset"
 tar -tvzf "$temporary/$asset" >"$temporary/details" || fail "Failed to inspect archive entry types"
 [ "$(wc -l <"$temporary/entries")" -eq "$(wc -l <"$temporary/details")" ] || fail "Release archive has invalid entry names"
-LC_ALL=C awk '
+if grep -Fqx "$discord_voice_name" "$temporary/entries"; then
+  fail "Release archive discord-voice must be a directory"
+fi
+max_archive_entries=1024
+if grep -q "^$discord_voice_name/" "$temporary/entries"; then
+  [ "$interaction_layout" = true ] && [ "$runtime_required" = true ] ||
+    fail "Release archive discord-voice requires the native split layout"
+  discord_voice_pin=$(discord_voice_pin_for "$target") ||
+    fail "Discord voice helper is unsupported for $target"
+  discord_voice_required=true
+  max_archive_entries=8192
+fi
+LC_ALL=C awk -v max_entries="$max_archive_entries" '
   { name = $0; sub(/\/$/, "", name) }
   name == "" || name ~ /^\// || name ~ /\/$/ || name ~ /\\/ || name ~ /[[:cntrl:]]/ || name ~ /(^|\/)\.\.?(\/|$)/ { bad = 1 }
   seen[name]++ { bad = 1 }
-  END { exit bad || NR > 1024 }
+  END { exit bad || NR > max_entries }
 ' "$temporary/entries" || fail "Release archive has unsafe or duplicate entry names, or too many entries"
 required_files=$binary
 if [ "$runtime_required" = true ]; then required_files=$(printf '%s\n' "$required_files" ycoding-runtime); fi
@@ -1422,6 +1543,14 @@ printf '%s\n' "$required_files" >"$temporary/required"
 login_agent="$app_name/Contents/Library/LaunchAgents/app.ycoding.interaction.agent.plist"
 if [ "$interaction_layout" = true ] && [ "$app_required" = true ] && grep -Fqx "$login_agent" "$temporary/entries"; then
   printf '%s\n' "$login_agent" >>"$temporary/required"
+fi
+if [ "$discord_voice_required" = true ]; then
+  for dv_core in SHA256SUMS.json node src/cli.ts package.json; do
+    grep -Fqx "$discord_voice_name/$dv_core" "$temporary/entries" ||
+      fail "Release archive discord-voice is missing $dv_core"
+  done
+  grep "^$discord_voice_name/" "$temporary/entries" | grep -v '/$' >>"$temporary/required" ||
+    fail "Release archive discord-voice contains no files"
 fi
 if [ "$interaction_layout" = true ]; then
   awk 'NR == FNR {
@@ -1461,6 +1590,12 @@ if [ "$chrome_host_required" = true ]; then
     END { exit !valid }
   ' || fail "Release archive has an invalid ycoding-chrome-host executable mode"
 fi
+if [ "$discord_voice_required" = true ]; then
+  paste "$temporary/entries" "$temporary/modes" | LC_ALL=C awk -F '\t' '
+    $1 == "discord-voice/node" { valid = $2 ~ /^-[r-][w-]x[r-]-[x-][r-]-[x-]([+@.]?)$/ }
+    END { exit !valid }
+  ' || fail "Release archive has an invalid discord-voice/node executable mode"
+fi
 report_progress 75 extract
 mkdir "$temporary/extract"
 tar -xzf "$temporary/$asset" -C "$temporary/extract" -T "$temporary/required" || fail "Failed to extract $asset"
@@ -1479,6 +1614,11 @@ if [ "$chrome_host_required" = true ]; then
   chrome_host_file="$temporary/extract/ycoding-chrome-host"
   [ -f "$chrome_host_file" ] && [ ! -L "$chrome_host_file" ] && [ -s "$chrome_host_file" ] && [ -x "$chrome_host_file" ] ||
     fail "Release archive did not contain a regular ycoding-chrome-host executable"
+fi
+if [ "$discord_voice_required" = true ]; then
+  verify_discord_voice_dir "$temporary/extract/$discord_voice_name" "$discord_voice_pin"
+  discord_voice_cli_sha=$(sha256 "$temporary/extract/$discord_voice_name/SHA256SUMS.json") ||
+    fail "Failed to hash Discord voice helper manifest"
 fi
 if [ "$operating_system" = "darwin" ] && [ "$helper_required" = true ]; then
   [ -f "$temporary/extract/$legacy_helper" ] && [ ! -L "$temporary/extract/$legacy_helper" ] && [ -s "$temporary/extract/$legacy_helper" ] ||
@@ -1570,7 +1710,32 @@ $helper/Contents/Library/LaunchAgents/
 $helper/Contents/Library/LaunchAgents/app.ycoding.interaction.agent.plist
 EOF
   fi
-  LC_ALL=C awk '
+  desktop_voice="$desktop_name/Contents/Resources/backend/$discord_voice_name"
+  if grep -Fqx "$desktop_voice" "$temporary/zip-names"; then
+    fail "Invalid Desktop archive: discord-voice must be a directory"
+  fi
+  if grep -q "^$desktop_voice/" "$temporary/zip-names"; then
+    [ "$runtime_required" = true ] || fail "Invalid Desktop archive: discord-voice requires the native split layout"
+    discord_voice_pin=$(discord_voice_pin_for "$target") || fail "Discord voice helper is unsupported for $target"
+    for dv_core in SHA256SUMS.json node src/cli.ts package.json; do
+      grep -Fqx "$desktop_voice/$dv_core" "$temporary/zip-names" ||
+        fail "Invalid Desktop archive: discord-voice is missing $dv_core"
+    done
+    grep "^$desktop_voice/" "$temporary/zip-names" > "$temporary/desktop-voice-entries"
+    LC_ALL=C awk '
+      { name = $0; sub(/\/$/, "", name) }
+      index(name, "*") || index(name, "?") || index(name, "[") || index(name, "]") { bad = 1 }
+      name == "" || name ~ /^\// || name ~ /\/$/ || name ~ /\/\// || name ~ /\\/ || name ~ /[[:cntrl:]]/ || name ~ /(^|\/)\.\.?(\/|$)/ { bad = 1 }
+      seen[tolower(name)]++ { bad = 1 }
+      END { exit bad || NR == 0 || NR > 8192 }
+    ' "$temporary/desktop-voice-entries" || fail "Invalid Desktop archive: unsafe or duplicate discord-voice entry"
+    cat "$temporary/desktop-voice-entries" >> "$temporary/zip-required"
+    discord_voice_desktop_present=true
+  fi
+  if [ "$discord_voice_required" != "$discord_voice_desktop_present" ]; then
+    fail "CLI and Desktop release archives do not match on Discord voice helper presence"
+  fi
+  LC_ALL=C awk -v voice_prefix="$desktop_voice/" '
     FILENAME == ARGV[1] { required[$0] = 1; count++; next }
     FILENAME == ARGV[2] {
       if (!required[$0] || seen[$0]++) exit 1
@@ -1580,10 +1745,11 @@ EOF
       name = names[++i]
       if ($4 !~ /^[0-9]+$/ || (total += $4) > 536870912) exit 1
       if (name ~ /\/$/) { if ($1 !~ /^d/ || $4 != 0) exit 1; next }
-      if ($1 !~ /^-/ || $4 == 0) exit 1
-      if (name ~ /\/ycoding-(desktop|runtime|interaction)$/ && $1 !~ /^-[r-][w-]x[r-]-[x-][r-]-[x-]([+@.]?)$/) exit 1
+      if ($1 !~ /^-/) exit 1
+      if (index(name, voice_prefix) != 1 && $4 == 0) exit 1
+      if ((name ~ /\/ycoding-(desktop|runtime|interaction)$/ || name == voice_prefix "node") && $1 !~ /^-[r-][w-]x[r-]-[x-][r-]-[x-]([+@.]?)$/) exit 1
     }
-    END { if (n != count || i != count) exit 1 }
+    END { if (n != count || i != count || n > 8192) exit 1 }
   ' "$temporary/zip-required" "$temporary/zip-names" "$temporary/zip-details" || fail "Invalid Desktop archive inventory, file types or sizes"
   if [ ! -e "$applications" ]; then mkdir "$applications" || fail "Failed to create $applications"; fi
   [ -d "$applications" ] && [ ! -L "$applications" ] && { [ -O "$applications" ] || [ "$(stat -f %u "$applications")" = 0 ]; } ||
@@ -1591,8 +1757,8 @@ EOF
   desktop_stage=$(mktemp -d "$applications/.ycoding-desktop.XXXXXX") || fail "Failed to stage Desktop"
   while IFS= read -r entry; do
     case "$entry" in
-      */) mkdir "$desktop_stage/$entry" || fail "Failed to prepare Desktop directory" ;;
-      *) /usr/bin/unzip -p "$archive" "$entry" </dev/null > "$desktop_stage/$entry" || fail "Failed to extract $entry" ;;
+      */) mkdir -p "$desktop_stage/$entry" || fail "Failed to prepare Desktop directory" ;;
+      *) mkdir -p "$(dirname "$desktop_stage/$entry")" && /usr/bin/unzip -p "$archive" "$entry" </dev/null > "$desktop_stage/$entry" || fail "Failed to extract $entry" ;;
     esac
   done < "$temporary/zip-required"
   contents="$desktop_stage/$desktop_name/Contents"
@@ -1600,6 +1766,15 @@ EOF
   chmod 755 "$contents/MacOS/ycoding-desktop" "$desktop_runtime" || fail "Failed to prepare Desktop executables"
   if [ -d "$desktop_stage/$helper" ]; then
     chmod 755 "$desktop_stage/$helper/Contents/MacOS/ycoding-interaction" || fail "Failed to prepare the Interaction helper"
+  fi
+  if [ "$discord_voice_desktop_present" = true ]; then
+    desktop_voice_dir="$contents/Resources/backend/$discord_voice_name"
+    chmod 755 "$desktop_voice_dir/node" || fail "Failed to prepare the Discord voice helper runtime"
+    verify_discord_voice_dir "$desktop_voice_dir" "$discord_voice_pin"
+    discord_voice_desktop_sha=$(sha256 "$desktop_voice_dir/SHA256SUMS.json") ||
+      fail "Failed to hash Desktop Discord voice helper manifest"
+    [ "$discord_voice_desktop_sha" = "$discord_voice_cli_sha" ] ||
+      fail "CLI and Desktop Discord voice helper manifests do not match"
   fi
   verify_desktop "$desktop_stage/$desktop_name"
   plist="$contents/Info.plist"
@@ -1694,6 +1869,18 @@ if [ "$extension_required" = true ]; then
     rmdir "$extension_backup" || fail "Failed to prepare the Chrome extension rollback path"
   fi
 fi
+if [ "$discord_voice_required" = true ]; then
+  discord_voice_candidate=$(mktemp -d "$install_dir/.ycoding-discord-voice.XXXXXX") || fail "Failed to create a Discord voice helper install candidate"
+  cp -R "$temporary/extract/$discord_voice_name/." "$discord_voice_candidate/" || fail "Failed to prepare the Discord voice helper"
+  chmod 755 "$discord_voice_candidate/node" || fail "Failed to make the Discord voice helper runtime runnable"
+  if [ -e "$install_dir/$discord_voice_name" ] || [ -L "$install_dir/$discord_voice_name" ]; then
+    [ -d "$install_dir/$discord_voice_name" ] && [ ! -L "$install_dir/$discord_voice_name" ] && [ -O "$install_dir/$discord_voice_name" ] ||
+      fail "Installed Discord voice helper must be an owned directory"
+    verify_discord_voice_dir "$install_dir/$discord_voice_name" "$discord_voice_pin"
+    discord_voice_backup=$(mktemp -d "$install_dir/.ycoding-discord-voice-backup.XXXXXX") || fail "Failed to reserve the Discord voice helper rollback path"
+    rmdir "$discord_voice_backup" || fail "Failed to prepare the Discord voice helper rollback path"
+  fi
+fi
 interrupted=false
 transaction_move() {
   [ "$interrupted" = false ] || exit 1
@@ -1784,6 +1971,16 @@ if [ "$extension_required" = true ]; then
   extension_installed=true
   extension_candidate=
 fi
+if [ "$discord_voice_required" = true ]; then
+  install_transaction=true
+  if [ -n "$discord_voice_backup" ]; then
+    transaction_move "$install_dir/$discord_voice_name" "$discord_voice_backup" || fail "Failed to preserve the installed Discord voice helper"
+    discord_voice_backed_up=true
+  fi
+  transaction_move "$discord_voice_candidate" "$install_dir/$discord_voice_name" || fail "Failed to install the Discord voice helper"
+  discord_voice_installed=true
+  discord_voice_candidate=
+fi
 install_transaction=true
 if [ -f "$install_dir/ycoding" ]; then
   binary_backup=$(mktemp "$install_dir/.ycoding-backup.XXXXXX") || fail "Failed to reserve the ycoding rollback path"
@@ -1857,6 +2054,7 @@ legacy_app_backup=
 computer_use_backup=
 legacy_helper_backup=
 extension_backup=
+discord_voice_backup=
 trap 'exit 1' HUP INT TERM
 if [ "$chrome_host_required" = true ]; then
   register_chrome_host "$install_dir/ycoding-chrome-host" || :

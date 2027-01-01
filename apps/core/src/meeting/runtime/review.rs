@@ -464,6 +464,13 @@ impl MeetingRuntime {
     ) -> Result<async_lock::MutexGuard<'_, ()>, String> {
         let turn = self.import_turn.try_lock().ok_or(BUSY)?;
         let _control = self.control_turn.lock().await;
+        if self
+            .yecho
+            .as_ref()
+            .is_some_and(|yecho| yecho.has_active_call())
+        {
+            return Err("Leave the active YEcho voice call before using YMinutes".into());
+        }
         let state = self.state();
         if state.shutdown
             || state.changing

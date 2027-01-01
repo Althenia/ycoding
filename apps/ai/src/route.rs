@@ -854,7 +854,11 @@ impl Executor {
             Transport::WebSocket(transport) => {
                 let connection = match transport.open(&prepared, self.observer.clone()).await {
                     Ok(connection) => connection,
-                    Err(error) if transport.http_fallback && websocket::http_fallback(&error) => {
+                    Err(error)
+                        if transport.http_fallback
+                            && prepared.handoff.state().sends == 0
+                            && websocket::http_fallback(&error) =>
+                    {
                         return self.stream_sse(prepared, parser, textual).await;
                     }
                     Err(error) => return Err(error),
@@ -978,6 +982,16 @@ pub struct EventStream {
     redaction: Prepared,
 }
 impl EventStream {
+    pub fn transport_name(&self) -> &'static str {
+        match self.transport {
+            StreamTransport::WebSocket(_) => "websocket-json",
+            StreamTransport::Http { .. } => "http-sse",
+            StreamTransport::Language(_) => "language",
+            StreamTransport::Buffered => "buffered",
+            StreamTransport::Done => "done",
+        }
+    }
+
     pub fn reported_usage(&self) -> Option<Usage> {
         self.parser.reported_usage()
     }

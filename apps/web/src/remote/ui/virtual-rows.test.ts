@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { compensatesSizeChange, resolveRenderedKeys, sameKeys, selectionRowIndexes, withPinnedIndex, withPinnedIndexes } from "./virtual-rows"
+import { compensatesSizeChange, nextMarginCompensation, resolveRenderedKeys, sameKeys, selectionRowIndexes, shouldReapplyAnchoredOffset, withPinnedIndex, withPinnedIndexes } from "./virtual-rows"
 
 test("compares row keys by order and value", () => {
   expect(sameKeys(["a", "b"], ["a", "b"])).toBe(true)
@@ -183,4 +183,28 @@ test("resolveRenderedKeys retains the previous window while inactive and drops r
     retain: true,
     extras: ["m4", "m4", "missing"],
   })).toEqual(["m0", "m2", "m4"])
+})
+
+test("nextMarginCompensation marks initial zero margin measured so the first header shift compensates scrollback", () => {
+  const initial = nextMarginCompensation({ measured: false, previous: 0, next: 0, scrollTop: 0, compensate: true })
+  expect(initial).toEqual({ measured: true, changed: false })
+  const headerAppears = nextMarginCompensation({ measured: initial.measured, previous: 0, next: 40, scrollTop: 120, compensate: true })
+  expect(headerAppears).toEqual({ measured: true, changed: true, targetTop: 160 })
+  const headerWhileFollowing = nextMarginCompensation({ measured: true, previous: 0, next: 40, scrollTop: 0, compensate: false })
+  expect(headerWhileFollowing).toEqual({ measured: true, changed: true })
+  const fallbackScrolls = nextMarginCompensation({ measured: true, previous: 0, next: 40, scrollTop: 80 })
+  expect(fallbackScrolls).toEqual({ measured: true, changed: true, targetTop: 120 })
+  const fallbackAtTop = nextMarginCompensation({ measured: true, previous: 0, next: 40, scrollTop: 0 })
+  expect(fallbackAtTop).toEqual({ measured: true, changed: true })
+})
+
+test("shouldReapplyAnchoredOffset skips live follow mode and keeps scrolled-back and unspecified prepends anchored", () => {
+  expect(shouldReapplyAnchoredOffset({ previousKeys: [], nextKeys: ["a"], compensate: true })).toBe(false)
+  expect(shouldReapplyAnchoredOffset({ previousKeys: ["a", "b"], nextKeys: ["b", "c"], compensate: false })).toBe(false)
+  expect(shouldReapplyAnchoredOffset({ previousKeys: ["a", "b"], nextKeys: ["a", "b", "c"], compensate: false })).toBe(false)
+  expect(shouldReapplyAnchoredOffset({ previousKeys: ["a", "b"], nextKeys: ["a", "b"], compensate: true })).toBe(false)
+  expect(shouldReapplyAnchoredOffset({ previousKeys: ["a", "b"], nextKeys: ["a", "b", "c"], compensate: true })).toBe(true)
+  expect(shouldReapplyAnchoredOffset({ previousKeys: ["a", "b"], nextKeys: ["z", "a", "b"], compensate: true })).toBe(true)
+  expect(shouldReapplyAnchoredOffset({ previousKeys: ["a", "b"], nextKeys: ["a", "b", "c"] })).toBe(false)
+  expect(shouldReapplyAnchoredOffset({ previousKeys: ["a", "b"], nextKeys: ["z", "a", "b"] })).toBe(true)
 })

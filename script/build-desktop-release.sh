@@ -28,6 +28,7 @@ outdir=
 executable=
 executable_sha=
 speech_library=
+discord_voice=
 identity=
 if [ "${1:-}" = -- ]; then shift; fi
 for arg do
@@ -36,8 +37,9 @@ for arg do
     --executable=?*) [ -z "$executable" ] || fail "Duplicate --executable"; executable=${arg#*=} ;;
     --executable-sha256=?*) [ -z "$executable_sha" ] || fail "Duplicate --executable-sha256"; executable_sha=${arg#*=} ;;
     --speech-library=?*) [ -z "$speech_library" ] || fail "Duplicate --speech-library"; speech_library=${arg#*=} ;;
+    --discord-voice=?*) [ -z "$discord_voice" ] || fail "Duplicate --discord-voice"; discord_voice=${arg#*=} ;;
     --sign-identity=?*) [ -z "$identity" ] || fail "Duplicate --sign-identity"; identity=${arg#*=} ;;
-    *) fail "Expected --outdir, --executable, --executable-sha256, --speech-library and --sign-identity" ;;
+    *) fail "Expected --outdir, --executable, --executable-sha256, --speech-library, --sign-identity and optional --discord-voice" ;;
   esac
 done
 [ "$identity" = "$signer" ] || fail "The pinned release signing identity is required"
@@ -50,6 +52,13 @@ case "$speech_library" in /*/libycoding_speech.dylib) ;; *) fail "--speech-libra
 [ "$(lipo -archs "$speech_library")" = arm64 ] || fail "Speech library is not an Apple Silicon artifact"
 [ "$(otool -D "$speech_library" | tail -n 1)" = @rpath/libycoding_speech.dylib ] || fail "Speech library has an unexpected install name"
 speech_input_sha=$(digest "$speech_library") || fail "Could not hash the speech library"
+discord_voice_manifest_sha=
+if [ -n "$discord_voice" ]; then
+  case "$discord_voice" in /*/discord-voice) ;; *) fail "--discord-voice must name an absolute discord-voice directory" ;; esac
+  [ -d "$discord_voice" ] && [ ! -L "$discord_voice" ] || fail "Discord voice helper must be a real directory"
+  python3 -B "$here/yecho-sdk.py" --check-helper "$discord_voice" --target darwin-arm64 || fail "Unverified Discord voice helper"
+  discord_voice_manifest_sha=$(digest "$discord_voice/SHA256SUMS.json") || fail "Could not hash the Discord voice helper manifest"
+fi
 
 artifact=${YCODING_RELEASE_RUNTIME_DIR:-}
 case "$artifact" in /*) ;; *) fail "YCODING_RELEASE_RUNTIME_DIR must be an absolute runtime artifact directory" ;; esac
@@ -101,6 +110,14 @@ cp "$speech_library" "$speech"
 chmod 0644 "$speech"
 [ "$(digest "$speech")" = "$speech_input_sha" ] || fail "Speech library digest changed while copying the producer artifact"
 /bin/sh "$here/macos-signing.sh" sign speech "$speech" || fail "Speech library signing failed"
+discord_voice_dest="$resources/backend/discord-voice"
+if [ -n "$discord_voice" ]; then
+  cp -R "$discord_voice" "$discord_voice_dest" || fail "Discord voice helper copy failed"
+  python3 -B "$here/yecho-sdk.py" --check-relative "$runtime" --target darwin-arm64 || fail "Staged Discord voice helper verification failed"
+  [ "$(digest "$discord_voice_dest/SHA256SUMS.json")" = "$discord_voice_manifest_sha" ] || fail "Discord voice helper manifest digest changed while copying"
+else
+  printf 'Native Desktop build: Discord voice route unavailable (discord_helper: --discord-voice not supplied; missing Contents/Resources/backend/discord-voice). Google Meet tab and Attendee routes are unaffected.\n' >&2
+fi
 iconutil -c icns -o "$resources/AppIcon.icns" "$here/desktop-release/icon.iconset"
 core=${version%%[-+]*}
 cat > "$contents/Info.plist" <<EOF
@@ -120,18 +137,25 @@ cat > "$contents/Info.plist" <<EOF
 <key>YCodingReleaseVersion</key><string>$version</string>
 </dict></plist>
 EOF
-jq -n --arg version "$version" --arg path "$runtime_path" --arg sha256 "$runtime_sha" '{version: $version, files: {($path): $sha256}}' > "$manifest"
+bun "$here/release-archive.ts" backend-manifest "$version" "$resources" > "$manifest" || fail "Could not bind all backend files"
+[ "$(jq -er --arg path "$runtime_path" '.files[$path]' "$manifest")" = "$runtime_sha" ] || fail "Backend runtime changed before sealing"
 manifest_sha=$(digest "$manifest") || fail "Could not hash the backend manifest"
 
 /bin/sh "$here/macos-signing.sh" sign desktop "$app" || fail "Desktop app signing failed"
 [ -s "$contents/_CodeSignature/CodeResources" ] || fail "Desktop app has no resource seal"
 [ "$(digest "$runtime")" = "$runtime_sha" ] && [ "$(digest "$manifest")" = "$manifest_sha" ] || fail "Desktop signing changed the sealed backend"
+if [ -n "$discord_voice" ]; then
+  [ "$(digest "$discord_voice_dest/SHA256SUMS.json")" = "$discord_voice_manifest_sha" ] || fail "Desktop signing changed the sealed Discord voice helper"
+  python3 -B "$here/yecho-sdk.py" --check-relative "$runtime" --target darwin-arm64 || fail "Signed Desktop Discord voice helper verification failed"
+fi
 launcher_sha=$(digest "$launcher") || fail "Could not hash the signed Desktop launcher"
 speech_sha=$(digest "$speech") || fail "Could not hash the signed speech library"
 
 jq -n --arg version "$version" --arg receipt "$RECEIPT_SHA256" --arg runtime "$runtime_sha" --argjson bytes "$runtime_bytes" \
   --arg launcher "$launcher_sha" --arg input "$executable_sha" --arg manifest "$manifest_sha" \
   --arg speech_input "$speech_input_sha" --arg speech "$speech_sha" \
-  '{version: $version, runtimeReceiptSha256: $receipt, runtime: {sha256: $runtime, bytes: $bytes}, executable: {inputSha256: $input, sha256: $launcher}, speech: {inputSha256: $speech_input, sha256: $speech}, manifest: {sha256: $manifest}}' \
+  --arg discord_voice_manifest "$discord_voice_manifest_sha" \
+  '{version: $version, runtimeReceiptSha256: $receipt, runtime: {sha256: $runtime, bytes: $bytes}, executable: {inputSha256: $input, sha256: $launcher}, speech: {inputSha256: $speech_input, sha256: $speech}, manifest: {sha256: $manifest}}
+  + (if $discord_voice_manifest != "" then {discordVoice: {target: "darwin-arm64", manifestSha256: $discord_voice_manifest, relativePath: "Contents/Resources/backend/discord-voice"}} else {} end)' \
   > "$outdir/build-receipt.json"
 complete=true

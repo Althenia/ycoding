@@ -31,7 +31,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2027-01-01T12:48:44+00:00'
+  at: '2027-01-01T15:59:42+00:00'
 verified: []
 ---
 
@@ -57,7 +57,7 @@ Codex HTTP supports strict JSON assessments in `text.format`. Codex WebSocket do
 
 OpenAI ChatGPT OAuth requests use the Codex backend, where OpenAI performs inference and YCoding runs tools.[^arch-doc]
 
-A Grok `subscription` OAuth profile uses stateless xAI Responses at `https://api.x.ai/v1` with the access token as the bearer, one-shot WebSocket `response.create` frames and an SSE fallback only when the upgrade fails before sending; xAI performs inference and YCoding runs tools. It never uses an API key, its models come from the profile's own `/v1/models` discovery, and removal revokes the refresh token and reports whether the provider confirmed it.[^runtime-doc][^config-doc]
+Grok requires a reviewed YCoding OAuth client and a subscription-only eligibility check for the selected model and profile. This build cannot establish either, so production sign-in, refresh and inference are unavailable. A model listing supplies names, explicit capabilities and reported limits, not billing authorization. The stateless Responses adapter supports one pre-send WebSocket-to-SSE fallback and no automatic model switching or stream replay.[^runtime-doc][^config-doc]
 
 `model.list` reports reasoning variants for each connected Grok profile. `grok-4.7`, `grok-4.6`, `grok-4.5` and `grok-4.20-multi-agent` offer `low`, `medium`, `high` and `xhigh`. `grok-4.3` also accepts `none`. An explicit selection sets `reasoning.effort`; omission leaves the choice to xAI.[^config-doc][^efficiency-doc]
 

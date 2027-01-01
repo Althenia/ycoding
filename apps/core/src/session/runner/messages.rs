@@ -100,7 +100,10 @@ pub fn convert(
                                 if meaningful(&reasoning.text) || provider_metadata.is_some() {
                                     parts.push(llm::Part::Reasoning(llm::Reasoning { text: reasoning.text.clone(), encrypted: None, provider_metadata }));
                                 }
-                            } else if meaningful(&reasoning.text) {
+                            } else if meaningful(&reasoning.text)
+                                && replay.model.provider_id.0.as_str() != Some(crate::resources::auth::grok::INTEGRATION)
+                                && assistant.model.provider_id.0.as_str() != Some(crate::resources::auth::grok::INTEGRATION)
+                            {
                                 parts.push(llm::Part::Text(reasoning.text.clone().into()));
                             }
                         }

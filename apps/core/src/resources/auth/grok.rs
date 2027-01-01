@@ -3,6 +3,7 @@ use super::{
     integration::{Authorization, Draft, OAuthImplementation},
     now, oauth_secret,
 };
+use futures_util::StreamExt;
 use serde_json::Value;
 use std::{fmt, sync::Arc, time::Duration};
 use url::Url;
@@ -20,6 +21,36 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSIENT_LIMIT: u32 = 3;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
+
+pub(crate) const UNVERIFIED: &str = "Grok cannot verify YCoding's OAuth registration and subscription-only access. No inference was sent. Check provider support before reconnecting.";
+
+type SubscriptionCheck = fn(&credential::OAuth, &ycoding_schema::model::Info) -> bool;
+const REVIEWED_CLIENTS: &[(&str, SubscriptionCheck)] = &[];
+
+fn registration() -> Option<SubscriptionCheck> {
+    REVIEWED_CLIENTS
+        .iter()
+        .find_map(|(id, check)| (*id == CLIENT_ID).then_some(*check))
+}
+
+pub(crate) fn registered() -> bool {
+    registration().is_some()
+}
+
+pub(crate) fn subscription_verified(
+    info: &ycoding_schema::model::Info,
+    value: Option<&credential::Value>,
+) -> bool {
+    matches!(value, Some(credential::Value::OAuth(profile))
+        if profile.method_id.as_lossless().as_str() == Some(METHOD)
+            && info.provider_id.0.as_str() == Some(INTEGRATION)
+            && registration().is_some_and(|check| check(profile, info)))
+}
+
+#[test]
+fn shared_client_does_not_establish_subscription_coverage() {
+    assert!(registration().is_none());
+}
 
 #[derive(Clone)]
 pub struct Client {
@@ -102,7 +133,8 @@ impl Client {
             issuer.host(),
             Some(url::Host::Ipv4(address)) if address.is_loopback()
         ) || issuer.host_str() == Some("localhost");
-        if !(issuer.scheme() == "https" || issuer.scheme() == "http" && loopback)
+        if !(issuer.as_str().trim_end_matches('/') == ISSUER
+            || issuer.scheme() == "http" && loopback)
             || !issuer.username().is_empty()
             || issuer.password().is_some()
             || issuer.path() != "/"
@@ -123,6 +155,7 @@ impl Client {
     }
 
     async fn exchange(&self, request: cyper::RequestBuilder, limit: Duration) -> Reply {
+        let started = std::time::Instant::now();
         let response = match crate::exec::timeout(limit, Box::pin(request.send())).await {
             Ok(Ok(response)) => response,
             _ => return Reply::Unreachable,
@@ -134,13 +167,23 @@ impl Client {
         {
             return Reply::Status(status, None);
         }
-        match crate::exec::timeout(limit, response.bytes()).await {
-            Ok(Ok(bytes)) if bytes.len() <= RESPONSE_LIMIT => {
-                Reply::Status(status, serde_json::from_slice(&bytes).ok())
+        let read = async {
+            let mut bytes = Vec::new();
+            let mut stream = std::pin::pin!(response.bytes_stream());
+            while let Some(chunk) = stream.next().await {
+                let Ok(chunk) = chunk else {
+                    return Reply::Unreachable;
+                };
+                if chunk.len() > RESPONSE_LIMIT - bytes.len() {
+                    return Reply::Status(status, None);
+                }
+                bytes.extend_from_slice(&chunk);
             }
-            Ok(Ok(_)) => Reply::Status(status, None),
-            _ => Reply::Unreachable,
-        }
+            Reply::Status(status, serde_json::from_slice(&bytes).ok())
+        };
+        crate::exec::timeout(limit.saturating_sub(started.elapsed()), read)
+            .await
+            .unwrap_or(Reply::Unreachable)
     }
 
     async fn form(&self, url: &Url, pairs: &[(&str, &str)], limit: Duration) -> Reply {
@@ -221,6 +264,9 @@ impl Client {
     }
 
     pub async fn start(&self, now: i64) -> Result<Device, Error> {
+        if self.issuer() == ISSUER && registration().is_none() {
+            return Err(Error::GrokUnverified);
+        }
         let endpoints = self.discover(TIMEOUT).await?;
         let body = match self
             .form(
@@ -252,7 +298,13 @@ impl Client {
             let url = value
                 .as_str()
                 .and_then(|value| Url::parse(value).ok())
-                .filter(|url| url.scheme() == "https" && url.host_str().is_some())
+                .filter(|url| {
+                    url.scheme() == "https"
+                        && (self.issuer.scheme() == "http" || url.origin() == self.issuer.origin())
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.fragment().is_none()
+                })
                 .ok_or(Error::Rejected)?;
             Ok(Some(url.into()))
         };
@@ -278,6 +330,9 @@ impl Client {
     }
 
     pub async fn refresh(&self, value: credential::OAuth) -> Result<Secret, Error> {
+        if self.issuer() == ISSUER && registration().is_none() {
+            return Err(Error::GrokUnverified);
+        }
         let current = value.refresh.as_str().ok_or(Error::InvalidCredential)?;
         let endpoints = self.discover(TIMEOUT).await?;
         match self
@@ -415,22 +470,24 @@ fn positive_seconds(value: &Value) -> Option<i64> {
         Value::String(text) => text.trim().parse::<f64>().ok()?,
         _ => return None,
     };
-    (1.0..=1e9).contains(&seconds).then_some(seconds as i64)
+    (seconds.fract() == 0.0 && (1.0..=1e9).contains(&seconds)).then_some(seconds as i64)
 }
 
 fn tokens(body: &Value, current: Option<&str>, now: i64) -> Result<Secret, Error> {
     let text = |field: &str| {
         body.get(field)
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
     };
     if !text("token_type").is_some_and(|kind| kind.eq_ignore_ascii_case("bearer")) {
         return Err(Error::Rejected);
     }
     let access = text("access_token").ok_or(Error::UnknownOutcome)?;
-    let refresh = text("refresh_token")
-        .or(current)
-        .ok_or(Error::UnknownOutcome)?;
+    let refresh = match body.get("refresh_token") {
+        None => current,
+        Some(_) => text("refresh_token"),
+    }
+    .ok_or(Error::UnknownOutcome)?;
     let expires_in = body
         .get("expires_in")
         .and_then(positive_seconds)

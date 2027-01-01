@@ -181,6 +181,38 @@ pub fn allows_auto_rejoin(_target: &Target) -> bool {
     false
 }
 
+fn valid_meet_url(url: &str) -> bool {
+    let Some(code) = url.strip_prefix("https://meet.google.com/") else {
+        return false;
+    };
+    code.len() == 12
+        && code.bytes().enumerate().all(|(i, b)| {
+            if i == 3 || i == 8 {
+                b == b'-'
+            } else {
+                b.is_ascii_lowercase()
+            }
+        })
+}
+
+fn valid_discord_id(value: &str) -> bool {
+    (17..=20).contains(&value.len())
+        && !value.starts_with('0')
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && value.parse::<u64>().is_ok()
+}
+
+pub(crate) fn looks_like_discord_target(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("discord:")
+        || lower.starts_with("https://discord.com/channels/")
+        || lower.starts_with("https://discordapp.com/channels/")
+        || lower.starts_with("https://ptb.discord.com/channels/")
+        || lower.starts_with("https://canary.discord.com/channels/")
+        || valid_discord_id(trimmed)
+}
+
 pub fn wrap_untrusted_room_text(text: &str) -> String {
     let escaped = text.replace('$', "\\u0024");
     format!(
@@ -202,7 +234,13 @@ pub fn validate_route(request: RouteRequest) -> Result<ValidatedRoute> {
                 ));
             }
         }
-        (SurfaceMode::VisibleMeetBot, Target::Meet { .. }) => {
+        (SurfaceMode::VisibleMeetBot, Target::Meet { url }) => {
+            if !valid_meet_url(url) {
+                return Err(Error::new(
+                    "meet_url",
+                    "Use a Meet link in the form https://meet.google.com/abc-defg-hij.",
+                ));
+            }
             if !request.reviewed {
                 return Err(Error::new(
                     "review_required",
@@ -216,7 +254,22 @@ pub fn validate_route(request: RouteRequest) -> Result<ValidatedRoute> {
                 ));
             }
         }
-        (SurfaceMode::DiscordVoice, Target::Discord { .. }) => {
+        (
+            SurfaceMode::DiscordVoice,
+            Target::Discord {
+                guild_id,
+                channel_id,
+            },
+        ) => {
+            if !valid_discord_id(guild_id)
+                || !valid_discord_id(channel_id)
+                || guild_id == channel_id
+            {
+                return Err(Error::new(
+                    "discord_target",
+                    "Select an ordinary guild voice channel using decimal server and channel IDs.",
+                ));
+            }
             if !request.reviewed {
                 return Err(Error::new(
                     "review_required",

@@ -93,6 +93,12 @@ impl ProviderContext {
         if info.provider_id.is_retired_route() {
             return Err(Error::ProviderRetired);
         }
+        if info.provider_id.0.as_str() == Some(auth::grok::INTEGRATION)
+            && info.package.as_ref().and_then(|id| id.as_str()) != Some(ycoding_ai::grok::PACKAGE)
+        {
+            return Err(Error::UnsupportedPackage);
+        }
+        super::check_grok_access(info, value)?;
         let mut configured = info.clone();
         let mut settings = info
             .settings

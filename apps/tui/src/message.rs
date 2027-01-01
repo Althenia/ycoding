@@ -5464,7 +5464,12 @@ fn provider_error(error: &Value) -> String {
 
 fn footer(frame: &mut Frame, app: &App, message: &Value, headed: bool) {
     let agent = chrome::titlecase(field(message, "agent").unwrap_or_default());
-    let model = model_name(app, &message["model"]);
+    let mut model = model_name(app, &message["model"]);
+    if message["model"]["providerID"] == "grok"
+        && let Some(variant) = field(&message["model"], "variant")
+    {
+        model.push_str(&format!(" ({variant})"));
+    }
     let time = &message["time"];
     let elapsed = match (time["created"].as_u64(), time["completed"].as_u64()) {
         (Some(start), Some(end)) if end > start => Some(duration(end - start)),
