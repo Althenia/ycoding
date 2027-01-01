@@ -4,7 +4,7 @@ import { readSessionSearch, sessionSearch } from "../alert"
 import { contextWindowDisplay, dotSteerDisplay, modelLabel, type ModelRefView, type RemoteMessageView, type SessionView } from "../projection"
 import { approvalModeWord, executionModeWord } from "../autonomy"
 import type { CatalogTarget } from "../catalog"
-import type { SessionInfoView } from "../store"
+import type { RemoteStoreState, SessionInfoView } from "../store"
 import type { RemoteTransportStatus } from "../transport"
 import type { IconName } from "../../ui/icon"
 import { formatScreenHash, isValidScreenNumber } from "./screen-index-model"
@@ -100,6 +100,10 @@ export function remoteActivityDestinations(input: { readonly view: RemoteView; r
 export function remoteSurfaceComposition(path: RemoteView, hasSession: boolean) {
   const selectedConversation = path === "/remote/session" && hasSession
   return { showComposer: selectedConversation }
+}
+
+export function connectionUpdate(state: RemoteStoreState) {
+  return state.noticeKind === "recovery" && state.carouselStatus !== "error" ? state.notice : undefined
 }
 
 type ConnectionStatusView = {

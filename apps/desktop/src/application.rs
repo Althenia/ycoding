@@ -2749,11 +2749,12 @@ async fn window_loop(
                                     revision,
                                     master_id,
                                     child_id,
+                                    run,
                                     ..
                                 } => (
                                     *revision,
                                     master_id.clone(),
-                                    SessionChange::CancelSubagent(child_id.clone()),
+                                    SessionChange::CancelSubagent(child_id.clone(), *run),
                                 ),
                                 crate::team_control::Command::KillShell {
                                     revision,
@@ -2820,6 +2821,7 @@ async fn window_loop(
                     }
                     Intent::SubagentMessage {
                         revision,
+                        run,
                         master_id,
                         child_id,
                         created,
@@ -2833,6 +2835,7 @@ async fn window_loop(
                                 && team.children.iter().any(|child| {
                                     child.session_id == child_id
                                         && child.created == created
+                                        && child.run == Some(run)
                                         && matches!(
                                             child.status.as_str(),
                                             "running" | "waiting" | "starting" | "supervising"
@@ -2847,7 +2850,7 @@ async fn window_loop(
                                 .subagent_message(
                                     revision,
                                     &master_id,
-                                    &child_id,
+                                    (&child_id, run),
                                     &message_id,
                                     &text,
                                     &delivery,
@@ -2858,6 +2861,7 @@ async fn window_loop(
                     }
                     Intent::SubagentResume {
                         revision,
+                        run,
                         master_id,
                         child_id,
                         created,
@@ -2870,6 +2874,7 @@ async fn window_loop(
                                         team.children.iter().find(|child| {
                                             child.session_id == child_id
                                                 && child.created == created
+                                                && child.run == Some(run)
                                                 && matches!(
                                                     child.status.as_str(),
                                                     "completed" | "cancelled" | "failed" | "lost"
@@ -2886,7 +2891,7 @@ async fn window_loop(
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let outcome = workspace
-                                .subagent_resume(revision, &master_id, &child_id, stopped_at)
+                                .subagent_resume(revision, &master_id, &child_id, run, stopped_at)
                                 .await;
                             Job::SubagentDispatched { revision, outcome }
                         });
@@ -9874,12 +9879,16 @@ async fn read_service(
     };
     match service {
         ui::Service::Providers => {
-            let result = workspace.integrations(native_source(source)).await?;
+            let mut result = workspace.integrations(native_source(source)).await?;
             if result.revision != revision {
                 return Err(WorkspaceError::Read(
                     "The connection changed. Refresh providers.",
                 ));
             }
+            result
+                .value
+                .items
+                .retain(|item| item["id"] != "antigravity");
             view.sections.insert(
                 "Providers".into(),
                 if result.value.items.is_empty() {
@@ -13740,7 +13749,7 @@ pub enum SessionChange {
     },
     Compact,
     Redo(String),
-    CancelSubagent(String),
+    CancelSubagent(String, u64),
     KillShell {
         shell: String,
         directory: String,
@@ -14462,11 +14471,11 @@ impl Workspace {
                     report: None,
                 }));
             }
-            SessionChange::CancelSubagent(child) => {
+            SessionChange::CancelSubagent(child, run) => {
                 validate_session(&child)?;
                 (
                     "session.subagent.cancel",
-                    json!({"params":{"parentID":id,"childID":child}}),
+                    json!({"params":{"parentID":id,"childID":child,"expectedRun":run}}),
                 )
             }
             SessionChange::ResolveSkillConflict { winner, loser } => (
@@ -14945,19 +14954,24 @@ impl Workspace {
             PlannedTarget::Task {
                 root_id,
                 session_id,
+                run,
                 stopped_at,
                 ..
             } => {
                 let params = json!({"parentID": root_id, "childID": session_id});
                 let (op, input) = match action {
                     ProjectTaskAction::Stop | ProjectTaskAction::Remove => {
+                        let mut params = params;
+                        params["expectedRun"] = json!(run);
                         ("session.subagent.cancel", json!({"params": params}))
                     }
                     ProjectTaskAction::Restart => (
                         "session.subagent.message",
                         json!({"params": params, "payload": {
+                            "expectedRun": run,
                             "messageID": crate::workspace::restart_message_id(
                                 session_id,
+                                *run,
                                 *stopped_at,
                             ),
                             "text": crate::workspace::RESTART_TEXT,
@@ -19597,7 +19611,11 @@ mod workspace_page_tests {
                 );
                 let location = json!({"directory":"/synthetic","project":{"id":"global","directory":"/synthetic"}});
                 let data = match name {
-                    "integration.list" | "mcp.list" => json!([]),
+                    "integration.list" => json!([
+                        {"id":"antigravity","name":"Antigravity","methods":[{"type":"oauth","id":"google","label":"Stale method"}],"connections":[]},
+                        {"id":"grok","name":"Grok","methods":[{"type":"oauth","id":"subscription","label":"Subscription (OAuth)"}],"connections":[]}
+                    ]),
+                    "mcp.list" => json!([]),
                     "mcp.resource.catalog" => json!({"resources":[],"templates":[]}),
                     _ => panic!("unexpected service read"),
                 };
@@ -19611,6 +19629,9 @@ mod workspace_page_tests {
             .await
             .unwrap();
         assert_eq!(providers.sections.keys().collect::<Vec<_>>(), ["Providers"]);
+        let rows = crate::management::rows(providers.sections.get("Providers"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(crate::management::text(&rows[0], "id"), Some("grok"));
         assert_eq!(client.calls().len(), 1);
         let mcp = read_service(&workspace, 2, source, ui::Service::Mcp)
             .await

@@ -1,4 +1,5 @@
 import { replaceEqualDeep } from "@tanstack/solid-query"
+import { mediaLabels } from "../presentation/media-results"
 import { isCompactionRecord, visibleTranscriptMessages, type RemoteMessageView } from "../projection"
 import { mergeGuardrailDecisions, type GuardrailDecisionView } from "../decision-grades"
 
@@ -20,9 +21,9 @@ export function sessionWorking(status: string | undefined, tasks: readonly { rea
 export function unansweredID(messages: readonly RemoteMessageView[], working: boolean): string | undefined {
   if (working) return undefined
   const last = messages.findLast((message) => message.kind === "assistant")
-  if (last?.kind !== "assistant" || last.completed === undefined || last.error !== undefined) return undefined
+  if (last?.kind !== "assistant" || last.shortened || last.completed === undefined || last.error !== undefined) return undefined
   if (last.finish !== "stop" && last.finish !== "length" && last.finish !== "content-filter") return undefined
-  const answered = last.parts.some((part) => part.kind === "text" && part.text.trim() !== "")
+  const answered = last.parts.some((part) => part.kind === "text" && part.text.trim() !== "" || part.kind === "tool" && mediaLabels(part).length > 0)
   const unsettled = last.parts.some((part) => part.kind === "tool" && part.status !== "completed" && part.status !== "failed")
   return answered || unsettled ? undefined : last.id
 }
@@ -57,7 +58,7 @@ export function transcriptRows(messages: readonly RemoteMessageView[], decisions
       rows.push({ kind: "message", id: message.id, message, continued: false })
       continue
     }
-    if (message.parts.length === 0 && message.completed !== undefined && !message.error && message.id !== unanswered) continue
+    if (!message.shortened && message.parts.length === 0 && message.completed !== undefined && !message.error && message.id !== unanswered) continue
     let start = 0
     let time = message.created
     for (let index = 0; index < message.parts.length; index++) {

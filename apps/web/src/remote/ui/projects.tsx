@@ -1,7 +1,8 @@
 import { isServer } from "solid-js/web"
 import { ProjectRecipientsPanel } from "./project-recipients"
 import { isSessionDirectoryPath, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
-import { For, Show, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, onMount, type JSX, type Signal } from "solid-js"
+import { appUpdate } from "../../pwa/update"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { CustomSelect } from "../../ui/custom-select"
@@ -15,7 +16,7 @@ import {
   delegatedCategories, delegationDraftIssue, effectiveDelegation, expiryAt, expiryChoices, externalKinds,
   filterLabel, freshnessLabel, liveCounts, liveLabel, maxMembers, memberCounts, parseConcurrency, parseList, parseProjectName,
   projectOf, pushFilterWire, readFilter, writeProjectMembers, removeMemberInput, renameInput, sessionsLabel, sessionTitle, setScope, settingsInput, statusLabel, summaryLine, toggleCategory, toggleMaster,
-  type ExpiryChoice, type ExternalKind, type ParticipantView, type ProjectDetail,
+  type DelegatedCategory, type ExpiryChoice, type ExternalKind, type ParticipantView, type ProjectDetail, type SessionCandidate,
 } from "../coordination"
 import { createPushHttp } from "../http"
 import { pushCategoriesFor, readNotificationPreferences } from "../preferences"
@@ -65,6 +66,50 @@ export function stopAndRemoveInput(operation: CoordinationOperation, input: Read
   return { ...input, stop: true }
 }
 
+type ProjectIdentity = Pick<ProjectDetail, "id" | "created" | "revision"> & { readonly master: { readonly sessionID: string } }
+export const sameProject = (start: ProjectIdentity, next: ProjectDetail) => start.id === next.id && start.created === next.created && start.revision === next.revision && start.master.sessionID === next.master.sessionID
+
+export type FormDraft = {
+  source: "existing" | "new"
+  name: string
+  outcome: string
+  title: string
+  path: string
+  workspace: string
+  query: string
+  candidate?: SessionCandidate
+  requested?: string
+  created?: string
+  confirmedDirectory?: string
+  uncertain?: string
+}
+
+export type SettingsDraft = {
+  base: ProjectIdentity & Pick<ProjectDetail, "name" | "settings">
+  name: string
+  limit: string
+  narrow: boolean
+  categories: readonly DelegatedCategory[]
+  actions: string
+  resources: string
+  expiry: ExpiryChoice | "keep"
+  unknown?: boolean
+}
+
+type ProjectDrafts = { readonly owner: string; readonly forms: Map<string, Signal<FormDraft>>; readonly settings: Map<string, Signal<SettingsDraft>> }
+const drafts = new WeakMap<ReturnType<typeof useRemote>, ProjectDrafts>()
+export const projectDraftKey = (kind: string, project?: Pick<ProjectDetail, "id" | "created">) => JSON.stringify([kind, project?.id, project?.created])
+
+export function projectDrafts(remote: ReturnType<typeof useRemote>) {
+  const state = remote.state()
+  const owner = JSON.stringify([state.owner?.id, state.activeDeviceID])
+  const current = drafts.get(remote)
+  if (current?.owner === owner) return current
+  const next: ProjectDrafts = { owner, forms: new Map(), settings: new Map() }
+  drafts.set(remote, next)
+  return next
+}
+
 export function createProjectsData(enabled: () => boolean, open: (sessionID: string) => void) {
   const remote = useRemote()
   const connected = remote.select((state) => state.transport.kind === "open" && state.connection.kind === "connected")
@@ -73,13 +118,41 @@ export function createProjectsData(enabled: () => boolean, open: (sessionID: str
     const result = query()
     return result.error instanceof ProjectReadError && result.error.clearsPublication ? undefined : result.data
   }
-  const groups = () => ready()?.groups ?? []
+  const hidden = remote.select(state => state.hiddenSessionIDs)
+  const groups = createMemo(() => {
+    const listed = ready()?.groups ?? []
+    const ids = hidden()
+    if (!ids?.length) return listed
+    const excluded = new Set(ids)
+    return listed.flatMap(group => {
+      if (excluded.has(group.detail.master.sessionID)) return []
+      const members = group.detail.members.filter(member => !excluded.has(member.sessionID))
+      if (members.length === group.detail.members.length) return [group]
+      return [{ summary: { ...group.summary, memberCount: members.length }, detail: { ...group.detail, members } }]
+    })
+  })
   const [now, setNow] = createSignal(Date.now())
   const timer = setInterval(() => setNow(Date.now()), 5_000)
   onCleanup(() => clearInterval(timer))
   const [creating, setCreating] = createSignal(false)
   const [mutating, setPending] = createSignal(false)
   const pending = () => mutating() || !connected() || query().isError
+  const account = remote.select(state => state.owner?.id)
+  const machine = remote.select(state => state.activeDeviceID)
+  createEffect(on([account, machine, ready], ([, , result]) => {
+    const cache = projectDrafts(remote)
+    if (!result || query().isError || !connected() || !cache.forms.size && !cache.settings.size) return
+    const current = new Set([projectDraftKey("newproject"), ...result.groups.flatMap(group => ["projectAdd", "projectNew", "settings"].map(kind => projectDraftKey(kind, group.detail)))])
+    for (const key of cache.forms.keys()) if (!current.has(key)) cache.forms.delete(key)
+    for (const key of cache.settings.keys()) if (!current.has(key)) cache.settings.delete(key)
+  }))
+  onCleanup(appUpdate.holdWhile(() => {
+    const cache = projectDrafts(remote)
+    return mutating() || cache.settings.size > 0 || [...cache.forms.values()].some(([read]) => {
+      const draft = read()
+      return !!(draft.name || draft.outcome || draft.title || draft.path || draft.candidate || draft.created || draft.uncertain)
+    })
+  }))
   const [notice, setNotice] = createSignal<Notice>()
   const [dialog, setDialog] = createSignal<ProjectDialog>()
   const [closedOverviews, setClosedOverviews] = createSignal<ReadonlySet<string>>(new Set())
@@ -172,7 +245,7 @@ export function ProjectFreshness(props: { readonly data: Pick<ProjectsData, "fre
   return <span class="project-freshness" data-stale={props.data.freshness().stale} role="status"><Show when={props.data.freshness().stale} fallback={props.data.freshness().text}><span class="visually-hidden">{props.data.freshness().text}</span></Show></span>
 }
 
-function Meter(props: { readonly project: ProjectDetail }) {
+export function Meter(props: { readonly project: ProjectDetail }) {
   const meter = createMemo(() => concurrencyMeter(props.project.settings.concurrency, memberCounts(props.project.members).running))
   const cells = createMemo(() => { const value = meter(); return value.kind === "limit" ? value.cells : [false, false, false] })
   return <div class="project-meter"><div class="project-meter__label"><span>{props.project.settings.concurrency === null ? "Members running" : "Member concurrency limit"}</span><strong>{meter().text}</strong></div>
@@ -181,7 +254,7 @@ function Meter(props: { readonly project: ProjectDetail }) {
     </div></div>
 }
 
-function Sparkline(props: { readonly project: ProjectDetail; readonly now: number }) {
+export function Sparkline(props: { readonly project: ProjectDetail; readonly now: number }) {
   const buckets = createMemo(() => activityBuckets(props.project.members, props.now))
   const max = createMemo(() => Math.max(1, ...buckets()))
   return <span class="project-sparkwrap"><span class="project-spark" role="img" aria-label={`Members last active per 5 minutes over the last hour: ${buckets().join(", ")}`}><For each={buckets()}>{(value) => <i data-zero={value === 0} style={{ "block-size": `${Math.max(2, Math.round(value / max() * 24))}px` }} />}</For></span>member activity · 1 h</span>
@@ -388,6 +461,7 @@ export type CreateProjectDraft = {
   readonly workspace: string
   readonly title: string
   readonly createdSessionID?: string
+  readonly requestedSessionID?: string
 }
 
 export type CreateProjectResult =
@@ -428,7 +502,7 @@ export async function submitProjectCreate(
   try {
     let masterID = draft.source === "existing" ? draft.masterSessionID : draft.createdSessionID
     if (!masterID && directory && "target" in directory) {
-      const sessionResult = await data.remote.queries.createProjectSession(scope, directory.target, undefined, sessionName.value)
+      const sessionResult = await data.remote.queries.createProjectSession(scope, directory.target, draft.requestedSessionID, sessionName.value)
       if (!isCurrent()) return { status: "ignored" }
       if (!sessionResult.reached) {
         data.report(sessionResult, "")
@@ -1163,8 +1237,9 @@ function SessionPicker(props: { readonly data: ProjectsData; readonly selected?:
   const remote = props.data.remote
   const listed = createRemoteQuery(remote.store.queryClient, () => remote.queries.projectCandidates(remote.scope(), props.data.connected(), search()))
   const entries = createMemo(() => {
+    const hidden = new Set(remote.state().hiddenSessionIDs)
     const local = props.data.groups().flatMap((group) => [group.detail.master, ...group.detail.members]).map((entry) => ({ id: entry.sessionID, title: entry.title, directory: entry.directory, active: entry.lastActivity }))
-    return [...new Map([...(listed().data ?? []), ...local].map((entry) => [entry.id, entry])).values()].filter((entry) => `${entry.title} ${entry.directory}`.toLowerCase().includes(search().toLowerCase()))
+    return [...new Map([...(listed().data ?? []), ...local].map((entry) => [entry.id, entry])).values()].filter((entry) => !hidden.has(entry.id) && `${entry.title} ${entry.directory}`.toLowerCase().includes(search().toLowerCase()))
   })
   return <div class="project-picker"><label class="field"><span class="field__label">Search Sessions</span><input class="input" type="search" value={search()} placeholder="Title or directory" onInput={(event) => setSearch(event.currentTarget.value)} /></label>
     <Show when={listed().isError}><p class="projects__notice" data-tone="danger" role="alert">{listed().error?.message}</p></Show>
@@ -1408,14 +1483,29 @@ function ProjectRecipients(props: { readonly data: ProjectsData; readonly groupI
   return <Show when={remote}>{(current) => <ProjectRecipientsPanel link={current().store.link} scope={() => current().scope()} groupID={props.groupID} />}</Show>
 }
 
-function ProjectBoard(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly onOpenSession: (sessionID: string) => void }) {
+export function ProjectBoard(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly onOpenSession: (sessionID: string) => void }) {
   const data = props.data
   const board = createRemoteQuery(data.remote.store.queryClient, () => data.remote.queries.swarmBoard(data.remote.scope(), data.connected(), props.project.master.sessionID, props.project.id))
+  const hidden = createMemo(() => isServer ? undefined : data.remote.state().hiddenSessionIDs)
+  const view = createMemo(() => {
+    const result = board()
+    if (result.isError || !result.data) return undefined
+    const value = swarmBoardView(result.data)
+    if (!hidden()?.length) return value
+    const excluded = new Set(hidden())
+    const visible = (id?: string) => !id || !excluded.has(id)
+    return {
+      participants: value.participants.filter(row => visible(row.id)),
+      tasks: value.tasks.filter(row => visible(row.sessionID) && visible(row.ownerID)),
+      handoffs: value.handoffs.filter(row => visible(row.sessionID) && visible(row.fromID) && visible(row.toID)),
+      reviews: value.reviews.filter(row => visible(row.sessionID) && visible(row.request.requestSessionID)),
+    }
+  })
   return <>
     <Show when={!data.connected() && !board().data}><p role="status">Reconnect the machine to read Swarm Board.</p></Show>
     <Show when={data.connected() && board().isPending}><p role="status">Reading Swarm Board…</p></Show>
     <Show when={board().isError}><p role="alert">{board().error?.message ?? "Swarm Board could not be read."}</p><button type="button" class="button button--secondary button--small" onClick={() => void board().refetch()}>Refresh Board</button></Show>
-    <Show when={!board().isError ? board().data : undefined}>{(value) => <SwarmBoard view={() => swarmBoardView(value())} onOpenSession={props.onOpenSession} />}</Show>
+    <Show when={view()}>{(current) => <SwarmBoard view={current} onOpenSession={id => { if (!hidden()?.includes(id)) props.onOpenSession(id) }} />}</Show>
   </>
 }
 
@@ -1468,7 +1558,7 @@ function ProjectSettings(props: { readonly data: ProjectsData; readonly project:
   }, { defer: true }))
   const saveLimit = () => {
     const parsed = capped() ? parseConcurrency(limit()) : { value: null }
-    if ("error" in parsed) { setError(parsed.error ?? "Invalid concurrency"); return }
+    if ("error" in parsed) { setError(parsed.error ?? "Invalid concurrency"); return undefined }
     setError("")
     const savedScope = activeScope
     const savedCapped = capped()
@@ -1515,31 +1605,38 @@ function ProjectSettings(props: { readonly data: ProjectsData; readonly project:
   </div>
 }
 
-const categoryLabels: Record<ExternalKind, string> = { question: "Questions", permission: "Permission requests", review: "Guardrail reviews", failure: "Failures", completion: "Completion" }
+export const categoryLabels: Record<ExternalKind, string> = { question: "Questions", permission: "Permission requests", review: "Guardrail reviews", failure: "Failures", completion: "Completion" }
 
-function NotificationFilter(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly compact?: boolean }) {
+export function projectNotificationSettings(props: { readonly data: ProjectsData; readonly project: ProjectDetail }) {
   const data = props.data
   const stored = () => data.remote.state().projectNotificationFilters?.[props.project.id] ?? data.remote.state().notificationFilter
   const filter = () => {
     const current = stored()
     return current.scope === "selected" ? { ...current, sessionIDs: (current.sessionIDs ?? []).filter((id) => id === props.project.master.sessionID) } : current
   }
-  const masters = () => [{ sessionID: props.project.master.sessionID, title: props.project.master.title }]
+  const masters = () => data.connected() && !data.query().isError ? [{ sessionID: props.project.master.sessionID, title: props.project.master.title }] : undefined
   const [status, setStatus] = createSignal("")
-  createEffect(() => { writeProjectMembers(browserStorage(), props.project.id, [props.project.master.sessionID, ...props.project.members.map((member) => member.sessionID)]) })
   const [relayKeeps, setRelayKeeps] = createSignal<boolean>()
   onMount(() => { void createPushHttp().key().then((key) => { if (key.ok) setRelayKeeps(key.value.projectFilters === true) }) })
   const apply = async (next: ReturnType<typeof filter>) => {
     const saved = data.remote.store.setNotificationFilter(next, props.project.id)
       && writeProjectMembers(browserStorage(), props.project.id, [props.project.master.sessionID, ...props.project.members.map((member) => member.sessionID)])
-    if (!saved) return setStatus("Saved for this tab only. Browser storage refused the change.")
-    if (typeof Notification === "undefined" || Notification.permission !== "granted") return setStatus("Saved. System alerts are not allowed in this browser yet.")
+    if (!saved) { setStatus("Saved for this tab only. Browser storage refused the change."); return }
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") { setStatus("Saved. System alerts are not allowed in this browser yet."); return }
     setStatus("Saved for this project in this browser.")
     const result = await savePushCategories(browserPushPlatform(), createPushHttp(), () => pushCategoriesFor(readNotificationPreferences()), () => pushFilterWire(readFilter()))
     if (result.status === "error") setStatus(result.message ?? "Push alerts could not be updated.")
+    if (result.status === "off") setStatus("Saved for this browser. No closed-app push subscription is active.")
+    if (result.status === "on") setStatus("Project alerts updated for this browser and closed-app push.")
   }
   const scopeNote = () => `Applies to this project in this browser. Approvals and questions stay visible in YCoding.${relayKeeps() === false ? " Push may bring more alerts than chosen until the server is updated." : ""}`
-  if (props.compact) return <section class="project-setting"><div class="project-notify"><Icon name="settings" size={16} /><label class="project-notify__label" for="project-notify">Notify</label><select id="project-notify" class="input project-notify__select" value={filter().scope} onChange={(event) => { const value = event.currentTarget.value; if (value === "all" || value === "coordinators" || value === "selected") apply(setScope(filter(), value)) }}><option value="all" selected={filter().scope === "all"}>All sessions</option><option value="coordinators" selected={filter().scope === "coordinators"}>All masters</option><option value="selected" selected={filter().scope === "selected"}>Selected masters</option></select></div><Show when={filter().scope === "selected"}><div class="project-switches" role="group" aria-label="Selected masters"><For each={masters() ?? []}>{(entry) => <label class="switch"><input type="checkbox" checked={filter().sessionIDs?.includes(entry.sessionID)} onChange={() => apply(toggleMaster(filter(), entry.sessionID))} /><span>{entry.title}</span></label>}</For></div></Show><details class="project-settings__more"><summary>Alert types</summary><div class="project-switches" role="group" aria-label="Notification categories"><For each={externalKinds}>{(kind) => <label class="switch"><input type="checkbox" checked={filter().categories === undefined || filter().categories!.includes(kind)} onChange={() => apply(toggleCategory(filter(), kind))} /><span>{categoryLabels[kind]}</span></label>}</For></div></details><p role="status" class="field__hint">{status()}</p><p class="field__hint">{scopeNote()}</p></section>
+  return { filter, masters, apply, status, scopeNote }
+}
+
+function NotificationFilter(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly compact?: boolean }) {
+  const { filter, masters, apply, status, scopeNote } = projectNotificationSettings(props)
+  createEffect(() => { writeProjectMembers(browserStorage(), props.project.id, [props.project.master.sessionID, ...props.project.members.map((member) => member.sessionID)]) })
+  if (props.compact) return <section class="project-setting"><div class="project-notify"><Icon name="settings" size={16} /><label class="project-notify__label" for="project-notify">Notify</label><select id="project-notify" class="input project-notify__select" value={filter().scope} onChange={(event) => { const value = event.currentTarget.value; if (value === "all" || value === "coordinators" || value === "selected") void apply(setScope(filter(), value)) }}><option value="all" selected={filter().scope === "all"}>All sessions</option><option value="coordinators" selected={filter().scope === "coordinators"}>All masters</option><option value="selected" selected={filter().scope === "selected"}>Selected masters</option></select></div><Show when={filter().scope === "selected"}><div class="project-switches" role="group" aria-label="Selected masters"><For each={masters() ?? []}>{(entry) => <label class="switch"><input type="checkbox" checked={filter().sessionIDs?.includes(entry.sessionID)} onChange={() => apply(toggleMaster(filter(), entry.sessionID))} /><span>{entry.title}</span></label>}</For></div></Show><details class="project-settings__more"><summary>Alert types</summary><div class="project-switches" role="group" aria-label="Notification categories"><For each={externalKinds}>{(kind) => <label class="switch"><input type="checkbox" checked={filter().categories === undefined || filter().categories!.includes(kind)} onChange={() => apply(toggleCategory(filter(), kind))} /><span>{categoryLabels[kind]}</span></label>}</For></div></details><p role="status" class="field__hint">{status()}</p><p class="field__hint">{scopeNote()}</p></section>
   return <section class="project-setting"><h3>Notifications</h3><p class="field__hint">{scopeNote()}</p><Segmented label="Notification scope" value={filter().scope} options={[{ id: "all", label: "All sessions (default)" }, { id: "coordinators", label: "All masters" }, { id: "selected", label: "Selected masters" }]} onChange={(scope) => apply(setScope(filter(), scope))} /><p class="field__hint">{filterLabel(filter(), masters())}</p><Show when={filter().scope === "selected"}><div class="project-switches" role="group" aria-label="Selected masters"><For each={masters() ?? []}>{(entry) => <label class="switch"><input type="checkbox" checked={filter().sessionIDs?.includes(entry.sessionID)} onChange={() => apply(toggleMaster(filter(), entry.sessionID))} /><span>{entry.title}</span></label>}</For></div></Show><div class="project-switches" role="group" aria-label="Notification categories"><For each={externalKinds}>{(kind) => <label class="switch"><input type="checkbox" checked={filter().categories === undefined || filter().categories!.includes(kind)} onChange={() => apply(toggleCategory(filter(), kind))} /><span>{categoryLabels[kind]}</span></label>}</For></div><p role="status" class="field__hint">{status()}</p></section>
 }
 
@@ -1588,26 +1685,33 @@ export function ProjectsDialogs(props: { readonly data: ProjectsData }) {
       }
       if (id) await choose(id)
     }
+    const originalScope = data.remote.scope()
     const remove = async () => {
+      if (!sameScope(originalScope, data.remote.scope()) || data.dialog() !== entry || data.pending()) return
       if (entry.kind === "delete-project") { if (await data.run("coordination.delete", { groupID: entry.project.id }, "Project deleted. Its Sessions keep running and keep their histories.")) close?.(); return }
       const scope = data.remote.scope()
-      if (!scope || !entry.session || data.pending()) return
-      data.setPending(true)
-      try {
-        const result = await data.remote.queries.deleteProjectSession(scope, entry.session.sessionID)
-        if (data.report(result, "Session deleted.")) close?.()
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : "The Session could not be deleted.")
-      } finally {
-        data.setPending(false)
+      const target = entry.session
+      if (!scope || !target || entry.kind !== "delete-session") return
+      const project = data.groups().find(group => group.detail.id === entry.project.id)?.detail
+      const member = project?.members.find(item => item.sessionID === target.sessionID)
+      if (!project || project.revision !== entry.project.revision || !member || member.directory !== target.directory ||
+        member.workspaceID !== target.workspaceID || member.title !== target.title) {
+        setError("The Project or Session changed. Close this dialog and choose the member again.")
+        return
       }
+      data.setPending(true)
+      data.setNotice({ tone: "attention", text: "Deleting Session…" })
+      const deletion = data.remote.queries.deleteProjectSession(scope, target.sessionID)
+      close?.()
+      const result = await deletion.finally(() => data.setPending(false))
+      if (sameScope(scope, data.remote.scope())) data.report(result, "Session deleted.")
     }
     return <Modal label={label} class="overlay--confirm project-dialog" returnFocus={entry.trigger} onClose={() => data.setDialog(undefined)} requestClose={(handler) => { close = handler }}><Feedback data={data} />
       <Show when={entry.kind === "add"}><p>Attach a running root Session from any directory without restarting it.</p></Show>
       <Show when={entry.kind === "add" || entry.kind === "master"}><SessionPicker data={data} allowProject={entry.kind === "master" ? entry.project.id : undefined} selected={entry.kind === "master" ? entry.project.master.sessionID : undefined} onChoose={(id) => void choose(id)} label={entry.kind === "master" ? "Use as master" : "Add"} /></Show>
       <Show when={entry.kind === "new"}><DirectoryPicker data={data} path={path()} workspace={workspace()} onChange={(next, id) => { setPath(next); setWorkspace(id) }} /><TitleField value={title()} onChange={setTitle} placeholder="Optional" hint="Optional. Left blank, the Session takes its title from its first conversation." /><p>Creates the Session in the exact folder, Git repository or not, and adds it as a member.</p></Show>
       <Show when={entry.kind === "delete-project"}><p>Delete <strong>{entry.project.name}</strong>? Its Master and member Sessions keep running and keep their histories.</p></Show>
-      <Show when={entry.kind === "delete-session"}><p>Delete <strong>{entry.session?.title}</strong> permanently? This stops any running turn and deletes the Session and its history. It cannot be undone.</p></Show>
+      <Show when={entry.kind === "delete-session"}><p>Delete <strong>{entry.session?.title}</strong> permanently? This stops running work and deletes this Session, its descendants and their histories. Separate forks and project files stay. This cannot be undone.</p></Show>
       <Show when={error()}><p class="projects__notice" data-tone="danger" role="alert">{error()}</p></Show><div class="project-actions project-actions--end"><button class="button button--secondary" onClick={() => close?.()}>Cancel</button><Show when={entry.kind === "new"}><button class="button button--primary" disabled={data.pending() || unconfirmed()} onClick={() => void create()}>{data.pending() ? "Creating…" : created() ? "Add created Session" : "Create and add"}</button></Show><Show when={entry.kind === "delete-project" || entry.kind === "delete-session"}><button class="button button--danger" disabled={data.pending()} onClick={() => void remove()}>{data.pending() ? "Deleting…" : label}</button></Show></div>
     </Modal>
   }}</Show>

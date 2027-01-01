@@ -44,7 +44,6 @@ pub struct Catalog {
     generated: Vec<Generated>,
     policy: Policy,
     context_window_tokens: i64,
-    antigravity_route: crate::tools::builtin::antigravity::Route,
     anthropic_route: auth::claude::Route,
 }
 #[derive(Clone)]
@@ -61,7 +60,8 @@ impl Catalog {
             .iter()
             .map(|id| provider::Id((*id).into()))
             .filter(|id| {
-                self.provider_permitted(id)
+                !Self::is_external_provider(id)
+                    && self.provider_permitted(id)
                     && (id.0.as_str() != Some("google") || self.provider_runnable(id))
             });
         let custom = self
@@ -202,9 +202,11 @@ impl Catalog {
             ..Self::default()
         };
         catalog.context_window_tokens = context_window_tokens;
-        let mut antigravity = builtin::antigravity().expect("fixed Antigravity catalog");
-        cap_context_window(&mut antigravity.models, context_window_tokens);
-        catalog.providers.push(antigravity);
+        catalog.providers.push(ProviderRecord {
+            provider: crate::tools::builtin::antigravity::provider_info(),
+            models: Vec::new(),
+            environment: Vec::new(),
+        });
         catalog.providers.push(builtin::grok());
         catalog
     }
@@ -230,15 +232,11 @@ impl Catalog {
         catalog.configure(&documents)?;
         Ok(catalog)
     }
-    pub fn antigravity_route(&self) -> crate::tools::builtin::antigravity::Route {
-        self.antigravity_route
-    }
     pub fn uses_antigravity_cli(&self, selection: &model::Ref) -> bool {
-        crate::tools::builtin::antigravity::selected_for(selection, self.antigravity_route)
+        crate::tools::builtin::antigravity::selected(selection)
     }
     pub fn uses_antigravity_acp(&self, selection: &model::Ref) -> bool {
-        self.antigravity_route == crate::tools::builtin::antigravity::Route::Acp
-            && crate::tools::builtin::antigravity::selected_for(selection, self.antigravity_route)
+        self.uses_antigravity_cli(selection)
     }
     pub fn configured_models(&self) -> impl Iterator<Item = &(provider::Id, model::Id)> {
         self.configured_models.iter()
@@ -383,19 +381,11 @@ impl Catalog {
     pub(crate) fn cap_models_context_window(&self, models: &mut [model::Info]) {
         cap_context_window(models, self.effective_context_window_tokens());
     }
-    pub fn set_antigravity_route(&mut self, route: crate::tools::builtin::antigravity::Route) {
-        if self.antigravity_route == route {
-            return;
-        }
-        self.antigravity_route = route;
-        self.updated();
-    }
-    fn hides_antigravity_oauth(&self, id: &provider::Id) -> bool {
-        self.antigravity_route.uses_cli()
-            && id.0.as_str() == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
+    fn is_external_provider(id: &provider::Id) -> bool {
+        id.0.as_str() == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
     }
     pub fn provider(&self, id: &provider::Id) -> Option<&provider::Info> {
-        if id.is_retired() || self.hides_antigravity_oauth(id) {
+        if id.is_retired() || Self::is_external_provider(id) {
             return None;
         }
         self.providers
@@ -486,7 +476,7 @@ impl Catalog {
             .map(|a| a.models.as_slice())
     }
     pub fn provider_runnable(&self, id: &provider::Id) -> bool {
-        if self.hides_antigravity_oauth(id) {
+        if Self::is_external_provider(id) {
             return false;
         }
         let package_allowed = |package| self.package_runnable(id, package);
@@ -523,9 +513,7 @@ impl Catalog {
                 .is_some_and(|package| self.package_runnable(&model.provider_id, package))
     }
     fn package_runnable(&self, id: &provider::Id, package: &provider::Package) -> bool {
-        use routing::ProviderFamily::{
-            Anthropic, Antigravity, Compatible, Google, Grok, OpenAI, OpenRouter,
-        };
+        use routing::ProviderFamily::{Anthropic, Compatible, Google, Grok, OpenAI, OpenRouter};
         if id.0.as_str() == Some("anthropic")
             && package.as_str() == Some(auth::claude::sdk::PACKAGE)
         {
@@ -536,7 +524,6 @@ impl Catalog {
             | (Some("anthropic"), Ok(Anthropic))
             | (Some("openrouter"), Ok(OpenRouter))
             | (Some("google"), Ok(Google))
-            | (Some("antigravity"), Ok(Antigravity))
             | (Some(auth::grok::INTEGRATION), Ok(Grok)) => true,
             (_, Ok(Compatible)) => self.compatible_endpoints.contains(id),
             _ => false,
@@ -597,7 +584,7 @@ impl Catalog {
         profile: Option<&model::ProfileName>,
         saved: &[credential::Info],
     ) -> Option<model::Info> {
-        if provider.is_retired() || self.hides_antigravity_oauth(provider) {
+        if provider.is_retired() || Self::is_external_provider(provider) {
             return None;
         }
         let record = self.providers.iter().find(|p| &p.provider.id == provider)?;
@@ -772,8 +759,7 @@ impl Catalog {
             .providers
             .iter()
             .filter(|record| {
-                !record.provider.id.is_retired()
-                    && !self.hides_antigravity_oauth(&record.provider.id)
+                !record.provider.id.is_retired() && !Self::is_external_provider(&record.provider.id)
             })
             .flat_map(|record| {
                 let mut models = record.models.clone();
@@ -849,7 +835,7 @@ impl Catalog {
         })
     }
     pub fn small(&self, provider: &provider::Id, now: f64) -> Option<model::Info> {
-        if !self.provider_permitted(provider) || self.hides_antigravity_oauth(provider) {
+        if !self.provider_permitted(provider) || Self::is_external_provider(provider) {
             return None;
         }
         let record = self.providers.iter().find(|p| &p.provider.id == provider)?;
@@ -1476,7 +1462,7 @@ fn lowercase(value: &LosslessString) -> LosslessString {
 #[cfg(test)]
 mod tests {
     use super::Catalog;
-    use crate::tools::builtin::antigravity::{PROVIDER_ID, Route};
+    use crate::tools::builtin::antigravity::PROVIDER_ID;
     use ycoding_schema::{model, parse_json, provider};
 
     fn antigravity_ref(id: &str) -> model::Ref {
@@ -1526,12 +1512,11 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_defaults_to_acp_hiding_oauth_while_preserving_policy_checks() {
+    fn antigravity_is_acp_only_while_preserving_policy_checks() {
         let mut catalog = Catalog::new(Vec::new());
         let antigravity = provider::Id(PROVIDER_ID.into());
         catalog.set_connected(PROVIDER_ID.into(), true);
 
-        assert_eq!(catalog.antigravity_route(), Route::Acp);
         assert!(catalog.uses_antigravity_acp(&antigravity_ref("gemini-4-neon")));
         assert!(catalog.provider(&antigravity).is_none());
         assert!(!catalog.provider_runnable(&antigravity));
@@ -1561,7 +1546,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_route_follows_the_connection_and_ignores_the_route_setting() {
+    fn legacy_antigravity_configuration_does_not_register_an_oauth_provider() {
         let mut catalog = Catalog::new(Vec::new());
         let antigravity = provider::Id(PROVIDER_ID.into());
         catalog.set_connected(PROVIDER_ID.into(), true);
@@ -1569,43 +1554,14 @@ mod tests {
         catalog
             .configure(&[parse_json(r#"{"providers":{"antigravity":{"route":"oauth"}}}"#).unwrap()])
             .unwrap();
-        assert_eq!(catalog.antigravity_route(), Route::Acp);
         assert!(catalog.provider(&antigravity).is_none());
 
-        catalog.set_antigravity_route(Route::OAuth);
-        assert_eq!(catalog.antigravity_route(), Route::OAuth);
-        assert!(!catalog.uses_antigravity_acp(&antigravity_ref("gemini-4-neon")));
-        let info = catalog.provider(&antigravity).unwrap();
-        assert_eq!(info.name.as_str(), Some("Antigravity"));
-        assert_eq!(
-            info.package.as_str(),
-            Some(ycoding_ai::google_interactions::PACKAGE)
-        );
-        assert_eq!(
-            info.integration_id
-                .as_ref()
-                .and_then(|id| id.as_lossless().as_str()),
-            Some(PROVIDER_ID)
-        );
-        assert!(catalog.provider_runnable(&antigravity));
-        assert!(
-            catalog
-                .get(&antigravity, &"gemini-4-neon".into(), None, &[])
-                .is_some()
-        );
-        assert_eq!(catalog.available_providers(&[]).len(), 1);
-        assert!(!catalog.available(&[]).is_empty());
-
-        catalog.set_antigravity_route(Route::Acp);
-        assert_eq!(catalog.antigravity_route(), Route::Acp);
-        assert!(catalog.provider(&antigravity).is_none());
+        assert!(catalog.uses_antigravity_acp(&antigravity_ref("gemini-4-neon")));
         assert!(!catalog.provider_runnable(&antigravity));
         assert!(catalog.available_providers(&[]).is_empty());
         assert!(catalog.available(&[]).is_empty());
-
-        catalog.set_antigravity_route(Route::OAuth);
         catalog.configure(&[]).unwrap();
-        assert_eq!(catalog.antigravity_route(), Route::OAuth);
+        assert!(catalog.provider(&antigravity).is_none());
     }
 
     #[test]

@@ -17,7 +17,6 @@ use ycoding_schema::{
 };
 use ycoding_store::resources::Secret;
 
-pub mod antigravity;
 mod builtin;
 pub mod claude;
 pub mod grok;
@@ -25,6 +24,9 @@ pub mod integration;
 pub mod page;
 
 fn ensure_supported(id: &str) -> Result<(), Error> {
+    if id == crate::tools::builtin::antigravity::PROVIDER_ID {
+        return Err(Error::ProfileUnavailable);
+    }
     if provider::is_retired_route(id) {
         return Err(Error::ProviderRetired);
     }
@@ -34,7 +36,6 @@ fn ensure_supported(id: &str) -> Result<(), Error> {
 #[derive(Clone, Default)]
 pub struct Preparation {
     pub clients: std::collections::BTreeMap<String, Client>,
-    pub antigravity: Option<antigravity::Client>,
     pub grok: Option<grok::Client>,
     pub providers: Option<crate::resources::model::ProviderContext>,
 }
@@ -52,15 +53,6 @@ impl Preparation {
             .as_str()
             .ok_or(Error::InvalidCredential)?;
         ensure_supported(integration)?;
-        if integration == "antigravity" {
-            if !stored.needs_refresh(time)? {
-                return Ok(stored.secret().clone());
-            }
-            return self
-                .refresh_antigravity(credentials, stored, time)
-                .await
-                .map(|value| value.secret().clone());
-        }
         if integration == grok::INTEGRATION {
             if !stored.needs_refresh(time)? {
                 return Ok(stored.secret().clone());
@@ -85,28 +77,6 @@ impl Preparation {
             Err(_) if !stored.needs_refresh(time)? => Ok(stored.secret().clone()),
             Err(_) => Err(Error::ProfileUnavailable),
         }
-    }
-}
-
-impl Preparation {
-    async fn refresh_antigravity(
-        &self,
-        credentials: &Service,
-        stored: Info,
-        time: i64,
-    ) -> Result<Info, Error> {
-        let credential::Value::OAuth(value) = stored
-            .secret()
-            .domain()
-            .map_err(|_| Error::InvalidCredential)?
-        else {
-            return Err(Error::InvalidCredential);
-        };
-        let client = self.antigravity.clone().ok_or(Error::ProfileUnavailable)?;
-        credentials
-            .refresh(stored, time, async move { client.refresh(value).await })
-            .await?
-            .ok_or(Error::ProfileUnavailable)
     }
 
     fn grok_client(&self) -> grok::Client {
@@ -152,12 +122,6 @@ impl Preparation {
             .map_err(|_| Error::InvalidCredential)?;
         if !matches!(value, credential::Value::OAuth(_)) {
             return Err(Error::Rejected);
-        }
-        if integration == "antigravity" {
-            return self
-                .refresh_antigravity(credentials, stored, time)
-                .await
-                .map(|_| ());
         }
         if integration == grok::INTEGRATION {
             return self
@@ -1067,6 +1031,7 @@ where
         if &self.integration != integration {
             return Err(Error::Rejected);
         }
+        ensure_supported(integration.as_str().unwrap_or_default())?;
         if self.status == Status::UnknownOutcome {
             return Err(Error::UnknownOutcome);
         }

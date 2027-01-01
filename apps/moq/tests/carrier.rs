@@ -506,6 +506,45 @@ async fn missing_or_foreign_tokens_close_with_4401() {
 }
 
 #[compio::test]
+async fn webtransport_reconnects_after_a_different_listeners_pin_is_rejected() {
+    let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut listener = Listener::bind(address).unwrap();
+    let other = Listener::bind(address).unwrap();
+    let url: Url = format!("https://127.0.0.1:{}{LOCAL_PATH}", listener.port())
+        .parse()
+        .unwrap();
+    let cap = 1 << 20;
+    assert_ne!(pin(&listener), pin(&other));
+    assert!(matches!(
+        timeout(
+            WAIT,
+            dial_webtransport(url.clone(), vec![pin(&other)], None, cap),
+        )
+        .await
+        .unwrap(),
+        Err(Error::Transport(_))
+    ));
+    for _ in 0..3 {
+        let dial = dial_webtransport(url.clone(), vec![pin(&listener)], None, cap);
+        let accept = async {
+            let request = listener.accept().await.unwrap();
+            assert!(request.token().is_none());
+            request.accept(cap).await.unwrap()
+        };
+        let (client, server) = timeout(WAIT, join(dial, accept)).await.unwrap();
+        let mut client = client.unwrap();
+        server.close(1012, "restarting").await;
+        assert_eq!(
+            next(&mut client).await,
+            Incoming::Closed {
+                code: Some(1012),
+                reason: "restarting".into(),
+            }
+        );
+    }
+}
+
+#[compio::test]
 async fn webtransport_refuses_a_foreign_certificate_or_path() {
     let listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
     let url: url::Url = format!("https://127.0.0.1:{}{LOCAL_PATH}", listener.port())

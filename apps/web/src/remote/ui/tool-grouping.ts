@@ -1,5 +1,6 @@
 import { toolElapsed, toolTone, transcriptPartVisible, type AssistantPart } from "../projection"
 import type { ToolCallMode } from "./workspace-display"
+import { mediaLabels } from "../presentation/media-results"
 
 type ToolPartView = Extract<AssistantPart, { kind: "tool" }>
 
@@ -12,7 +13,7 @@ export type AssistantPartGroup = {
 const ungroupedToolNames = new Set(["question", "decision"])
 
 const isGroupableTool = (part: AssistantPart): part is ToolPartView =>
-  part.kind === "tool" && !ungroupedToolNames.has(part.name.toLowerCase())
+  part.kind === "tool" && !ungroupedToolNames.has(part.name.toLowerCase()) && !mediaLabels(part).length
 
 const partKeyFor = (part: AssistantPart): string =>
   part.kind === "tool" ? `tool:${part.callID}` : `${part.kind}:${part.ordinal}`

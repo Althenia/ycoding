@@ -1801,7 +1801,7 @@ impl ReadPool {
 }
 
 pub fn install_crypto_provider() {
-    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 pub fn set_nonblocking_pipes(child: &compio::process::Child) -> io::Result<()> {

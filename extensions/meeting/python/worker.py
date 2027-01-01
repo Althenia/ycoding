@@ -28,6 +28,13 @@ def require_model(model_id: str, allowed_models: list[str]) -> None:
         raise ValueError("Unsupported Whisper model")
 
 
+def missing_dependency(error: ModuleNotFoundError) -> ModuleNotFoundError:
+    name = error.name or "required package"
+    return ModuleNotFoundError(
+        f"No module named '{name}'; install pinned extensions/meeting/python/requirements.txt and set transcription.pythonExecutable"
+    )
+
+
 def resolve_device(requested: str, torch_module: Any) -> str:
     cuda_available = torch_module.cuda.is_available()
     mps = getattr(getattr(torch_module, "backends", None), "mps", None)
@@ -49,7 +56,10 @@ def install(model_id: str, cache_dir: str, authorized: bool, allowed_models: lis
     require_model(model_id, allowed_models)
     if authorized is not True:
         raise ValueError("Model installation requires explicit authorization")
-    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+    try:
+        from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+    except ModuleNotFoundError as error:
+        raise missing_dependency(error) from error
 
     repo_files = HfApi().list_repo_files(model_id, repo_type="model")
     config_path = hf_hub_download(repo_id=model_id, filename="config.json", cache_dir=cache_dir)
@@ -99,7 +109,10 @@ def initialize(config: dict[str, Any]) -> dict[str, Any]:
     require_model(model_id, config.get("models", []))
     cache_dir = config["cacheDir"]
 
-    from huggingface_hub import try_to_load_from_cache
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ModuleNotFoundError as error:
+        raise missing_dependency(error) from error
 
     config_path = try_to_load_from_cache(model_id, "config.json", cache_dir=cache_dir)
     if not isinstance(config_path, str):
@@ -109,10 +122,16 @@ def initialize(config: dict[str, Any]) -> dict[str, Any]:
     if "WhisperForConditionalGeneration" not in metadata.get("architectures", []):
         raise ValueError("Unsupported model architecture; expected WhisperForConditionalGeneration")
 
-    import torch as torch_module
+    try:
+        import torch as torch_module
+    except ModuleNotFoundError as error:
+        raise missing_dependency(error) from error
 
     torch = torch_module
-    from transformers import AutoProcessor, WhisperForConditionalGeneration
+    try:
+        from transformers import AutoProcessor, WhisperForConditionalGeneration
+    except ModuleNotFoundError as error:
+        raise missing_dependency(error) from error
 
     start = time.perf_counter()
     device = resolve_device(config["device"], torch)
@@ -149,7 +168,10 @@ def initialize(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def inventory(model_ids: list[str], cache_dir: str) -> list[dict[str, Any]]:
-    from huggingface_hub import try_to_load_from_cache
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ModuleNotFoundError as error:
+        raise missing_dependency(error) from error
 
     values = []
     for model_id in model_ids:
@@ -184,7 +206,10 @@ def inventory(model_ids: list[str], cache_dir: str) -> list[dict[str, Any]]:
 
 
 def decode_samples(encoded: str, sample_rate: int) -> Any:
-    import numpy
+    try:
+        import numpy
+    except ModuleNotFoundError as error:
+        raise missing_dependency(error) from error
 
     raw = base64.b64decode(encoded, validate=True)
     if len(raw) % 4:
@@ -200,7 +225,10 @@ def decode_samples(encoded: str, sample_rate: int) -> Any:
 
 
 def resample_samples(samples: Any, sample_rate: int) -> Any:
-    import numpy
+    try:
+        import numpy
+    except ModuleNotFoundError as error:
+        raise missing_dependency(error) from error
 
     if sample_rate == WHISPER_SAMPLE_RATE:
         return samples

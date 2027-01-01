@@ -57,3 +57,29 @@ test("a reply Chrome never sends fails that page alone and the next page still o
     await next.close()
   } finally { await short.close() }
 }, 10_000)
+
+
+test("single-origin mode allows the isolated worker and denies even a second loopback port before delivery", async () => {
+  const received: string[] = []
+  const worker = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("owned", { headers: { "Content-Type": "text/html" } }) })
+  const neighbor = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
+    received.push(new URL(request.url).pathname)
+    return new Response("wrong origin")
+  } })
+  const page = await browser.openPage()
+  try {
+    await page.onlyLocalOrigin(worker.url.origin)
+    await page.navigate(worker.url.href)
+    expect(await page.evaluate("document.body.innerText")).toBe("owned")
+    expect(await page.evaluate(`fetch('/same').then(r => r.text())`)).toBe("owned")
+    const other = new URL("/must-not-arrive", neighbor.url)
+    expect(await page.evaluate(`fetch(${JSON.stringify(other.href)}, { mode: 'no-cors' }).then(() => true, () => false)`)).toBe(false)
+    expect(received).toEqual([])
+    expect(page.networkFailures()).toHaveLength(1)
+    for (const value of ["http://example.invalid", "http://127.0.0.1:0", worker.url.origin + "/sub", "file:///tmp/file"]) {
+      expect(await page.onlyLocalOrigin(value).then(() => "accepted", (cause: unknown) => cause instanceof Error ? cause.message : "unknown")).toBe("Isolated loopback origin required")
+    }
+  } finally {
+    await Promise.all([worker.stop(true), neighbor.stop(true), page.close()])
+  }
+}, 30_000)

@@ -12,6 +12,7 @@ import { SessionManageActions, SessionManagePanel } from "./ui/session-actions"
 import { Connector_ErrorSchema, create, encodeStrict, ResultSchema, TypedPayloadSchema } from "@ycoding-ai/remote"
 import { writeWireMessage } from "./wire"
 import { storeTracksFixture, type TracksStoreOptions } from "../../test/tracks-store"
+import { fixtureSession } from "../../test/wire-peer"
 
 describe("Web 73 session action commands and UI", () => {
   test("maps move strictly to session.relocate and derives authorization from generated v5 descriptors", () => {
@@ -240,6 +241,13 @@ describe("Web 73 session action commands and UI", () => {
       expect(requests.some((entry) => entry.operation === "workspace.list" && entry.input?.sessionsOnly === true)).toBe(true)
       expect(requests.some((entry) => entry.operation === "session.list" && entry.input?.status === "idle")).toBe(true)
 
+      const another = await f.store.archiveSession("ses_moved", true)
+      expect(another.status).toBe("unknown")
+      expect(requests.filter(entry => entry.operation === "session.archive")).toHaveLength(2)
+      expect(f.store.state().sessions.find(row => row.id === "ses_moved")?.archived).toBe(true)
+      expect(f.store.state().carouselSessions?.some(row => row.id === "ses_moved")).toBe(false)
+      expect(f.store.state().sessionListNotice).toContain("unconfirmed")
+
       requests.length = 0
       f.store.container.setState((current) => ({
         ...current,
@@ -342,6 +350,7 @@ describe("Web 73 session action commands and UI", () => {
       const ok = await f.store.forkSession("ses_a", "msg_123")
       expect(ok.status).toBe("ok")
       expect(ok.message).toContain("Forked Session")
+      expect(ok).toMatchObject({ sessionID: "ses_forked" })
       expect(requests.filter((entry) => entry.operation === "session.fork")).toEqual([
         { operation: "session.fork", sessionID: "ses_a", input: { messageID: "msg_123" } },
       ])
@@ -351,6 +360,7 @@ describe("Web 73 session action commands and UI", () => {
       const unknown = await f.store.forkSession("ses_a")
       expect(unknown.status).toBe("unknown")
       expect(requests.filter((entry) => entry.operation === "session.fork")).toHaveLength(1)
+      expect(unknown).not.toHaveProperty("sessionID")
     } finally {
       f.cleanup()
     }
@@ -777,6 +787,72 @@ describe("Web 73 session action commands and UI", () => {
 })
 
 describe("Session lifecycle under load", () => {
+  for (const finish of ["committed", "restored", "restore refused", "unconfirmed"] as const) {
+    test(`lost workspace removal receipt: ${finish} after an early read, without replay`, async () => {
+      const commands: string[] = []
+      const reads: string[] = []
+      const workspace = { id: "ws_fixture", projectID: "prj_fixture", directory: "/work" }
+      const row = { ...fixtureSession("ses_b"), location: { directory: workspace.directory, workspaceID: workspace.id } }
+      const f = storeTracksFixture({ respond(request, dispatch, peer) {
+        if (request.operation === "workspace.list") {
+          peer.result(dispatch, { data: [workspace] })
+          return true
+        }
+        if (request.operation === "session.list") {
+          const rows = request.input?.status === undefined || request.input.status === "idle" ? [row] : []
+          peer.result(dispatch, { data: { data: rows, cursor: {} } })
+          return true
+        }
+        if (request.sessionID !== "ses_b") return false
+        if (request.operation === "session.archive") {
+          commands.push(request.operation)
+          expect(request.input).toEqual({ removed: true })
+          peer.body({ case: "result", value: create(ResultSchema, {
+            requestId: dispatch.requestID, operationId: dispatch.operation.operationId, settlement: dispatch.operation.settlement,
+            outcome: { case: "error", value: create(TypedPayloadSchema, {
+              typeName: Connector_ErrorSchema.typeName,
+              payload: encodeStrict(Connector_ErrorSchema, writeWireMessage(Connector_ErrorSchema, { code: "outcome_unknown", message: "Removal unconfirmed" })),
+            }) },
+          }) })
+          return true
+        }
+        if (request.operation === "session.unarchive") {
+          commands.push(request.operation)
+          if (finish === "restore refused") {
+            peer.error(dispatch, "ycoding.v5.UnauthorizedError", { _tag: "UnauthorizedError", message: "Restore denied" })
+            return true
+          }
+          peer.result(dispatch, { data: {} })
+          return true
+        }
+        if (request.operation !== "session.get" || !commands.length) return false
+        reads.push(request.sessionID)
+        const committed = reads.length > 1 && finish !== "unconfirmed"
+        peer.result(dispatch, { data: committed ? { ...row, time: { ...row.time, archived: 27, removed: 27 } } : row })
+        return true
+      } })
+      try {
+        await f.flushMicrotasks()
+        await f.advance(0)
+        expect(f.store.state().sessions.find(entry => entry.id === "ses_b")?.archived).toBe(false)
+        expect((await f.store.archiveSession("ses_b", true, { removed: true })).status).toBe("unknown")
+        await f.advance(0)
+        expect(reads).toEqual(["ses_b"])
+        expect(f.store.state().sessionListNotice).toContain("unconfirmed")
+        const undo = finish === "restored" || finish === "restore refused"
+        if (undo) expect((await f.store.restoreSession("ses_b")).status).toBe(finish === "restored" ? "ok" : "failed")
+        await f.advance(60_000)
+        expect(commands).toEqual(undo ? ["session.archive", "session.unarchive"] : ["session.archive"])
+        expect(reads).toHaveLength(finish === "restored" ? 1 : finish === "unconfirmed" ? 6 : 2)
+        if (finish === "unconfirmed") expect(f.store.state().sessionListNotice).toContain("unconfirmed")
+        if (finish !== "unconfirmed") expect(f.store.state().sessionListNotice).toBeUndefined()
+        const final = f.store.state().sessions.find(entry => entry.id === "ses_b")
+        if (finish === "committed" || finish === "restore refused") expect(final).toMatchObject({ archived: true, removed: true, removedAt: 27 })
+        if (finish === "restored") expect(final?.archived).toBe(false)
+      } finally { f.cleanup() }
+    })
+  }
+
   test("a reversible removal hides only its target before acknowledgement and restores on refusal", async () => {
     const pending: (() => void)[] = []
     const f = storeTracksFixture({ respond(request, dispatch, peer) {
@@ -827,6 +903,7 @@ describe("Session lifecycle under load", () => {
       const deleting = f.store.deleteSession("ses_b")
       await f.flushMicrotasks()
       const normal = f.store.state().sessions.map((row) => row.id)
+      const pendingIDs = f.store.state().hiddenSessionIDs
       const again = await f.store.deleteSession("ses_b")
       expect(again.status).toBe("failed")
       expect(pending).toHaveLength(1)
@@ -834,12 +911,110 @@ describe("Session lifecycle under load", () => {
       expect((await deleting).status).toBe("ok")
       expect(commands).toEqual([{ commandID: expect.stringMatching(/^.{1,128}$/) }])
       expect(normal).toEqual(["ses_a"])
+      expect(pendingIDs).toEqual(["ses_b", "ses_c", "ses_d"])
+      expect(f.store.state().hiddenSessionIDs).toEqual(["ses_b", "ses_c", "ses_d"])
       expect(f.store.state().activeSessionID).toBe("ses_a")
       expect(f.store.state().advertised).not.toContain("ses_d")
       for (const id of ["ses_b", "ses_c", "ses_d"]) {
         expect(f.store.state().sessions.some((row) => row.id === id)).toBe(false)
         expect(f.store.state().carouselSessions?.some((row) => row.id === id)).toBe(false)
         expect((await f.store.restoreSession(id)).status).toBe("failed")
+      }
+    } finally { f.cleanup() }
+  })
+
+  test("an early read of an existing Session is not proof that deletion failed", async () => {
+    const commands: unknown[] = []
+    const events: (() => void)[] = []
+    const reads: string[] = []
+    const f = storeTracksFixture({ onHandlers(handlers) {
+      events.push(() => handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_SESSION_LIFECYCLE", session_id: "ses_b", event_type: "session.deleted.2" }]))
+    }, respond(request, dispatch, peer) {
+      if (request.operation === "session.get" && request.sessionID === "ses_b") reads.push(request.sessionID)
+      if (request.operation !== "session.remove") return false
+      commands.push(request.input)
+      peer.body({ case: "result", value: create(ResultSchema, {
+        requestId: dispatch.requestID, operationId: dispatch.operation.operationId, settlement: dispatch.operation.settlement,
+        outcome: { case: "error", value: create(TypedPayloadSchema, {
+          typeName: Connector_ErrorSchema.typeName,
+          payload: encodeStrict(Connector_ErrorSchema, writeWireMessage(Connector_ErrorSchema, { code: "outcome_unknown", message: "Deletion outcome unknown" })),
+        }) },
+      }) })
+      return true
+    } })
+    try {
+      await f.flushMicrotasks()
+      expect((await f.store.deleteSession("ses_b")).status).toBe("unknown")
+      await f.advance(0)
+      await f.flushMicrotasks()
+      expect(reads).toContain("ses_b")
+      expect(f.store.state().mutations.find(row => row.kind === "remove")?.state).toBe("unknown")
+      expect(f.store.state().hiddenSessionIDs).toContain("ses_b")
+      expect((await f.store.deleteSession("ses_b")).status).toBe("unknown")
+      await f.advance(1000)
+      events[0]!()
+      await f.flushMicrotasks()
+      expect(f.store.state().mutations.some(row => row.kind === "remove")).toBe(false)
+      expect(f.store.state().hiddenSessionIDs).toContain("ses_b")
+      expect(commands).toEqual([{ commandID: expect.stringMatching(/^.{1,128}$/) }])
+    } finally { f.cleanup() }
+  })
+
+  test("sequence-stamped archive and restore notices cannot reverse a newer action", async () => {
+    const events: ((id: string, type: string, seq: number) => void)[] = []
+    const f = storeTracksFixture({ onHandlers(handlers) {
+      events.push((session_id, event_type, durable_seq) => handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_SESSION_LIFECYCLE", session_id, event_type, durable_seq }]))
+    } })
+    try {
+      await f.flushMicrotasks()
+      const rows = ["ses_a", "ses_b"].map(id => ({ id, title: id, updatedAt: 10, archived: false }))
+      f.store.container.setState(s => ({ ...s, sessions: rows }))
+      const archived = (id: string) => f.store.state().sessions.find(row => row.id === id)?.archived
+      const receive = events[0]!
+      receive("ses_a", "session.archived.2", 21)
+      receive("ses_b", "session.unarchived.2", 15)
+      expect(archived("ses_a")).toBe(true)
+      expect(archived("ses_b")).toBe(false)
+      receive("ses_a", "session.unarchived.2", 18)
+      receive("ses_b", "session.archived.2", 12)
+      expect(archived("ses_a")).toBe(true)
+      expect(archived("ses_b")).toBe(false)
+      receive("ses_a", "session.unarchived.2", 25)
+      receive("ses_b", "session.archived.2", 17)
+      expect(archived("ses_a")).toBe(false)
+      expect(archived("ses_b")).toBe(true)
+    } finally { f.cleanup() }
+  })
+
+  test("only committed deletion can discard a draft's context and the entire confirmed family", async () => {
+    const replies: ((accepted: boolean) => void)[] = []
+    const f = storeTracksFixture({ respond(request, dispatch, peer) {
+      if (request.operation !== "session.remove") return false
+      expect(request.sessionID).toBe("ses_b")
+      replies.push(accepted => {
+        if (accepted) return peer.result(dispatch, { data: {} })
+        peer.error(dispatch, "ycoding.v5.UnauthorizedError", { _tag: "UnauthorizedError", message: "Deletion not permitted" })
+      })
+      return true
+    } })
+    try {
+      await f.flushMicrotasks()
+      const rows = ["ses_a", "ses_b", "ses_child"].map(id => ({ id, title: id, updatedAt: 10, archived: false,
+        ...(id === "ses_child" ? { parentID: "ses_b" } : {}) }))
+      const drafts = { ses_a: "neighbor", ses_b: "preserve", ses_child: "reply" }
+      f.store.container.setState(s => ({ ...s, sessions: rows, drafts }))
+      for (const accepted of [false, true]) {
+        const deleting = f.store.deleteSession("ses_b")
+        await f.flushMicrotasks()
+        const pending = f.store.state()
+        expect(replies).toHaveLength(1)
+        replies.shift()!(accepted)
+        expect((await deleting).status).toBe(accepted ? "ok" : "failed")
+        expect(pending.hiddenSessionIDs).toEqual(["ses_b", "ses_child"])
+        expect(pending.drafts).toEqual(drafts)
+        expect(pending.deletedSessionIDs).toEqual([])
+        expect(f.store.state().deletedSessionIDs).toEqual(accepted ? ["ses_b", "ses_child"] : [])
+        expect(f.store.state().drafts).toEqual(accepted ? { ses_a: "neighbor" } : drafts)
       }
     } finally { f.cleanup() }
   })

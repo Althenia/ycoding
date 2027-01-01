@@ -1,4 +1,5 @@
 import { QueryClient, queryOptions, skipToken, type QueryKey } from "@tanstack/solid-query"
+import { readFeatureReport } from "@ycoding-ai/remote"
 import type { CoordinationBoard, CoordinationContinuity } from "./presentation/contracts"
 import type {
   RemoteIncidentGuidance,
@@ -487,10 +488,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       : failure
     const pending = owner.state.data!
     const publication = settling && data !== undefined
-    const live = (overview || publication) && data !== undefined ? readDashboardLive(data.value.live) : undefined
-    const base = data === undefined ? common : live === undefined || !validUsageSummary(data.value.summary) ||
-      data.value.backfilling !== undefined && typeof data.value.backfilling !== "boolean" ? unreadable
-      : { phase: "ready", asOf: data.asOf, revision: data.revision, data: { live, backfilling: data.value.backfilling } } as const satisfies UsageSection<UsageOverview>
+    const base = data === undefined ? common : ((overview || publication) && readUsageOverview(data.value)) || unreadable
     const readQuota = (quota || publication) && data !== undefined ? readDashboardQuota(data.value.quota) : undefined
     const nextQuota = data === undefined ? common : readQuota === undefined ? unreadable
       : readQuota.status === "preparing" ? { phase: "preparing" } as const
@@ -507,7 +505,8 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
         : data === undefined ? common : data.value[slot] === undefined ? { phase: "preparing" } as const : value === undefined ? unreadable : { phase: "ready", asOf: data.asOf, revision: data.revision, data: value } as const
       return [key, settleUsageSection(pending.reports[key], result)] as const
     })
-    const nextOverview = overview || (publication && base.phase === "ready" && pending.overview?.phase !== "loading")
+    const revoked = outcome.status === "failed" && ["unauthorized", "forbidden", "telemetry_disabled"].includes(outcome.error.code)
+    const nextOverview: UsageSection<UsageOverview> | undefined = revoked ? failure : overview || (publication && base.phase === "ready" && pending.overview?.phase !== "loading")
       ? settleUsageSection(pending.overview, base) : pending.overview
     const stale = publication && nextOverview?.revision !== pending.overview?.revision ? usageReportSlots.flatMap((slot) => {
       const report = input[slot]
@@ -935,6 +934,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     const run = async () => {
       const project = await verify()
       const families = await projectFamilies(scope, project)
+      if (families.some(family => family.tasks.some(task => task.state === "paused"))) return failed("A Project task is paused. Resolve it on the machine first.")
       const stopped = new Set(client.getQueryData<readonly string[]>(key))
       const targets = families.flatMap(({ rootID, tasks, shells }) => [
         ...tasks.map(task => ({ rootID, id: task.sessionID, kind: "task" as const, status: task.state, revision: task.revision, stamp: JSON.stringify([rootID, task.sessionID, task.startedAt]) })),
@@ -1389,6 +1389,16 @@ function validUsageSummary(value: unknown): value is UsageSummary {
 }
 
 const liveRate = (value: unknown) => value === undefined || typeof value === "number" && Number.isFinite(value) && value >= 0
+
+export function readUsageOverview(value: unknown): UsageSection<UsageOverview> | undefined {
+  if (!usageRecord(value) || value.status !== "ready" || !count(value.asOf) || typeof value.revision !== "string" ||
+    !validUsageSummary(value.summary) || value.backfilling !== undefined && typeof value.backfilling !== "boolean") return undefined
+  const live = readDashboardLive(value.live)
+  if (!live) return undefined
+  const features = readFeatureReport(value.features, value.revision, value.asOf)
+  const evidence = value.features === undefined ? {} : features ? { features } : { featureIssue: "Feature evidence could not be verified for this update." }
+  return { phase: "ready", asOf: value.asOf, revision: value.revision, data: { live, backfilling: value.backfilling, ...evidence } }
+}
 
 function readDashboardLive(value: unknown): Extract<RemoteUsageDashboard, { readonly status: "ready" }>["live"] | undefined {
   if (typeof value !== "object" || value === null) return undefined

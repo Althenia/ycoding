@@ -270,6 +270,7 @@ export type CoordinationBoardNode = {
     | "starting"
     | "running"
     | "waiting"
+    | "paused"
     | "supervising"
     | "cancelling"
     | "cancelled"

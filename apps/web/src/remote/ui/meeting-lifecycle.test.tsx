@@ -771,6 +771,7 @@ describe("Web meetings #23–27, 113–114 lifecycle, reconnect, errors and isol
   test("MeetingEmptyState (#114) keeps plan notes and respects ended vs in-progress status", () => {
     const endedPlanHtml = renderToString(() => (
       <MeetingEmptyState
+        ended
         elapsedMs={4_000}
         notes={silentPlanNotes}
         onNewMeeting={() => {}}
@@ -802,6 +803,7 @@ describe("Web meetings #23–27, 113–114 lifecycle, reconnect, errors and isol
         generation={1}
         initialScreen="recap"
         titleOverride="Silent check"
+        historyStatus="stopped"
         notes={emptyNotes}
         elapsedMs={4_000}
       />
@@ -822,6 +824,22 @@ describe("Web meetings #23–27, 113–114 lifecycle, reconnect, errors and isol
     expect(activeSilentRecap).not.toContain("MEETING ENDED")
     expect(activeSilentRecap).toContain("No speech captured yet")
   })
+
+  for (const screen of ["empty", "recap"] as const) {
+    test(`a ${screen} with retained notes needs the matching final state before it can conclude silence`, () => {
+      const desk = createMeetingWorkspace({ request: async () => { throw new Error("Unexpected request") } }, () => scopeA)
+      const reopen = (status?: string) => renderToString(() => (
+        <MeetingSurface meeting={desk} connected generation={1} initialScreen={screen} notes={emptyNotes} historyStatus={status} elapsedMs={4_000} />
+      ))
+      for (const status of [undefined, "recording", "stopping", "interrupted", "unknown"]) {
+        expect(reopen(status)).not.toMatch(/MEETING ENDED|No speech detected|No transcript was created/)
+      }
+      expect(reopen("stopped")).toContain("No speech detected")
+      const mismatched = renderToString(() => <MeetingSurface meeting={desk} connected generation={1} initialScreen={screen}
+        snapshot={writeWireMessage(MeetingSnapshotSchema, { ...rawLiveA, phase: "left", meeting_id: "unrelated" })} notes={emptyNotes} />)
+      expect(mismatched).not.toMatch(/No speech detected|No transcript was created/)
+    })
+  }
 
   test("MeetingTranslationView (#113) wires tabpanel ARIA and displays single-stream gemini-4-live-translate output truthfully", () => {
     const trHtml = renderToString(() => (

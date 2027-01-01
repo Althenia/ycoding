@@ -15,11 +15,15 @@ use std::{
 
 static WRITER: AtomicI32 = AtomicI32::new(-1);
 
-extern "C" fn record(_: libc::c_int) {
+extern "C" fn record(signal: libc::c_int) {
     let fd = WRITER.load(Ordering::Relaxed);
     if fd >= 0 {
         // A full pipe already holds a pending notification.
-        let _ = unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
+        let byte = u8::try_from(signal)
+            .ok()
+            .filter(|value| *value != 0)
+            .unwrap_or(u8::MAX);
+        let _ = unsafe { libc::write(fd, [byte].as_ptr().cast(), 1) };
     }
 }
 
@@ -44,6 +48,15 @@ pub fn install(
     signals: &[libc::c_int],
     notify: impl FnOnce() + Send + 'static,
 ) -> io::Result<Handlers> {
+    install_with_signal(signals, move |_| notify())
+}
+
+/// Runs `notify` once, on a dedicated thread, with the first received signal
+/// number. One installation may be live per process.
+pub fn install_with_signal(
+    signals: &[libc::c_int],
+    notify: impl FnOnce(libc::c_int) + Send + 'static,
+) -> io::Result<Handlers> {
     let (mut reader, writer) = io::pipe()?;
     let writer = writer.into_raw_fd();
     let flags = unsafe { libc::fcntl(writer, libc::F_GETFL) };
@@ -56,8 +69,9 @@ pub fn install(
         .name("ycoding-signals".into())
         .spawn(move || {
             loop {
-                match reader.read(&mut [0u8]) {
-                    Ok(1) => return notify(),
+                let mut byte = [0u8];
+                match reader.read(&mut byte) {
+                    Ok(1) => return notify(libc::c_int::from(byte[0])),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     _ => return,
                 }

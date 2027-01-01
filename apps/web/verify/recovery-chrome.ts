@@ -2,6 +2,8 @@ import { strict } from "node:assert"
 import { lstat, mkdtemp, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, join } from "node:path"
+import { browserVersion } from "../../../script/chrome-for-testing"
+import { requireHeadlessShell } from "./cdp"
 
 export function recoveryFlags(profile: string) {
   return ["--headless", `--user-data-dir=${profile}`, "--use-mock-keychain", "--password-store=basic",
@@ -20,14 +22,17 @@ export async function checkLaunch(profile: string, flags: readonly string[]) {
 }
 
 export async function withRecoveryChrome(executable: string, url: URL, done: Promise<void>, timeoutMs: number) {
+  requireHeadlessShell(executable)
   strict(isAbsolute(executable) && url.protocol === "http:" && url.hostname === "127.0.0.1")
   const profile = await mkdtemp(join(tmpdir(), "ycoding-recovery-chrome-"))
   try {
+    const env = { HOME: profile, CFFIXED_USER_HOME: profile, TMPDIR: tmpdir(), ...(process.env.PATH ? { PATH: process.env.PATH } : {}) }
+    browserVersion(executable, env)
     const flags = recoveryFlags(profile)
     await checkLaunch(profile, flags)
     const chrome = Bun.spawn([executable, ...flags, url.href], {
       stdin: "ignore", stdout: "ignore", stderr: "pipe",
-      env: { HOME: profile, CFFIXED_USER_HOME: profile, TMPDIR: tmpdir(), PATH: process.env.PATH },
+      env,
     })
     const deadline = Promise.withResolvers<void>()
     const diagnostics = async () => {

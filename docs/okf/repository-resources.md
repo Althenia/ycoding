@@ -17,7 +17,7 @@ sources:
   resource: repo:///docs/configuration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-31T02:36:52+00:00'
+  at: '2027-01-01T06:04:16+00:00'
 verified: []
 ---
 
@@ -70,7 +70,7 @@ Only the Master may use the scoped `project` tool’s `work`, `track`, `link`, `
 
 ## Subscription media
 
-Only a runtime compiled with `subscription-media` registers `image_gen` and `video_gen`, directly and through Code Mode. A child can use its own attachments and jobs, not its parent’s. Saving an existing image is a local copy. A video receipt identifies a job, not a verified clip. Reading status uses the saved revision and never contacts Flow.[^repo-resources]
+The default `subscription-media` feature registers `image_gen` and `video_gen`, directly and through Code Mode. A child can use its own attachments and jobs, not its parent’s. Saving an existing image is a local copy. A video receipt identifies a job, not a verified clip. Reading status uses the saved revision and never contacts Flow.[^repo-resources]
 
 ## Related Concepts
 

@@ -537,7 +537,7 @@ export function ReviewItemCard(props: {
         <dt>Reason</dt><dd>{reasonLabel[props.item().reason]}</dd>
         <Show when={item().tools.length > 0}><dt>Tools</dt><dd><For each={item().tools}>{(tool) => <p class="request__tool-line" data-recovery-tool><code>{tool.name}</code><span data-detail> · call <code>{tool.callID}</code></span></p>}</For></dd></Show>
       </dl>
-      <p class="request__note">This subagent was working when the service restarted. These tool calls may or may not have finished, so their results are unknown. Continue resumes it; Stop leaves it stopped, and you can still Continue it later from Team.</p>
+      <p class="request__note">{recoveryExplanation}</p>
       <div class="request__footer"><div class="request__actions">
         <button type="button" class="button button--primary button--small" disabled={busy()} onClick={() => decide({ kind: "recovery", choice: "continue" })}>Continue</button>
         <button type="button" class="button button--secondary button--small" disabled={busy()} onClick={() => decide({ kind: "recovery", choice: "stop" })}>Stop</button>
@@ -563,7 +563,9 @@ const kindIcon: Readonly<Record<ReviewItemView["kind"], IconName>> = {
   recovery: "reset",
 }
 
-const reasonLabel: Readonly<Record<ReviewReason, string>> = {
+export const recoveryExplanation = "This subagent was working when the service restarted. These tool calls may or may not have finished, so their results are unknown. Continue resumes it; Stop leaves it stopped, and you can still Continue it later from Team."
+
+export const reasonLabel: Readonly<Record<ReviewReason, string>> = {
   disabled: "Automatic decisions are disabled",
   free_text: "Needs a written answer",
   refused: "The decision model declined to decide",
@@ -588,7 +590,7 @@ export function reviewAge(created: number, now: number) {
   return created > 0 ? `Waiting ${formatElapsed(created, now)}` : "Age: Not reported"
 }
 
-function attribution(item: ReviewItemView) {
+export function attribution(item: ReviewItemView) {
   return item.child === undefined ? item.sessionTitle : `child · ${item.child.agent} · ${item.child.description}`
 }
 

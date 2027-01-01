@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2027-01-01T01:08:51+00:00'
+  at: '2027-01-01T12:02:30+00:00'
 verified: []
 ---
 
@@ -79,11 +79,13 @@ On Apple Silicon, the installer installs Desktop and the terminal together unles
 
 Interaction checks `interaction` and `computer` permissions before named Mac window discovery. The signed helper checks Accessibility without displaying a second approval dialog. The Mac window microphone uses `live_control.speech`, not a Voice Chat route. Shell and sandbox escalation approvals cover matching literal command keys separately, with exact-line fallback.[^config-doc]
 
-The Apple Silicon prereleases 0.5.0-alpha.1 through 0.5.0-alpha.7 require an explicit version. Use the tagged installer to replace a local build of the same version. Back up the closed store and previous programs together before upgrading. Repeat an interrupted installation with the same target. If the launcher is missing, use the tagged installer with the original `YCODING_DESKTOP_APP` setting for a combined Mac installation. Returning to an earlier release requires restoring its matching pre-upgrade data and programs together.[^config-doc]
+The Apple Silicon prereleases 0.5.0-alpha.1 through 0.5.0-alpha.8 require an explicit version. A managed alpha.1 through alpha.7 installation can select `ycoding update --version 0.5.0-alpha.8`. Use the tagged installer to replace a local build of the same version. Back up the closed store and previous programs together before upgrading. Repeat an interrupted installation with the same target. If the launcher is missing, use the tagged installer with the original `YCODING_DESKTOP_APP` setting for a combined Mac installation. Returning to an earlier release requires restoring its matching pre-upgrade data and programs together.[^config-doc]
 
 At launch, Desktop can fall back once to managed discovery if a saved Shared HTTP loopback endpoint is unavailable, refuses the connection or rejects authentication and no environment password is set. This does not rewrite the saved address or change how manual connections work.[^config-doc]
 
 In `cli.json`, `attention.needs_input`, `attention.task_complete` and `attention.task_failed` default to `true` and gate each event independently of the master and channel switches. `attention.cue` defaults to `event`; `glass` and `felt` select other sounds. `attention.show_session_title` defaults to `false`. Include text may add the matching Session title, never a raw error. Reset notifications preserves the volume (default `0.4`) and coordination filters. OSC 9 delivery to an unfocused terminal does not prove an operating-system banner or audible sound.[^config-doc]
+
+For Antigravity, sign in to the official `agy` CLI on the runtime host. `ycoding api model.list` shows the permitted ACP models and their variants. Neither a saved Antigravity OAuth profile nor `providers.antigravity.route` selects a different route.[^config-doc]
 
 ## Memory and Harness Settings
 
@@ -129,7 +131,7 @@ The Web **Output device** choice is local to the browser. It applies to the next
 
 Native Voice and live Meeting audio use only the API-key profile named by `voice.<provider>.profile` or `meeting.<provider>.profile`; the name is looked up exactly and never falls back to the active profile, an environment key, another provider or a coding model. OAuth does not substitute. Before the microphone opens, every start, including a fresh start after connection loss, sends a route check that resolves the profile without contacting the provider. Only Ready followed by a clean End approves it, anything else leaves the microphone closed, and a reconnect never starts capture by itself. Desktop can opt in, per selected cloud source and off by default, to speaking Live Control task summaries with that cloud voice; it is output-only, refuses `local_only` and silent output, and stops with Stop, Pause or a correction. Only a same-origin Remote document can request browser microphone access, after explicit Start and subject to browser and upstream restrictions.[^config-doc]
 
-The default runtime omits subscription generation. The optional `subscription-media` build uses provider-specific access. GPT Image needs ChatGPT OAuth. Nano Banana uses the official CLI login. Flow requires a compatible extension, not the bundled one. A coding model selection is not a media credential.[^config-doc]
+The default runtime includes `subscription-media`; builds without the feature omit both generation tools. Access is provider-specific. GPT Image needs ChatGPT OAuth. Nano Banana uses the official CLI login. Flow requires a compatible extension; the bundled extension includes the adapter and advertises `flowVersion: 1` only after the user grants optional download access and the required Chrome APIs are available. A coding model selection is not a media credential.[^config-doc]
 
 ## Related Concepts
 

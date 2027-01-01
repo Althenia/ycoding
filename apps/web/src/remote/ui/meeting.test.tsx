@@ -25,6 +25,39 @@ const notes = {
 }
 const capabilities = { enabled: true, configured: true, providers: ["openai", "google"] }
 
+test("a changed meeting review keeps the prepared room and refuses admission without replaying Start", async () => {
+  const calls: string[] = []
+  const opened: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation) => {
+    calls.push(operation)
+    return { status: "ok", value: operation === "meeting.start" ? snapshot : live }
+  } }, () => scope)
+  const reviewed = () => false
+  expect(await desk.start(scope, workspaceID, {}, "", join, id => opened.push(id), undefined, reviewed)).toBe(false)
+  expect(desk.error()).toContain("room or voice changed")
+  expect(calls).toEqual(["meeting.start"])
+  expect(opened).toEqual([])
+  expect(desk.room()?.sessionID).toBe(sessionID)
+  expect(await desk.act({ operation: "meeting.join", input: join })).toBe(true)
+  expect(calls).toEqual(["meeting.start", "meeting.join"])
+})
+
+test("denied admission leaves private work available but rejects a second join and room controls", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation) => {
+    calls.push(operation)
+    return { status: "ok", value: { ...live, phase: "denied", reason: "Host declined" } }
+  } }, () => scope)
+  await desk.resume(scope, workspaceID, writeWireMessage(MeetingSnapshotSchema, snapshot), () => {})
+  expect(await desk.act({ operation: "meeting.join", input: join })).toBe(false)
+  expect(desk.error()).toBe("Host declined")
+  expect(phaseOf(desk.room()!.snapshot)).toBe("denied")
+  expect(await desk.act({ operation: "meeting.join", input: join })).toBe(false)
+  expect(await desk.act({ operation: "meeting.control", input: { action: "unmute" } })).toBe(false)
+  expect(await desk.act({ operation: "meeting.prompt", input: { text: "Private", include_transcript: false } })).toBe(true)
+  expect(calls).toEqual(["meeting.join", "meeting.prompt"])
+})
+
 test("Live Translate is listen-only even when a stale snapshot or Join draft says speech is enabled", async () => {
   const translation = { live_provider: "google", live_model: "gemini-4-live-translate" }
   const calls: string[] = []

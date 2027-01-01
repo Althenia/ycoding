@@ -509,3 +509,187 @@ async fn xai_superset_stream_settles_without_rejecting_listed_field_types() {
         .join("");
     assert_eq!(text, "pong");
 }
+
+#[compio::test]
+async fn websocket_validation_rejection_is_not_malformed_model_output() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen: Seen = Arc::default();
+    let capture = seen.clone();
+    let server = compio::runtime::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_hdr_async(socket, Capture(capture)).await.unwrap();
+        let sent = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let body: Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(body["type"], "response.create");
+        assert_stateless_body(&body);
+        let detail =
+            json!({"code":"400","error":format!("Argument not supported: fixture {TOKEN}")});
+        let frame = json!({"error":{"type":"api_error","message":format!("Request validation error: {detail}")}});
+        socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+    });
+    let executor = Executor::new(Executor::http_client().unwrap());
+    let outcome = executor.generate(&request(model(address, true))).await;
+    server.await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "/v1/responses");
+    assert_grok_headers(&seen[0].1);
+    let error = outcome.unwrap_err();
+    assert_eq!(error.reason, Reason::InvalidRequest);
+    assert!(error.message.contains("Argument not supported: fixture"));
+    assert!(!format!("{error:?} {error}").contains(TOKEN));
+}
+
+fn grok_parser() -> Box<dyn ycoding_ai::route::StreamParser> {
+    let req = request(model("127.0.0.1:9".parse().unwrap(), false));
+    req.model.route.protocol.parser(&req)
+}
+
+#[test]
+fn untyped_keepalives_neither_finish_nor_release_pending_calls() {
+    let mut parser = grok_parser();
+    let pending = parse_json(r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"}}"#).unwrap();
+    assert!(parser.push(&pending).unwrap().is_empty());
+    for frame in ["{}", r#"{"error":null}"#, r#"{"message":"ping"}"#] {
+        assert!(parser.push(&parse_json(frame).unwrap()).unwrap().is_empty());
+    }
+    assert!(parser.finish().unwrap_err().is_missing_terminal());
+}
+
+#[test]
+fn xai_error_envelopes_keep_provider_details_and_classification() {
+    for (frame, reason, message) in [
+        (
+            r#"{"error":{"code":429,"message":"slow down"}}"#,
+            Reason::RateLimit,
+            "slow down",
+        ),
+        (
+            r#"{"type":"error","status_code":401,"error":"expired"}"#,
+            Reason::Authentication,
+            "expired",
+        ),
+        (
+            r#"{"type":"response.failed","response":{"error":"Gateway failed"}}"#,
+            Reason::UnknownProvider,
+            "Gateway failed",
+        ),
+    ] {
+        let error = grok_parser().push(&parse_json(frame).unwrap()).unwrap_err();
+        assert_eq!(error.reason, reason, "{frame}");
+        assert!(error.message.contains(message));
+    }
+}
+
+#[test]
+fn xai_usage_omits_unreported_counters_without_losing_numeric_siblings() {
+    let mut parser = grok_parser();
+    let frame = parse_json(r#"{"type":"response.completed","response":{"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":null,"cache_write_tokens":0},"output_tokens":null,"output_tokens_details":{"reasoning_tokens":3},"total_tokens":"unknown"}}}"#).unwrap();
+    let response = llm::Response::from_events(parser.push(&frame).unwrap()).unwrap();
+    assert_eq!(response.finish_reason, FinishReason::Stop);
+    assert_eq!(response.usage, parser.reported_usage());
+    let usage = response.usage.unwrap();
+    assert_eq!(usage.input_tokens, Some(12.0));
+    assert_eq!(usage.cache_read_input_tokens, None);
+    assert_eq!(usage.cache_write_input_tokens, Some(0.0));
+    assert_eq!(usage.output_tokens, None);
+    assert_eq!(usage.reasoning_tokens, Some(3.0));
+    assert_eq!(usage.total_tokens, None);
+}
+
+#[test]
+fn xai_output_index_keeps_summary_and_encryption_on_one_item() {
+    let mut parser = grok_parser();
+    let mut events = Vec::new();
+    for frame in [
+        r#"{"type":"response.output_item.added","output_index":3,"item":{"type":"reasoning","id":"rs_1"}}"#,
+        r#"{"type":"response.reasoning_summary_text.delta","output_index":3,"item_id":"wrong","summary_index":0,"delta":"Considering."}"#,
+        r#"{"type":"response.output_item.done","output_index":3,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}}"#,
+        r#"{"type":"response.completed","response":{"id":"resp_1"}}"#,
+    ] {
+        events.extend(parser.push(&parse_json(frame).unwrap()).unwrap());
+    }
+    let response = llm::Response::from_events(events).unwrap();
+    let [llm::Part::Reasoning(part)] = response.message.content.as_slice() else {
+        panic!("expected one reasoning item");
+    };
+    assert_eq!(part.text.as_str(), Some("Considering."));
+    let metadata: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        part.provider_metadata.as_ref().unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(metadata["openai"]["itemId"], "rs_1");
+    assert_eq!(metadata["openai"]["reasoningEncryptedContent"], "opaque");
+}
+
+#[test]
+fn grok_still_requires_valid_terminal_frames_and_openai_stays_strict() {
+    for frame in [
+        r#"{"type":false}"#,
+        r#"{"type":"response.completed","response":null}"#,
+        r#"{"type":"response.completed","response":{"output":"bad"}}"#,
+        r#"{"type":"response.completed","response":{"error":{"message":"failed"}}}"#,
+        r#"{"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"c","name":"lookup","status":false,"arguments":{}}]}}"#,
+    ] {
+        assert_eq!(
+            grok_parser()
+                .push(&parse_json(frame).unwrap())
+                .unwrap_err()
+                .reason,
+            Reason::InvalidProviderOutput
+        );
+    }
+    let route = Route::openai_responses();
+    for frame in [
+        r#"{"error":{"message":"rejected"}}"#,
+        r#"{"type":"response.completed","response":{"usage":{"input_tokens":null}}}"#,
+        "{}",
+    ] {
+        let mut parser = route.protocol.parser(&Request::new(route.model("fixture")));
+        assert_eq!(
+            parser.push(&parse_json(frame).unwrap()).unwrap_err().reason,
+            Reason::InvalidProviderOutput
+        );
+    }
+}
+
+#[test]
+fn numeric_item_ids_and_string_content_indices_preserve_text_boundaries() {
+    let mut parser = grok_parser();
+    let mut events = Vec::new();
+    for frame in [
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1"}}"#,
+        r#"{"type":"response.output_text.delta","item_id":1,"output_index":0,"content_index":"0","delta":"A"}"#,
+        r#"{"type":"response.output_text.delta","item_id":1,"output_index":0,"content_index":"1","delta":"B"}"#,
+        r#"{"type":"response.completed","response":{"output":[{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"A"},{"type":"output_text","text":"B"}]}]}}"#,
+    ] {
+        events.extend(parser.push(&parse_json(frame).unwrap()).unwrap());
+    }
+    let response = llm::Response::from_events(events).unwrap();
+    assert_eq!(response.message.content.len(), 2);
+    assert_eq!(response.text().as_str(), Some("AB"));
+}
+
+#[test]
+fn object_arguments_are_not_discarded_or_allowed_to_override_streamed_input() {
+    let end = parse_json(r#"{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","call_id":"call","name":"lookup","arguments":{"q":"final"}}]}}"#).unwrap();
+    let mut parser = grok_parser();
+    let response = llm::Response::from_events(parser.push(&end).unwrap()).unwrap();
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    let [llm::Part::ToolCall(call)] = response.message.content.as_slice() else {
+        panic!("expected one tool call");
+    };
+    assert_eq!(call.input, parse_json(r#"{"q":"final"}"#).unwrap());
+
+    let mut parser = grok_parser();
+    let done = parse_json(r#"{"type":"response.function_call_arguments.done","item_id":"fc","arguments":{"q":"different"}}"#).unwrap();
+    assert!(parser.push(&done).unwrap().is_empty());
+    assert_eq!(
+        parser.push(&end).unwrap_err().reason,
+        Reason::InvalidProviderOutput
+    );
+}

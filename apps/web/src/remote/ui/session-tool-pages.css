@@ -9,6 +9,61 @@
   list-style: none;
 }
 
+.session-tool-page .focus-scenery__copy {
+  overflow-wrap: anywhere;
+}
+
+.session-tool-page:is([data-suite-surface="session-goal"], .session-tool-page--models) {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+
+.session-tool-page[data-suite-surface="session-goal"] .session-tool-page__reply label {
+  color: var(--pref-soft);
+  font-size: var(--yc-size-sm);
+}
+
+.session-tool-page[data-suite-surface="session-goal"] input,
+.session-tool-page__search {
+  display: flex;
+  align-items: center;
+  gap: var(--yc-space-2);
+  min-inline-size: 0;
+  min-block-size: max(41px, var(--yc-hit-min));
+  padding: var(--yc-space-2) var(--yc-space-3);
+  background: var(--pref-field);
+  color: var(--pref-ink);
+  border: var(--yc-border-width) solid var(--yc-line-field);
+  border-radius: var(--yc-radius-control);
+  font: inherit;
+}
+
+.session-tool-page__search input {
+  flex: 1;
+  min-inline-size: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.session-tool-page--models .access-row {
+  min-block-size: 67px;
+  gap: 14px;
+  padding: 13px 5px;
+  border-color: var(--pref-rule);
+}
+
+.session-tool-page--models .access-row > svg:first-child { color: var(--yc-accent-ink); }
+.session-tool-page--models .access-row strong { font-weight: 540; letter-spacing: -.01em; }
+.session-tool-page--models .access-row small { margin-block-start: 3px; color: var(--pref-soft); font-size: var(--yc-size-sm); }
+.session-tool-page--models .custom-select { max-inline-size: 64%; }
+.session-tool-page--models .custom-select__value { white-space: normal; overflow-wrap: anywhere; }
+.session-tool-page--models .model-control__custom-form input { min-inline-size: 0; }
+.session-tool-page--models .model-control__custom { justify-self: start; }
+
 .session-tool-page__card {
   display: grid;
   gap: var(--yc-space-3);
@@ -53,7 +108,99 @@
   color: var(--yc-ink-tertiary);
 }
 
+.session-tool-page--takeover {
+  container-type: inline-size;
+  gap: 14px;
+}
+
+.session-tool-page--takeover > .session-tool-page__card {
+  justify-items: center;
+  gap: 18px;
+  padding: calc(36px + clamp(17px, 3cqw, 29px)) var(--yc-space-6);
+  border-radius: 18px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+:root[data-theme="dark"][data-scheme="default"] .session-tool-page--takeover > .session-tool-page__card {
+  background: linear-gradient(125deg, var(--yc-suite-card-start), var(--yc-suite-card-end));
+  border-color: var(--yc-suite-card-line);
+}
+
+.session-tool-page--takeover strong {
+  font-size: var(--yc-size-2xl);
+  letter-spacing: -.04em;
+}
+
+.session-tool-page--takeover p {
+  margin-block: 24px 6px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.session-tool-page--recall {
+  container-type: inline-size;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+
+.session-tool-page--recall > .access-row {
+  min-block-size: 67px;
+  padding: 13px 5px;
+  gap: 14px;
+  border-color: var(--pref-rule);
+}
+
+.session-tool-page--recall .access-row > svg { color: var(--yc-accent-ink); }
+.session-tool-page--recall .access-row strong { font-weight: 540; letter-spacing: -.01em; }
+.session-tool-page--recall .access-row small { margin-block-start: 3px; font-size: var(--yc-size-sm); color: var(--pref-soft); }
+.session-tool-page--recall .session-tool-page__actions { gap: 9px; }
+
+.session-tool-page--recall > details {
+  --recall-inset: clamp(17px, 3cqw, 29px);
+  display: block;
+  min-inline-size: 0;
+  padding: 0;
+  border-radius: 18px;
+  overflow-wrap: anywhere;
+}
+
+:root[data-theme="dark"][data-scheme="default"] .session-tool-page--recall > details {
+  background: linear-gradient(125deg, var(--yc-suite-card-start), var(--yc-suite-card-end));
+  border-color: var(--yc-suite-card-line);
+}
+
+.session-tool-page--recall summary {
+  min-block-size: var(--yc-hit-min);
+  padding: var(--recall-inset);
+  border-radius: inherit;
+  list-style: disclosure-closed inside;
+}
+
+.session-tool-page--recall details[open] > summary { list-style-type: disclosure-open; }
+
+.session-tool-page--recall dl {
+  display: grid;
+  gap: var(--yc-space-2);
+  padding: var(--yc-space-2) var(--recall-inset) var(--recall-inset);
+  font: var(--yc-size-sm)/1.45 var(--yc-font-sans);
+}
+
+.session-tool-page--recall dl > div {
+  display: grid;
+  gap: var(--yc-space-3);
+  grid-template-columns: min(8rem, 30%) minmax(0, 1fr);
+}
+
+.session-tool-page--recall dt { color: var(--pref-soft); }
+.session-tool-page--recall dd { user-select: text; }
+
 .sessions-page__more > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--yc-space-1);
+  min-inline-size: var(--yc-space-6);
+  min-block-size: var(--yc-space-6);
   color: var(--yc-ink-tertiary);
   font: var(--yc-weight-regular) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans);
 }

@@ -151,7 +151,7 @@ impl Replay {
     }
 
     pub fn client(&self) -> cyper::Client {
-        let _ = compio::rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         cyper::Client::builder()
             .use_rustls_default()
             .proxy(cyper::proxy::Proxy::all(&self.base).unwrap())

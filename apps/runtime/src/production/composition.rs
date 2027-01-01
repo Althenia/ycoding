@@ -169,16 +169,24 @@ struct Reports {
 #[derive(Clone)]
 pub(super) struct Wake {
     usage_published: watch::Sender<()>,
+    quota_published: watch::Sender<()>,
     sender: std::sync::mpsc::SyncSender<()>,
     mirror: std::sync::mpsc::SyncSender<()>,
     presentations: std::sync::mpsc::SyncSender<()>,
     quota: std::sync::mpsc::SyncSender<()>,
     stopped: Arc<AtomicBool>,
     shutdown: Arc<WaitQueue>,
+    analytics_starting: Arc<AtomicBool>,
     analytics: Arc<std::sync::OnceLock<ycoding_core::ycoding_store::analytics::Shutdown>>,
 }
 
 impl Wake {
+    fn finish_analytics_startup(&self) {
+        if self.analytics_starting.swap(false, Ordering::AcqRel) {
+            self.usage_published.send_modify(|_| {});
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn analytics_retired(&self) -> bool {
         self.analytics
@@ -188,6 +196,7 @@ impl Wake {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.finish_analytics_startup();
         self.shutdown.wake_all();
         let _ = self.sender.try_send(());
         let _ = self.mirror.try_send(());
@@ -337,12 +346,14 @@ impl Composition {
         let (quota, quota_incoming) = std::sync::mpsc::sync_channel(1);
         let wake = Wake {
             usage_published: watch::Sender::new(()),
+            quota_published: watch::Sender::new(()),
             sender,
             mirror,
             presentations,
             quota,
             stopped: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(WaitQueue::new()),
+            analytics_starting: Arc::new(AtomicBool::new(reports.is_some())),
             analytics: Arc::default(),
         };
         let inputs = Arc::new(Mutex::new(None));
@@ -465,6 +476,7 @@ impl Composition {
             !wake.stopped.load(Ordering::Acquire)
         });
         let usage_published = self.wake.usage_published.clone();
+        let quota_published = self.wake.quota_published.clone();
         let publication_observation = quota.observe_publications(move |location, generation| {
             if locations
                 .get()
@@ -480,6 +492,7 @@ impl Composition {
                     })
                 })
             {
+                quota_published.send_modify(|_| {});
                 usage_published.send_modify(|_| {});
             }
         });
@@ -495,6 +508,14 @@ impl Composition {
 
     pub fn usage_published(&self) -> watch::Sender<()> {
         self.wake.usage_published.clone()
+    }
+
+    pub fn quota_published(&self) -> watch::Sender<()> {
+        self.wake.quota_published.clone()
+    }
+
+    pub fn usage_analytics_starting(&self) -> Arc<AtomicBool> {
+        self.wake.analytics_starting.clone()
     }
 
     pub fn wake(&self) -> Wake {
@@ -706,6 +727,7 @@ fn start_analytics(
         .ok()
     };
     let signal = wake.clone();
+    let panic_wake = wake.clone();
     match WorkerThread::spawn(
         std::thread::Builder::new().name("ycoding-analytics-rebuild".into()),
         move || {
@@ -713,6 +735,7 @@ fn start_analytics(
                 maintain(reports, inputs, signal, incoming, runtime)
             }));
             outcome.unwrap_or_else(|_| {
+                panic_wake.finish_analytics_startup();
                 tracing::error!("analytics maintainer panicked; report reads remain unavailable");
                 crate::monitoring_provider::clear();
                 Err(unavailable("analytics maintainer"))
@@ -725,6 +748,7 @@ fn start_analytics(
             quota,
         }),
         Err(error) => {
+            wake.finish_analytics_startup();
             tracing::error!(
                 "analytics maintainer failed to start ({error}); report reads remain unavailable"
             );
@@ -770,6 +794,7 @@ fn maintain(
             })
             .unwrap_or(false);
         if !admitted {
+            wake.finish_analytics_startup();
             return Ok(());
         }
     }
@@ -778,6 +803,7 @@ fn maintain(
         .and_then(|_| ycoding_core::observability::executable_build_digest());
     let engine = loop {
         if wake.stopped.load(Ordering::Acquire) {
+            wake.finish_analytics_startup();
             return Ok(());
         }
         let started = std::time::Instant::now();
@@ -798,6 +824,7 @@ fn maintain(
                 break engine;
             }
             Err(error) => {
+                wake.finish_analytics_startup();
                 tracing::error!(
                     "analytics owner failed to start ({error:?}); report reads remain unavailable"
                 );
@@ -808,6 +835,7 @@ fn maintain(
         }
     };
     let _ = wake.analytics.set(engine.shutdown_signal());
+    wake.finish_analytics_startup();
     if wake.stopped.load(Ordering::Acquire) {
         return engine
             .shutdown()
@@ -1101,7 +1129,11 @@ fn maintain_usage(
         let wait_timeout = next_usage_wait(crate::ids::now_millis(), needs_retry, None);
         let wait_timeout = if unfinished {
             let wait = wait_timeout.min(publication_retry);
-            publication_retry = (publication_retry * 2).min(Duration::from_secs(30));
+            publication_retry = if announced.is_some() {
+                (publication_retry * 2).min(Duration::from_secs(30))
+            } else {
+                Duration::from_millis(250)
+            };
             wait
         } else {
             publication_retry = Duration::from_millis(250);
@@ -1532,6 +1564,72 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    #[compio::test]
+    async fn preparing_real_usage_reports_does_not_signal_inventory() {
+        use ycoding_core::{
+            resources::{credential, model::quota},
+            session::store,
+            usage_view,
+            ycoding_schema::{DomainDecode, parse_json, provider_request::ReportInput},
+            ycoding_store::{Metadata, Options, Store, native},
+        };
+
+        let root = std::env::temp_dir().join(crate::ids::subscription_id());
+        std::fs::create_dir(&root).unwrap();
+        let identity = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let store = Store::initialize(
+            root.join("store.redb"),
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new(identity.to_be_bytes(), 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let credentials = credential::Service::new(client.clone());
+        let quota = quota::Service::new(credentials.clone(), quota::Endpoints::provider()).unwrap();
+        let views = usage_view::Service::new(store::Service::new(client.clone()), None);
+        let owner =
+            Composition::start_reports(client.clone(), root.join("analytics"), None).unwrap();
+        let mut changes = owner.usage_published().subscribe();
+        let inventory = owner.quota_published().subscribe();
+        owner.bind_reports(&client, views.clone(), quota.clone(), Arc::default());
+        ycoding_core::exec::timeout(Duration::from_secs(30), async {
+            loop {
+                changes.changed().await.unwrap();
+                if matches!(views.read_prepared(&[]), Ok(Some(_))) {
+                    break;
+                }
+            }
+            for limit in [13, 17] {
+                let query = format!(r#"{{"group":"session","limit":{limit}}}"#);
+                let input = ReportInput::decode(&parse_json(&query).unwrap()).unwrap();
+                changes.mark_unchanged();
+                let inputs = [input];
+                views.refresh_prepared(&inputs).unwrap();
+                loop {
+                    changes.changed().await.unwrap();
+                    if let Some(ready) = views.read_prepared(&inputs).unwrap() {
+                        assert_eq!(ready.reports.len(), 1);
+                        assert_eq!(ready.summary.logical.get(), 0);
+                        break;
+                    }
+                }
+                assert!(!inventory.has_changed().unwrap());
+            }
+        })
+        .await
+        .expect("real custom reports did not publish");
+        owner.close().unwrap();
+        quota.shutdown().await.unwrap();
+        credentials.shutdown().await.unwrap();
+        drop((owner, views, quota, credentials, client));
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_composition_job_still_busy_after_three_seconds_stops_without_a_failure() {
         use std::{
@@ -1605,12 +1703,14 @@ mod tests {
         let (quota, _) = std::sync::mpsc::sync_channel(1);
         let wake = Wake {
             usage_published: watch::Sender::new(()),
+            quota_published: watch::Sender::new(()),
             sender,
             mirror,
             presentations,
             quota,
             stopped: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(WaitQueue::new()),
+            analytics_starting: Arc::new(AtomicBool::new(false)),
             analytics: Arc::default(),
         };
         let task = WorkerThread::spawn(std::thread::Builder::new(), move || {
@@ -1742,12 +1842,14 @@ mod tests {
         let (quota, _) = std::sync::mpsc::sync_channel(1);
         let wake = Wake {
             usage_published: watch::Sender::new(()),
+            quota_published: watch::Sender::new(()),
             sender: sender.clone(),
             mirror,
             presentations,
             quota,
             stopped: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(WaitQueue::new()),
+            analytics_starting: Arc::new(AtomicBool::new(false)),
             analytics: Arc::default(),
         };
         let (result, finished) = std::sync::mpsc::channel();

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { decodeBoolean, decodeNumber, decodeRecord, decodeString, launchBrowser, type Page } from "./cdp"
 import { freePort } from "./free-port"
+import { idle, typeText } from "./phone-connected-actions"
 
 const chrome = process.env.YCODING_WEB_CHROME
 if (!chrome) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
@@ -40,13 +41,18 @@ const until = async (page: Page, expression: string, label: string, attempts = 3
 
 const openComponentScreen = async (screen: number, width: number, height: number) => {
   const page = await browser.openPage()
-  await page.setViewport(width, height)
+  if (width <= 767) await page.setMobileViewport(width, height)
+  else await page.setViewport(width, height)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded#screen/${screen}`)
   await until(
     page,
     `document.querySelector('[data-component-state="${screen}"]') !== null`,
     `component state screen ${screen} mounted`,
   )
+  if (width <= 767) {
+    await until(page, `!!document.querySelector('.phone[data-phone-screen="motion"] .pd-reference[data-collection="motion"]') && !!document.querySelector('#checkBar')`, "numbered phone review and real motion examples")
+    expect(await page.evaluate(`[document.querySelectorAll('.phone').length, document.querySelectorAll('.app, .workspace__main, #opsNav, .phone-compose').length, document.querySelector('#checkBar').offsetHeight]`)).toEqual([1, 0, 46])
+  }
   return page
 }
 
@@ -86,6 +92,15 @@ test("guided navigation starts from the index, preserves checks, stops on input 
     await page.evaluate(`new Promise(resolve => setTimeout(() => resolve(true), 3100))`)
     expect(await page.evaluate(`!document.querySelector('#tourBar') && !!document.querySelector('[data-component-state="135"]')`, decodeBoolean)).toBe(true)
     expect(await page.evaluate(`JSON.stringify([location.href, localStorage.getItem("ycoding.remote.view"), Object.entries(localStorage).filter(([key]) => key.startsWith('ycoding.screen-review:'))])`, decodeString)).toBe(before)
+    await page.setReducedMotion(true)
+    await open()
+    await page.evaluate(`new Promise(resolve => setTimeout(() => resolve(true), 3100))`)
+    expect(await page.evaluate(`document.querySelector('#tourBar strong').innerText`)).toBe("Live transcript")
+    await page.evaluate(`document.querySelector('#tourBar [aria-label="Next scene"]').click()`)
+    expect(await page.evaluate(`document.querySelector('#tourBar strong').innerText`)).toBe("Jump to a decision")
+    await page.evaluate(`document.querySelector('#tourBar [aria-label="Open Live transcript"]').click()`)
+    await until(page, `location.hash === '#screen/24' && !!document.querySelector('.phone[data-phone-screen="transcript"] .meeting-live-grid') && !document.querySelector('#tourBar')`, "open the actual transcript without recording")
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
   } finally {
     await page.close()
   }
@@ -167,10 +182,61 @@ test("#135 matches v3 standalone suite layout at 375x812 with 4 mint/cyan/lilac/
     expect(decodeBoolean(metrics.oneColumn)).toBe(true)
     expect(Math.abs(decodeNumber(metrics.gridGapPx) - 14)).toBeLessThanOrEqual(1)
     expect(decodeBoolean(metrics.firstCardVisible)).toBe(true)
+    await page.evaluate(`document.querySelector('.component-state__back').click()`)
+    await until(page, `!!document.querySelector('#directory:modal .screen-link.here [data-screen="135"]')`, "all pages returns to the selected review row")
+    await page.pressEscape()
+    await until(page, `document.activeElement === document.querySelector('.component-state__back')`, "phone component opener focus")
   } finally {
     await page.close()
   }
 }, 45_000)
+
+test("#130–135 reveal only the selected rail row on entry, resize and clearing search without moving focus or content", async () => {
+  const page = await openComponentScreen(130, 1363, 936)
+  const visible = `(() => {
+    const rail = document.querySelector('.component-state__rail')
+    const row = rail.querySelector('[aria-current=page]')
+    const search = rail.querySelector('input')
+    const box = rail.getBoundingClientRect()
+    const hit = node => {
+      const r = node.getBoundingClientRect()
+      return r.top >= box.top && r.bottom <= box.bottom && node.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+    }
+    return [row.innerText.trim(), hit(row), hit(search), document.documentElement.scrollWidth - innerWidth]
+  })()`
+  const offsets = `[window.scrollY, document.querySelector('.component-state__body').scrollTop, document.querySelector('.workspace__scroll').scrollTop]`
+  try {
+    for (const id of [130, 131, 132, 133, 134, 135]) {
+      if (id !== 130) await page.evaluate(`location.hash = '#screen/${id}'`)
+      await until(page, `!!document.querySelector('[data-component-state="${id}"]') && document.querySelector('#checkBar').textContent.includes('${id} / 135')`, `selected #${id}`)
+      await idle(page)
+      const title = await page.evaluate(`document.querySelector('#checkBar strong').textContent`, decodeString)
+      expect(await page.evaluate(visible)).toEqual([title, true, true, 0])
+      await page.setReducedMotion(id % 2 === 0)
+      await page.setViewport(950, 620)
+      await page.evaluate(`document.documentElement.style.fontSize = '125%'`)
+      await idle(page)
+      expect(await page.evaluate(visible)).toEqual([title, true, true, 0])
+      await page.wheel(770, 320, 0, 150)
+      await idle(page)
+      const before = await page.evaluate(offsets)
+      await page.evaluate(`document.querySelector('.component-state__search').focus()`)
+      await typeText(page, "zz")
+      expect(await page.evaluate(`document.querySelectorAll('.component-state__rail-item').length`)).toBe(0)
+      await page.pressKey("Backspace", "Backspace", 8)
+      await page.pressKey("Backspace", "Backspace", 8)
+      await idle(page)
+      expect(await page.evaluate(visible)).toEqual([title, true, true, 0])
+      expect(await page.evaluate(`document.activeElement.matches('.component-state__search')`)).toBe(true)
+      expect(await page.evaluate(offsets)).toEqual(before)
+      await page.evaluate(`document.documentElement.style.removeProperty('font-size')`)
+      await page.setViewport(1363, 936)
+      await idle(page)
+      expect(await page.evaluate(visible)).toEqual([title, true, true, 0])
+    }
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 60_000)
 
 test("#135 arranges 4 cards across at 1363x936 and preserves draft and All pages return", async () => {
   const page = await openComponentScreen(134, 1363, 936)

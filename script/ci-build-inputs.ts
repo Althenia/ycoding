@@ -53,6 +53,7 @@ const clients = [...appkit, "apps/tui/", "apps/native-executor/"]
 const rustAudit = [
   ...rust, ...native.filter((input) => input.startsWith("apps/")), "apps/desktop/", "NOTICE", "script/rust-notices.ts",
   "script/rust-notices.test.ts", "script/rust-notices/", "script/rust-workspace-check.py", "script/rust_test_layout.py",
+  "script/yecho-sdk.py",
   ".github/workflows/test.yml", ".github/workflows/release.yml", "script/ci-build-inputs.ts", "script/ci-build-inputs.test.ts",
 ]
 const sourceTest = /^(?:apps\/(?:web|shared)|infra\/cloudflare)\/src\/.*\.test(?:-helper)?\.[cm]?[jt]sx?$/

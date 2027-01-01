@@ -15,6 +15,7 @@ test("snapshot and live transcript projection hide internal envelopes without hi
 import { validRemoteInput } from "../../../shared/src/remote"
 import {
   readPendingInputs,
+  reconcilePendingInputs,
   readProjectedMessage,
   isGoalSteerAdmission,
   modelLabel,
@@ -286,6 +287,20 @@ test("transport retry replaces only the interrupted assistant draft and restarts
   const assistant = view.messages.find((message) => message.id === "msg_a")
   if (assistant?.kind !== "assistant") throw new Error("Missing assistant")
   expect(snapshot).toEqual(JSON.parse(JSON.stringify(assistant.parts)))
+})
+
+test("restore review distinguishes recorded files, an empty snapshot and an unavailable list on load or settlement", () => {
+  const assistant = { type: "assistant", id: "msg_a", time: { created: 1, completed: 2 }, content: [] }
+  const started = apply(createSessionView("ses_a"), "session.step.started", { assistantMessageID: "msg_a" })
+  for (const files of [["docs/note.md", "作業.txt"], [], undefined, ["docs/note.md", 42]]) {
+    const results = [readProjectedMessage({ ...assistant, snapshot: { files } }),
+      ...["session.step.ended", "session.step.failed"].map(type => apply(started, type, { assistantMessageID: "msg_a", files }).messages[0])]
+    for (const result of results) {
+      expect(result?.kind).toBe("assistant")
+      if (files && files.every(path => typeof path === "string")) expect(result).toMatchObject({ snapshotFiles: files })
+      else expect(result).not.toHaveProperty("snapshotFiles")
+    }
+  }
 })
 
 test("standalone scope survives created events and snapshots", () => {
@@ -967,6 +982,47 @@ describe("assistant streaming", () => {
 })
 
 describe("user input lifecycle", () => {
+  test("a deferred queue follows a later steer in promotion order and duplicate promotion preserves consumed state", () => {
+    let view = createSessionView("ses_a")
+    for (const delivery of ["queue", "steer"]) {
+      view = apply(view, "session.input.admitted", { inputID: `msg_${delivery}`, input: { type: "user", delivery, data: { text: delivery } } })
+    }
+    view = apply(view, "session.input.promoted", { inputID: "msg_steer" })
+    view = apply(view, "session.input.consumed", { inputIDs: ["msg_steer"] })
+    view = apply(view, "session.step.started", { assistantMessageID: "msg_reply" })
+    view = apply(view, "session.input.promoted", { inputID: "msg_queue" })
+    expect(view.messages.map(message => message.id)).toEqual(["msg_steer", "msg_reply", "msg_queue"])
+    expect(apply(view, "session.input.promoted", { inputID: "msg_steer" }).messages).toEqual(view.messages)
+  })
+
+  test("promoting synthetic input follows the reply it waited for and cannot move twice", () => {
+    const admitted = apply(createSessionView("ses_a"), "session.input.admitted", {
+      inputID: "msg_update", input: { type: "synthetic", delivery: "queue", data: { text: "Finished" } },
+    })
+    const prior = apply(admitted, "session.step.started", { assistantMessageID: "msg_prior" })
+    const promoted = apply(prior, "session.input.promoted", { inputID: "msg_update" })
+    expect(promoted.messages.map(row => row.id)).toEqual(["msg_prior", "msg_update"])
+    expect(promoted.messages.at(-1)).toMatchObject({ kind: "synthetic", text: "Finished", pending: false })
+    const later = apply(promoted, "session.step.started", { assistantMessageID: "msg_next" })
+    expect(apply(later, "session.input.promoted", { inputID: "msg_update" }).messages).toEqual(later.messages)
+  })
+
+  test("a pending list refresh preserves only direct input ownership on promotion", () => {
+    for (const origin of ["direct", "coordination", undefined]) {
+      const data = { text: "Two matching requests", metadata: { inputOrigin: origin } }
+      const row = { id: "msg_owned", sessionID: "ses_a", timeCreated: 101, type: "user", data, delivery: "queue" }
+      const admitted = apply(createSessionView("ses_a"), "session.input.admitted", { input: row, inputID: row.id })
+      const restored = readPendingInputs({ data: [row] }, "ses_a")!
+      for (const start of [admitted, createSessionView("ses_a")]) {
+        const view = apply(reconcilePendingInputs(start, restored), "session.input.promoted", { inputID: row.id })
+        expect(view.messages).toHaveLength(1)
+        const message = view.messages[0]!
+        expect(message).toMatchObject({ id: row.id, state: "promoted" })
+        expect(message.kind === "user" && message.owned === true).toBe(origin === "direct")
+      }
+    }
+  })
+
   test("marks admitted, promoted, and consumed states", () => {
     let view = createSessionView("ses_a")
     view = apply(view, "session.input.admitted", {
@@ -1603,6 +1659,35 @@ describe("boundedText", () => {
 })
 
 describe("shell output contract", () => {
+  test("live commands keep their start message IDs when the shell exits, including after a snapshot", () => {
+    const sessionID = "ses_a"
+    const command = "printf 'first command'"
+    const start = { id: "evt_first", type: "session.shell.started", created: 10, data: { sessionID, shell: { id: "sh_second", command, status: "running" } } }
+    const end = { id: "evt_result", type: "session.shell.ended", created: 12, data: {
+      sessionID, shell: { id: "sh_second", command, status: "exited", exit: 0 },
+      output: { output: "first command", cursor: 13, size: 13, truncated: false },
+    } }
+    const initial = createSessionView(sessionID)
+    const running = applySessionEvent(initial, start, 20)
+    const snapshot = readSnapshot({ messages: [{ id: "msg_first", type: "shell", shellID: "sh_second", command, status: "running", time: { created: 10 } }] })!
+    expect(running.messages).toEqual(snapshot.messages)
+    for (const view of [running, { ...initial, messages: snapshot.messages }]) {
+      const next = applySessionEvent(view, { id: "evt_second", type: "session.shell.started", created: 11, data: { sessionID, shell: { id: "sh_first", command, status: "running" } } }, 21)
+      const finished = applySessionEvent(next, end, 22)
+      expect(finished.messages).toEqual([
+        { id: "msg_first", kind: "shell", shellID: "sh_second", command, status: "exited", exit: 0, created: 10, completed: 12, output: { text: "first command", cursor: 13, size: 13, truncated: false } },
+        { id: "msg_second", kind: "shell", shellID: "sh_first", command, status: "running", created: 11 },
+      ])
+      expect(applySessionEvent(finished, start, 23).messages).toEqual(finished.messages)
+      expect(applySessionEvent(finished, end, 24).messages).toEqual(finished.messages)
+      expect(applySessionEvent(next, { ...end, data: { ...end.data, sessionID: "ses_other" } }, 25).messages).toEqual(next.messages)
+    }
+    const unrelated = apply(initial, "session.input.admitted", { sessionID, inputID: "msg_second", input: { type: "user", data: { text: "Queued" }, delivery: "queue" } })
+    const orphan = applySessionEvent(unrelated, end, 26)
+    expect(orphan.messages[0]).toBe(unrelated.messages[0])
+    expect(orphan.messages[1]).toMatchObject({ kind: "shell", id: "sh_second", shellID: "sh_second", output: { text: "first command" } })
+  })
+
   test("reads the complete command on demand without replacing the output page metadata", () => {
     const command = `cat <<'EOF'\n${"long command line\n".repeat(500)}EOF`
     expect(readShellOutputPage({ command, data: { output: "ok", cursor: 2, size: 10, truncated: false } })).toEqual({ command, text: "ok", cursor: 2, size: 10, truncated: false })
@@ -2170,6 +2255,7 @@ test("a reply's thumbs rating arrives with the snapshot and follows rating event
   view = apply(view, "session.message.rated", { messageID: "msg_reply" })
   expect(view.messages[0]?.kind === "assistant" ? view.messages[0].rating : "missing").toBeUndefined()
   expect(apply(view, "session.message.rated", { messageID: "msg_missing", rating: "up" }).messages).toEqual(view.messages)
+  expect(apply(view, "session.message.rated", { sessionID: "ses_b", messageID: "msg_reply", rating: "up" }).messages).toEqual(view.messages)
 })
 
 test("a pending request read again after a reconnect keeps the time it was first seen", async () => {

@@ -19,7 +19,7 @@ Core resolves the model, credential and account and drives the Step loop (`apps/
 | `src/grok.rs` | Grok subscription route over stateless xAI Responses: bearer auth, documented wire fields only, WebSocket with SSE fallback before send. |
 | `src/codex_images.rs` | ChatGPT subscription Images requests, ordered inline references, bounded responses and failure categories. Keep this separate from the API-key adapter and Responses tool results. |
 | `src/anthropic.rs`, `src/claude_code.rs` | Anthropic Messages and the Claude Code identity. |
-| `src/gemini*.rs`, `src/google*.rs` | Gemini, Google Interactions and Google Images routes. |
+| `src/gemini*.rs`, `src/google*.rs` | Gemini and Google Images routes. |
 | `src/framing.rs`, `src/websocket.rs` | SSE framing and `compio-ws` WebSocket actors. |
 | `src/voice.rs`, `src/voice/` | Full-duplex conversational audio, native Gemini Live and OpenAI Realtime WebSockets, and typed tool proposals and results. `voice/live.rs` adapts the same protocols to tool-free Meeting audio, not Session commands. |
 | `tests/` | One target per file, offline loopback stand-ins, fixtures under `tests/fixtures/`. |

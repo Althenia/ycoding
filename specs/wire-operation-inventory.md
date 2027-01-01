@@ -46,9 +46,15 @@ When the agent connection ends while a response transfer is already streaming to
 
 Both forms require the same Session or advertised workspace scope and runtime placement checks. Neither accepts a Location nor returns a command template. `command.list` (2019) remains local-only. Catalog reads have no execution effect.
 
-### Model speed metadata
+### Model availability
+
+The [runtime](../apps/runtime/src/catalog_ops.rs) includes eligible `antigravity` models from the [CLI catalog](../apps/core/src/tools/builtin/antigravity.rs) in `model.list` alongside the standard models. The package is `antigravity-acp`, even with saved legacy OAuth profiles. A model with `enabled: false` and listed variants requires an explicit variant. An unavailable CLI or a provider denial contributes no Antigravity rows and does not hide other providers.
+
+For a Grok subscription, `model.list` reports only models discovered for the connected profiles. The [model and profile variants](../apps/runtime/src/catalog_convert.rs) describe reasoning choices. Use the selected profile’s list rather than borrowing a variant from another profile. The [effort mapping](../apps/core/src/resources/catalog/accounts.rs) does not add models to the catalog.
 
 The `model.list` result carries `configured`, the provider ID and model ID of every model listed under `providers.<id>.models` in the Location's configuration, including ones absent from `data`. Custom model pickers in the Mac app and the terminal list them; a peer that predates the field sends none.
+
+### Model speed metadata
 
 `Model_Info` and `Connector_Catalog_modelsItem` carry the optional `Model_Speed` field `speed` (`base`: the base model's ID, `tier`: `fast` or `ultrafast`). It is additive: peers that predate it ignore it, and a peer that does not receive it treats every entry as an ordinary model and never infers a speed from a model ID. Both `model.list` and `catalog.get` set it for derived catalog entries whose provider body carries a typed speed, including Anthropic Fast. The selected catalog ID remains distinct from the group’s base ID.
 

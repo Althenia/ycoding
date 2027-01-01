@@ -1,3 +1,5 @@
+#[path = "support/fresh_process.rs"]
+mod fresh_process;
 #[path = "support/production_owner.rs"]
 mod production_owner;
 
@@ -27,6 +29,120 @@ use ycoding_core::{
 use ycoding_runtime::{Core, Production};
 
 const TEXT: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Verified\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+#[test]
+fn bound_media_discovery_tracks_the_compiled_runtime_without_generation() {
+    if fresh_process::run_in_fresh_process(
+        "bound_media_discovery_tracks_the_compiled_runtime_without_generation",
+    ) {
+        return;
+    }
+    production_owner::run(|host| Box::pin(media_catalog(host)));
+}
+
+async fn media_catalog(host: &production_owner::Host) {
+    use support::{Client, basic, text, units, wire};
+    use ycoding_core::{meeting::store::uuid, ycoding_store::native};
+    use ycoding_protocol::v5;
+    use ycoding_runtime::{Identity, LocalAuth, Services};
+
+    let epoch = uuid().unwrap();
+    let root = std::env::temp_dir().join(&epoch);
+    std::fs::create_dir(&root).unwrap();
+    let roots = config::Roots::development(&root).unwrap();
+    roots.initialize().unwrap();
+    let directory = root.join("project");
+    std::fs::create_dir(&directory).unwrap();
+    let store = host.retain(
+        Store::initialize(
+            root.join("store.redb"),
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new(epoch.as_bytes()[..16].try_into().unwrap(), 1),
+        )
+        .unwrap(),
+        Some(&root),
+    );
+    let core = Core::production(
+        &host.owner,
+        store,
+        Production {
+            analytics: roots.data.join("analytics"),
+            catalog: models_dev::Options {
+                source: "https://models.dev".into(),
+                cache: roots.cache.join("models.json"),
+                file: None,
+                bundled: None,
+                fetch: false,
+                user_agent: "ycoding".into(),
+            },
+            configuration: config::LoadOptions {
+                directory: directory.clone(),
+                roots,
+                project: true,
+                file: None,
+                content: None,
+                env: BTreeMap::new(),
+            },
+            steer: None,
+            ripgrep: "rg".into(),
+            meeting: false,
+        },
+    )
+    .await
+    .unwrap();
+    let password = uuid().unwrap();
+    let server = support::start(
+        Services {
+            identity: Identity {
+                version: env!("CARGO_PKG_VERSION").into(),
+                pid: u64::from(std::process::id()),
+                source_epoch: epoch,
+            },
+            auth: LocalAuth::with_password(&password),
+            cors: Vec::new(),
+            budgets: Default::default(),
+            core: Some(core.clone()),
+        },
+        ycoding_runtime::standard().unwrap(),
+    )
+    .await;
+    let mut client = Client::open(server.address(), &[("authorization", basic(&password))])
+        .await
+        .unwrap();
+    let path = directory.to_str().unwrap();
+    let created: v5::SessionCreateResult = wire::ask(
+        &mut client,
+        "session.create",
+        wire::location_scope(path),
+        v5::SessionCreateRequest {
+            payload: v5::SessionCreateRequestPayload {
+                location: Some(v5::LocationRef {
+                    directory: text(path),
+                    workspace_id: None,
+                }),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    let id = session::Id::new(units(&created.data.id)).unwrap();
+    for _ in 0..2 {
+        let (info, location) = core.locations.session_async(&id).await.unwrap();
+        assert_eq!(info.id, id);
+        let registry = &location.production.as_ref().unwrap().tools;
+        let names = registry.available(&[]);
+        assert!(names.contains("read") && names.contains("interaction"));
+        for tool in ["image_gen", "video_gen"] {
+            assert_eq!(names.contains(tool), cfg!(feature = "subscription-media"));
+        }
+        assert!(!names.contains("generate_image") && !names.contains("generate_video"));
+        assert!(core.execution.active().is_empty());
+    }
+    drop(client);
+    server.shutdown().await.unwrap();
+    core.shutdown().await.unwrap();
+}
 
 #[test]
 fn subagents_share_location_capabilities_without_escalation() {

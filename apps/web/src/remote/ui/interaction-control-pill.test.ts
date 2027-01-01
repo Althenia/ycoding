@@ -21,6 +21,37 @@ test("a saved position is clamped inside the viewport so a smaller window never 
   expect(placePill(anchorAt(1200, 700, wide), { width: 600, height: 400 }, true)).toEqual({ left: 366, top: 281 })
 })
 
+test("the idle pill follows the wide 815px boundary and clamps to its measured content and workspace", () => {
+  const workspace = { top: 30, bottom: 699, width: 302, height: 46 }
+  expect(placePill(undefined, wide, false, workspace)).toEqual({ left: 640, top: 48 })
+  expect(placePill(undefined, { width: 815, height: 816 }, false, workspace)).toEqual({ left: 407.5, top: 81 })
+  expect(placePill(undefined, { width: 816, height: 816 }, false, workspace)).toEqual({ left: 408, top: 48 })
+  const narrow = { ...workspace, top: 217, width: 395, height: 88 }
+  expect(placePill(undefined, wide, false, narrow)).toEqual({ left: 640, top: 217 })
+  expect(placePill({ x: 0, y: 1 }, wide, false, narrow)).toEqual({ left: 209.5, top: 611 })
+  const moved = nudgePill(undefined, "ArrowDown", wide, false, narrow)
+  expect(placePill(moved, wide, false, narrow).top).toBeCloseTo(233)
+  expect(nudgePill(moved, "Home", wide, false, narrow)).toBeUndefined()
+  const docked = { top: 287, bottom: 770, width: 302, height: 46 }
+  expect(placePill(undefined, { width: 950, height: 816 }, false, docked)).toEqual({ left: 475, top: 287 })
+  expect(placePill({ x: 1, y: 0 }, { width: 950, height: 816 }, false, docked)).toEqual({ left: 787, top: 287 })
+  const docked1363 = { top: 252, bottom: 890, width: 302, height: 46 }
+  expect(placePill(undefined, { width: 1363, height: 936 }, false, docked1363)).toEqual({ left: 681.5, top: 252 })
+  const tight = { top: 301, bottom: 674, width: 453, height: 46 }
+  expect(placePill({ x: 1, y: 0 }, { width: 816, height: 720 }, false, tight)).toEqual({ left: 577.5, top: 301 })
+})
+
+test("idle placement keeps the companion handle clear at measured dock boundaries", () => {
+  const pill = { top: 287, bottom: 770, width: 302, height: 46, right: 592 }
+  const viewport = { width: 950, height: 816 }
+  expect(placePill(undefined, viewport, false, pill)).toEqual({ left: 433, top: 287 })
+  expect(placePill(undefined, { ...viewport, width: 815 }, false, { ...pill, right: 457 }).left).toBe(298)
+  expect(placePill(undefined, { ...viewport, width: 1363 }, false, { ...pill, right: 1005 }).left).toBe(681.5)
+  expect(placePill(undefined, viewport, false, { ...pill, left: 358, right: 950 }).left).toBe(517)
+  const tight = { top: 444, bottom: 482, width: 438, height: 38, right: 458 }
+  expect(placePill({ x: 1, y: 1 }, { width: 816, height: 720 }, false, tight)).toEqual({ left: 231, top: 444 })
+})
+
 test("Shift+Alt arrows move the pill by 16px inside the clamp and Home returns to top centre", () => {
   const moved = nudgePill(undefined, "ArrowDown", wide, false)
   expect(placePill(moved, wide, false).top).toBeCloseTo(32)

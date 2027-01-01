@@ -23,7 +23,7 @@ export type UsageSection<T> = {
   readonly revision?: string
   readonly message?: string
 }
-export type UsageOverview = Pick<UsageDashboardReady, "live" | "backfilling">
+export type UsageOverview = Pick<UsageDashboardReady, "live" | "backfilling" | "features"> & { readonly featureIssue?: string }
 export type UsageQuota = Extract<UsageDashboardReady["quota"], { readonly status: "ready" }>
 export type UsageStage = {
   readonly overview?: UsageSection<UsageOverview>

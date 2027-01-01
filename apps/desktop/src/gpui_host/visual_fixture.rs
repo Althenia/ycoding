@@ -1047,6 +1047,7 @@ impl Scene {
         let mut companion = model::Snapshot::new(owner);
         companion.activity = Read::Ready(workspace::Activity {
             children: vec![workspace::Child {
+                run: None,
                 session_id: "ses_child_a".into(),
                 title: "ses_child_a".into(),
                 status: "running".into(),

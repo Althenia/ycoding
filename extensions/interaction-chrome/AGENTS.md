@@ -14,13 +14,14 @@ It does not own consent, grants, permissions or enrollment authority (the Chrome
 
 | Path | Responsibility |
 | --- | --- |
-| `manifest.json` | Permissions (`alarms`, `debugger`, `nativeMessaging`, `storage`, `tabs`, `tabGroups`), `http://127.0.0.1/*` only, `incognito: not_allowed`, CSP with `connect-src ws://127.0.0.1:*`. |
+| `manifest.json` | Permissions (`alarms`, `debugger`, `nativeMessaging`, `storage`, `tabs`, `tabGroups`), optional `downloads` (no `history`), `http://127.0.0.1/*` only, `incognito: not_allowed`, CSP with `connect-src ws://127.0.0.1:*`. |
 | `service-worker.js` | Socket to `/api/interaction/chrome/connect` on the loopback service, one-click pairing, reconnect alarm and backoff, Chrome event listeners, request routing, the `safeCodes` error vocabulary. |
 | `discovery.js` | Coalesced `service.address` lookups and explicit `profile.connect` calls to the `com.ycoding.extension` native host. |
 | `controller.js` | Grant lifecycle: automatic approval (`autoProof`), leases, attended and Show me control, overlay, fences, pause, resume, stop, revocation; `ChromeFault` codes; `storedLink` validation. |
 | `kernel.js` | Every debugger command and tab-group mutation; the `scriptMethods` allowlist; marker and group commands. |
 | `page.js` | Functions injected into the page: marker `MARK`, accessibility tree projection, preview frames. |
 | `script.js` | Session Script/Code runs in a hardened isolated world of the granted tab. |
+| `flow.js`, `flow-page.js`, `flow-download.js` | Typed [Flow jobs](../../docs/browser-extension.md#google-flow-video-jobs), accessible composer controls, ordered uploads and original download tracking by exact Chrome ID. Optional `downloads` is checked just in time via `chrome.permissions.contains`, requested only from the popup's explicit `Allow Flow downloads` action, never during Connect, and never queried as broad history. Never search by filename or add debugger methods for transfer. |
 | `redact.js` | Text redaction applied before a capture or log leaves the browser. |
 | `popup.*`, `panel.*` | Popup and mini panel; each stylesheet embeds its `@font-face` data. |
 | `icons/` | `idle-*` and `active-*` PNGs, derived from `assets/brand/ycoding-icon.svg` per `DESIGN.md` rule I4. |

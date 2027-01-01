@@ -138,6 +138,7 @@
 }
 .reader-panel__body { min-inline-size:0; overflow:auto; scrollbar-color:var(--yc-line-field) transparent; overscroll-behavior:contain; padding:var(--yc-space-3) var(--yc-space-4) var(--yc-space-6); }
 #session-companion-panel > .reader-panel__body { padding-block-start:0; }
+.reader-panel__body .companion__header .rl-pane-policy { max-inline-size:100%; }
 .reader-panel__body .session-panel { padding:0; gap:var(--yc-space-2); }
 .reader-panel__body .session-row--active { background:var(--yc-accent-tonal); box-shadow:inset 3px 0 var(--yc-accent-graphic); }
 .reader-panel__body .session-row { min-block-size:var(--yc-hit-min); }
@@ -190,7 +191,7 @@
   .top-bar:has(.reader-switch) .top-bar__activity { min-inline-size:calc(11.1ch + var(--yc-space-2) + 6px); line-height:1.5; }
   .top-bar:has(.reader-switch) .top-bar__cost { min-inline-size:6ch; text-align:end; line-height:1.5; }
 }
-.app--conversation.app--selected .workspace__main:has(> .composer-resident:not(.route-panel--idle)):has(.conversation-pane:is([data-session-view="focus"], [data-session-view="timeline"])) > .workspace__scroll { clip-path:inset(0 0 var(--yc-composer-reserve, 0px)); }
+.app--conversation.app--selected .workspace__main:has(> .composer-resident:not(.route-panel--idle)):has(.conversation-pane:is([data-session-view="focus"], [data-session-view="timeline"], [data-session-view="board"])) > .workspace__scroll { clip-path:inset(0 0 var(--yc-composer-reserve, 0px)); }
 .top-bar:has(.reader-switch) .top-bar__end > .button--icon { margin-inline:0; }
 .top-bar:has(.reader-switch) .top-bar__repository { flex:0 1 auto; min-inline-size:min(5ch, 35%); max-inline-size:12ch; }
 .top-bar:has(.reader-switch) .top-bar__mode { text-transform:capitalize; }
@@ -224,6 +225,7 @@
   .reader-switch__options { gap:var(--yc-space-2); }
   .reader-panel > header { padding-inline:var(--yc-space-2); gap:var(--yc-space-1); }
   .reader-panel__body { padding-inline:var(--yc-space-2); }
+  .reader-panel__body .companion > :is(.companion__header, .rl-pane-tabs-row) { margin-inline:calc(-1 * var(--yc-space-2)); padding-inline:var(--yc-space-2); }
 }
 @media (max-width:767px), (pointer:coarse) {
   .reader-panel__collapse, .reader-switch button { min-block-size:var(--yc-hit-min); min-inline-size:var(--yc-hit-min); }

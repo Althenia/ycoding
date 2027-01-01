@@ -7,7 +7,7 @@ Start with [`docs/okf/index.md`](./docs/okf/index.md) for repository concepts an
 ## Identity and direction
 
 - This repository is the YCoding product and its source of truth. The default branch is `main`.
-- The workspace is Rust crates under `apps/`, with TypeScript only in `apps/web`, `apps/shared`, `infra/cloudflare`, `extensions/` and `script/`.
+- The workspace has Rust crates under `apps/` and pinned YEcho sources under `vendor/yecho-v2/`, with TypeScript only in `apps/web`, `apps/shared`, `infra/cloudflare`, `extensions/` and `script/`.
 - Maintain one current runtime. Do not restore removed session, configuration, plugin, SDK, package, event or client compatibility paths unless the user asks for a migration design.
 - The TUI is the primary product, release and behavior surface. `apps/web` is a SolidJS and Vite presentation client and the curated public site; it executes nothing.
 - YCoding is licensed AGPL-3.0-only (`LICENSE`). Keep every workspace `package.json` `license` field and the Cargo workspace license at `AGPL-3.0-only`, and keep the upstream MIT notice in `NOTICE`.

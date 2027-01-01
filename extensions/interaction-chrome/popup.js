@@ -6,6 +6,7 @@ const connect = document.querySelector("#connect")
 const scope = document.querySelector("#scope")
 const scopeNote = document.querySelector("#scope-note")
 const forget = document.querySelector("#forget")
+const allowDownloads = document.querySelector("#allow-downloads")
 const openPanel = document.querySelector("#open-panel")
 const feedback = document.querySelector("#feedback")
 const active = document.querySelector("#active")
@@ -109,6 +110,7 @@ async function statusRead() {
     status.dataset.state = info.state
   }
   showScope(result)
+  allowDownloads.hidden = !result?.authorized || result?.downloadsGranted !== false
   forget.hidden = !result?.authorized
   firstActive = result?.active?.[0]
   openPanel.hidden = !firstActive
@@ -155,6 +157,28 @@ async function send(message, control) {
 
 connect.addEventListener("click", (event) => {
   if (event.isTrusted && !connect.hidden) void send({ type: "connect" }, connect)
+})
+allowDownloads.addEventListener("click", (event) => {
+  if (!event.isTrusted || allowDownloads.hidden || busy) return
+  busy = true
+  version++
+  allowDownloads.disabled = true
+  feedback.textContent = ""
+  syncVisibility()
+  void (async () => {
+    try {
+      const granted = await chrome.permissions?.request?.({ permissions: ["downloads"] })
+      if (!granted) feedback.textContent = "Flow downloads permission was not granted."
+    } catch {
+      feedback.textContent = "Flow downloads permission is unavailable."
+    } finally {
+      allowDownloads.disabled = false
+      busy = false
+      rendered = ""
+      syncVisibility()
+      await statusRead()
+    }
+  })()
 })
 forget.addEventListener("click", (event) => {
   if (event.isTrusted) void send({ type: "forget" }, forget)

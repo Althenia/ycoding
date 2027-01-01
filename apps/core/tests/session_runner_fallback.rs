@@ -290,6 +290,28 @@ async fn a_retry_delay_beyond_the_ceiling_switches_without_waiting() {
 }
 
 #[compio::test]
+async fn an_unavailable_grok_subscription_never_falls_back_to_a_paid_key() {
+    let fixture = fixture(Setup {
+        fallbacks: r#"{"grok/grok-4.7":["fake/backup"]}"#,
+        selected: Some("grok/grok-4.7"),
+        replies: vec![Reply::Stream(TEXT)],
+        ..Setup::default()
+    })
+    .await;
+    admit(&fixture.service, "input", "Subscription only").await;
+    let result = fixture.coordinator.run(&id()).await;
+    assert!(requested(&fixture.requests).is_empty());
+    assert!(
+        matches!(result, Err(Error::Runner(error)) if error.r#type.as_str() == Some("model.unavailable"))
+    );
+    let events = events(&fixture.store);
+    assert_eq!(count(&events, "session.step.rerouted"), 0);
+    assert_eq!(count(&events, "session.step.started"), 0);
+    assert!(terminals(&events).is_empty());
+    finish(fixture).await;
+}
+
+#[compio::test]
 async fn an_unresolvable_selected_model_starts_the_step_before_rerouting() {
     let fixture = fixture(Setup {
         fallbacks: r#"{"fake/missing":["fake/backup"]}"#,
@@ -1945,12 +1967,13 @@ fn id() -> session::Id {
 }
 
 fn reference(id: &str) -> ycoding_schema::model::Ref {
+    let (provider, id) = id.split_once('/').unwrap_or(("fake", id));
     let (id, variant) = id
         .split_once('#')
         .map_or((id, None), |(id, variant)| (id, Some(variant)));
     ycoding_schema::model::Ref::decode(
         &ObjectEncoder::new()
-            .field("providerID", "fake")
+            .field("providerID", provider)
             .field("id", id)
             .optional(
                 "variant",

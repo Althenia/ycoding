@@ -523,3 +523,77 @@ impl Journal {
         Ok(cursor)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::recall::vectors::Record;
+    use std::sync::atomic::AtomicU32;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-journal-test-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn record(x: f32, y: f32) -> Arc<Record> {
+        let norm = (x * x + y * y).sqrt();
+        Arc::new(Record {
+            value: Value::Vector(Arc::new(vec![x / norm, y / norm])),
+            frequency: AtomicU32::new(0),
+            serial: 1,
+            bytes: 8,
+            _lease: None,
+        })
+    }
+
+    #[test]
+    fn journal_commits_appends_recovers_torn_tail_and_rejects_torn_checkpoint() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("vectors.journal");
+        let mut journal = Journal::new(path.clone(), "rev-1", 2, false);
+
+        let mut initial = Changes::new();
+        initial.insert("k1".into(), Some(record(1.0, 0.0)));
+        let report = journal.commit(&initial, None, 16).unwrap();
+        assert!(!report.compacted);
+        assert!(report.written > 0);
+
+        let mut delta = Changes::new();
+        delta.insert("k2".into(), Some(record(0.0, 1.0)));
+        let appended = journal.commit(&delta, None, 32).unwrap();
+        assert!(!appended.compacted);
+        assert!(appended.written > 0);
+
+        let mut reader = Journal::new(path.clone(), "rev-1", 2, false);
+        let values = reader.read().unwrap();
+        assert_eq!(values.len(), 2);
+        assert!(!reader.recovered());
+        assert_eq!(reader.read_checkpoint().unwrap().len(), 2);
+
+        // Append a torn partial frame after the committed checkpoint.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&[0x10, 0x00, 0x00, 0x00, 0xde, 0xad])
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let mut torn_reader = Journal::new(path.clone(), "rev-1", 2, false);
+        let recovered = torn_reader.read().unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert!(torn_reader.recovered());
+        assert!(matches!(
+            torn_reader.read_checkpoint(),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData
+        ));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

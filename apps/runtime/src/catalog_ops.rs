@@ -5,7 +5,7 @@ use crate::{
 };
 use std::collections::HashSet;
 use ycoding_core::{
-    resources::generate,
+    resources::{auth::grok, generate},
     tools::builtin::antigravity,
     ycoding_schema::{DomainDecode, LosslessString, location, model, provider},
 };
@@ -123,9 +123,6 @@ pub(crate) async fn discover_antigravity(
     source: Option<&antigravity::CatalogSource>,
     catalog: &ycoding_core::resources::catalog::Catalog,
 ) -> Option<std::sync::Arc<antigravity::LinkedCatalog>> {
-    if !catalog.antigravity_route().uses_cli() {
-        return None;
-    }
     let source = source?;
     if !source.permitted(catalog) {
         return None;
@@ -150,8 +147,7 @@ async fn provider_get(
     let (location, services) = services(&invocation, &request.query).await?;
     let id: provider::Id = convert::identifier(&request.params.provider_id)?;
     let catalog = services.models.catalog();
-    let route = catalog.antigravity_route();
-    if id.0.as_str() == Some(antigravity::PROVIDER_ID) && route.uses_cli() {
+    if id.0.as_str() == Some(antigravity::PROVIDER_ID) {
         if !catalog.provider_permitted(&id) {
             return Err(Failure::ProviderNotFound(id.0.clone()));
         }
@@ -163,7 +159,7 @@ async fn provider_get(
         let linked = source.connect().await.map_err(antigravity_failure)?;
         return Ok(v5::ProviderGetResult {
             location: convert::location_info(&location),
-            data: catalog_convert::provider(&linked.provider_for(route))?,
+            data: catalog_convert::provider(&linked.provider())?,
         });
     }
     let provider = catalog
@@ -244,9 +240,7 @@ async fn provider_list(
         .map(catalog_convert::provider)
         .collect::<Result<Vec<_>, _>>()?;
     if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await {
-        items.push(catalog_convert::provider(
-            &linked.provider_for(catalog.antigravity_route()),
-        )?);
+        items.push(catalog_convert::provider(&linked.provider())?);
     }
     Ok(v5::ProviderListResult {
         location: convert::location_info(&location),
@@ -266,8 +260,7 @@ async fn provider_refresh(
             message: "Catalog refresh failed".into(),
         })?;
     let catalog = services.models.catalog();
-    if catalog.antigravity_route().uses_cli()
-        && let Some(source) = invocation.core()?.antigravity.as_ref()
+    if let Some(source) = invocation.core()?.antigravity.as_ref()
         && source.permitted(&catalog)
     {
         let _ = source.connect().await;
@@ -279,11 +272,37 @@ async fn model_list(
     invocation: Invocation,
     request: v5::ModelListRequest,
 ) -> Result<v5::ModelListResult, Failure> {
-    let (location, services) = services(&invocation, &request.query).await?;
+    let (mut location, current) = services(&invocation, &request.query).await?;
     let core = invocation.core()?;
-    let catalog = services.models.catalog();
+    let mut catalog = current.models.catalog();
     let saved = saved_profiles(&invocation, catalog.clone()).await?;
-    let mut models = ycoding_core::resources::picker::standard(catalog.available(&saved));
+    let mut available = catalog.available(&saved);
+    if saved
+        .iter()
+        .any(|profile| profile.integration_id().as_str() == Some(grok::INTEGRATION))
+        && catalog.provider_runnable(&provider::Id(grok::INTEGRATION.into()))
+        && !available
+            .iter()
+            .any(|model| model.provider_id.0.as_str() == Some(grok::INTEGRATION))
+    {
+        let active = invocation
+            .location_async(request.query.location.as_ref())
+            .await?;
+        if let Some(composed) = active.production.as_ref() {
+            if let Some(initial) = &composed.catalog_start {
+                initial.wait(std::time::Duration::from_secs(5)).await;
+            }
+            if composed.catalog_start.is_some()
+                || !std::sync::Arc::ptr_eq(&current.models, &composed.models)
+            {
+                let (updated, refreshed) = services(&invocation, &request.query).await?;
+                location = updated;
+                catalog = refreshed.models.catalog();
+                available = catalog.available(&saved_profiles(&invocation, catalog.clone()).await?);
+            }
+        }
+    }
+    let mut models = ycoding_core::resources::picker::standard(available);
     if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await
         && let Ok(discovered) = linked.models_for_catalog(&catalog)
     {
@@ -351,7 +370,7 @@ async fn model_default(
     let catalog = catalogs.models.catalog();
     let saved = saved_profiles(&invocation, catalog.clone()).await?;
     let selected = if let Some(selection) = catalog.configured_default()
-        && catalog.uses_antigravity_cli(selection)
+        && catalog.uses_antigravity_acp(selection)
     {
         let models = match discover_antigravity(core.antigravity.as_ref(), &catalog).await {
             Some(linked) => linked.models_for_catalog(&catalog).unwrap_or_default(),

@@ -25,9 +25,9 @@ import {
   toolShellID,
   toolSummary,
   toolTone,
-  transcriptPartVisible,
   type AssistantPart,
   type MessageAttachment,
+  type OversizedMessage,
   type PendingRequestView,
   type RemoteMessageView,
   type ShellOutputFetch,
@@ -59,11 +59,10 @@ import { humanReviewText, readGradedAnswers } from "../decision-grades"
 import { DecisionGrades, DecisionProvenance } from "./decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
 import { guardrailWaiting } from "../guardrail-wait"
-import { LinkifiedText, Markdown, MarkdownClipboard, MarkdownLinkContext } from "./markdown"
+import { ExcerptMarkdown, LinkifiedText, Markdown, MarkdownLinkContext } from "./markdown"
 import { isManagedArtifactLink, previewBlocked } from "../artifact"
 import type { PreviewTarget } from "./artifact-preview"
 import { matchesCapturedFile, previewImageMime, type ResolvedFileReference } from "./transcript-links"
-import { copyText as copyToClipboard } from "./clipboard"
 import { DotTrail } from "./dot-trail"
 import { SharedDeliveryStatus, SharedMessageTurn, SharedTurnHead } from "./shared-workspace"
 import { FileChangeCard } from "./file-change-card"
@@ -71,6 +70,10 @@ import { MessageDelete } from "./message-delete"
 import { ReplyReactions, isOutputResponse, showsReactions } from "./reply-reactions"
 import { LifecycleEntryView, RecallEntryView } from "./recall-entry"
 import { ImagePreview, UserImage } from "./image"
+import { ImageResults } from "./image-results"
+import { VideoResults } from "./video-results"
+import { videoResults } from "../presentation/video-results"
+import { imageResults } from "../presentation/image-results"
 import { AttachmentDownload } from "./attachment-download"
 import { LoadingPlaceholder } from "./loading"
 import { currentAppSource, McpAppResult, type AppSource } from "./mcp-app-result"
@@ -114,28 +117,60 @@ function SubagentNotice(props: { readonly class: string; readonly label: string;
  * published; text and reasoning keep their ordinal. A projection update replaces the
  * part object, so the key is what lets the row survive that update with its state.
  */
-type Oversized = Extract<RemoteMessageView, { kind: "oversized" }>
-
-const oversizedNotice = (message: Oversized | undefined) => {
+const oversizedNotice = (message: OversizedMessage | undefined) => {
   if (message === undefined || message.state === "parts") return undefined
-  if (message.state === "error") return message.part === undefined ? "Content too large or unavailable" : "This part could not be loaded"
+  if (message.state === "error") return message.failure ?? (message.part === undefined ? "Content too large or unavailable" : "This part could not be loaded")
   return message.state === "pending" ? "Waiting for content" : message.part === undefined ? "Loading content" : "Loading part"
 }
 
 /** A message too large to show at once, read one part at a time. */
-function MessageParts(props: { readonly message: Oversized }) {
+function MessageParts(props: { readonly message: OversizedMessage; readonly automatic?: boolean }) {
   const remote = useRemote()
   const read = (offset?: number) => void remote.store.loadOversizedMessage(props.message.id, offset)
-  createEffect(() => { if (props.message.state === "parts" && props.message.part === undefined) read() })
+  createEffect(() => { if (props.automatic && props.message.state === "parts" && props.message.part === undefined) read() })
   const share = (at: number, total: number) => total === 0 ? 100 : Math.floor(at * 100 / total)
-  return <Show when={props.message.part}>{(part) => <section class="message-parts" aria-label="Very large message, shown in parts">
+  const current = createMemo(() => props.message.part)
+  let content: HTMLPreElement | undefined
+  createEffect(() => {
+    const part = current()
+    if (!part || !content) return
+    const node = content
+    queueMicrotask(() => {
+      if (!node.isConnected || current() !== part) return
+      const hit = node.querySelector("mark")
+      node.scrollTop = hit ? node.scrollTop + hit.getBoundingClientRect().top - node.getBoundingClientRect().top - node.clientHeight / 3 : 0
+    })
+  })
+  return <Show when={current()}>{(part) => <section class="message-parts" aria-label="Very large message, shown in parts">
     <p class="message-parts__place">Very large message · {share(part().offset, part().total)}–{share(part().next ?? part().total, part().total)}%</p>
-    <pre class="message-parts__text" tabindex="0">{part().text === "" ? "This message has no text." : part().text}</pre>
+    <pre class="message-parts__text" ref={content} tabindex="0" data-native-pan><Show when={part().match} fallback={part().text || "This message has no readable text."}>{match =>
+      <>{part().text.slice(0, match().start)}<mark>{part().text.slice(match().start, match().end)}</mark>{part().text.slice(match().end)}</>
+    }</Show></pre>
     <Show when={part().offset > 0 || part().next !== undefined}><div class="message-parts__actions">
       <button type="button" class="button button--ghost button--small" disabled={part().offset === 0 || props.message.state === "loading"} onClick={() => read(part().offset - messagePart)}>Previous part</button>
       <button type="button" class="button button--ghost button--small" disabled={part().next === undefined || props.message.state === "loading"} onClick={() => read(part().next)}>Next part</button>
     </div></Show>
   </section>}</Show>
+}
+
+export function ShortenedReply(props: { readonly reader: OversizedMessage }) {
+  const remote = useRemote()
+  const read = () => void remote.store.loadOversizedMessage(props.reader.id, props.reader.wanted ?? 0)
+  return <section class="message-parts" aria-label="Shortened reply">
+    <div class="message-parts__actions" data-copy-skip>
+      <p class="transcript-message__footer" role="status">This reply is shortened. {oversizedNotice(props.reader)}</p>
+      <Show when={props.reader.state === "error" || (props.reader.state === "parts" && !props.reader.part)}>
+        <button type="button" class="button button--ghost button--small" onClick={read}>{props.reader.state !== "error" ? "Read the whole message in parts" : props.reader.wanted === 0 ? "Read from the beginning" : "Retry this part"}</button>
+      </Show>
+    </div>
+    <MessageParts message={props.reader} />
+  </section>
+}
+
+export function ReplyMarkdown(props: { readonly text: string; readonly messageID: string; readonly ordinal: number; readonly shortened: boolean; readonly streaming: boolean }) {
+  return <Show when={props.shortened} fallback={<Markdown text={props.text} assistant={{ messageID: props.messageID, ordinal: props.ordinal }} streaming={props.streaming} />}>
+    <ExcerptMarkdown text={answerProse(props.text)} />
+  </Show>
 }
 
 export function partKey(part: AssistantPart): string {
@@ -230,7 +265,7 @@ function BoundedText(props: { readonly text: string }): JSX.Element {
  * retained-bytes limit stays a notice, so neither control stands in for output the device
  * never sent, and a failed page offers a retry instead of repeating itself.
  */
-function ShellOutputSection(props: {
+export function ShellOutputSection(props: {
   readonly shellID: string
   readonly output?: ShellOutputView
   readonly fetch?: ShellOutputFetch
@@ -272,7 +307,29 @@ function ShellOutputSection(props: {
   )
 }
 
-function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID: string; readonly longest: () => number | undefined }): JSX.Element {
+export function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID: string; readonly longest: () => number | undefined }): JSX.Element {
+  const images = createMemo(() => imageResults(props.part()))
+  const videos = createMemo(() => videoResults(props.part()))
+  const media = () => images().length || videos().length
+  const siblings = createMemo(() => media() && props.part().name === "execute" ? toolNestedInvocations(props.part()).filter(call => call.name !== "image_gen" && call.name !== "video_gen") : [])
+  return <Show when={media()} fallback={<ToolDetail {...props} />}>
+    <Show when={images().length}><ImageResults results={images()} messageID={props.messageID} part={props.part()} /></Show>
+    <Show when={videos().length}><VideoResults results={videos()} messageID={props.messageID} part={props.part()} /></Show>
+    <Show when={props.part().name === "execute" && (props.part().status === "failed" || props.part().structured?.error === true)}>
+      <span class="image-result__warning" role="status">Code Mode did not finish successfully.</span>
+    </Show>
+    <Show when={siblings().length}>
+      <ul class="transcript-tool__invocations" aria-label="Other nested tool calls">
+        <For each={siblings()}>{call => <li class="transcript-tool__invocation" data-status={call.status}>
+          <span class="transcript-tool__invocation-name">{toolDisplayName(call.name)}</span>
+          <span class="transcript-tool__invocation-status">{call.status === "error" ? "Failed" : call.status === "completed" ? "Completed" : call.status === "running" ? "Running" : "Unknown"}</span>
+        </li>}</For>
+      </ul>
+    </Show>
+  </Show>
+}
+
+function ToolDetail(props: { readonly part: () => ToolPartView; readonly messageID: string; readonly longest: () => number | undefined }): JSX.Element {
   const remote = useRemote()
   const evidence = useContext(EvidenceContext)
   const [touched, setTouched] = createSignal(false)
@@ -295,7 +352,12 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
     }
   })
   const expanded = () => toolPartExpanded({ touched: touched(), manual: manual(), status: props.part().status })
-  const shellID = () => toolShellID(props.part())
+  const shortened = createMemo(() => {
+    const row = remote.state().view?.messages.find(message => message.id === props.messageID)
+    return row?.kind === "assistant" && !!row.shortened
+  })
+  const shellID = () => shortened() ? undefined : toolShellID(props.part())
+  const shellStatus = () => { const status = props.part().structured?.status; return typeof status === "string" ? status : undefined }
   const markdownOutput = () => props.part().name === "subagent" || props.part().name === "question"
   const tone = () => toolTone(props.part())
   const graded = () => props.part().name === "decision" ? readGradedAnswers(props.part().structured) : []
@@ -311,14 +373,14 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
   }
   const native = createMemo(() => {
     const part = props.part()
-    if (!expanded() || part.status !== "completed" || !hasNativeToolDetail(part.name)) return undefined
+    if (!expanded() || shortened() || part.status !== "completed" || !hasNativeToolDetail(part.name)) return undefined
     const component = toolComponent(part.name, part.input, part.structured, part.content.flatMap(block => block.kind === "text" ? [block.text] : []).join("\n"))
     return component.kind !== "tool" && (component.rows.length || component.text) ? component : undefined
   })
   const appSource = createMemo((): AppSource | undefined => {
     const part = props.part()
     const state = remote.state()
-    if (!expanded() || part.status !== "completed" || !state.activeDeviceID || !state.activeSessionID || state.view?.id !== state.activeSessionID) return undefined
+    if (!expanded() || shortened() || part.status !== "completed" || !state.activeDeviceID || !state.activeSessionID || state.view?.id !== state.activeSessionID) return undefined
     return {
       deviceID: state.activeDeviceID, generation: state.generation, sessionID: state.activeSessionID, sourceEpoch: state.view.sourceEpoch,
       messageID: props.messageID, callID: part.callID, name: part.name, completed: part.completed,
@@ -351,13 +413,14 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
           <span class="transcript-tool__status">{statusLabel()}{duration() ? ` · ${duration()}` : ""}</span>
           <Icon name={expanded() ? "chevron-down" : "chevron-right"} size={16} />
         </button>
-        <Show when={evidence && !isProcessPart(props.part()) && props.part().name !== "subagent"}>
+        <Show when={!shortened() && evidence && !isProcessPart(props.part()) && props.part().name !== "subagent"}>
           <button type="button" class="button button--ghost button--icon" data-copy-skip="" aria-label={`Inspect ${summary()}`} data-tooltip="Inspect evidence" onClick={() => evidence?.open(`tool:${props.part().callID}`, props.messageID)}><Icon name="target" size={16} /></button>
         </Show>
       </header>
       <Show when={share()}>{(value) => <span class="transcript-tool__duration" style={{ "--tool-share": value().toFixed(3) }} aria-hidden="true" />}</Show>
       <Collapsible open={expanded()} id={bodyID} class="transcript-tool__body">
         <div class="transcript-tool__content">
+        <Show when={shortened()}><p class="transcript-tool__note">Read the original message for the tool input and output.</p></Show>
         <Show when={native()}>{item => <NativeCard item={item()} />}</Show>
         <Show when={appSource()} keyed>{source => {
           const current = () => currentAppSource(source, remote.state())
@@ -418,7 +481,7 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
           <p class="transcript-tool__note">Tool output was truncated on the device.</p>
         </Show>
         <Show when={shellID()}>
-          {(id) => <ShellOutputSection shellID={id()} output={props.part().shellOutput} fetch={props.part().shellOutputFetch} status={typeof props.part().structured?.status === "string" ? props.part().structured!.status as string : undefined} />}
+          {(id) => <ShellOutputSection shellID={id()} output={props.part().shellOutput} fetch={props.part().shellOutputFetch} status={shellStatus()} />}
         </Show>
         </div>
       </Collapsible>
@@ -465,7 +528,7 @@ function ToolGroupPart(props: { readonly parts: () => readonly ToolPartView[]; r
   )
 }
 
-function AssistantParts(props: { readonly parts: () => readonly AssistantPart[]; readonly messageID: string; readonly streaming: () => boolean }): JSX.Element {
+function AssistantParts(props: { readonly parts: () => readonly AssistantPart[]; readonly messageID: string; readonly shortened: boolean; readonly streaming: () => boolean }): JSX.Element {
   const groups = createMemo(() => groupAssistantParts(props.parts(), workspaceDisplay().toolCalls))
   const keys = createMemo(() => groups().map((group) => group.key))
   const group = (key: string) => groups().find((entry) => entry.key === key)!
@@ -479,13 +542,13 @@ function AssistantParts(props: { readonly parts: () => readonly AssistantPart[];
   return (
     <div class="transcript-message__parts">
       <For each={keys()}>
-        {(key) => <PartView group={() => group(key)} messageID={props.messageID} longest={longest} streaming={() => props.streaming() && keys().at(-1) === key} />}
+        {(key) => <PartView group={() => group(key)} messageID={props.messageID} shortened={props.shortened} longest={longest} streaming={() => props.streaming() && keys().at(-1) === key} />}
       </For>
     </div>
   )
 }
 
-function PartView(props: { readonly group: () => ReturnType<typeof groupAssistantParts>[number]; readonly messageID: string; readonly longest: () => number | undefined; readonly streaming: () => boolean }): JSX.Element {
+function PartView(props: { readonly group: () => ReturnType<typeof groupAssistantParts>[number]; readonly messageID: string; readonly shortened: boolean; readonly longest: () => number | undefined; readonly streaming: () => boolean }): JSX.Element {
   const parts = () => props.group().parts
   const part = () => parts()[0]!
   const reasoning = () => parts().map((item) => partText(item)).join("\n\n")
@@ -498,7 +561,7 @@ function PartView(props: { readonly group: () => ReturnType<typeof groupAssistan
   return (
     <>
       <Show when={answer()}>{text =>
-        <div class="transcript-message__text" data-streaming={props.streaming() ? "" : undefined}><Markdown text={text().text} assistant={{ messageID: props.messageID, ordinal: text().ordinal }} streaming={props.streaming()} /></div>
+        <div class="transcript-message__text" data-streaming={props.streaming() ? "" : undefined}><ReplyMarkdown text={text().text} messageID={props.messageID} ordinal={text().ordinal} shortened={props.shortened} streaming={props.streaming()} /></div>
       }</Show>
       <Show when={kind() === "reasoning"}>
         <ReasoningPart text={reasoning} parts={parts} />
@@ -570,10 +633,13 @@ function QueuedMessageActions(props: {
   </span>
 }
 
+export function agentTitle(id: string) {
+  return id.replace(/\b\w/g, letter => letter.toUpperCase())
+}
+
 export function MessageRow(props: { readonly preview?: (target: PreviewTarget) => void; readonly message: () => RemoteMessageView; readonly continued?: boolean; readonly head?: boolean }): JSX.Element {
   const kind = () => props.message().kind
   const remote = useRemote()
-  const nativeCopy = useContext(MarkdownClipboard)
   const selectedView = () => remote.state().view
   const unanswered = createMemo(() => {
     const state = remote.state()
@@ -612,11 +678,6 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
     setLinkNotice(text)
     clearTimeout(linkNoticeTimer)
     linkNoticeTimer = setTimeout(() => setLinkNotice(undefined), 2800)
-  }
-
-  const writeClipboard = async (text: string): Promise<boolean> => {
-    if (nativeCopy) return nativeCopy(text).then(() => true, () => false)
-    return copyToClipboard(text)
   }
 
   const presentFile = (data: Uint8Array, name: string, filename: string) => {
@@ -725,7 +786,7 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
   const agent = () => {
     const id = assistantOf(props.message())?.agent
     if (!id) return "YCoding"
-    return catalog()?.agents.find((option) => option.id === id)?.name ?? id.replace(/\b\w/g, (letter) => letter.toUpperCase())
+    return catalog()?.agents.find((option) => option.id === id)?.name ?? agentTitle(id)
   }
   const observation = () => {
     const message = props.message()
@@ -774,6 +835,7 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
   const imageKeys = () => display().images.map(attachmentKey)
   const fileKeys = () => display().files.map(attachmentKey)
   const oversized = () => { const message = props.message(); return message.kind === "oversized" ? message : undefined }
+  const shortened = () => assistantOf(props.message())?.shortened
   const fallbackText = () => {
     const message = props.message()
     return message.kind === "synthetic" && message.description ? message.description : systemText(message)
@@ -810,7 +872,10 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
               const file = () => display().files[Number(key.slice(0, key.indexOf(":")))]!
               return <AttachmentDownload file={file()} />
             }}</For>
-          </> : undefined} receiptLabel={receipt()?.label} receiptTitle={receiptTitle()} receipt={receipt() === undefined ? undefined : <SharedDeliveryStatus state={receipt()!.state} label={receipt()!.label} />} head={<Show when={props.head !== false}><TurnHead><span class="transcript-message__speaker">YCoding</span><Show when={agent() !== "YCoding"}><span class="transcript-message__role">/ {agent()}</span></Show><span class="transcript-message__footer">{turnDetail()}</span></TurnHead></Show>} agent={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "") ? agent() : undefined} body={<AssistantParts messageID={props.message().id} parts={() => assistantOf(props.message())?.parts ?? []} streaming={() => remote.state().view?.status === "running" && assistantOf(props.message())?.completed === undefined} />} error={<><Show when={!props.continued && assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show><Show when={!props.continued && unanswered()}><p class="transcript-message__footer" role="status">{noAnswer}</p></Show></>} fileChanges={<Show when={!props.continued && showFileChanges()}><FileChangeCard files={fileChanges} /></Show>} shellHeader={<><Icon name="terminal" size={16} /><code>{shellOf(props.message())?.command ?? ""}</code><span class="shell__status">{shellStatus(props.message())}</span></>} shellOutput={<ShellOutputSection shellID={shellOf(props.message())?.shellID ?? ""} output={shellOf(props.message())?.output} fetch={shellOf(props.message())?.outputFetch} status={shellStatus(props.message())} />} content={<>
+          </> : undefined} receiptLabel={receipt()?.label} receiptTitle={receiptTitle()} receipt={receipt() === undefined ? undefined : <SharedDeliveryStatus state={receipt()!.state} label={receipt()!.label} />} head={<Show when={props.head !== false}><TurnHead><span class="transcript-message__speaker">YCoding</span><Show when={agent() !== "YCoding"}><span class="transcript-message__role">/ {agent()}</span></Show><span class="transcript-message__footer">{turnDetail()}</span></TurnHead></Show>} agent={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "") ? agent() : undefined} body={<>
+            <AssistantParts messageID={props.message().id} shortened={!!shortened()} parts={() => assistantOf(props.message())?.parts ?? []} streaming={() => remote.state().view?.status === "running" && assistantOf(props.message())?.completed === undefined} />
+            <Show when={!props.continued && shortened()}>{reader => <ShortenedReply reader={reader()} />}</Show>
+          </>} error={<><Show when={!props.continued && assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show><Show when={!props.continued && unanswered()}><p class="transcript-message__footer" role="status">{noAnswer}</p></Show></>} fileChanges={<Show when={!props.continued && showFileChanges()}><FileChangeCard files={fileChanges} /></Show>} shellHeader={<><Icon name="terminal" size={16} /><code>{shellOf(props.message())?.command ?? ""}</code><span class="shell__status">{shellStatus(props.message())}</span></>} shellOutput={<ShellOutputSection shellID={shellOf(props.message())?.shellID ?? ""} output={shellOf(props.message())?.output} fetch={shellOf(props.message())?.outputFetch} status={shellStatus(props.message())} />} content={<>
         <Show when={(kind() === "system" || kind() === "synthetic") && !peer()}>
           <Show when={guardrail()} fallback={
           <Show when={parentAnswer(props.message())} fallback={<Show when={syntheticNotice()} fallback={<Show when={observation()} fallback={<div class="transcript-message__system"><Markdown text={fallbackText()} /></div>}>{(summary) => <details class="transcript-message__observation"><summary>{summary()}</summary><pre tabindex="0">{systemText(props.message())}</pre></details>}</Show>}>
@@ -819,7 +884,7 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
           }>{(provenance) => <details class="transcript-notice transcript-notice--waiting"><summary><Icon name="chevron-right" size={16} />{fallbackText()}</summary><DecisionProvenance provenance={provenance()} /></details>}</Show>
         </Show>
 
-      </>} parts={<Show when={oversized()}>{(message) => <MessageParts message={message()} />}</Show>} unavailable={oversizedNotice(oversized())} onRetry={oversized()?.state === "error" ? () => void remote.store.loadOversizedMessage(props.message().id) : undefined} peerLabel={peer()} peerText={systemText(props.message())} recall={<Show when={recallOf(props.message())}>{(entry) => <RecallEntryView entry={entry()} />}</Show>} lifecycle={<Show when={lifecycleOf(props.message())}>{(entry) => <LifecycleEntryView entry={entry()} />}</Show>} />
+      </>} parts={<Show when={oversized()}>{(message) => <MessageParts message={message()} automatic />}</Show>} unavailable={oversizedNotice(oversized())} onRetry={oversized()?.state === "error" ? () => void remote.store.loadOversizedMessage(props.message().id) : undefined} peerLabel={peer()} peerText={systemText(props.message())} recall={<Show when={recallOf(props.message())}>{(entry) => <RecallEntryView entry={entry()} />}</Show>} lifecycle={<Show when={lifecycleOf(props.message())}>{(entry) => <LifecycleEntryView entry={entry()} />}</Show>} />
       <Show when={linkNotice()}>{(text) => <p class="transcript-link-toast" role="status" aria-live="polite">{text()}</p>}</Show>
       <Show when={htmlOpenRequest()}>{(reference) => <div class="transcript-file-preview" role="status"><span>Open {reference().display} with the default application on the Session machine. It may be a different machine. Interactive content can access the network and local resources under that application's permissions.</span><button type="button" class="button button--ghost" disabled={htmlOpening()} onClick={openHtmlOnSessionMachine}>Open on Session machine</button><button type="button" class="button button--ghost" disabled={htmlOpening()} onClick={clearFilePreview}>Cancel</button></div>}</Show>
       <Show when={localFileRequest()}><div class="transcript-file-preview" role="status"><span>The Session file could not be read. You can choose a file on this browser device; it may be a different machine.</span><button type="button" class="button button--ghost" onClick={() => filePicker?.click()}>Choose file on this device</button><input ref={filePicker} type="file" class="visually-hidden" tabindex="-1" onChange={selectLocalFile} /></div></Show>

@@ -48,6 +48,29 @@ test("a changed file or aborted selection cannot produce a completed artifact", 
   expect(aborted).toBe(controller.signal.reason)
 })
 
+test("subscription videos: private seeks above 20 MiB and complete transfers stay inside 512 KiB reads", async () => {
+  const limit = 524288
+  const start = 20 * 1024 * 1024 + 42
+  const size = 128 * 1024 * 1024
+  const calls: number[][] = []
+  const bytes = new Uint8Array(2 * limit + 7).map((_, index) => index % 239)
+  const signal = new AbortController().signal
+  const reader = (total: number, from: number): ArtifactReader => async (offset, length, _signal, revision) => {
+    expect(revision).toBe("v3")
+    calls.push([offset, length])
+    return { size: total, revision, mime: "video/mp4", data: bytes.slice(offset - from, offset - from + length) }
+  }
+  const response = artifactResponse(reader(size, start), size, "video/mp4", `bytes=${start}-${start + bytes.length - 1}`, signal, "v3", limit)
+  expect(response.status).toBe(206)
+  expect(response.headers.get("Cache-Control")).toBe("no-store")
+  expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes)
+  expect(calls).toEqual([[start, limit], [start + limit, limit], [start + 2 * limit, 7]])
+  calls.length = 0
+  const original = await artifactBlob(reader(bytes.length, 0), "video/mp4", signal, bytes.length, "v3", limit)
+  expect(new Uint8Array(await original.arrayBuffer())).toEqual(bytes)
+  expect(calls).toEqual([[0, limit], [limit, limit], [2 * limit, 7]])
+})
+
 test("the preview worker does not intercept unrelated URLs and refuses malformed and expired requests", async () => {
   const origin = "https://browser.test"
   const request = (path: string) => streamRequest(new Request(new URL(path, origin)), origin, { get: async () => undefined })

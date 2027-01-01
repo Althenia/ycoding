@@ -26,9 +26,9 @@ test("recovery Chrome requires one new isolated profile, mock credentials and th
 
 test("withRecoveryChrome detects sandbox initialization failure from streamed stderr", async () => {
   const bin = await mkdtemp(join(tmpdir(), "ycoding-recovery-chrome-bin-"))
-  const fakeChrome = join(bin, "fake-chrome.sh")
+  const fakeChrome = join(bin, "chrome-headless-shell")
   try {
-    await writeFile(fakeChrome, "#!/bin/sh\nprintf 'Failed to ' >&2\nprintf 'initialize sandbox\\n' >&2\nexec sleep 30\n", { mode: 0o755 })
+    await writeFile(fakeChrome, "#!/bin/sh\n[ \"$1\" = --version ] && { echo \"Chromium 999.0.0.0\"; exit 0; }\nprintf 'Failed to ' >&2\nprintf 'initialize sandbox\\n' >&2\nexec sleep 30\n", { mode: 0o755 })
     const pending = Promise.withResolvers<void>()
     await rejects(
       withRecoveryChrome(fakeChrome, new URL("http://127.0.0.1:1/"), pending.promise, 5_000),

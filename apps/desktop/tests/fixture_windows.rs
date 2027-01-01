@@ -1,5 +1,38 @@
 use std::{fs, path::Path};
 
+mod fixture_guard;
+
+#[test]
+fn unconfirmed_environment_cannot_resolve_a_native_scene() {
+    if std::env::var("YCODING_TEST_ISOLATED_MACOS").as_deref() != Ok("1") {
+        assert!(std::panic::catch_unwind(fixture_guard::scene).is_err());
+    }
+}
+
+#[test]
+fn native_drivers_and_examples_require_isolation_before_appkit_or_spawn() {
+    for example in [
+        include_str!("../examples/appkit_smoke.rs"),
+        include_str!("../examples/visual_scene.rs"),
+    ] {
+        let body = example
+            .split_once("fn main() -> Result<(), String> {")
+            .unwrap()
+            .1;
+        assert!(body.trim_start().starts_with("fixture_guard::require()?;"));
+    }
+    for driver in [
+        include_str!("gpui_shell.rs"),
+        include_str!("gpui_atelier.rs"),
+        include_str!("gpui_workspace.rs"),
+        include_str!("gpui_intelligent.rs"),
+        include_str!("gpui_revamp.rs"),
+    ] {
+        assert!(driver.contains("fixture_guard::scene()"));
+        assert!(!driver.contains("examples/visual_scene"));
+    }
+}
+
 #[test]
 fn automatic_fixtures_do_not_activate_raise_or_post_input() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

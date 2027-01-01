@@ -77,10 +77,15 @@ test("each artifact kind has one viewer tab", () => {
   expect([viewerTab("markdown"), viewerTab("gif"), viewerTab("audio"), viewerTab("html"), viewerTab("archive")]).toEqual(["Notes", "Image", "Audio", "Web", "Files"])
 })
 
-test("screens 96 and 99 open as full pages and bulleted lists show their markers", async () => {
+test("screens 96 through 99 stay distinct full pages and bulleted lists show their markers", async () => {
   const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
-  expect(shell).toContain('return { screen: 96, group: "Files & results" }')
+  const changes = await Bun.file(new URL("./focus-changes.tsx", import.meta.url)).text()
+  expect(shell).toContain('if (screen === 96 || screen === 97 || screen === 98) return { screen, group: "Files & results" }')
   expect(shell).toContain('return { screen: 99, group: "Files & results" }')
+  expect(shell).toContain('<Show when={spec().screen === 96}>')
+  expect(shell).toContain('<Show when={spec().screen === 97 || spec().screen === 98}>')
+  expect(shell).toContain('<FocusChanges room={reader} page={spec().screen === 97 ? 97 : 98}')
+  expect(changes).toContain('const section = () => props.page === 97 ? "compare" : props.page === 98 ? "restore" : panelSection()')
   const sheet = await readStylesheet("../remote/ui/transcript.css")
   expect(declarationsWhere(sheet, (rule) => rule.header === ".transcript-md ul")["list-style"]).toBe("disc")
 })

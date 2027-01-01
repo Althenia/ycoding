@@ -2,7 +2,10 @@ use crate::dispatch::{Failure, Invocation};
 use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use ycoding_protocol::v5;
 
@@ -12,6 +15,7 @@ pub(crate) struct Control {
     managed: bool,
     identity: String,
     stop: Arc<WaitQueue>,
+    client_stop: AtomicBool,
     pending: Mutex<BTreeSet<(String, String)>>,
 }
 
@@ -31,10 +35,15 @@ impl Control {
             managed,
             identity: identity.source_epoch.clone(),
             stop,
+            client_stop: AtomicBool::new(false),
             pending: Mutex::new(BTreeSet::new()),
         });
         *current = Some(Arc::downgrade(&control));
         Ok(control)
+    }
+
+    pub(crate) fn client_stopped(&self) -> bool {
+        self.client_stop.load(Ordering::Acquire)
     }
 }
 
@@ -43,13 +52,14 @@ pub(crate) fn request_stop(identity: &str, target: &str) -> bool {
     else {
         return false;
     };
-    stop_for_client(&control.stop);
+    stop_for_client(&control);
     true
 }
 
-fn stop_for_client(stop: &WaitQueue) {
+fn stop_for_client(control: &Control) {
+    control.client_stop.store(true, Ordering::Release);
     tracing::info!("runtime stop requested by a client");
-    stop.wake();
+    control.stop.wake();
 }
 
 fn control(identity: &str) -> Option<Arc<Control>> {
@@ -88,7 +98,7 @@ impl ConnectionStop {
                 pending.remove(&(self.connection.clone(), request.into()))
             });
             if accepted {
-                stop_for_client(&control.stop);
+                stop_for_client(control);
             }
         }
     }
@@ -103,7 +113,7 @@ impl Drop for ConnectionStop {
                 before != pending.len()
             });
             if accepted {
-                stop_for_client(&control.stop);
+                stop_for_client(control);
             }
         }
     }

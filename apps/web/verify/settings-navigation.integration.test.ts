@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString, launchBrowser, type Page } from "./cdp"
 import { freePort } from "./free-port"
+import { element, idle, named, screen } from "./phone-connected-actions"
 
 const chrome = process.env.YCODING_WEB_CHROME
 if (!chrome) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
@@ -626,8 +627,37 @@ test("Voice & audio overview keeps one Settings heading, opens Choose a voice, a
   } finally { await page.close() }
 }, 45_000)
 
+const phoneBody = ".phone__page"
+const reader = element(".phone__scroll")
+
+async function onPhone(page: Page, id: string) {
+  await until(page, `${screen} === '${id}' && !!document.querySelector('.phone__page[aria-busy=false]')`, `phone ${id}`)
+  await idle(page)
+  expect(await page.evaluate(`!document.querySelector('.preferences') && ${reader}.scrollWidth <= ${reader}.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+}
+
 test("signed-in access destinations identify the machine, account, invitation prerequisite, pairing and recovery without mutation", async () => {
-  const page = await openSettings("#screen/64", 375, 812, true)
+  const page = await browser!.openPage()
+  try {
+    await page.setMobileViewport(375, 812)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#screen/64`)
+    for (const [number, id, label] of [
+      [64, "start", "Remote machine"], [65, "signin", "Other account"], [66, "invite", "Review invitation"],
+      [67, "pair", "All existing and future Sessions"], [68, "repair", "Choose another host"],
+    ] as const) {
+      await page.evaluate(`location.hash = 'screen/${number}'`)
+      await onPhone(page, id)
+      expect(await page.evaluate(`${element(phoneBody)}.innerText.includes(${JSON.stringify(label)})`), id).toBe(true)
+      if (number === 66) expect(await page.evaluate(`${named("Review invitation", phoneBody)}.disabled`)).toBe(true)
+      if (number === 67) expect(await page.evaluate(`!!document.querySelector('[data-pairing-card]')?.getClientRects().length`)).toBe(true)
+    }
+    expect(await page.evaluate(`!!${named("Review invitation", phoneBody)}`)).toBe(false)
+    expect(await page.evaluate(`window.remoteMutationReport().length`, decodeNumber)).toBe(0)
+  } finally { await page.close() }
+}, 30_000)
+
+test("wide signed-in access links show machine, account, invitation, pairing and recovery without mutation", async () => {
+  const page = await openSettings("#screen/64")
   try {
     for (const [screen, selector] of [[64, ".access-start"], [65, "#account-settings"], [66, "[data-invite-required]"], [67, "[data-pairing-card]"], [68, "[data-connection-recovery]"]] as const) {
       await page.evaluate(`location.hash = 'screen/${screen}'`)

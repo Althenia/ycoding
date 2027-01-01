@@ -2,9 +2,8 @@ import { For, Show, createMemo, createUniqueId, onCleanup, onMount, type JSX } f
 import { catalogKey } from "../catalog"
 import { effortLabel, footerModelName, modelSpeeds } from "./composer-logic"
 import { useRemote } from "../context"
-import { footerIdentity, footerReadiness, footerStatus, type FooterItem } from "./status-footer-model"
+import { activityDescription, footerIdentity, footerReadiness, footerStatus, type FooterItem } from "./status-footer-model"
 import { Icon } from "../../ui/icon"
-import { activityCounts } from "./team-model"
 import "./status-footer.css"
 
 export const COMMAND_PALETTE_EVENT = "ycoding:command-palette"
@@ -66,12 +65,7 @@ export function StatusFooterTail(props: StatusFooterActions & { readonly context
   const commandsID = createUniqueId()
   const status = createMemo<ReturnType<typeof footerStatus>>((previous) => props.session === false ? footerStatus(undefined, undefined) : footerStatus(remote.state().view, remote.state().team, remote.state().selectedSessionInfo?.model, previous))
   const running = () => status().tail.filter((item) => item.key === "subagents" || item.key === "shells")
-  const activity = createMemo(() => {
-    const team = remote.state().team
-    const counts = team && activityCounts(team)
-    const say = (n?: number, partial?: boolean) => n === undefined || partial && !n ? "not received" : `${partial ? "at least " : ""}${n}`
-    return `Activity · Active direct subagents: ${say(counts?.subagents, counts?.partialTasks)} · Running shells: ${say(counts?.shells, counts?.partialShells)}`
-  })
+  const activity = createMemo(() => activityDescription(remote.state().team))
   return <>
     <Show when={props.session === false ? undefined : footerReadiness(remote.state().view)}>{(item) => <Item item={item()} />}</Show>
     <For each={status().tail.filter((item) => item.key === "defer")}>{(item) => <Item item={item} />}</For>

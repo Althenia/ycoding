@@ -30,7 +30,7 @@ export function answerBlocks(messageID: string, ordinal: number, text: string): 
 
 export function answerText(view: SessionView | undefined, messageID: string, ordinal: number): string | undefined {
   const message = view?.messages.find(entry => entry.id === messageID)
-  if (message?.kind !== "assistant") return undefined
+  if (message?.kind !== "assistant" || message.shortened) return undefined
   const part = message.parts.find(entry => entry.kind === "text" && entry.ordinal === ordinal)
   return part?.kind === "text" ? part.text : undefined
 }

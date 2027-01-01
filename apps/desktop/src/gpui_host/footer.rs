@@ -1269,6 +1269,7 @@ mod tests {
             ["subagents 0", "shells 1", "Usage", "Commands"]
         );
         activity.children.push(crate::workspace::Child {
+            run: None,
             session_id: "ses_child".into(),
             title: "Inspect ledger".into(),
             status: "running".into(),

@@ -3,14 +3,21 @@ import { evidencePrompt } from "@ycoding-ai/remote/atelier"
 import type { JSX } from "solid-js"
 import { renderToString } from "solid-js/web"
 import { RemoteProvider } from "../context"
+import { readableText } from "../history-window"
 import { createRemoteHttp } from "../http"
-import { applySessionEvent, createSessionView, readMessageList, type PendingRequestView, type RemoteMessageView } from "../projection"
+import { applySessionEvent, createSessionView, readMessageList, readSnapshot, type PendingRequestView, type RemoteMessageView } from "../projection"
 import { createRemoteStore, type MutationToast, type PendingMutation } from "../store"
 import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
 import { messageCopyText, pendingTrayItems, userMessageDisplay } from "../view-model"
 import { transcriptContextMessages } from "./shell-model"
+import { collectSessionArtifacts } from "./artifact-dock-model"
 import { promptPreview } from "./transcript-rail"
 import { MiniComposer } from "./composer"
+import { evidenceHistory, evidenceReference } from "./evidence-model"
+import { answerText } from "./intelligent/answer"
+import { promptUnits, responseReason } from "./prompt-units"
+import { swimlanes } from "./timeline-model"
+import { noAnswer, transcriptRows, unansweredID } from "./transcript-rows"
 import { MessageRow, RequestCard, TranscriptActivityRow } from "./conversation"
 import { ToastLayer } from "./notifications"
 import { ReviewItemCard } from "./review-box"
@@ -32,7 +39,7 @@ function render(view: () => JSX.Element, running = false, mutations: readonly Pe
 
 const user: RemoteMessageView = { kind: "user", id: "msg_user", text: "Review the change", state: "consumed", delivery: "queue", created: 1 }
 const assistant: RemoteMessageView = { kind: "assistant", id: "msg_agent", created: 2, completed: 5, agent: "build", parts: [{ kind: "text", ordinal: 0, text: "Done" }] }
-const labels = (html: string) => [...html.matchAll(/aria-label="([^"]*)"/g)].map((match) => match[1])
+const labels = (html: string) => [...html.matchAll(/aria-label="([^"]*)"/g)].map((match) => match[1]!)
 
 for (const retry of [true, false]) test(`review outcome reserves a trailing dismiss track ${retry ? "with" : "without"} Retry`, async () => {
   const toast = { id: "review_fixture", sessionID: "ses_a", label: "Review decision", state: "failed", detail: "Restart recovery cannot be decided in the current task state" } as const
@@ -389,4 +396,386 @@ test("a tool-only turn that ends without text shows no action row", () => {
   const rows = turnRows([user, toolStep("msg_step_1", 2), toolStep("msg_step_2", 4), toolStep("msg_step_3", 6)])
   expect(rows.map(actionRows)).toEqual([0, 0, 0, 0])
   expect(rows.map(copyIcons)).toEqual([0, 0, 0, 0])
+})
+
+const generated = (name = "crane.png", digest = "a".repeat(64)) => ({
+  uri: `ycoding-attachment://sha256/${digest}`,
+  file: { name, mime: "image/png", content: { type: "managed", digest, path: `attachments/sha256/${digest.slice(0, 2)}/${digest}`, bytes: 20 * 1024 * 1024 } },
+  provider: "gpt_image", operation: "generate", width: 4096, height: 4096, transparent: true,
+})
+const imageTool = (structured: unknown, status = "completed") => ({
+  type: "tool", name: "image_gen", executed: false, id: "call_art",
+  state: { status, input: { prompt: "private-input", savePath: "/private/folder/crane.png" }, structured, content: [{ type: "text", text: "private-receipt" }] },
+})
+function imageRow(part: unknown) {
+  const messages = readMessageList({ data: [{ type: "assistant", id: "msg_art", content: [part], finish: "stop", time: { created: 2, completed: 4 } }] })
+  expect(messages).toHaveLength(1)
+  const html = turnRows(messages)[0]!
+  return { html, copy: messageCopyText(messages[0]!) }
+}
+
+test("subscription images: a completed native result survives reopen at the size boundary without copying private fields", () => {
+  const result = imageRow(imageTool({ image: generated(), export: "failed" }))
+  expect(labels(result.html)).toContain("Generated image: crane.png")
+  expect(result.html).toContain("GPT Image")
+  expect(result.html).toContain("4096 × 4096")
+  expect(result.html).toContain("Transparent")
+  expect(result.html).toContain("Couldn’t save the copy")
+  expect(result.html).not.toContain("finished without writing an answer")
+  expect([result.html, result.copy].join(" ")).not.toMatch(/private-|\/private\/|ycoding-attachment|attachments\/sha256|data:image|a{64}/)
+})
+
+test("subscription images: settled Code Mode outputs remain separate after outer failure and repeated receipts", () => {
+  const first = { id: "leaf_one", index: 0, name: "image_gen", tool: "tools.image_gen", status: "completed", structured: { image: generated() } }
+  const second = { ...first, id: "leaf_two", index: 1, structured: { image: { ...generated("teapot.png", "b".repeat(64)), operation: "edit", provider: "nano_banana", transparent: false }, export: "saved" } }
+  const data = { sessionID: "ses_a", assistantMessageID: "msg_outer", callID: "call_outer" }
+  const called = applySessionEvent(createSessionView("ses_a"), { type: "session.tool.called", data: { ...data, name: "execute", executed: false, input: { code: "private-script" } } }, 1)
+  const settled = [second, first, first].reduce((view, invocation) => applySessionEvent(view, { type: "session.tool.invocation-settled", data: { ...data, invocation } }, 2), called)
+  const failed = applySessionEvent(settled, { type: "session.tool.failed", data: { ...data, executed: false, error: { message: "Outer failure" } } }, 3)
+  const reopened = imageRow({ type: "tool", id: data.callID, name: "execute", executed: false, state: { status: "error", input: { code: "private-script" }, structured: { toolCalls: [first, second] }, error: { message: "Outer failure" } } })
+  for (const html of [turnRows(settled.messages)[0]!, turnRows(failed.messages)[0]!, reopened.html]) {
+    expect(labels(html).filter(label => label.startsWith("Generated image:") || label.startsWith("Edited image:"))).toEqual(["Generated image: crane.png", "Edited image: teapot.png"])
+    expect(html).toContain("Nano Banana")
+    expect(html).toContain("Copy saved")
+    expect(html).not.toMatch(/private-script|leaf_one|leaf_two|a{64}|b{64}/)
+  }
+})
+
+test("subscription images: forged, malformed and oversized receipts never become image or download controls", () => {
+  const original = generated()
+  const file = original.file
+  for (const image of [undefined, { ...original, uri: "https://invalid.example/private-link" }, { ...original, uri: "data:image/png;base64,AAAA" },
+    { ...original, uri: generated("other.png", "b".repeat(64)).uri }, generated("../secret.png"), generated("x\u202epng.exe"),
+    { ...original, file: { ...file, mime: "image/svg+xml" } }, { ...original, provider: "unreported" }, { ...original, operation: "preview" },
+    { ...original, width: 0 }, { ...original, height: 4097 }, { ...original, width: 8193, height: 1 }, { ...original, transparent: "true" },
+    ...[{ type: "inline" }, { bytes: file.content.bytes + 1 }, { bytes: 0 }, { path: "attachments/sha256/aa/../secret" }].map(change => ({ ...original, file: { ...file, content: { ...file.content, ...change } } })),
+  ]) {
+    const result = imageRow(imageTool({ image }))
+    expect(result.html).toContain("Image result unavailable")
+    expect(result.html).not.toMatch(/Generated image:|Download |Attach |Open image |private-link|secret|data:image/)
+  }
+})
+
+test("subscription images: progress, cancellation and refusal never treat a provisional result as completed", () => {
+  const running = imageTool({ image: generated() }, "running")
+  expect(imageRow(running).html).toContain("Creating image")
+  for (const [message, label] of [["Cancelled", "Image cancelled"], ["Image quota exceeded", "Image quota"]] as const) {
+    const result = imageRow({ ...running, state: { ...running.state, status: "error", error: { message } } })
+    expect(result.html).toContain(label)
+    expect(result.html).not.toMatch(/Generated image:|Download |Attach |Open image |[0-9]+%/)
+  }
+})
+
+test("subscription images: unrelated and provider-executed tools do not authorize managed previews", () => {
+  const tool = imageTool({ image: generated() })
+  for (const part of [{ ...tool, name: "read" }, { ...tool, executed: true }, { ...tool, executed: undefined }, { ...tool, name: "execute" }]) {
+    expect(imageRow(part).html).not.toMatch(/Generated image:|Download crane|Attach crane|Open image crane/)
+  }
+  expect(imageRow({ ...tool, name: "read" }).html).toContain("Read file")
+})
+
+test("subscription images: the history reader and Files shelf never turn an image receipt or script into text and links", () => {
+  const image = generated()
+  const direct = imageTool({ image })
+  const nested = { ...direct, name: "execute", state: { ...direct.state, input: { code: "private-script" },
+    structured: { toolCalls: [{ name: "image_gen", id: "leaf", index: 0, status: "completed", tool: "image_gen", structured: { image } }] } } }
+  for (const tool of [direct, nested]) {
+    const messages = readMessageList({ data: [{ type: "assistant", id: "msg_art", time: { created: 2, completed: 4 }, content: [
+      { type: "text", text: "[Public notes](notes/readme.md)" },
+      { ...tool, state: { ...tool.state, content: [{ type: "text", text: `[private-receipt](private/copy.png) ${image.uri}` }] } },
+    ] }] })
+    const files = collectSessionArtifacts({ sessionID: "ses_a", sessionDirectory: "/workspace", messages })
+    expect({ text: readableText(messages[0]!), paths: files.session.map(item => item.path) }).toEqual({
+      text: "[Public notes](notes/readme.md)\n\nGenerated image: crane.png", paths: ["/workspace/notes/readme.md"],
+    })
+  }
+})
+
+test("subscription images: a settled save survives Code Mode interruption without repeating it or exposing inputs", () => {
+  const invocation = { id: "leaf_save", index: 0, name: "image_gen", tool: "image_gen", status: "completed", input: { operation: "save", savePath: "private-destination" }, structured: { export: "saved" } }
+  const result = imageRow({ type: "tool", id: "outer", name: "execute", executed: false, state: { status: "error", input: { code: "private-script" },
+    structured: { toolCalls: [invocation, { id: "leaf_read", index: 1, name: "read", tool: "read", status: "error", input: { path: "private-file" } }] }, error: { message: "Interrupted" } } })
+  expect(result.html).toContain("Original image saved")
+  expect(result.html).toContain("Code Mode did not finish successfully.")
+  expect(result.html).toContain("Read")
+  expect(result.html).toContain("Failed")
+  expect(result.html).not.toMatch(/private-|leaf_read|leaf_save|Download |Attach |Open image /)
+})
+
+test("subscription images: interrupted effects and confirmed cancellations are distinct on reopen", () => {
+  const direct = imageTool({}, "error")
+  const message = "The service restarted while image_gen was running; its effect is unknown and it was not retried."
+  const result = imageRow({ ...direct, state: { ...direct.state, error: { type: "aborted", message } } })
+  expect(result.html).toContain("Image request interrupted. Check the Session before trying again.")
+  expect(result.html).not.toMatch(/Image cancelled|Download |Attach |Open image /)
+})
+
+const videoID = `vid_${"a".repeat(32)}`
+const clip = {
+  jobID: videoID, revision: 2, operation: "generate", model: "omni_flash_1_2", duration: 6, aspectRatio: "16:9", resolution: "720p", audio: true, route: "flow",
+  stage: "generating", progress: 29, estimatedCredits: 12,
+}
+const original = { artifactID: `video:${videoID}:original`, mime: "video/mp4", digest: "d".repeat(64), bytes: 134217728, width: 1280, height: 720, durationMs: 6000, audio: true }
+const poster = { artifactID: `video:${videoID}:poster`, mime: "image/jpeg", digest: "b".repeat(64), bytes: 1048576 }
+const available = { ...clip, stage: "completed", revision: 4, progress: 100, original, poster, confirmedCredits: 9, export: "failed" }
+const videoTool = (video: unknown) => ({ type: "tool", id: "video_call", name: "video_gen", executed: false, state: {
+  status: "completed", input: { operation: "generate", prompt: "private-prompt", savePath: "/private/copy.mp4" },
+  content: [{ type: "text", text: "[private-link](private/copy.mp4) https://private-link.example/signed" }], structured: { video },
+} })
+const videoLeaf = (video: unknown, id = "private-leaf", index = 0) => ({ name: "video_gen", tool: "tools.video_gen", status: "completed", id, index, structured: { video } })
+const codeVideo = (toolCalls: readonly unknown[]) => ({ ...videoTool(clip), name: "execute", state: {
+  ...videoTool(clip).state, input: { code: "private-script" }, structured: { toolCalls },
+} })
+const privateVideo = /private-|\/private\/|video:vid_|vid_[a-f0-9]{32}|d{64}|b{64}|data:video|https?:\/\/private-link/
+
+test("subscription videos: an idle Session shows the real background stage, setting, credit estimate and job cancellation", () => {
+  const row = imageRow(videoTool(clip))
+  expect(labels(row.html)).toContain("Video job")
+  for (const text of ["Generating", "29%", "Google Flow", "Omni Flash 1.2", "6 s", "16:9", "720p", "Audio on", "12 credits estimated", "Cancel video job"]) expect(row.html).toContain(text)
+  expect(row.html).not.toMatch(/finished without writing an answer|Stop this step|Download original|Play video|credits confirmed/)
+  expect(`${row.html} ${row.copy}`).not.toMatch(privateVideo)
+  expect(row.copy).toContain("Generating")
+})
+
+test("subscription videos: preflight progress is real and remains distinct from provider confirmation", () => {
+  const data = { sessionID: "ses_a", assistantMessageID: "msg_video", callID: "video_call" }
+  const called = applySessionEvent(createSessionView("ses_a"), { type: "session.tool.called", data: { ...data, name: "video_gen", executed: false, input: videoTool(clip).state.input } }, 1)
+  const prepared = applySessionEvent(called, { type: "session.tool.progress", data: { ...data, structured: { video: { ...clip, stage: "preparing", progress: undefined, estimatedCredits: 0 } } } }, 2)
+  const html = turnRows(prepared.messages)[0]!
+  for (const value of ["Preparing", "Omni Flash 1.2", "0 credits estimated", "720p", "16:9", "6 s"]) expect(html).toContain(value)
+  expect(html).not.toMatch(/\d+%|credits confirmed|private-|Play video/)
+  for (const stage of ["queued", "submitting", "downloading", "verifying", "paused"]) {
+    const state = imageRow(videoTool({ ...clip, stage, progress: undefined, estimatedCredits: undefined }))
+    expect(state.html.toLowerCase()).toContain(stage)
+    expect(state.html).not.toMatch(/\d+%|0 credits|Download original/)
+    if (stage === "paused") expect(state.html).toContain("Resume")
+  }
+})
+
+test("subscription videos: Code Mode preflight accepts only its own named progress without exposing code or provisional originals", () => {
+  const data = { sessionID: "ses_a", assistantMessageID: "msg_video", callID: "video_outer" }
+  const called = applySessionEvent(createSessionView("ses_a"), { type: "session.tool.called", data: { ...data, name: "execute", executed: false, input: { code: "private-script" } } }, 1)
+  const progress = (leaf: unknown) => applySessionEvent(called, { type: "session.tool.progress", data: { ...data,
+    structured: { toolCalls: [leaf] }, content: [{ type: "text", text: "private-message: 999 credits" }] } }, 2)
+  const nested = { ...videoLeaf({ ...clip, stage: "preparing", progress: undefined }), status: "running" }
+  const html = turnRows(progress(nested).messages)[0]!
+  expect(html).toContain("Preparing")
+  expect(html).toContain("12 credits estimated")
+  expect(html).not.toMatch(/private-|999|Download original|Play video/)
+  for (const call of [{ ...nested, tool: "fake" }, { ...nested, id: "" }, { ...nested, index: -1 }, { ...nested, structured: { video: available } }]) {
+    const result = turnRows(progress(call).messages)[0]!
+    expect(result).toContain("Video result unavailable")
+    expect(result).not.toMatch(/private-|999|Download original|Play video|Cancel video job/)
+  }
+  const unnamed = applySessionEvent(called, { type: "session.tool.progress", data: { ...data,
+    structured: nested.structured, content: [{ type: "text", text: "private-message: 999 credits" }] } }, 3)
+  expect(turnRows(unnamed.messages)[0]).not.toMatch(/private-|999|12 credits estimated|Cancel video job/)
+})
+
+test("subscription videos: completed and failed export stay separate, while unsupported Veo actions stay absent", () => {
+  for (const model of ["omni_flash_1_2", "veo_3_1_lite"]) {
+    const html = imageRow(videoTool({ ...available, model })).html
+    for (const value of ["Completed", "1280 × 720", "128.0 MiB", "9 credits confirmed", "12 credits estimated", "Play video", "Download original", "Save", "Couldn’t save the copy"]) expect(html).toContain(value)
+    expect(html.includes("Edit video")).toBe(model === "omni_flash_1_2")
+    expect(html.includes("Extend video")).toBe(model === "omni_flash_1_2")
+    expect(html).not.toMatch(privateVideo)
+    expect(html).not.toMatch(/Cancel video job|Show MCP App|autoplay|href="https:/)
+  }
+})
+
+test("subscription videos: repeated direct and nested status receipts update one job and ordered distinct children survive an outer failure", () => {
+  const chained = { ...clip, jobID: `vid_${"c".repeat(32)}`, operation: "extend", duration: 3, parentJobID: clip.jobID, stage: "queued", progress: undefined }
+  const nested = codeVideo([videoLeaf(available), videoLeaf(available), videoLeaf(chained, "private-second", 1),
+    { id: "private-image", index: 2, name: "image_gen", tool: "image_gen", status: "completed", structured: { image: generated() } },
+    { id: "private-read", index: 3, name: "read", tool: "read", status: "error", input: { path: "private-file" } }])
+  const messages = readMessageList({ data: [videoTool(clip), { ...nested, id: "outer_call", state: { ...nested.state, status: "error", error: { message: "private-error" } } }].map((part, index) => ({
+    id: `msg_v${index}`, type: "assistant", content: [part], finish: "stop", time: { created: 1 + index * 2, completed: 2 + index * 2 },
+  })) })
+  const html = turnRows(messages).join(" ")
+  expect(labels(html).filter(value => value === "Video job")).toHaveLength(2)
+  expect(labels(html)).toContain("Generated image: crane.png")
+  expect(html).toContain("Completed")
+  expect(html).toContain("+3 s")
+  expect(html).toContain("Queued")
+  expect(html).toContain("Code Mode did not finish successfully.")
+  expect(html).toContain("Failed")
+  expect(html).not.toMatch(privateVideo)
+})
+
+test("subscription videos: unsafe or provisional media never authorizes a read, playback, draft or download", () => {
+  const invalid = [undefined, {}, { ...clip, route: "acp" }, { ...clip, jobID: "vid_forged" }, { ...clip, revision: 0 }, { ...clip, model: "private-model" },
+    { ...clip, aspectRatio: "1:1" }, { ...clip, operation: "cancel" }, { ...clip, duration: 16 }, { ...clip, duration: 3.5 }, { ...clip, progress: 101 },
+    { ...clip, estimatedCredits: -1 }, { ...clip, audio: "true" }, { ...clip, stage: "external" }, { ...clip, original }, { ...clip, poster },
+    { ...clip, model: "veo_3_1_lite", operation: "edit" }, { ...clip, model: "veo_3_1_lite", operation: "reference" }, { ...clip, operation: "extend", duration: 11 },
+    { ...available, original: undefined }, { ...available, poster: { ...poster, bytes: poster.bytes + 1 } }, { ...available, poster: { ...poster, artifactID: original.artifactID } },
+    ...[{ bytes: 0 }, { bytes: original.bytes + 1 }, { height: 0 }, { width: -1 }, { durationMs: 0 }, { audio: "yes" }, { digest: "0" }, { mime: "text/html" },
+      { artifactID: "data:video/mp4;base64,private-link" }, { artifactID: `video:vid_${"b".repeat(32)}:original` }].map(change => ({ ...available, original: { ...original, ...change } }))]
+  const direct = videoTool(available)
+  for (const tool of [...invalid.map(videoTool), { ...direct, executed: true }, { ...direct, executed: undefined },
+    { ...direct, state: { ...direct.state, status: "running" } }, { ...codeVideo([videoLeaf(available)]), executed: true },
+    codeVideo([{ ...videoLeaf(available), tool: "other" }]), codeVideo([{ ...videoLeaf(available), status: "unknown" }])]) {
+    const result = imageRow(tool)
+    expect(result.html).toContain("Video result unavailable")
+    expect(result.html).not.toMatch(/Play video|Download original|Save video|Cancel video job|Show MCP App|<video/)
+    expect(`${result.html} ${result.copy}`).not.toMatch(privateVideo)
+  }
+  expect(imageRow({ ...direct, name: "read" }).html).toContain("Read file")
+})
+
+test("subscription videos: a lost response, stopped work and a failed upload never suggest a new submission", () => {
+  for (const [stage, message] of [["uncertain", "Submission uncertain"], ["interrupted", "Interrupted"], ["cancelled", "Cancelled"], ["failed", "Failed"]]) {
+    const result = imageRow(videoTool({ ...clip, stage, code: "private-error", remoteMayContinue: true }))
+    expect(result.html).toContain(message!)
+    expect(result.html).toContain("Flow may still be working and may use credits")
+    expect(result.html).not.toMatch(/Play video|Download original|Try again|Regenerate|private-|Cancel video job/)
+  }
+  const tool = videoTool(undefined)
+  for (const [message, label] of [["Flow quota exhausted: private-error", "quota"], ["its effect is unknown and it was not retried", "interrupted"], ["Upload denied: private-file", "refused"]] as const) {
+    const result = imageRow({ ...tool, state: { ...tool.state, status: "error", error: { message } } })
+    expect(result.html.toLowerCase()).toContain(label)
+    expect(result.html).not.toMatch(/private-|Play video|Cancel video job/)
+  }
+})
+
+test("subscription videos: copy, history, Files, Board and Timeline evidence omit raw prompts, paths and script receipts", () => {
+  for (const tool of [videoTool(available), codeVideo([videoLeaf(available)])]) {
+    const messages = readMessageList({ data: [{ type: "assistant", id: "msg_video", content: [tool], finish: "stop", time: { created: 2, completed: 4 } }] })
+    const units = promptUnits(messages)
+    const view = { ...createSessionView("ses_a"), messages }
+    const nodes = swimlanes({ messages, units, tasks: [], changes: [], gates: [] }).nodes
+    const entry = evidenceHistory(view, nodes).find(item => item.node.kind === "tool")
+    const files = collectSessionArtifacts({ sessionID: "ses_a", sessionDirectory: "/workspace", messages })
+    expect(responseReason(units[0]!)).toBeUndefined()
+    expect(files.session).toEqual([])
+    expect(entry?.tool).toBeUndefined()
+    for (const text of [entry?.output, readableText(messages[0]!), messageCopyText(messages[0]!), units[0]?.recent[0]?.summary]) {
+      expect(text).toContain("Completed")
+      expect(text).not.toMatch(privateVideo)
+    }
+  }
+})
+
+const plan = ["**Staged rollout**", "", "```ycoding-ui", JSON.stringify({
+  v: 2, op: "create", id: "rollout", kind: "simulator", title: "Team rollout", fallback: "120 people over 7 days",
+  inputs: [{ id: "people", type: "slider", label: "People", min: 10, max: 500, step: 10, default: 120 }],
+  nodes: [], views: [{ id: "vals", type: "values", items: ["people"] }],
+}), "```"].join("\n")
+const previewRow = (content: readonly unknown[], shortened: boolean) => ({
+  type: "assistant", id: "msg_reply", time: { created: 2, completed: 5 }, agent: "build", finish: "stop",
+  metadata: { "ycoding.shortened": shortened }, content,
+})
+const rollout = [
+  { type: "tool", id: "call_check", name: "shell", state: { status: "completed", input: {}, content: [], structured: { exit: 0 } } },
+  { type: "text", phase: "final_answer", text: plan },
+]
+
+test("shortened assistant keeps Markdown and a route to the original, not controls from a complete-looking fence", () => {
+  const complete = readSnapshot({ messages: [previewRow(rollout, false)] })!.messages
+  expect(turnRows(complete)[0]).toContain('data-block="rollout"')
+  const cached = new WeakMap<object, RemoteMessageView>()
+  const row = previewRow(rollout, true)
+  for (const oversized of [[], [row.id]]) {
+    const messages = readSnapshot({ messages: [row], oversized }, cached)!.messages
+    const html = turnRows(messages)[0]!
+    expect(html).toContain("<strong>Staged rollout</strong>")
+    expect(html).not.toContain('data-block="rollout"')
+    expect(html).not.toContain('aria-label="Reply reactions"')
+    expect(html).toMatch(/shortened/i)
+    expect(html).toContain("Read the whole message in parts")
+    expect(html).not.toContain(noAnswer)
+    expect(messageCopyText(messages[0]!)).toBe(plan)
+  }
+})
+
+test("shortened assistant cannot become a Board, Timeline, evidence or follow-up target", () => {
+  for (const shortened of [false, true]) {
+    const messages = readSnapshot({ messages: [previewRow(rollout, shortened)] })!.messages
+    const view = { ...createSessionView("ses_a"), messages }
+    const units = promptUnits(messages)
+    expect(units[0]?.shells.map(part => part.id)).toEqual(["call_check"])
+    expect(answerText(view, "msg_reply", 0)).toBe(shortened ? undefined : plan)
+    expect(units[0]?.final?.text).toBe(shortened ? undefined : plan)
+    expect(units[0]?.partial?.text).toBe(shortened ? plan : undefined)
+    if (shortened) expect(responseReason(units[0]!)).toMatch(/shortened/i)
+    const nodes = swimlanes({ messages, units, gates: [], tasks: [], changes: [] }).nodes
+    const reply = evidenceHistory(view, nodes).find(item => item.node.kind === "reply")!
+    expect(reply.node.summary).toContain("Staged rollout")
+    expect(reply.node.answer?.text).toBe(shortened ? undefined : plan)
+    expect(reply.answer?.text).toBe(shortened ? undefined : plan)
+    if (shortened) expect(evidenceReference(reply)).toBeUndefined()
+  }
+})
+
+test("shortened excerpts keep phases and tool outcomes without private, actionable or raw tool content", () => {
+  const row = previewRow([
+    { type: "text", text: "First", phase: "commentary" },
+    { type: "reasoning", text: "Private notes" },
+    { type: "tool", id: "call_check", name: "shell", state: { status: "completed", input: { command: "secret argument" },
+      structured: { exit: 0, result: "raw result" }, content: [{ type: "text", text: "raw output" }] } },
+    { type: "text", text: "**Done**", phase: "final_answer" },
+  ], true)
+  const snapshot = readSnapshot({ messages: [row], headToken: "unsafe" })!
+  expect(snapshot.headToken).toBeUndefined()
+  expect(snapshot.messages[0]).toMatchObject({ parts: [
+    { kind: "text", ordinal: 0, text: "First", phase: "commentary" },
+    { kind: "tool", name: "shell", callID: "call_check", status: "completed", structured: { exit: 0 } },
+    { kind: "text", ordinal: 1, text: "**Done**", phase: "final_answer" },
+  ] })
+  const view = { ...createSessionView("ses_a"), messages: snapshot.messages }
+  const live = applySessionEvent(view, { type: "session.tool.success", data: { assistantMessageID: row.id,
+    callID: "call_check", input: { command: "late argument" }, content: [{ type: "text", text: "late output" }] } }, 6)
+  const html = turnRows(live.messages)[0]!
+  expect(html).toMatch(/First[\s\S]*<strong>Done<\/strong>/)
+  expect(JSON.stringify([snapshot.messages, live.messages, html])).not.toMatch(/Private notes|secret argument|raw result|raw output|late argument|late output/)
+})
+
+test("shortened Markdown cannot open links, export a table or code, discover artifacts or reveal shell output", () => {
+  const text = ["**Result** [report](./reports/summary.html) [site](https://example.org)", "", "|A|B|", "|-|-|", "|1|2|", "", "```sh", "echo example", "```"].join("\n")
+  const content = [
+    { type: "tool", id: "call_check", name: "shell", state: { status: "completed", input: {}, structured: { shellID: "sh_check", exit: 0 }, content: [] } },
+    { type: "text", text, phase: "final_answer" },
+  ]
+  for (const shortened of [true, false]) {
+    const messages = readSnapshot({ messages: [previewRow(content, shortened)] })!.messages
+    const html = turnRows(messages)[0]!
+    expect(html).toContain("<strong>Result</strong>")
+    expect(html).toContain("report")
+    expect(html).toContain("site")
+    expect(html).toContain("<table")
+    expect(html).toContain("<code")
+    const controls = ['data-file-ref=', 'href="https://example.org/', 'aria-label="Copy table"', 'aria-label="Copy code"', 'aria-label="Wrap lines"']
+    expect(controls.filter(key => html.includes(key))).toEqual(shortened ? [] : controls)
+    const artifacts = collectSessionArtifacts({ sessionID: "ses_a", sessionDirectory: "/workspace/ycoding", messages })
+    expect(artifacts.session.map(item => item.path)).toEqual(shortened ? [] : ["/workspace/ycoding/reports/summary.html"])
+    const view = { ...createSessionView("ses_a"), messages }
+    const nodes = swimlanes({ messages, units: promptUnits(messages), gates: [], tasks: [], changes: [] }).nodes
+    const tool = evidenceHistory(view, nodes).find(item => item.node.id === "tool:call_check")!
+    expect(tool.exit).toBe(0)
+    expect(tool.shellID).toBe(shortened ? undefined : "sh_check")
+    if (shortened) expect(evidenceReference(tool)).toBeUndefined()
+  }
+})
+
+test("shortened assistant with no visible text is readable, not a silent model response", () => {
+  for (const finish of ["stop", "tool-calls"]) {
+    const messages = readSnapshot({ messages: [{ ...previewRow([], true), finish }] })!.messages
+    expect(unansweredID(messages, false)).toBeUndefined()
+    expect(transcriptRows(messages, []).map(row => row.id)).toEqual(["msg_reply"])
+    const html = turnRows(messages)[0]!
+    expect(html).toContain("Read the whole message in parts")
+    expect(html).not.toContain(noAnswer)
+    expect(responseReason(promptUnits(messages)[0]!)).toMatch(/shortened/i)
+  }
+})
+
+test("shortened assistant with only an oversized ID never treats a flattened tool log as authored Markdown", () => {
+  const row = { ...previewRow([{ type: "text", text: "shell __file__\n" + plan }], false), metadata: {} }
+  const cached = new WeakMap<object, RemoteMessageView>()
+  for (const oversized of [[], [row.id], []]) {
+    const messages = readSnapshot({ messages: [row], oversized }, cached)!.messages
+    const html = turnRows(messages)[0]!
+    expect(html.includes('data-block="rollout"')).toBe(!oversized.length)
+    expect(html.includes("<strong>file</strong>")).toBe(!oversized.length)
+    expect(answerText({ ...createSessionView("ses_a"), messages }, row.id, 0)).toBe(oversized.length ? undefined : "shell __file__\n" + plan)
+  }
 })

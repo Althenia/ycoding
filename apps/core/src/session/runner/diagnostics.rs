@@ -227,9 +227,7 @@ pub(super) fn record_provider_context(
             ProviderRoute::ClaudeCode
         }
         (Some("google"), "gemini", false) => ProviderRoute::GeminiApi,
-        (Some("antigravity"), "antigravity-acp" | "antigravity-interactions", _) => {
-            ProviderRoute::Antigravity
-        }
+        (Some("antigravity"), "antigravity-acp", _) => ProviderRoute::Antigravity,
         _ => return,
     };
     let cohort = route.context(context.recall, context.harness);

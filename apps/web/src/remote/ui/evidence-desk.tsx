@@ -97,9 +97,11 @@ export function EvidenceDesk(props: { readonly desk: EvidenceContextValue; reado
     if (!desk.back()) dismiss()
   }
   const attach = () => {
+    const selected = item()
     if (!desk.attach(marked())) return
+    if (props.phone) desk.focus(selected)
     window.dispatchEvent(new Event("ycoding:composer-expand"))
-    queueMicrotask(() => document.querySelector<HTMLTextAreaElement>(".composer-resident:not([inert]) .composer__input")?.focus({ preventScroll: true }))
+    queueMicrotask(() => document.querySelector<HTMLTextAreaElement>(".composer-resident:not([inert]) .composer__input, .phone-compose .composer__input:enabled")?.focus({ preventScroll: true }))
   }
   onMount(() => { if (!props.phone) host?.focus({ preventScroll: true }) })
   const contents = () => <section ref={host} tabindex="-1" autofocus={props.phone} onKeyDown={escape} aria-label={other() ? "Compare attempts" : "Recorded evidence"} class="evidence-desk" data-event={item().node.id} data-wide={expanded() ? "" : undefined}>

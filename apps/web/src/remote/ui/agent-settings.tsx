@@ -63,7 +63,7 @@ export function useAgentSettings() {
     setSaving(false)
     return outcome.status === "ok"
   }
-  return { status, save, saving, failure }
+  return { status, reading: () => query().isFetching, save, saving, failure }
 }
 
 export function AgentSettingsRows(props: {

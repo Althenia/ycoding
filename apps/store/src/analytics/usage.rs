@@ -232,7 +232,18 @@ impl UsageStageFence {
 
     pub(super) fn current(&self, store: &Client) -> bool {
         *self.epoch.lock().unwrap_or_else(|error| error.into_inner()) == self.expected_epoch
-            && self.servable(store)
+            && !store.is_fenced()
+            && store.snapshot().is_ok_and(|snapshot| {
+                self.privacy_current_in(&snapshot, store)
+                    && (snapshot
+                        .table_version::<super::facts::CursorTable>()
+                        .is_none()
+                        || matches!(
+                            super::facts::behind_floor(&snapshot, crate::usage_cells::CONSUMER),
+                            Ok(false)
+                        ))
+                    && self.source_versions.current(&snapshot)
+            })
     }
 }
 
@@ -947,6 +958,98 @@ mod tests {
         assert!(!stage.is_failed());
         assert_eq!(stage.published().unwrap().data.revision, baseline.revision);
         assert_eq!(stage.published().unwrap().data.as_of, baseline.as_of);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn stage_fence_current_rejects_source_write_while_publication_stays_servable() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([75; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        client
+            .submit(|tx| {
+                let mut delivery = super::super::state::current(tx)?;
+                delivery.valid = true;
+                tx.put::<crate::analytics::DeliveryTable>(&delivery)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let snapshot = client.snapshot().unwrap();
+        let fence = UsageStageFence {
+            delivery: UsageStageFence::capture_delivery(&snapshot, &client)
+                .unwrap()
+                .unwrap(),
+            source_versions: UsageStageFence::versions(
+                &snapshot,
+                &[crate::session::SessionTable::NAME],
+            )
+            .unwrap(),
+            epoch: Arc::new(Mutex::new(0)),
+            expected_epoch: 0,
+            price_epochs: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        drop(snapshot);
+        let mut stage = Stage::default();
+        let first = stage.begin(fence.clone()).unwrap();
+        stage.publish(&client, first).unwrap();
+        assert!(stage.published().unwrap().current(&client));
+
+        let second = stage.begin(fence.clone()).unwrap();
+        client
+            .submit(|tx| {
+                tx.put::<crate::session::SessionTable>(&crate::session::Session {
+                    id: "ses_fence".into(),
+                    project_id: "proj_fence".into(),
+                    workspace_id: None,
+                    parent_id: None,
+                    fork_session_id: None,
+                    fork_message_id: None,
+                    fork_seq: None,
+                    directory: "/project".into(),
+                    path: None,
+                    title: "renamed".into(),
+                    cost: 0.0,
+                    tokens_input: 0,
+                    tokens_output: 0,
+                    tokens_reasoning: 0,
+                    tokens_cache_read: 0,
+                    tokens_cache_write: 0,
+                    revert: None,
+                    permission: None,
+                    autonomy: None,
+                    autonomy_revision: 0,
+                    orchestration_revision: 0,
+                    agent: None,
+                    model: None,
+                    profile_binding: None,
+                    daybreak: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_archived: None,
+                    time_removed: None,
+                    time_active: None,
+                    time_pinned: None,
+                    time_suspended: None,
+                    usage_pruned_through: None,
+                    origin: None,
+                    scope: "bound".into(),
+                })
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(fence.servable(&client));
+        assert!(!fence.current(&client));
+        assert!(matches!(
+            stage.publish(&client, second),
+            Err(Error::Unavailable)
+        ));
+        assert!(stage.published().unwrap().current(&client));
         store.shutdown().unwrap();
     }
 }

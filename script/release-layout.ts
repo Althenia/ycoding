@@ -43,7 +43,7 @@ export function predatesLinuxRelease(version: string) {
 }
 
 export function includesLinuxArchive(version: string) {
-  if (["0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7"].includes(version) || predatesLinuxRelease(version)) return false
+  if (["0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8"].includes(version) || predatesLinuxRelease(version)) return false
   const level = layoutLevel(version)
   const minor = Number(version.split(".")[1])
   return level === 16 && (!version.startsWith("0.") || minor <= 6 || minor >= 17)

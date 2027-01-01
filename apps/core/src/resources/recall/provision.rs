@@ -376,7 +376,7 @@ pub(super) async fn provision_for(
         return Ok(dir);
     }
     let fail = |e: &dyn std::fmt::Display| Error::Provision(e.to_string());
-    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = crate::exec::http_client_builder()
         .use_rustls_default()
         .build()

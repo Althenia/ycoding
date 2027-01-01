@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { accountedTask } from "../../../test/usage-fixture"
-import { createTeamShellReader, type TeamShellOutput, appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, isDeferredQuestion, taskStateLabel, teamShellCommand, shellOwnerLabel, teamActiveCount, teamActivityLabel, runningExecution, formatCacheHit, formatElapsed, isManagedSubagent, pinAction, shellRows, siblingTargets, taskRows, usageSlots, TEAM_SHELL_OUTPUT_TAIL_LIMIT, blockedSubagentMembers, liveSwarmState, swarmCounts, swarmIndex, swarmSummary, teamSwarmMembers, type SwarmMember, type TeamSubagent } from "./team-model"
+import { createTeamShellReader, type TeamShellOutput, appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, isDeferredQuestion, taskStateLabel, teamShellCommand, shellOwnerLabel, teamActiveCount, teamActivityLabel, runningExecution, formatCacheHit, formatElapsed, isManagedSubagent, pinAction, shellRows, siblingTargets, taskRows, usageSlots, TEAM_SHELL_OUTPUT_TAIL_LIMIT, blockedSubagentMembers, liveSwarmState, swarmColumn, swarmCounts, swarmIndex, swarmStatusRow, swarmSummary, teamSwarmMembers, type SwarmMember, type TeamSubagent } from "./team-model"
 
 const task = (id: string, state: TeamSubagent["state"], updatedAt: number): TeamSubagent => ({
   sessionID: id, parentID: "ses_root", agent: "omoikane", description: `Review ${id}`, state, revision: 1,
@@ -33,6 +33,23 @@ test("only managed child Sessions hide the composer; BTW and roots keep it", () 
   expect(isManagedSubagent({ parentID: "ses_root", agent: undefined })).toBe(true)
   expect(isManagedSubagent({ parentID: "ses_root", agent: "btw" })).toBe(false)
   expect(isManagedSubagent({ agent: "omoikane" })).toBe(false)
+})
+
+test("a paused child stays active without contributing to running, waiting or finished totals", () => {
+  const paused = task("ses_paused", "paused", 3_000)
+  const live = task("ses_live", "running", 4_000)
+  const data = { status: "ready", shellStatus: "ready", rootID: "ses_root", shells: [], tasks: [live, paused] } as const
+  expect(taskStateLabel(paused)).toBe("paused")
+  expect(taskRows(data.tasks)).toEqual(["section:active", "ses_paused", "ses_live"])
+  expect(teamActiveCount(data)).toBe(2)
+  expect(runningExecution(data).tasks).toEqual([live])
+  expect(canAnswerSubagent(paused)).toBe(false)
+  const members = teamSwarmMembers(data)
+  expect(members.map(member => member.state)).toEqual([undefined, "running", "paused"])
+  expect(swarmColumn(paused.state)).toBe("active")
+  const counts = swarmCounts(members)
+  expect(counts).toMatchObject({ running: 1, waiting: 0, finished: 0 })
+  expect(swarmStatusRow(counts).active).toBe(2)
 })
 
 test("a supervising owner stays unfinished with a literal state label and a cancel action", () => {

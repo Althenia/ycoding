@@ -301,7 +301,7 @@ impl Endpoint {
 }
 
 fn http_client() -> Result<cyper::Client, Error> {
-    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     cyper::Client::builder()
         .use_rustls_default()
         .redirect(cyper::redirect::Policy::none())

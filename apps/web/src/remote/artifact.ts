@@ -152,11 +152,13 @@ export async function artifactBlob(
   signal: AbortSignal,
   size: number,
   expectedRevision?: string,
+  maxRead = chunkSize,
 ) {
+  if (!Number.isSafeInteger(maxRead) || maxRead < 1 || maxRead > chunkSize) throw new Error("Invalid artifact range limit")
   const parts: Uint8Array<ArrayBuffer>[] = []
   let activeRevision = expectedRevision
-  for (let offset = 0; offset < size; offset += chunkSize) {
-    const length = Math.min(chunkSize, size - offset)
+  for (let offset = 0; offset < size; offset += maxRead) {
+    const length = Math.min(maxRead, size - offset)
     const part = await verifiedChunk(read, offset, length, signal, size, activeRevision)
     activeRevision = part.revision
     parts.push(Uint8Array.from(part.data))
@@ -185,7 +187,9 @@ export function artifactResponse(
   range: string | null,
   signal: AbortSignal,
   expectedRevision?: string,
+  maxRead = chunkSize,
 ) {
+  if (!Number.isSafeInteger(maxRead) || maxRead < 1 || maxRead > chunkSize) throw new Error("Invalid artifact range limit")
   const bytes = artifactRange(range, size)
   if (!bytes) return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${size}` } })
   const controller = new AbortController()
@@ -196,7 +200,7 @@ export function artifactResponse(
     async pull(stream) {
       cancel.throwIfAborted()
       if (offset === bytes.end) return stream.close()
-      const length = Math.min(chunkSize, bytes.end - offset)
+      const length = Math.min(maxRead, bytes.end - offset)
       const piece = await verifiedChunk(read, offset, length, cancel, size, activeRevision)
       activeRevision = piece.revision
       stream.enqueue(piece.data)

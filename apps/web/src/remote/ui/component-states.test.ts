@@ -388,7 +388,7 @@ describe("component-states model (screens 130-135)", () => {
     expect(writes).toEqual(["Compact"])
   })
 
-  test("#131 maps text-size range indices strictly and keeps live #132/#134 readouts free of mock state switches and names the sample ones as examples", () => {
+  test("#131 maps text-size range indices strictly and keeps live #132/#134 readouts free of staged faults, delivery receipts and progress changes", () => {
     expect(COMPONENT_TEXT_SIZES).toEqual(["Small", "Default", "Large"])
     expect(textSizeFromRangeIndex(0)).toBe("Small")
     expect(textSizeFromRangeIndex(1)).toBe("Default")
@@ -414,10 +414,11 @@ describe("component-states model (screens 130-135)", () => {
     expect(source).toContain('aria-label="Live composer state"')
     expect(source).toContain('data-action="retry-held-send"')
     expect(source).toContain('data-action="dismiss-held-send"')
-    expect(source).toContain('aria-label="Example recovery state"')
-    expect(source).toContain('aria-label="Example composer state"')
-    expect(source).toContain("Sample states. They do not describe this connection.")
-    expect(source).toContain("Sample states. Nothing here is sent.")
+    for (const label of ["Example recovery state", "Example composer state", "Sample states.", "Example progress", "Work started.", "Nothing was deleted.", "One file attached: notes.md"]) {
+      expect(source).not.toContain(label)
+    }
+    expect(source).toContain('aria-label="Live context usage"')
+    expect(source).toContain('data-action="undo-density-pref"')
   })
 
   test("v3 full-page suite shell renders searchable left rail, removes helper prose and number prefixes, and defines cyan/rose tokens", () => {
@@ -472,10 +473,11 @@ describe("component-states model (screens 130-135)", () => {
   })
 })
 
-test("the auto-save preference is the shared switch, not an On button", async () => {
+test("the launch preference uses the shared switch without a pretend auto-save setting", async () => {
   const source = await Bun.file(new URL("./component-states.tsx", import.meta.url)).text()
   expect(source).not.toContain('{autoSave() ? "On" : "Off"}')
-  expect(source).toContain('<SwitchControl label="Auto-save drafts"')
+  expect(source).not.toContain("Auto-save drafts")
+  expect(source).toContain('<SwitchControl label="Side panel at launch"')
 })
 
 test("component pages rail matches the Find a page rail: page icons, placeholder and no in-content All pages bar title", async () => {

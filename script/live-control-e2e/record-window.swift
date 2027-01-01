@@ -62,6 +62,7 @@ final class Termination: @unchecked Sendable {
 @main
 struct RecordWindow {
     static func main() async throws {
+        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else { exit(77) }
         let arguments = CommandLine.arguments
         guard arguments.count == 4, let pid = Int32(arguments[1]), let seconds = Double(arguments[2]) else {
             FileHandle.standardError.write(Data("Usage: record-window <owner pid> <max seconds> <output.mov>\n".utf8))

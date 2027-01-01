@@ -523,6 +523,7 @@ pub struct Team {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TeamChild {
     pub session_id: String,
+    pub run: Option<u64>,
     pub title: String,
     pub status: String,
     pub agent: Option<String>,
@@ -542,6 +543,7 @@ impl From<crate::workspace::Child> for TeamChild {
     fn from(child: crate::workspace::Child) -> Self {
         Self {
             session_id: child.session_id,
+            run: child.run,
             title: child.title,
             status: child.status,
             agent: child.agent,
@@ -2279,6 +2281,15 @@ pub struct ModelItem {
     pub speed: Option<ModelSpeed>,
 }
 
+impl ModelItem {
+    pub(crate) fn variant_only(&self) -> bool {
+        self.identity.provider_id == "antigravity"
+            && !self.enabled
+            && self.profiles.is_empty()
+            && !self.variants.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelSpeed {
     pub base: String,
@@ -3020,6 +3031,7 @@ pub enum Intent {
     },
     SubagentMessage {
         revision: u64,
+        run: u64,
         master_id: String,
         child_id: String,
         created: Option<u64>,
@@ -3029,6 +3041,7 @@ pub enum Intent {
     },
     SubagentResume {
         revision: u64,
+        run: u64,
         master_id: String,
         child_id: String,
         created: Option<u64>,

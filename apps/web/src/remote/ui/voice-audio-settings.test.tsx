@@ -93,6 +93,51 @@ test("when server voice is not ready Voice Lab shows only the configured provide
   expect(html).toContain('aria-disabled="true"')
 })
 
+test("Voice Lab names a missing saved service without offering it, previewing it or saving a substitute", async () => {
+  const module = await import("./voice-audio-settings")
+  const preference = await import("../voice-preference")
+  const saved = { ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime" } as const
+  const google = { provider: "google", model: "Live", label: "Studio", token: "a".repeat(64), selected: true } as const
+  for (const choices of [[], [google]]) {
+    const html = renderToString(() => module.VoiceAudioPanel({
+      initial: saved,
+      readiness: { ready: choices.length > 0, enabled: true, configured: true, choice: "geminiLive", voiceRoutes: { choices } },
+      onClose: () => undefined,
+      onSaved: () => { throw new Error("Opening a voice draft must not save it") },
+    }))
+    const source = html.match(/<select id="voice-lab-source"[^>]*>(.*?)<\/select>/s)?.[1]
+    expect(source).toMatch(/<option [^>]*value="openaiRealtime"[^>]*disabled[^>]*>OpenAI Realtime unavailable<\/option>/)
+    expect(source).toContain('value="device"')
+    expect(source?.includes('value="geminiLive"')).toBe(choices.length > 0)
+    expect(html).toMatch(/aria-label="Play sample"[^>]*aria-disabled="true"/)
+    expect(html).toMatch(/class="voice-lab__save"[^>]*disabled/)
+    expect(html).not.toContain(google.token)
+    expect(html).toContain("vesper · Direct")
+  }
+})
+
+test("Voice Lab keeps the offered service selectable and gates a replaced account without inventing a missing service", async () => {
+  const module = await import("./voice-audio-settings")
+  const preference = await import("../voice-preference")
+  const google = { provider: "google", model: "Live", label: "Studio", token: "a".repeat(64), selected: true } as const
+  for (const routeToken of [google.token, "b".repeat(64)]) {
+    const html = renderToString(() => module.VoiceAudioPanel({
+      initial: { ...preference.defaultVoicePreferences, routeToken },
+      readiness: { ready: true, enabled: true, configured: true, choice: "geminiLive", voiceRoutes: { choices: [google] } },
+      onClose: () => undefined,
+      onSaved: () => undefined,
+    }))
+    const source = html.match(/<select id="voice-lab-source"[^>]*>(.*?)<\/select>/s)?.[1]
+    expect(source?.match(/value="geminiLive"/g)).toHaveLength(1)
+    expect(source).not.toContain("unavailable")
+    expect(source).not.toContain("disabled")
+    expect(html.includes('aria-label="Voice account"')).toBe(true)
+    expect(/aria-label="Play sample"[^>]*aria-disabled="true"/.test(html)).toBe(routeToken !== google.token)
+    expect(/class="voice-lab__save"[^>]*disabled/.test(html)).toBe(routeToken !== google.token)
+    expect(html).not.toContain(routeToken)
+  }
+})
+
 test("until the machine reports voice readiness a cloud source shows the check and stays disabled, with no stored profile offered", async () => {
   const module = await import("./voice-audio-settings")
   const preference = await import("../voice-preference")
@@ -276,6 +321,14 @@ test("cloudPreviewIssue rejects unready or provider-mismatched runtimes and allo
     choice: "openaiRealtime",
     profile: "work-openai",
   })).toBeUndefined()
+})
+
+test("an empty directory keeps the machine's setup instructions separate from the unavailable browser preference", async () => {
+  const module = await import("./voice-audio-settings")
+  const setupIssue = "Voice is off. Set voice.enable to true and voice.openai.profile to an API-key profile in ycoding.json."
+  const off = { ready: false, enabled: false, configured: false, choice: "openaiRealtime", provider: "openai", setupIssue } as const
+  expect(module.cloudPreviewIssue("geminiLive", { ...off, voiceRoutes: { choices: [] } })).toBe(setupIssue)
+  expect(module.cloudPreviewIssue("geminiLive", off)).toContain("voice.google.profile")
 })
 
 test("createVoicePreviewEngine honors injected readiness and refuses provider mismatch before calling startVoice", async () => {
@@ -700,7 +753,7 @@ test("createVoicePreviewController blocks stale profile and machine retries, can
 
   await createRoot(async (dispose) => {
     try {
-      const [draft] = createSignal<import("../voice-preference").VoicePreferences>(preference.defaultVoicePreferences)
+      const [draft] = createSignal(preference.defaultVoicePreferences)
       const [readiness, setReadiness] = createSignal<import("../voice-preference").VoiceReadiness | undefined>(personal)
       const [moment] = createSignal<import("../voice-audition").CueMoment>("listen")
       const controller = module.createVoicePreviewController({

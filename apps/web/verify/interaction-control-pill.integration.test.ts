@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createServer, type ViteDevServer } from "vite"
 import { decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString, launchBrowser, type Page } from "./cdp"
+import { idle, typeText } from "./phone-connected-actions"
 
 const chrome = process.env.YCODING_WEB_CHROME
 if (!chrome) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
@@ -47,10 +48,10 @@ async function wait(page: Page, condition: string, ms = 4000) {
   await page.evaluate(`new Promise((resolve, reject) => { const until = performance.now() + ${ms}; const check = () => { if (${condition}) return resolve(true); if (performance.now() >= until) return reject(new Error(${JSON.stringify(`Timed out waiting for ${condition}`)})); setTimeout(check, 20) }; check() })`)
 }
 
-async function open(width: number, height = 900) {
+async function open(width: number, height = 900, query = "") {
   const page = await browser!.openPage()
   await page.setViewport(width, height)
-  await page.navigate(`${origin}/verify/remote.html?interaction=1`)
+  await page.navigate(`${origin}/verify/remote.html?interaction=1${query}`)
   await wait(page, `window.interactionFixture !== undefined && requestLog.some(call => call.operation === 'session.interaction.status')`, 20_000)
   return page
 }
@@ -156,6 +157,48 @@ test("the compact pill stays 302 by 46 with a one-line status inside it", async 
     await settled(page)
     const shown = await page.evaluate(layout, decodeLayout)
     expect(shown).toMatchObject({ width: 302, height: 46, lines: 1, wrap: "nowrap", outside: [] })
+  } finally { await page.close() }
+}, 30_000)
+
+test("phone control keeps touch targets clear, discloses the full step and gives a sheet exclusive focus and taps", async () => {
+  const page = await open(320, 568)
+  try {
+    await page.setCoarsePointer(true)
+    await page.setReducedMotion(true)
+    await wait(page, `document.querySelector('main.phone[data-phone-screen="focus"]') !== null`)
+    expect(await page.evaluate(`document.querySelector(${JSON.stringify(pill)}) === null`, decodeBoolean)).toBe(true)
+    await grant(page, chromeGrant("active", { label: "Selected Chrome tab · ตรวจสอบงานในหน้าต่างนี้" }))
+    await settled(page)
+    expect(await page.evaluate(`(() => {
+      const control = document.querySelector(${JSON.stringify(pill)})
+      return [...control.querySelectorAll('button, input')].filter(item => {
+        const box = item.getBoundingClientRect()
+        return box.width < 44 || box.height < 44 || !item.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
+      }).map(item => item.getAttribute('aria-label'))
+    })()`, decodeArray(decodeString))).toEqual([])
+    const details = 'button[aria-label="Live control details"]'
+    const button = `document.querySelector(${JSON.stringify(details)})`
+    await realClick(page, details)
+    await wait(page, `${button}.getAttribute('aria-expanded') === 'true'`)
+    expect(await page.evaluate(`document.getElementById(${button}.getAttribute('aria-controls')).innerText`, decodeString)).toContain("ตรวจสอบงานในหน้าต่างนี้")
+    expect(await page.evaluate(`document.getElementById(${button}.getAttribute('aria-controls')).innerText`, decodeString)).toContain("Parallel jobs slider highlighted")
+    await realClick(page, details)
+    expect(await page.evaluate(`requestLog.some(call => call.operation === 'session.interaction.preview')`, decodeBoolean)).toBe(false)
+    const bounds = await page.evaluate(boxOf(stop), decodeBox)
+    await page.pressKey("k", "KeyK", 75, undefined, 2)
+    await wait(page, `document.querySelector('dialog[open]')?.contains(document.activeElement)`)
+    await page.pressKey("Tab", "Tab", 9)
+    expect(await page.evaluate(`document.querySelector('dialog[open]').contains(document.activeElement)`, decodeBoolean)).toBe(true)
+    await page.touch("touchStart", bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+    await page.touch("touchEnd")
+    if (await page.evaluate(`document.querySelector('dialog[open]') !== null`, decodeBoolean)) await page.pressEscape()
+    await wait(page, `!document.querySelector('dialog[open]')`)
+    expect(await page.evaluate(`${stopRequests}.length`, decodeNumber)).toBe(0)
+    await expectUrgentControlsReachable(page)
+    await page.touch("touchStart", bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+    await page.touch("touchEnd")
+    await wait(page, `${stopRequests}.length === 1`)
+    expect(await page.evaluate(`${stopRequests}.map(call => call.input)`)).toEqual([{ generation }])
   } finally { await page.close() }
 }, 30_000)
 
@@ -371,6 +414,156 @@ test("a preview frame that arrives late for the grant before a target change nev
 }, 30_000)
 
 const anchorKeys = `Object.keys(localStorage).filter(key => key.startsWith("ycoding.live-control.anchor.v1:"))`
+const idleField = `document.querySelector('.interaction-idle input[aria-label="Ask YCoding"]')`
+const controlWrites = `requestLog.filter(call => call.operation.startsWith('session.interaction.') && call.operation !== 'session.interaction.status')`
+
+for (const [id, width, theme, expectedCenter] of [[31, 1363, "dark", 681.5], [43, 950, "light", 433], [48, 815, "dark", 298]] as const) {
+  test(`#${id} centers the idle pill below notices and keeps moves, focus and actions in bounds at ${width}px`, async () => {
+    const page = await open(width, 816, `&view=chat&gates=none&theme=${theme}&telemetryConsent=undecided#screen/${id}`)
+    const inspect = `(() => {
+      const node = document.querySelector('.interaction-idle')
+      const box = node.getBoundingClientRect()
+      const panel = document.querySelector('#session-companion-panel:not([inert])[data-mode="docked"][data-expanded="false"][data-collapsed="false"]')
+      const panelRect = panel?.getBoundingClientRect()
+      const edge = panel?.getAttribute('data-edge')
+      const clearOfPanel = !panelRect || box.right <= panelRect.left - 8 || box.left >= panelRect.right + 8
+      const desiredCenter = panelRect && edge === 'right'
+        ? Math.min(innerWidth / 2, Math.floor(panelRect.left) - 8 - box.width / 2)
+        : panelRect && edge === 'left'
+          ? Math.max(innerWidth / 2, Math.ceil(panelRect.right) + 8 + box.width / 2)
+          : innerWidth / 2
+      const upper = Math.max(...[...document.querySelectorAll('.app__head, .telemetry-consent')].map(el => el.getBoundingClientRect().bottom))
+      const lower = Math.min(...[...document.querySelectorAll('.composer-resident,#checkBar')].filter(el => el.getClientRects().length).map(el => el.getBoundingClientRect().top))
+      const missed = [...node.querySelectorAll('input,button')].filter(el => {
+        const r = el.getBoundingClientRect()
+        return r.left < box.left || r.right > box.right || r.top < box.top || r.bottom > box.bottom || !el.contains(document.elementFromPoint(r.x + r.width / 2,r.y + r.height / 2))
+      })
+      return [box.width, box.height, box.x + box.width/2, desiredCenter, box.top, clearOfPanel && box.top >= upper, box.bottom <= lower, missed.length, !!node.querySelector('.interaction-pill__skin')]
+    })()`
+    try {
+      await page.evaluate(`localStorage.clear()`)
+      await wait(page, `!!${idleField} && !!document.querySelector('.telemetry-consent')`)
+      await page.setReducedMotion(id !== 31)
+      await idle(page)
+      const home = await page.evaluate(boxOf('.interaction-idle'), decodeBox)
+      expect(await page.evaluate(inspect)).toEqual([302, 46, expectedCenter, expectedCenter, home.y, true, true, 0, true])
+      await page.evaluate(`document.querySelector('.interaction-idle button[aria-label="Close Live Control"]').focus()`)
+      await page.pressKey("ArrowDown", "ArrowDown", 40, undefined, 9)
+      await idle(page)
+      expect(await page.evaluate(inspect)).toEqual([302, 46, expectedCenter, expectedCenter, home.y + 16, true, true, 0, true])
+      await page.pressKey("Home", "Home", 36, undefined, 9)
+      await idle(page)
+      expect(await page.evaluate(boxOf('.interaction-idle'), decodeBox)).toEqual(home)
+      const at = { x: home.x + 6, y: home.y + 21 }
+      const drag = await dragTo(page, at, 82, 72)
+      await page.pressEscape()
+      await drag.release()
+      await idle(page)
+      expect(await page.evaluate(boxOf('.interaction-idle'), decodeBox)).toEqual(home)
+      await (await dragTo(page, at, 230, 410)).release()
+      await idle(page)
+      expect(await page.evaluate(`${anchorKeys}.length`)).toBe(1)
+      await page.setViewport(816, 720)
+      await page.evaluate(`document.documentElement.style.fontSize = '150%'`)
+      await idle(page)
+      expect(await page.evaluate(`${inspect}.slice(5)`)).toEqual([true, true, 0, true])
+      expect(await page.evaluate(`getComputedStyle(${idleField}).fontSize`)).not.toBe("13px")
+      await page.evaluate(`document.querySelector('.interaction-idle button[aria-label="Close Live Control"]').focus()`)
+      await page.pressKey("Home", "Home", 36, undefined, 9)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await wait(page, `!${idleField}`)
+      expect(await page.evaluate(`${anchorKeys}.length`)).toBe(0)
+      expect(await page.evaluate(controlWrites)).toEqual([])
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+    } finally { await page.close() }
+  }, 40_000)
+}
+
+for (const id of [32, 33] as const) {
+  for (const [width, height] of [[950, 816], [1363, 936]] as const) {
+    test(`#${id} keeps Close Live Control clear of the companion panel handle at ${width}px`, async () => {
+      const page = await open(width, height, `&view=chat&gates=none&theme=dark&telemetryConsent=undecided#screen/${id}`)
+      try {
+        await page.evaluate(`localStorage.clear()`)
+        await wait(page, `!!${idleField} && !!document.querySelector('[aria-label="Move Session companion panel"]')`)
+        await idle(page)
+        const result = await page.evaluate(`(() => {
+          const pill = document.querySelector('.interaction-idle')?.getBoundingClientRect()
+          const close = document.querySelector('.interaction-idle button[aria-label="Close Live Control"]')
+          const cr = close?.getBoundingClientRect()
+          const panel = document.querySelector('#session-companion-panel:not([inert])')?.getBoundingClientRect()
+          const handle = document.querySelector('[aria-label="Move Session companion panel"]')
+          const hr = handle?.getBoundingClientRect()
+          const overlap = Boolean(pill && panel && !(pill.right <= panel.left || pill.left >= panel.right || pill.bottom <= panel.top || pill.top >= panel.bottom))
+          const closeHit = Boolean(cr && close?.contains(document.elementFromPoint(cr.x + cr.width / 2, cr.y + cr.height / 2)))
+          const handleHit = Boolean(hr && handle?.contains(document.elementFromPoint(hr.x + hr.width / 2, hr.y + hr.height / 2)))
+          return { overlap, closeHit, handleHit }
+        })()`)
+        expect(result).toEqual({ overlap: false, closeHit: true, handleHit: true })
+        expect(await page.evaluate(controlWrites)).toEqual([])
+        expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+      } finally { await page.close() }
+    }, 30_000)
+  }
+}
+
+for (const result of ["ok", "failed", "unknown"] as const) {
+  test(`an idle question waits for its own ${result} receipt without resending or replacing the composer draft`, async () => {
+    const page = await open(1363, 936, "&view=chat&gates=none&promptOutcome=hold#screen/31")
+    const field = 'textarea.composer__input'
+    const question = 'When is the review?'
+    const requests = `window.remoteMutationReport().filter(row => row.operation === 'session.prompt')`
+    const note = `document.querySelector('.interaction-idle [role=status]').textContent`
+    try {
+      await wait(page, `!!${idleField} && !!document.querySelector('${field}:enabled')`)
+      await page.evaluate(`document.querySelector('${field}').focus()`)
+      await typeText(page, "Unrelated draft")
+      await page.evaluate(`${idleField}.focus()`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      expect(await page.evaluate(requests)).toEqual([])
+      await typeText(page, question)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await wait(page, `${requests}.length > 0`)
+      expect(await page.evaluate(`[${idleField}.value, ${note}, ${idleField}.form.querySelector('button[type=submit]').disabled]`)).toEqual([question, "Sending…", true])
+      await page.evaluate(`window.remoteReleasePrompt('${result}')`)
+      await wait(page, `${note} !== 'Sending…'`)
+      expect(await page.evaluate(`[${idleField}.value, ${note}, document.querySelector('${field}').value]`)).toEqual([
+        result === "ok" ? "" : question,
+        result === "ok" ? "Sent to this Session." : result === "failed" ? "Not sent. Your text is kept." : "Outcome unknown. Check this Session before retrying.",
+        "Unrelated draft",
+      ])
+      if (result === "unknown") await page.pressKey("Enter", "Enter", 13, "\r")
+      expect(await page.evaluate(`${requests}.map(r => [r.input.text, r.input.delivery])`)).toEqual([[question, "steer"]])
+      expect(await page.evaluate(`window.remoteDeviceRequests.filter(row => row.operation === 'session.prompt').map(row => row.sessionID)`)).toEqual(["ses_fixture"])
+      expect(await page.evaluate(controlWrites)).toEqual([])
+    } finally { await page.close() }
+  }, 40_000)
+}
+test("an unmatched admission cannot settle the idle question; its own late admission clears an unknown outcome once", async () => {
+  const page = await open(950, 816, "&view=chat&gates=none&promptOutcome=hold#screen/31")
+  const question = "Keep my message"
+  const note = `document.querySelector('.interaction-idle [role=status]').textContent`
+  const sent = `window.remoteMutationReport().filter(row => row.operation === 'session.prompt')`
+  try {
+    await wait(page, `!!${idleField}`)
+    await page.evaluate(`${idleField}.focus()`)
+    await typeText(page, question)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await wait(page, `${sent}.length === 1`)
+    const admit = (id: string) => `window.remoteEmit({type: 'session.input.admitted', data: { sessionID:'ses_fixture', inputID: ${id}, input: { type:'user',delivery:'steer',data:{text:${JSON.stringify(question)}}} } })`
+    await page.evaluate(admit("'msg_other'"))
+    await idle(page)
+    expect(await page.evaluate(`[${idleField}.value, ${note}]`)).toEqual([question, "Sending…"])
+    await page.evaluate(`window.remoteReleasePrompt('unknown')`)
+    await wait(page, `${note}.startsWith('Outcome unknown')`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await page.evaluate(admit(`${sent}[0].input.id`))
+    await wait(page, `${note} === 'Sent to this Session.'`)
+    expect(await page.evaluate(`[${idleField}.value, ${sent}.length, ${controlWrites}.length]`)).toEqual(["", 1, 0])
+  } finally { await page.close() }
+}, 40_000)
+
 const pillCentre = `(() => { const box = document.querySelector(${JSON.stringify(pill)}).getBoundingClientRect(); return { x: box.x + box.width / 2, y: box.y, bottom: box.bottom, width: box.width, height: box.height } })()`
 
 function decodeCentre(value: unknown) {

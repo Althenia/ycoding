@@ -1,7 +1,15 @@
 import { RemoteLimits } from "@ycoding-ai/remote"
+import type { RemoteStoreState } from "../store"
 import { previewImageMime } from "./transcript-links"
 
-export type ComposerAttachment = { readonly id: string; readonly name: string; readonly size: number; readonly mime: string; readonly uri: string }
+export type ComposerAttachment = { readonly id: string; readonly name: string; readonly size: number; readonly mime: string; readonly uri: string; readonly generated?: { readonly scope: string; readonly preview: Blob } }
+
+export function imageDraftScope(state: RemoteStoreState) {
+  const view = state.view
+  if (!state.activeDeviceID || !view || !view.sourceEpoch || view.id !== state.activeSessionID || state.live?.sessionID !== view.id ||
+    !state.live.verified || state.live.status !== "live" || state.transport.kind !== "open" || state.connection.kind !== "connected") return undefined
+  return JSON.stringify([state.owner?.id, state.activeDeviceID, state.generation, view.id, view.sourceEpoch])
+}
 
 export function attachmentCapacitySummary(files: readonly { readonly size: number }[]): string {
   const mib = 1024 * 1024

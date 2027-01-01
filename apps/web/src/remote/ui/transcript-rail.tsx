@@ -69,7 +69,7 @@ export function sameSet(previous: ReadonlySet<string>, next: ReadonlySet<string>
   return previous.size === next.size && [...next].every((id) => previous.has(id))
 }
 
-export const pillObstacles = "button, a[href], input, select, textarea, summary, .request__actions, .transcript-message__receipt"
+export const pillObstacles = "button, a[href], input, select, textarea, summary, .request__actions, .transcript-activity, .transcript-message__receipt, .image-result, .image-result__status, .transcript-message:has(.image-results) > .transcript-message__head, .video-result, .video-result__status, .transcript-message:has(.video-results) > .transcript-message__head"
 
 export function pillClearance(pill: { readonly left: number; readonly width: number; readonly bottom: number; readonly height: number; readonly gap: number }, obstacles: readonly (Span & { readonly left: number; readonly right: number })[]): number {
   return [...obstacles].sort((a, b) => b.top - a.top).reduce((offset: number, row) =>
@@ -78,7 +78,7 @@ export function pillClearance(pill: { readonly left: number; readonly width: num
 }
 
 export function JumpControls(props: { readonly onTop?: () => void; readonly onBottom?: () => void; readonly onReturn?: () => void; readonly onFind?: () => void; readonly hidden?: boolean; readonly clearance?: number }): JSX.Element {
-  return <div class="transcript-navigation__controls" style={{ "margin-block-end": `${props.clearance ?? 0}px` }} classList={{ "transcript-navigation__controls--visible": props.hidden !== true && (props.onTop !== undefined || props.onBottom !== undefined || props.onReturn !== undefined) }}><Show when={props.onReturn}>{(jump) => <button type="button" aria-label="Return to previous position" onClick={jump()}><Icon name="undo" size={16} /></button>}</Show><Show when={props.onFind}>{(find) => <button type="button" aria-label="Find in conversation" onClick={find()}><Icon name="search" size={16} /></button>}</Show><Show when={props.onTop}>{(jump) => <button type="button" aria-label="Jump to top" onClick={jump()}><Icon name="arrow-up" size={20} /></button>}</Show><Show when={props.onBottom}>{(jump) => <button type="button" aria-label="Jump to latest" onClick={jump()}><Icon name="arrow-down" size={20} /></button>}</Show></div>
+  return <div class="transcript-navigation__controls" style={{ "margin-block-end": `${props.clearance ?? 0}px` }} classList={{ "transcript-navigation__controls--visible": props.hidden !== true && (props.onTop !== undefined || props.onBottom !== undefined || props.onReturn !== undefined || props.onFind !== undefined) }}><Show when={props.onReturn}>{(jump) => <button type="button" aria-label="Return to previous position" onClick={jump()}><Icon name="undo" size={16} /></button>}</Show><Show when={props.onFind}>{(find) => <button type="button" aria-label="Find in conversation" onClick={find()}><Icon name="search" size={16} /></button>}</Show><Show when={props.onTop}>{(jump) => <button type="button" aria-label="Jump to top" onClick={jump()}><Icon name="arrow-up" size={20} /></button>}</Show><Show when={props.onBottom}>{(jump) => <button type="button" aria-label="Jump to latest" onClick={jump()}><Icon name="arrow-down" size={20} /></button>}</Show></div>
 }
 
 export function PromptRail(props: { readonly prompts: readonly PromptTick[]; readonly visible: ReadonlySet<string>; readonly onSelect: (id: string) => void; readonly actions: (id: string) => JSX.Element }): JSX.Element {

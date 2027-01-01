@@ -32,7 +32,7 @@ pub async fn pull(url: &str, cache: &Path) -> Result<Pull, Error> {
     let index = source
         .join("index.json")
         .map_err(|_| Error::Rejected("Invalid skill source URL"))?;
-    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = crate::exec::http_client_builder()
         .use_rustls_default()
         .build()

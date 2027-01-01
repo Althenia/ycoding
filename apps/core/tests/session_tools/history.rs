@@ -1333,6 +1333,8 @@ async fn exhausted_byte_budget_on_second_call_denies_third_exact_next_without_sc
     assert_eq!(start2, end1);
     assert!(end2 > end1 && end2 < source.len());
     assert_eq!(second["next"], end2);
+    assert_eq!(second["continuation"], "exhausted");
+    assert!(second.get("stop").is_none());
     assert_eq!(progress(&h, &ctx).await.unwrap().next, Next::Stop);
 
     let stop = direct(&h, &ctx, "call_three", detail("msg_long", end2)).await;
@@ -1372,17 +1374,20 @@ async fn fourth_read_uses_remaining_headroom_and_fifth_fresh_read_stops() {
 
     let page1 = direct(&h, &ctx, "call_one", search("celadon")).await;
     assert_eq!(page1["found"], false);
+    assert!(page1.get("continuation").is_none());
     let c1 = page1["before"].as_str().unwrap().to_owned();
     assert_eq!(bodies(&reads) - before, 2048);
 
     let page2 = direct(&h, &ctx, "call_two", search_before("celadon", &c1)).await;
     assert_eq!(page2["found"], false);
+    assert!(page2.get("continuation").is_none());
     let c2 = page2["before"].as_str().unwrap().to_owned();
     assert_eq!(bodies(&reads) - before, 4096);
 
     let hit = direct(&h, &ctx, "call_three", search_before(" CELADON ", &c2)).await;
     assert_eq!(hit["lookup"], "scan");
     assert_eq!(hit["messageID"], "msg_row_1");
+    assert!(hit.get("continuation").is_none());
     let (start1, end1) = range(&hit, &source);
     assert_eq!(start1, 0);
     assert!(end1 < source.len());
@@ -1394,6 +1399,8 @@ async fn fourth_read_uses_remaining_headroom_and_fifth_fresh_read_stops() {
     assert_eq!(start2, end1);
     assert!(end2 > end1 && end2 < source.len());
     assert_eq!(fourth["next"], end2);
+    assert_eq!(fourth["continuation"], "exhausted");
+    assert!(fourth.get("stop").is_none());
     let at_four = progress(&h, &ctx).await.unwrap();
     assert_eq!(at_four.last, Decision::MissingRange);
     assert_eq!(at_four.next, Next::Stop);
@@ -1418,6 +1425,7 @@ async fn fourth_read_uses_remaining_headroom_and_fifth_fresh_read_stops() {
 
     let replay = direct(&h, &ctx, "call_reuse", detail("msg_row_1", end1)).await;
     reused(&fourth, &replay);
+    assert_eq!(replay["continuation"], "exhausted");
     assert_eq!(bodies(&reads) - before, 4098);
     let settled = progress(&h, &ctx).await.unwrap();
     assert_eq!(
@@ -1516,6 +1524,8 @@ async fn broad_continuation_requires_exact_unfinished_cursor_same_term_and_allow
     let page3 = direct(&h, &ctx, "call_three", search_before("  VeRmIlIoN\t", &c2)).await;
     assert_eq!(page3["lookup"], "scan");
     assert_eq!(page3["found"], false);
+    assert_eq!(page3["continuation"], "exhausted");
+    assert!(page3.get("stop").is_none());
     let c3 = page3["before"].as_str().unwrap().to_owned();
     assert_eq!(bodies(&reads) - before, 6144);
     assert_eq!(progress(&h, &ctx).await.unwrap().scans, 3);
@@ -2766,4 +2776,39 @@ async fn edit_delete_unstaged_revert_and_agent_change_invalidate_pending_broad_a
     );
     assert_eq!(bodies(&reads), spent);
     end_step_and_close(h, &ctx2).await;
+}
+
+#[compio::test]
+async fn successful_final_fourth_page_omits_continuation() {
+    // A successful final 4th page reaching source.len() omits continuation.
+    let (h, reads) = measured().await;
+    let source = format!("anchor: ivory {}", "x".repeat(2100));
+    seed(
+        &h,
+        compaction_rows(4097, json!({"time":{"created":1},"text":source})),
+    )
+    .await;
+    promote(&h, "request", ORDINARY).await;
+    let ctx = step(&h, "one").await;
+    let before = bodies(&reads);
+
+    let p1 = direct(&h, &ctx, "call_one", search("ivory")).await;
+    let c1 = p1["before"].as_str().unwrap().to_owned();
+    let p2 = direct(&h, &ctx, "call_two", search_before("ivory", &c1)).await;
+    let c2 = p2["before"].as_str().unwrap().to_owned();
+    let hit = direct(&h, &ctx, "call_three", search_before("ivory", &c2)).await;
+    let (start1, end1) = range(&hit, &source);
+    assert_eq!(start1, 0);
+    assert!(end1 < source.len());
+    assert!(hit.get("continuation").is_none());
+
+    let fourth = direct(&h, &ctx, "call_four", detail("msg_row_1", end1)).await;
+    let (start2, end2) = range(&fourth, &source);
+    assert_eq!(start2, end1);
+    assert_eq!(end2, source.len());
+    assert!(fourth.get("next").is_none());
+    assert!(fourth.get("stop").is_none());
+    assert!(fourth.get("continuation").is_none());
+    assert_eq!(bodies(&reads) - before, 4098);
+    end_step_and_close(h, &ctx).await;
 }

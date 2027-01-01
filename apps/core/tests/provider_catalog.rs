@@ -193,12 +193,12 @@ async fn configured_openai_discovery_uses_the_endpoint_without_a_snapshot() {
 }
 
 #[compio::test]
-async fn antigravity_route_follows_the_connected_oauth_profile_without_configuration() {
-    use ycoding_core::tools::builtin::antigravity::Route;
+async fn saved_antigravity_oauth_cannot_replace_acp_or_add_credential_models() {
+    let provider = ycoding_schema::provider::Id("antigravity".into());
     let (store, credentials) = store();
     let documents = vec![parse_json(r#"{"providers":{"antigravity":{"route":"oauth"}}}"#).unwrap()];
     let mut accounts = AccountCatalog::new(Preparation::default(), BTreeMap::new()).unwrap();
-    let mut route = async |now| {
+    let mut compose = async |now| {
         Catalog::compose_with_accounts(
             Vec::new(),
             &documents,
@@ -210,9 +210,8 @@ async fn antigravity_route_follows_the_connected_oauth_profile_without_configura
         .await
         .unwrap()
         .catalog
-        .antigravity_route()
     };
-    assert_eq!(route(100).await, Route::Acp);
+    assert!(compose(100).await.provider(&provider).is_none());
     let oauth = credentials
         .create(
             "antigravity-id".into(),
@@ -225,9 +224,16 @@ async fn antigravity_route_follows_the_connected_oauth_profile_without_configura
         )
         .await
         .unwrap();
-    assert_eq!(route(200).await, Route::OAuth);
+    let catalog = compose(200).await;
+    assert!(catalog.provider(&provider).is_none());
+    assert!(
+        !catalog
+            .integrations()
+            .iter()
+            .any(|entry| entry.provider_id == provider)
+    );
     credentials.remove(oauth.id().clone(), 300).await.unwrap();
-    assert_eq!(route(400).await, Route::Acp);
+    assert!(compose(400).await.provider(&provider).is_none());
     credentials.shutdown().await.unwrap();
     store.shutdown().unwrap();
 }

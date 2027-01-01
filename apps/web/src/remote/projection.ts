@@ -7,8 +7,10 @@
  */
 
 import type { SkippedFile } from "./presentation/revert-report"
+import { inParts, publicTool, type MessagePart } from "./history-window"
 import { applyScenarioEvent, type ScenarioIndex } from "./scenario-sync"
 import { ToolInvocation } from "./presentation/tool-invocation"
+import { mediaLabels } from "./presentation/media-results"
 import type { FormAnswer, FormAssessment, FormField, FormFieldAssessment, FormInfo, FormOptionGrade, FormWhen } from "./presentation/contracts"
 import { browserScriptPermission, escapeDisplayText, toolDisplayName } from "./presentation/tool-display"
 import { emptyRecall, foldRecallEvents, recallVisible, type RecallEntry, type RecallState } from "./presentation/cue-recall"
@@ -325,12 +327,20 @@ export type AssistantPart =
       readonly completed?: number
     }
 
+export type OversizedMessage = {
+  readonly kind: "oversized"
+  readonly id: string
+  readonly projected: boolean
+  readonly state: "loading" | "pending" | "error" | "parts"
+  /** The loaded part of a message that is too large to show at once. */
+  readonly part?: MessagePart
+  readonly failure?: string
+  /** Where the part being read, or that failed, starts. */
+  readonly wanted?: number
+}
+
 export type RemoteMessageView =
-  | { readonly kind: "oversized"; readonly id: string; readonly projected: boolean; readonly state: "loading" | "pending" | "error" | "parts"
-      /** The loaded part of a message that is too large to show at once. */
-      readonly part?: { readonly text: string; readonly offset: number; readonly next?: number; readonly total: number }
-      /** Where the part being read, or that failed, starts. */
-      readonly wanted?: number }
+  | OversizedMessage
   | {
       readonly kind: "user"
       readonly editRevision?: number
@@ -347,6 +357,7 @@ export type RemoteMessageView =
   | {
       readonly kind: "assistant"
       readonly id: string
+      readonly shortened?: OversizedMessage
       readonly agent?: string
       readonly model?: ModelRefView
       readonly parts: readonly AssistantPart[]
@@ -355,6 +366,7 @@ export type RemoteMessageView =
       readonly error?: string
       readonly finish?: string
       readonly snapshotUnavailable?: string
+      readonly snapshotFiles?: readonly string[]
       readonly retry?: { readonly attempt: number; readonly at: number; readonly code: string; readonly message?: string }
       readonly rating?: ReplyRating
     }
@@ -564,6 +576,7 @@ export type SessionView = {
   readonly skillRevision?: number
   readonly requests: readonly PendingRequestView[]
   readonly requestsStatus?: "ready" | "error"
+  readonly requestReadiness?: Partial<Readonly<Record<PendingRequestView["kind"], boolean>>>
   readonly projectEscalations?: Readonly<Record<string, ProjectEscalationView>>
   readonly capturedChanges?: RemoteCapturedChangesPage["data"]
   readonly review?: { readonly status: "ready" | "unsupported" | "error"; readonly items: readonly ReviewItemView[] }
@@ -708,6 +721,8 @@ export function sessionStatusTimed(view: SessionView, waiting = 0): boolean {
 }
 
 export function toolSummary(part: Extract<AssistantPart, { kind: "tool" }>): string {
+  const media = mediaLabels(part)
+  if (media.length) return media.join(" · ")
   const input = part.input ?? {}
   const field = (key: string) => typeof input[key] === "string" ? input[key] : undefined
   const name = part.name.toLowerCase()
@@ -742,8 +757,7 @@ export function toolTone(part: Extract<AssistantPart, { kind: "tool" }>): "succe
 
 export function transcriptPartVisible(part: AssistantPart): boolean {
   if (part.kind === "text" || part.kind === "reasoning") return Boolean(part.text.trim())
-  if (part.name === "goal") return false
-  return part.name !== "skill" || part.status !== "completed" || part.structured?.alreadyActive !== true
+  return publicTool(part)
 }
 
 export function transcriptMessageVisible(message: RemoteMessageView): boolean {
@@ -754,7 +768,7 @@ export function transcriptMessageVisible(message: RemoteMessageView): boolean {
   if (message.kind === "synthetic") return Boolean(message.description?.trim()) || classifySyntheticNotice(message) !== undefined
   if (message.kind === "recall") return recallVisible(message.entry)
   if (message.kind === "lifecycle") return lifecycleVisible(message.entry)
-  if (message.kind === "assistant") return message.parts.some(transcriptPartVisible) || message.completed !== undefined || message.error !== undefined || message.retry !== undefined
+  if (message.kind === "assistant") return message.shortened !== undefined || message.parts.some(transcriptPartVisible) || message.completed !== undefined || message.error !== undefined || message.retry !== undefined
   return true
 }
 
@@ -838,6 +852,7 @@ export function readPendingInputs(payload: unknown, sessionID: string): readonly
       const attachments = readAttachments(item.data.files)
       const editRevision = editRevisionOf(item.editRevision)
       return [{ kind: "user", id, text, delivery, state: "pending", created,
+        ...(recordField(item.data.metadata)?.inputOrigin === "direct" ? { owned: true } : {}),
         ...(editRevision === undefined ? {} : { editRevision }),
         ...(attachments.length === 0 ? {} : { attachments }), ...dotsInputOf(item.data.metadata) }]
     }
@@ -1126,7 +1141,7 @@ function findToolShellPart(
   shellID: string,
 ): Extract<AssistantPart, { kind: "tool" }> | undefined {
   for (const message of view.messages) {
-    if (message.kind !== "assistant") continue
+    if (message.kind !== "assistant" || message.shortened) continue
     for (const part of message.parts) {
       if (part.kind === "tool" && toolShellID(part) === shellID) return part
     }
@@ -1148,7 +1163,7 @@ function updateShellOutput(
       changed = true
       return updateMessage(message)
     }
-    if (message.kind !== "assistant") return message
+    if (message.kind !== "assistant" || message.shortened) return message
     if (!message.parts.some((part) => part.kind === "tool" && toolShellID(part) === shellID)) return message
     changed = true
     return {
@@ -1310,10 +1325,17 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       return { ...withAssistant(view, data, now, (message) => ({ ...message, parts: message.parts.filter((part) => part.kind === "tool" && part.ran !== undefined && (part.status === "completed" || part.status === "failed")), retry: readAssistantRetry(data) ?? message.retry })), status: "running", updatedAt: now }
     case "session.input.admitted":
       return applyAdmitted(view, data, now)
-    case "session.input.promoted":
-      return view.messages.some((message) => message.id === data.inputID && message.kind === "synthetic")
-        ? { ...view, messages: view.messages.map((message) => message.id === data.inputID && message.kind === "synthetic" ? { ...message, pending: false } : message) }
-        : updateUserMessage(view, stringField(data.inputID), (message) => ({ ...message, state: "promoted" }))
+    case "session.input.promoted": {
+      const pending = view.messages.find(message => message.id === data.inputID)
+      const promoted: RemoteMessageView | undefined = pending?.kind === "user" && pending.state === "pending"
+        ? { ...pending, state: "promoted" }
+        : pending?.kind === "synthetic" && pending.pending
+          ? { ...pending, pending: false }
+          : undefined
+      if (!promoted) return view
+      if (promoted.kind === "synthetic" && promoted.delivery !== "queue") return replaceMessage(view, promoted)
+      return { ...view, messages: [...view.messages.filter(message => message !== pending), promoted] }
+    }
     case "session.input.withdrawn": {
       const id = stringField(data.inputID)
       return { ...view, messages: view.messages.filter((message) => !(message.id === id && message.kind === "user" && message.state === "pending")) }
@@ -1356,6 +1378,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ...(stringField(data.finish) === undefined ? {} : { finish: stringField(data.finish) }),
         ...(event.type === "session.step.failed" ? { error: readError(data.error)?.message ?? "The step failed" } : {}),
         ...(stringField(data.snapshotUnavailable) === undefined ? {} : { snapshotUnavailable: stringField(data.snapshotUnavailable) }),
+        ...snapshotPaths(data.files),
       }))
       const id = stringField(data.assistantMessageID)
       const assistant = next.messages.find((item) => item.id === id && item.kind === "assistant")
@@ -1406,7 +1429,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ...part,
         status: "running",
         ran: part.ran ?? now,
-        ...(data.executed === true ? { providerExecuted: true } : {}),
+        ...(typeof data.executed === "boolean" ? { providerExecuted: part.providerExecuted === true || data.executed } : {}),
         input: recordField(data.input) ?? part.input,
       }))
     case "session.tool.invocation-settled": {
@@ -1427,7 +1450,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ...part,
         status: "completed",
         completed: now,
-        ...(data.executed === true ? { providerExecuted: true } : {}),
+        ...(typeof data.executed === "boolean" ? { providerExecuted: part.providerExecuted === true || data.executed } : {}),
         content: readToolContent(data.content),
         input: recordField(data.input) ?? part.input,
         structured: part.name === "execute" ? ToolInvocation.mergeStructured(part.structured, data.structured) : recordField(data.structured) ?? part.structured,
@@ -1437,13 +1460,12 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ...part,
         status: "failed",
         completed: now,
-        ...(data.executed === true ? { providerExecuted: true } : {}),
+        ...(typeof data.executed === "boolean" ? { providerExecuted: part.providerExecuted === true || data.executed } : {}),
         error: readError(data.error)?.message ?? "The tool failed",
       }))
     case "session.shell.started":
-      return applyShell(view, data, now, false)
     case "session.shell.ended":
-      return applyShell(view, data, now, true)
+      return applyShell(view, event, now)
     case "session.context.observed":
       return pushMessage(view, {
         kind: data.source === "team-view" ? "synthetic" : "system",
@@ -1526,6 +1548,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       return scenarios === view.scenarios ? view : { ...view, scenarios }
     }
     case "session.message.rated": {
+      if (data.sessionID !== undefined && data.sessionID !== view.id) return view
       const reply = view.messages.find((message) => message.id === data.messageID)
       if (reply?.kind !== "assistant") return view
       return replaceMessage(view, { ...reply, rating: readRating(data.rating) })
@@ -1644,6 +1667,25 @@ function withLiveParts(parts: readonly AssistantPart[], value: unknown): readonl
   })
 }
 
+function excerpt(parts: readonly AssistantPart[]): readonly AssistantPart[] {
+  return parts.flatMap((part): AssistantPart[] => {
+    if (part.kind === "text") return [part]
+    if (part.kind === "reasoning" || !publicTool(part)) return []
+    const structured = part.structured
+    const fields = part.name === "shell" || part.name === "bash" ? ["exit", "timeout", "memoryLimit", "shellID"]
+      : part.name === "subagent" || part.name === "task" ? ["status"] : []
+    const summary = Object.fromEntries(fields.flatMap(key => {
+      const value = structured?.[key]
+      if (key === "exit" && typeof value === "number" || (key === "timeout" || key === "memoryLimit") && typeof value === "boolean" ||
+        key === "shellID" && typeof value === "string" && /^sh_[A-Za-z0-9]{1,125}$/.test(value) ||
+        key === "status" && typeof value === "string" && ["running", "completed", "failed", "cancelled"].includes(value)) return [[key, value]]
+      return []
+    }))
+    return [{ kind: "tool", name: part.name, callID: part.callID, status: part.status, content: [], structured: summary,
+      started: part.started, ran: part.ran, completed: part.completed, providerExecuted: part.providerExecuted }]
+  })
+}
+
 export function readSnapshotParts(content: unknown): readonly AssistantPart[] {
   if (!Array.isArray(content)) return []
   const parts: AssistantPart[] = []
@@ -1678,7 +1720,7 @@ export function readSnapshotParts(content: unknown): readonly AssistantPart[] {
         name: stringField(item.name) ?? "tool",
         status,
         ...(status === "unknown" && rawStatus !== undefined ? { rawStatus } : {}),
-        ...(item.executed === true ? { providerExecuted: true } : {}),
+        ...(typeof item.executed === "boolean" ? { providerExecuted: item.executed } : {}),
         ...(stringField(state.input) === undefined ? {} : { inputText: stringField(state.input) }),
         ...(recordField(state.input) === undefined ? {} : { input: recordField(state.input) }),
         content: readToolContent(state.content),
@@ -2040,6 +2082,7 @@ function withAssistant(
   const message =
     existing ?? { kind: "assistant" as const, id, parts: [] as readonly AssistantPart[], created: now }
   const updated = update(message)
+  if (updated.shortened && updated.parts !== message.parts) return replaceMessage(view, { ...updated, parts: excerpt(updated.parts) })
   return existing ? replaceMessage(view, updated) : pushMessage(view, updated)
 }
 
@@ -2117,29 +2160,33 @@ function withToolPart(
   })
 }
 
-function applyShell(view: SessionView, data: Record<string, unknown>, now: number, ended: boolean): SessionView {
+function applyShell(view: SessionView, event: NonNullable<ReturnType<typeof readEvent>>, now: number): SessionView {
+  const data = event.data
+  if (data.sessionID !== undefined && data.sessionID !== view.id) return view
   const shell = isRecord(data.shell) ? data.shell : data
   const shellID = stringField(shell.id) ?? stringField(data.shellID)
   if (shellID === undefined) return bump(view)
-  const id = `msg_${shellID.replace(/^sh_/, "")}`
-  const existing = view.messages.find((message) => message.id === id)
+  const ended = event.type === "session.shell.ended"
+  const existing = view.messages.find(
+    (entry): entry is Extract<RemoteMessageView, { kind: "shell" }> => entry.kind === "shell" && entry.shellID === shellID,
+  )
+  if (!ended && existing) return view
+  const id = existing?.id ?? (!ended && event.id?.startsWith("evt_") ? event.id.replace(/^evt_/, "msg_") : shellID)
+  if (!existing && view.messages.some((entry) => entry.id === id)) return bump(view)
+  const recorded = event.created ?? now
   const output = readShellOutput(data.output)
-  const exit = numberField(shell.exit)
+  const exit = numberField(shell.exit) ?? existing?.exit
   const message: Extract<RemoteMessageView, { kind: "shell" }> = {
+    ...existing,
     kind: "shell",
     id,
     shellID,
-    command: stringField(shell.command) ?? (existing?.kind === "shell" ? existing.command : "command"),
+    command: stringField(shell.command) ?? existing?.command ?? "command",
     status: ended ? stringField(shell.status) ?? "exited" : "running",
-    ...(exit === undefined ? existing?.kind === "shell" && existing.exit !== undefined ? { exit: existing.exit } : {} : { exit }),
-    ...(output === undefined
-      ? existing?.kind === "shell" && existing.output !== undefined
-        ? { output: existing.output }
-        : {}
-      : { output: mergeShellOutputSnapshot(existing?.kind === "shell" ? existing.output : undefined, output) }),
-    ...(existing?.kind === "shell" && existing.outputFetch !== undefined ? { outputFetch: existing.outputFetch } : {}),
-    created: existing?.kind === "shell" ? existing.created : now,
-    ...(ended ? { completed: now } : {}),
+    ...(exit === undefined ? {} : { exit }),
+    ...(output === undefined ? {} : { output: mergeShellOutputSnapshot(existing?.output, output) }),
+    created: existing?.created ?? recorded,
+    ...(ended ? { completed: recorded } : {}),
   }
   const next = existing ? replaceMessage(view, message) : pushMessage(view, message)
   return { ...next, updatedAt: now }
@@ -2418,17 +2465,22 @@ export function readProjectedMessage(value: unknown): RemoteMessageView | undefi
     const retry = readAssistantRetry(value.retry)
     const rating = readRating(value.rating)
     const snapshotUnavailable = isRecord(value.snapshot) ? stringField(value.snapshot.unavailable) : undefined
+    const metadata = recordField(value.metadata)
+    const shortened = metadata?.["ycoding.shortened"] === true
+    const parts = withLiveParts(readSnapshotParts(value.content), metadata?.["ycoding.live"])
     return {
       kind: "assistant",
       id,
+      ...(shortened ? { shortened: inParts({ id }) } : {}),
       ...(stringField(value.agent) === undefined ? {} : { agent: stringField(value.agent) }),
       ...(assistantModel === undefined ? {} : { model: assistantModel }),
-      parts: withLiveParts(readSnapshotParts(value.content), recordField(value.metadata)?.["ycoding.live"]),
+      parts: shortened ? excerpt(parts) : parts,
       ...(stringField(value.finish) === undefined ? {} : { finish: stringField(value.finish) }),
       created,
       ...(completed === undefined ? {} : { completed }),
       ...(error === undefined ? {} : { error: error.message }),
       ...(snapshotUnavailable === undefined ? {} : { snapshotUnavailable }),
+      ...snapshotPaths(isRecord(value.snapshot) ? value.snapshot.files : undefined),
       ...(retry === undefined ? {} : { retry }),
       ...(rating === undefined ? {} : { rating }),
     }
@@ -2515,6 +2567,10 @@ function recordField(value: unknown): Readonly<Record<string, unknown>> | undefi
   return isRecord(value) ? value : undefined
 }
 
+function snapshotPaths(value: unknown) {
+  return Array.isArray(value) && value.every((path): path is string => typeof path === "string" && path.length > 0) ? { snapshotFiles: value } : {}
+}
+
 function stringList(value: unknown): readonly string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : []
 }
@@ -2585,13 +2641,14 @@ export function readSnapshot(payload: unknown, verifiedRows?: WeakMap<object, Re
   const removed = isRecord(session.time) && numberField(session.time.removed) !== undefined
   const archived = (isRecord(session.time) && numberField(session.time.archived) !== undefined) || removed
   const model = readModelRef(session.model)
+  const oversized = new Set(stringList(payload.oversized))
   const allMessages = payload.messages.flatMap((item) => {
     if (!isRecord(item)) return []
     const cached = verifiedRows?.get(item)
-    if (cached) return [cached]
-    const message = readProjectedMessage(item)
+    const message = cached ?? readProjectedMessage(item)
     if (!message) return []
-    verifiedRows?.set(item, message)
+    if (!cached) verifiedRows?.set(item, message)
+    if (oversized.has(message.id) && !(message.kind === "assistant" && message.shortened)) return [inParts(message)]
     return [message]
   })
   const messages = withCurrentCompactions(allMessages)
@@ -2622,7 +2679,8 @@ export function readSnapshot(payload: unknown, verifiedRows?: WeakMap<object, Re
     ...(watermarkSessionID === undefined ? {} : { watermarkSessionID }),
     ...(payload.before === undefined ? {} : { before: payload.before }),
     ...(payload.after === undefined ? {} : { after: payload.after }),
-    ...(headToken !== undefined && allMessages.length === payload.messages.length ? { headToken } : {}),
+    ...(headToken !== undefined && !oversized.size && allMessages.length === payload.messages.length &&
+      !allMessages.some(message => message.kind === "assistant" && message.shortened) ? { headToken } : {}),
     ...(headUnchanged ? { headUnchanged: true } : {}),
     ...(typeof session.title === "string" ? { title: session.title } : {}),
     ...(stringField(session.parentID) === undefined ? {} : { parentID: stringField(session.parentID) }),
@@ -2673,7 +2731,7 @@ export function streamedPartText(messages: readonly RemoteMessageView[]): Readon
 export function carryStreamedText(messages: readonly RemoteMessageView[], streamed: ReadonlyMap<string, string>): readonly RemoteMessageView[] {
   if (streamed.size === 0) return messages
   const updated = messages.map((message) => {
-    if (message.kind !== "assistant") return message
+    if (message.kind !== "assistant" || message.shortened) return message
     let changed = false
     const parts = message.parts.map((part) => {
       const key = openPartKey(message, part)

@@ -22,12 +22,14 @@ export function AccessNavigation(props: { children: JSX.Element }) {
   const guide = createScreenGuide(() => "signed-out")
   const review = createScreenReview(() => screenReviewKey())
   let opener: HTMLElement | undefined
+  let indexButton!: HTMLButtonElement
   const showIndex = () => {
-    opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+    opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : indexButton
     setIndexOpen(true)
   }
   const closeIndex = () => {
     setIndexOpen(false)
+    if (location.hash === "#screens") history.replaceState(history.state, "", destination() === undefined ? `${location.pathname}${location.search}` : `#screen/${destination()}`)
     opener?.focus({ preventScroll: true })
   }
   let search!: HTMLInputElement
@@ -48,6 +50,8 @@ export function AccessNavigation(props: { children: JSX.Element }) {
   })
   onMount(() => {
     const sync = () => {
+      if (location.hash === "#screens") return showIndex()
+      setIndexOpen(false)
       setDestination(parseScreenHash(location.hash))
       showList(false)
       queueMicrotask(() => search.closest("aside")?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest" }))
@@ -75,7 +79,7 @@ export function AccessNavigation(props: { children: JSX.Element }) {
     <header class="sign-in__bar">
       <Link to="/" reloadDocument class="brand" ariaLabel="YCoding home"><BrandMark compact /></Link>
       <span class="sign-in__trail">Access & navigation</span>
-      <button type="button" class="button button--ghost button--icon" aria-label="Screen index" aria-haspopup="dialog" onClick={showIndex}><GridGlyph /></button>
+      <button ref={indexButton} type="button" class="button button--ghost button--icon" aria-label="Screen index" aria-haspopup="dialog" onClick={showIndex}><GridGlyph /></button>
       <ThemeToggle />
       <Link to="/" reloadDocument class="button button--ghost button--icon" ariaLabel="Close sign-in"><Icon name="close" /></Link>
     </header>

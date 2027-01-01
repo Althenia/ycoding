@@ -637,6 +637,7 @@ async fn start_with_analysis(
     options.analysis = Some(analysis.clone());
     options.mcp = Some(mcp.clone());
     options.catalog = Some(catalog);
+    options.yecho_credentials = Some(credential::Service::new(client.clone()));
     let service = MeetingService::start(options)
         .await
         .map_err(|error| error.to_string())?;

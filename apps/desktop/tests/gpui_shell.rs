@@ -1,4 +1,7 @@
 #![cfg(target_os = "macos")]
+#[cfg(feature = "visual-fixture")]
+mod fixture_guard;
+
 use gpui::{Context, TestAppContext, Window, div, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 use ycoding_desktop::{
@@ -228,12 +231,7 @@ fn run_journey_at(flag: &str, viewport: &str) {
     let _serial = JOURNEYS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let executable = std::env::current_exe().expect("test executable");
-    let fixture = executable
-        .ancestors()
-        .map(|directory| directory.join("examples/visual_scene"))
-        .find(|example| example.is_file())
-        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
+    let fixture = fixture_guard::scene();
     let result = std::process::Command::new(fixture)
         .arg("--offscreen")
         .args([flag, viewport])

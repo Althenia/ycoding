@@ -137,7 +137,6 @@ impl Local {
             return Err(resolve_error(antigravity::Error::ReselectionRequired));
         }
         let catalog = self.0.services.models.catalog();
-        let route = catalog.antigravity_route();
         if !antigravity::antigravity_allowed(&catalog, selection) {
             return Err(resolve_error(antigravity::Error::ModelUnavailable));
         }
@@ -163,23 +162,16 @@ impl Local {
                 return Err(resolve_error(error));
             }
         };
-        let (mut model, reported_context_window, capabilities) = match route {
-            antigravity::Route::Acp => {
-                let acp_run = run.acp().await;
-                match host
-                    .agent(&linked)
-                    .model(selection, choice.slug, &linked.link, context, acp_run)
-                    .await
-                {
-                    Ok(model) => model,
-                    Err(error) => {
-                        host.catalog.invalidate(&linked, &error);
-                        return Err(resolve_error(error));
-                    }
-                }
-            }
-            antigravity::Route::OAuth => {
-                return Err(resolve_error(antigravity::Error::ModelUnavailable));
+        let acp_run = run.acp().await;
+        let (mut model, reported_context_window, capabilities) = match host
+            .agent(&linked)
+            .model(selection, choice.slug, &linked.link, context, acp_run)
+            .await
+        {
+            Ok(model) => model,
+            Err(error) => {
+                host.catalog.invalidate(&linked, &error);
+                return Err(resolve_error(error));
             }
         };
         let context_window = self.0.services.models.catalog().effective_context_window(

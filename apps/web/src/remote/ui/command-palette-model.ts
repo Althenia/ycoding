@@ -13,6 +13,8 @@ export type PaletteModelBinding = {
   readonly recent: () => readonly ModelRefView[]
   readonly rememberedVariant: (model: ModelOption, profile?: string) => string | undefined
   readonly choose: (model: ModelRefView) => void
+  readonly auto?: () => { readonly active: boolean; readonly using?: ModelRefView; readonly choose: () => void } | undefined
+  readonly custom?: (model: ModelRefView) => Promise<string | undefined>
 }
 
 export const paletteGroups = ["Session", "Commands", "Skills", "Navigation", "Settings", "Account"] as const

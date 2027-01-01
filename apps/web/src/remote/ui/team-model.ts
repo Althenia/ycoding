@@ -172,7 +172,7 @@ export function teamShellCommand(shell: Pick<TeamShell, "command">, output?: Pic
 }
 
 const rank: Readonly<Record<TeamSubagent["state"], number>> = {
-  waiting: 0, starting: 1, running: 1, cancelling: 2, supervising: 2, completed: 3, cancelled: 4, failed: 5, lost: 6,
+  waiting: 0, paused: 0, starting: 1, running: 1, cancelling: 2, supervising: 2, completed: 3, cancelled: 4, failed: 5, lost: 6,
 }
 
 export function isManagedSubagent(session: Pick<SessionInfoView, "parentID" | "agent"> | undefined): boolean {
@@ -209,6 +209,14 @@ export function pinAction(task: TeamSubagent) {
 
 type ActivityData = Pick<TeamPanelData, "status" | "total" | "activeTotal" | "tasks" | "shells" | "shellStatus" | "next" | "shellTruncated" | "shellRunningTruncated">
 
+export function teamInventoryCount(data: ActivityData | undefined, kind: "subagents" | "shell") {
+  if (!data || (kind === "shell" ? data.shellStatus : data.status) !== "ready") return undefined
+  const count = kind === "shell" ? data.shells.length : data.total ?? data.tasks.length
+  const partial = kind === "shell" ? data.shellTruncated : data.total === undefined && !!data.next
+  if (!partial) return count
+  return count ? `${count}+` : undefined
+}
+
 export function activityCounts(data: ActivityData) {
   const more = data.next !== undefined || data.total !== undefined && data.tasks.length < data.total
   const partialTasks = data.activeTotal === undefined && more
@@ -240,7 +248,7 @@ export function runningExecution(data: Pick<TeamPanelData, "status" | "tasks" | 
 }
 
 export function isActiveSubagent(state: TeamSubagent["state"]): boolean {
-  return canCancelSubagent(state) || state === "cancelling"
+  return canCancelSubagent(state) || state === "cancelling" || state === "paused"
 }
 
 function recency(task: TeamSubagent): number {
@@ -320,7 +328,7 @@ export function usageSlots(task: TeamSubagent, economics: { readonly loading?: b
 }
 
 export type SwarmRole = "master" | "supervisor" | "member" | "subagent"
-export type SwarmState = "idle" | "starting" | "running" | "waiting" | "supervising" | "cancelling" | "cancelled" | "completed" | "failed" | "lost" | "blocked"
+export type SwarmState = "idle" | TeamTaskView["state"] | "blocked"
 
 export type SwarmMember = {
   readonly id: string
@@ -367,7 +375,7 @@ export type SwarmIndex = {
   readonly children: ReadonlyMap<string, readonly string[]>
 }
 
-export type SwarmCounts = { readonly running: number; readonly waiting: number; readonly idle: number; readonly failed: number; readonly blocked: number; readonly finished: number }
+export type SwarmCounts = { readonly running: number; readonly paused?: number; readonly waiting: number; readonly idle: number; readonly failed: number; readonly blocked: number; readonly finished: number }
 
 export function blockedSubagentMembers(blocked: readonly BlockedSubagent[]): readonly SwarmMember[] {
   return blocked.map((entry) => ({ id: entry.id, parentID: entry.parentID, role: "subagent", title: entry.title, state: "blocked", reason: entry.reason, ...(entry.message === undefined ? {} : { message: entry.message }), ...(entry.agent === undefined ? {} : { agent: entry.agent }) }))
@@ -424,7 +432,7 @@ export function swarmIndex(members: readonly SwarmMember[], blocked: readonly Bl
 export type SwarmColumn = "active" | "waiting" | "blocked" | "failed" | "idle" | "finished" | "unreported"
 
 export function swarmColumn(state: SwarmState | undefined): SwarmColumn {
-  if (state === "running" || state === "starting" || state === "supervising" || state === "cancelling") return "active"
+  if (state === "running" || state === "starting" || state === "paused" || state === "supervising" || state === "cancelling") return "active"
   if (state === "waiting") return "waiting"
   if (state === "blocked") return "blocked"
   if (state === "failed" || state === "lost") return "failed"
@@ -435,12 +443,17 @@ export function swarmColumn(state: SwarmState | undefined): SwarmColumn {
 
 export function swarmCounts(members: Iterable<SwarmMember>): SwarmCounts {
   const counts = { running: 0, waiting: 0, idle: 0, failed: 0, blocked: 0, finished: 0 }
+  let paused = 0
   for (const { state } of members) {
+    if (state === "paused") {
+      paused++
+      continue
+    }
     const column = swarmColumn(state)
     if (column === "active") counts.running++
     else if (column !== "unreported") counts[column]++
   }
-  return counts
+  return paused ? { ...counts, paused } : counts
 }
 
 export function swarmSummary(counts: SwarmCounts): string {
@@ -470,7 +483,8 @@ export type SwarmExecutionView = {
 export const emptySwarmExecution: SwarmExecutionView = { members: [], blocked: [], feed: [] }
 
 export function swarmStatusRow(counts: SwarmCounts) {
-  return { active: counts.running, waiting: counts.waiting, blocked: counts.blocked, text: `${counts.running} active · ${counts.waiting} waiting · ${counts.blocked} blocked` }
+  const active = counts.running + (counts.paused ?? 0)
+  return { active, waiting: counts.waiting, blocked: counts.blocked, text: `${active} active · ${counts.waiting} waiting · ${counts.blocked} blocked` }
 }
 
 export const swarmColumnLabels: Readonly<Record<SwarmColumn, string>> = {

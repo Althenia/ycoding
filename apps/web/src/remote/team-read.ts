@@ -1,6 +1,8 @@
 import { isRemoteReviewItemID, type RemoteStoppedRecovery, type RemoteUsageTaskCost } from "@ycoding-ai/remote"
 import { modelLabel, readModelRef } from "./projection"
 
+const taskStates = ["starting", "running", "waiting", "paused", "supervising", "cancelling", "cancelled", "completed", "failed", "lost"] as const
+
 export type TeamTaskView = {
   readonly accounting?: RemoteUsageTaskCost
   readonly accountingUnavailable?: boolean
@@ -9,7 +11,7 @@ export type TeamTaskView = {
   readonly description: string
   readonly agent?: string
   readonly modelLabel?: string
-  readonly state: "starting" | "running" | "waiting" | "supervising" | "cancelling" | "cancelled" | "completed" | "failed" | "lost"
+  readonly state: (typeof taskStates)[number]
   readonly revision: number
   readonly updatedAt: number
   readonly pinnedAt?: number
@@ -45,7 +47,8 @@ export function readTeamTask(value: unknown): TeamTaskView | undefined {
   const parentID = Reflect.get(value, "parentID")
   const description = Reflect.get(value, "description")
   const agent = Reflect.get(value, "agent")
-  const state = Reflect.get(value, "state")
+  const reported = Reflect.get(value, "state")
+  const state = taskStates.find(item => item === reported)
   const revision = Reflect.get(value, "revision")
   const time = Reflect.get(value, "time")
   const question = Reflect.get(value, "question")
@@ -60,8 +63,7 @@ export function readTeamTask(value: unknown): TeamTaskView | undefined {
   const questionDeferred = typeof question === "object" && question !== null && Reflect.get(question, "deferred") === true
   if (typeof sessionID !== "string" || sessionID.length === 0 || typeof parentID !== "string" || parentID.length === 0 ||
     typeof description !== "string" || (agent !== undefined && typeof agent !== "string") ||
-    (state !== "starting" && state !== "running" && state !== "waiting" && state !== "supervising" && state !== "cancelling" &&
-      state !== "cancelled" && state !== "completed" && state !== "failed" && state !== "lost") ||
+    state === undefined ||
     typeof revision !== "number" || !Number.isInteger(revision) || revision < 0 ||
     typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return undefined
   const model = readModelRef(Reflect.get(value, "model"))

@@ -68,20 +68,20 @@ describe("remote product-state scenarios", () => {
       expect(projects).toMatchObject({ view: "projects", account: "ok", connection: "open" })
       expect(projects.sessions.map((session) => session.id)).toEqual(["ses_lead", "ses_docs", "ses_tests", "ses_spare", "ses_api", "ses_audit", "ses_available"])
       projects.sessions.forEach((session) => expect(session).not.toHaveProperty("parentID"))
-      expect(projects.expectedText).toEqual(["Projects", "Release train", "Docs sweep", "Project Home", "Release lead", "Spare research session", "TEAM & PROCESSES"])
+      expect(projects.expectedText).toEqual(viewport === 390
+        ? ["Projects", "Release train", "Docs sweep", "Release lead", "Spare research session", "2 running · 1 waiting · 1 failed", "New project"]
+        : ["Projects", "Release train", "Docs sweep", "Project Home", "Release lead", "Spare research session", "TEAM & PROCESSES"])
     }
   })
 
   test("selects the conversation workspace and account/connectivity states by product name and viewport", () => {
-    expect(remoteScenario(new URLSearchParams("scenario=conversation-workspace-390"))).toMatchObject({
-      view: "chat",
-      openControl: "device",
-      expectedText: expect.arrayContaining(["Session bound to Studio Mac in auth.", "Studio Mac"]),
-    })
+    const workspace = remoteScenario(new URLSearchParams("scenario=conversation-workspace-390"))
+    expect(workspace).toMatchObject({ view: "chat", openControl: "device" })
+    expect(workspace?.expectedText).toEqual(["Session bound to Studio Mac in auth.", "Verify non-blocking lock on expiration.", "Studio Mac"])
     expect(remoteScenario(new URLSearchParams("scenario=conversation-landing-390"))).toMatchObject({
       view: "chat",
       noSelection: true,
-      expectedText: ["Ready for a new session", "Controls"],
+      expectedText: ["Choose a workspace", "Studio Mac", "Start a new chat", "Recent chats"],
     })
     expect(remoteScenario(new URLSearchParams("scenario=empty-backend-1440"))).toMatchObject({ account: "ok", connection: "open", emptyBackend: true, noSelection: true })
     expect(remoteScenario(new URLSearchParams("scenario=selected-machine-offline-768"))).toMatchObject({ account: "ok", connection: "offline", noSelection: true })

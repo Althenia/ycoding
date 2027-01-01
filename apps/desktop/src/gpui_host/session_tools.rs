@@ -2601,7 +2601,7 @@ impl Desktop {
         let mut models = div().flex().flex_wrap().gap_1();
         for row in crate::model_picker::rows(&catalog.items, &[], "") {
             let item = row.item;
-            if !item.enabled && item.profiles.is_empty() {
+            if !item.enabled && item.profiles.is_empty() && !item.variant_only() {
                 continue;
             }
             let selected = editor
@@ -2686,12 +2686,15 @@ fn side_model_options(
     }
     panel = panel.child(profiles.id("session-tool-profiles"));
     if let Some(variants) = view::variants(item, choice.profile.as_deref()) {
-        let mut options = div().flex().flex_wrap().gap_1().child(buttons.choice(
-            "Default reasoning effort",
-            choice.variant.is_none(),
-            enabled,
-            Event::Variant(None),
-        ));
+        let mut options = div().flex().flex_wrap().gap_1();
+        if !item.variant_only() {
+            options = options.child(buttons.choice(
+                "Default reasoning effort",
+                choice.variant.is_none(),
+                enabled,
+                Event::Variant(None),
+            ));
+        }
         for variant in variants {
             options = options.child(buttons.choice(
                 &view::safe_text(&variant),
@@ -2840,17 +2843,7 @@ fn side_catalog<'a>(state: &'a State, editor: &Editor) -> Option<&'a ui::ModelCa
 }
 
 fn valid_model(state: &State, editor: &Editor, choice: &ui::ModelChoice) -> bool {
-    side_catalog(state, editor).is_some_and(|catalog| {
-        catalog.items.iter().any(|item| {
-            item.identity == choice.identity
-                && view::variants(item, choice.profile.as_deref()).is_some_and(|variants| {
-                    choice
-                        .variant
-                        .as_ref()
-                        .is_none_or(|variant| variants.contains(variant))
-                })
-        })
-    })
+    side_catalog(state, editor).is_some_and(|catalog| view::listed_choice(catalog, choice))
 }
 
 struct ToolControls {

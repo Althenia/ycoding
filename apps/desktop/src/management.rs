@@ -722,9 +722,9 @@ pub(crate) struct ProviderEntry<'a> {
 const BUILTIN_PROVIDER_NAMES: &[(&str, &str)] = &[
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic"),
-    ("antigravity", "Antigravity"),
     ("openrouter", "OpenRouter"),
     ("google", "Google"),
+    ("grok", "Grok"),
 ];
 
 #[cfg(any(target_os = "macos", test))]
@@ -734,6 +734,9 @@ pub(crate) fn is_builtin_provider(id: &str) -> bool {
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn provider_display_name<'a>(id: &'a str, view: Option<&'a SystemView>) -> &'a str {
+    if id == "antigravity" {
+        return "Antigravity";
+    }
     BUILTIN_PROVIDER_NAMES
         .iter()
         .find(|(known, _)| *known == id)
@@ -1041,7 +1044,7 @@ mod tests {
                 provider("google", "Google"),
                 provider("custom-east", "East"),
                 provider("anthropic", "Anthropic"),
-                provider("antigravity", "Antigravity"),
+                provider("grok", "Remote Grok"),
                 provider("muse", "Retired"),
                 provider("cursor", "Retired Cursor"),
                 provider("openai", "Remote OpenAI"),
@@ -1049,6 +1052,7 @@ mod tests {
             ]),
         );
         let (built_in, custom) = provider_registry(&view);
+        assert_eq!(provider_display_name("antigravity", None), "Antigravity");
         assert_eq!(
             built_in
                 .iter()
@@ -1057,9 +1061,9 @@ mod tests {
             [
                 ("openai", "OpenAI"),
                 ("anthropic", "Anthropic"),
-                ("antigravity", "Antigravity"),
                 ("openrouter", "OpenRouter"),
                 ("google", "Google"),
+                ("grok", "Grok"),
             ],
         );
         assert_eq!(

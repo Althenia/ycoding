@@ -1,17 +1,102 @@
 use super::{
-    protocol::{ClientJsonRpcMessage, RequestId, ServerJsonRpcMessage},
+    protocol::{ClientJsonRpcMessage, ErrorCode, ErrorData, RequestId, ServerJsonRpcMessage},
     session::Transport,
 };
 use crate::platform::process::{self, Chunk, Process, StreamKind};
 use std::{collections::HashSet, future::Future, io, time::Duration};
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_YMINUTES_READ_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct PendingReads {
+    skill: HashSet<RequestId>,
+    yminutes: HashSet<RequestId>,
+}
+
+impl PendingReads {
+    fn track_request(&mut self, message: &ClientJsonRpcMessage) {
+        if let ClientJsonRpcMessage::Request(request) = message
+            && request.method == "resources/read"
+        {
+            let uri = request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("uri"))
+                .and_then(serde_json::Value::as_str);
+            if uri.is_some_and(|uri| uri.starts_with("yminutes://")) {
+                self.yminutes.insert(request.id.clone());
+            } else if uri.is_some_and(|uri| uri.starts_with("skill://")) {
+                self.skill.insert(request.id.clone());
+            }
+        } else if let Some(id) = super::transport::cancellation_request_id(message) {
+            self.skill.remove(&id);
+            self.yminutes.remove(&id);
+        }
+    }
+
+    fn line_limit(&self) -> usize {
+        if self.skill.is_empty() {
+            MAX_LINE_BYTES
+        } else {
+            super::skills::MAX_READ_FRAME
+        }
+    }
+
+    fn check_message(
+        &mut self,
+        message: ServerJsonRpcMessage,
+        line: &[u8],
+    ) -> Option<ServerJsonRpcMessage> {
+        let (skill, yminutes, id) = match &message {
+            ServerJsonRpcMessage::Response(response) => (
+                self.skill.remove(&response.id),
+                self.yminutes.remove(&response.id),
+                Some(response.id.clone()),
+            ),
+            ServerJsonRpcMessage::Error(error) => match &error.id {
+                Some(id) => (
+                    self.skill.remove(id),
+                    self.yminutes.remove(id),
+                    Some(id.clone()),
+                ),
+                None => (false, false, None),
+            },
+            _ => (false, false, None),
+        };
+        let body_len = line_body_len(line);
+        if yminutes && body_len >= MAX_YMINUTES_READ_BYTES {
+            tracing::warn!(
+                bytes = body_len,
+                limit = MAX_YMINUTES_READ_BYTES,
+                "rejected oversized YMinutes MCP stdio resource response"
+            );
+            return Some(ServerJsonRpcMessage::error(
+                ErrorData::new(
+                    ErrorCode::INVALID_PARAMS,
+                    "YMinutes resource response exceeds 1 MiB limit",
+                    None,
+                ),
+                id,
+            ));
+        }
+        if !skill && line.len() > MAX_LINE_BYTES {
+            return None;
+        }
+        Some(message)
+    }
+}
+
+fn line_body_len(line: &[u8]) -> usize {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line).len()
+}
 
 pub(crate) struct Stdio {
     process: Process,
     output: process::OutputReceiver,
     buffer: Vec<u8>,
-    reads: HashSet<RequestId>,
+    reads: PendingReads,
 }
 
 impl Stdio {
@@ -24,7 +109,7 @@ impl Stdio {
             process,
             output,
             buffer: Vec::new(),
-            reads: HashSet::new(),
+            reads: PendingReads::default(),
         })
     }
     pub(crate) fn pid(&self) -> u32 {
@@ -110,13 +195,7 @@ impl Transport for Stdio {
         message: ClientJsonRpcMessage,
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
         let control = self.process.control();
-        if let ClientJsonRpcMessage::Request(request) = &message
-            && request.method == "resources/read"
-        {
-            self.reads.insert(request.id.clone());
-        } else if let Some(id) = super::transport::cancellation_request_id(&message) {
-            self.reads.remove(&id);
-        }
+        self.reads.track_request(&message);
         let bytes = serde_json::to_vec(&message).map(|mut bytes| {
             bytes.push(b'\n');
             bytes
@@ -125,31 +204,15 @@ impl Transport for Stdio {
     }
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
         loop {
-            let limit = if self.reads.is_empty() {
-                MAX_LINE_BYTES
-            } else {
-                super::skills::MAX_READ_FRAME
-            };
+            let limit = self.reads.line_limit();
             match read_line(&mut self.buffer, &self.output, limit).await {
                 Ok(Some(line)) => match super::transport::server_message(&line) {
                     Ok(message) => {
-                        let read = match &message {
-                            ServerJsonRpcMessage::Response(response) => {
-                                self.reads.remove(&response.id)
-                            }
-                            ServerJsonRpcMessage::Error(error) => {
-                                if let Some(id) = &error.id {
-                                    self.reads.remove(id);
-                                }
-                                false
-                            }
-                            _ => false,
-                        };
-                        if !read && line.len() > MAX_LINE_BYTES {
+                        let Some(checked) = self.reads.check_message(message, &line) else {
                             self.output.close();
                             return None;
-                        }
-                        return Some(message);
+                        };
+                        return Some(checked);
                     }
                     Err(error) => {
                         tracing::debug!(
@@ -260,5 +323,63 @@ mod tests {
             Some(b"{\"b\":2}\n".to_vec())
         );
         assert_eq!(read_line(&mut buffer, &rx, 128).await.unwrap(), None);
+    }
+
+    #[test]
+    fn yminutes_reads_stay_within_stdio_and_per_response_limits() {
+        let mut pending = PendingReads::default();
+        let read = |id: i64, uri: &str| {
+            ClientJsonRpcMessage::request(
+                RequestId::Number(id),
+                "resources/read",
+                Some(serde_json::json!({"uri": uri})),
+            )
+        };
+
+        pending.track_request(&read(
+            1,
+            "yminutes://scope/id/package?v=1&offset=0&sha256=abc",
+        ));
+        assert_eq!(pending.line_limit(), MAX_LINE_BYTES);
+
+        let exact_limit_line = vec![b'a'; MAX_YMINUTES_READ_BYTES];
+        let oversized = ServerJsonRpcMessage::response(
+            RequestId::Number(1),
+            serde_json::json!({"contents": []}),
+        );
+        let checked = pending
+            .check_message(oversized, &[exact_limit_line.as_slice(), b"\n"].concat())
+            .expect("oversized yminutes response returns error instead of closing transport");
+        match checked {
+            ServerJsonRpcMessage::Error(error) => {
+                assert_eq!(error.id, Some(RequestId::Number(1)));
+                assert_eq!(error.error.code, ErrorCode::INVALID_PARAMS);
+            }
+            other => panic!("expected error response, got {other:?}"),
+        }
+
+        pending.track_request(&read(2, "docs://readme"));
+        assert_eq!(pending.line_limit(), MAX_LINE_BYTES);
+        let big_docs = ServerJsonRpcMessage::response(
+            RequestId::Number(2),
+            serde_json::json!({"contents": []}),
+        );
+        assert!(
+            pending
+                .check_message(big_docs, &vec![b'x'; MAX_LINE_BYTES + 1])
+                .is_none()
+        );
+
+        pending.track_request(&read(3, "skill://example/SKILL.md"));
+        assert_eq!(pending.line_limit(), super::super::skills::MAX_READ_FRAME);
+        let skill_ok = ServerJsonRpcMessage::response(
+            RequestId::Number(3),
+            serde_json::json!({"contents": []}),
+        );
+        assert!(matches!(
+            pending.check_message(skill_ok, &vec![b's'; MAX_LINE_BYTES + 1]),
+            Some(ServerJsonRpcMessage::Response(_))
+        ));
+        assert_eq!(pending.line_limit(), MAX_LINE_BYTES);
     }
 }

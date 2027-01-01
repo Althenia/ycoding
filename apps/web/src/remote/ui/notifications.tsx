@@ -368,6 +368,23 @@ export function systemAlertsView(status: PushStatus | undefined, enabled: boolea
   }
 }
 
+export function retainAlertFocus(row: HTMLElement, container: string, action: string, fallback: () => HTMLElement | undefined) {
+  onCleanup(() => {
+    if (!row.contains(document.activeElement)) return
+    const list = row.closest<HTMLElement>(container)
+    if (!list) return
+    const index = [...list.querySelectorAll(action)].findIndex(button => row.contains(button))
+    queueMicrotask(() => {
+      if (!list.isConnected || document.activeElement !== document.body) return
+      const actions = list.querySelectorAll<HTMLButtonElement>(action)
+      const next = actions[Math.min(index, actions.length - 1)]
+      const target = next?.disabled ? next.parentElement?.querySelector<HTMLButtonElement>("button:enabled") : next
+      const focus = target ?? fallback()
+      focus?.focus()
+    })
+  })
+}
+
 function NotificationFeed(props: {
   readonly notifications: () => readonly NotificationItemState[]
   readonly sync: () => NoticeSyncState
@@ -381,7 +398,8 @@ function NotificationFeed(props: {
   readonly onOpenSession: (sessionID: string) => void
   readonly onOpenTurn?: (sessionID: string, turnID: string) => void
   readonly onOpenUsage: (deviceID: string) => void
-  readonly onDismiss: (entry: NotificationItemState, event: MouseEvent) => void
+  readonly onDismiss: (entry: NotificationItemState) => void
+  readonly emptyFocus: () => HTMLElement | undefined
   readonly onAfterOpen?: () => void
 }): JSX.Element {
   const remote = useRemote()
@@ -421,6 +439,7 @@ function NotificationFeed(props: {
                     const derived = () => current().source === "request" || current().source === "review"
                     return (
                       <li
+                        ref={row => retainAlertFocus(row, ".yc-notification-panel__scroll", ".yc-notification__dismiss", props.emptyFocus)}
                         class={`yc-notification yc-notification--${current().category}`}
                         data-alert-source={current().source ?? "notice"}
                         data-alert-session={current().sessionID}
@@ -446,7 +465,7 @@ function NotificationFeed(props: {
                           <span>{derived() ? current().body : (current().sessionTitle ?? current().body)}</span>
                         </button>
                         <time datetime={new Date(current().at).toISOString()}>{notificationAge(current().at, props.clock())}</time>
-                        <button type="button" class="yc-notification__dismiss" aria-label={derived() ? `Mark ${kinds[current().category].label} read` : `Dismiss ${kinds[current().category].label}`} onClick={(event) => props.onDismiss(current(), event)}><Icon name={derived() ? "check" : "close"} size={16} /></button>
+                        <button type="button" class="yc-notification__dismiss" aria-label={derived() ? `Mark ${kinds[current().category].label} read` : `Dismiss ${kinds[current().category].label}`} onClick={() => props.onDismiss(current())}><Icon name={derived() ? "check" : "close"} size={16} /></button>
                       </li>
                     )
                   }}</Show>
@@ -542,7 +561,7 @@ export function createNotificationInbox() {
     }
     for (const entry of entries) if (!derivedFromSession(entry) && !awaitsResolution(entry)) void remote.store.readNotification(entry.id)
   }
-  return { notifications, sync, view, markRead, dismissAlert, markAllRead }
+  return { notifications, sync, view, markRead, dismissAlert, markAllRead, system: useSystemAlerts() }
 }
 
 function useSystemAlerts() {
@@ -593,28 +612,22 @@ export function NotificationsInboxPage(props: {
   readonly onOpenSettings: () => void
 }): JSX.Element {
   const [clock, setClock] = createSignal(Date.now())
-  const system = useSystemAlerts()
-  let root: HTMLElement | undefined
+  const system = props.inbox.system
+  let settings: HTMLButtonElement | undefined
   onMount(() => {
     const timer = setInterval(() => setClock(Date.now()), 60_000)
     onCleanup(() => clearInterval(timer))
   })
   const { notifications, sync, view, markRead, dismissAlert, markAllRead } = props.inbox
   const groups = createMemo(() => groupNotifications(notifications(), clock()))
-  const dismiss = (entry: NotificationItemState, event: MouseEvent) => {
-    const focused = document.activeElement === event.currentTarget
-    const index = notifications().findIndex((item) => item.id === entry.id)
-    dismissAlert(entry)
-    if (focused) queueMicrotask(() => {
-      const controls = root?.querySelectorAll<HTMLButtonElement>(".yc-notification__dismiss")
-      controls?.[Math.min(index, controls.length - 1)]?.focus()
-    })
-  }
   return (
-    <section ref={root} class="requests" data-suite-surface="notifications-inbox" aria-label="Notifications inbox">
+    <section class="requests" data-suite-surface="notifications-inbox" aria-label="Notifications inbox">
       <div class="request__actions">
-        <button type="button" class="button button--secondary button--small" disabled={view().unread === 0} onClick={markAllRead}>Mark all read</button>
-        <button type="button" class="button button--ghost button--small" onClick={props.onOpenSettings}>Notification settings</button>
+        <button type="button" class="button button--secondary button--small" disabled={view().unread === 0} onClick={event => {
+          if (document.activeElement === event.currentTarget) settings?.focus()
+          markAllRead()
+        }}>Mark all read</button>
+        <button ref={settings} type="button" class="button button--ghost button--small" onClick={props.onOpenSettings}>Notification settings</button>
         <Show when={view().unread > 0}><span class="visually-hidden">{view().unread} unread</span></Show>
       </div>
       <NotificationFeed
@@ -630,7 +643,8 @@ export function NotificationsInboxPage(props: {
         onOpenSession={props.onOpenSession}
         onOpenTurn={props.onOpenTurn}
         onOpenUsage={props.onOpenUsage}
-        onDismiss={dismiss}
+        onDismiss={dismissAlert}
+        emptyFocus={() => settings}
       />
     </section>
   )
@@ -641,7 +655,7 @@ export function NotificationCenter(props: { readonly inbox: NotificationInbox; r
   const [leaving, setLeaving] = createSignal(false)
   const [newCount, setNewCount] = createSignal(0)
   const [clock, setClock] = createSignal(Date.now())
-  const system = useSystemAlerts()
+  const system = props.inbox.system
   const enableAlerts = async (event: MouseEvent) => {
     const focused = document.activeElement === event.currentTarget
     await system.enable()
@@ -696,16 +710,6 @@ export function NotificationCenter(props: { readonly inbox: NotificationInbox; r
     const timer = setInterval(() => setClock(Date.now()), 60_000)
     onCleanup(() => clearInterval(timer))
   })
-  const dismiss = (entry: NotificationItemState, event: MouseEvent) => {
-    const focused = document.activeElement === event.currentTarget
-    const index = notifications().findIndex((item) => item.id === entry.id)
-    dismissAlert(entry)
-    if (focused) queueMicrotask(() => {
-      const controls = root?.querySelectorAll<HTMLButtonElement>(".yc-notification__dismiss")
-      controls?.[Math.min(index, controls.length - 1)]?.focus()
-      if (!controls?.length) trigger?.focus()
-    })
-  }
   return (
     <div class="yc-notification-center" ref={root}>
       <button ref={trigger} type="button" class="yc-notification-center__trigger" aria-label={view().label} aria-expanded={open()} aria-controls="yc-notification-panel" onClick={toggle}>
@@ -737,7 +741,8 @@ export function NotificationCenter(props: { readonly inbox: NotificationInbox; r
             onOpenSession={props.onOpenSession}
             onOpenTurn={props.onOpenTurn}
             onOpenUsage={props.onOpenUsage}
-            onDismiss={dismiss}
+            onDismiss={dismissAlert}
+            emptyFocus={() => trigger}
             onAfterOpen={() => close(false)}
           />
         </section>

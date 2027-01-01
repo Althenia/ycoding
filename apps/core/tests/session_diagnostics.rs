@@ -763,7 +763,7 @@ fn cache_diagnostics_mechanism_recognizes_all_cache_capable_routes() {
         ("openai-codex-responses", "openai"),
         ("openai-compatible-chat", "local"),
         ("gemini", "google"),
-        ("antigravity-interactions", "antigravity"),
+        ("ai-sdk:@ai-sdk/google", "google"),
         ("claude-agent", "anthropic"),
         ("antigravity-acp", "antigravity"),
     ];
@@ -779,13 +779,13 @@ fn cache_diagnostics_mechanism_recognizes_all_cache_capable_routes() {
         "cache-capable routes reported mechanism \"none\": {unrecognized:?}"
     );
     assert_eq!(
-        cache_diagnostics::reported("antigravity-interactions", "antigravity", None).mechanism,
-        "gemini-prefix-cache"
+        cache_diagnostics::reported("antigravity-acp", "antigravity", None).mechanism,
+        "provider-reported"
     );
 }
 
 #[test]
-fn antigravity_interactions_estimates_occupancy_without_context_sample() {
+fn historical_antigravity_usage_estimates_occupancy_without_context_sample() {
     let (store, service) = setup();
     put(
         &store,

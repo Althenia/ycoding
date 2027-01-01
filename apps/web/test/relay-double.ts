@@ -30,6 +30,7 @@ import {
 import { writeWireMessage } from "../src/remote/wire"
 import { BinarySocket, fixtureSession, requestView } from "./wire-peer"
 import type { MoqMode } from "../../shared/src/protocol/v5/moq"
+import { createMoqAttachmentWire, moqAttachmentProtocol } from "../../../infra/cloudflare/src/relay/moq-attachment-wire"
 
 export const pacedFlowTimeoutMs = WebLimits.clientRateWindowMs + 5_000
 
@@ -50,6 +51,7 @@ export type RelayRequestHandler = (request: RelayRequestView) => RelayHandlerRes
 type ConcreteResult = Exclude<RelayHandlerOutcome, "default">
 
 export type RelayDoubleOptions = {
+  readonly moqAttachments?: boolean
   readonly me?: unknown
   readonly meStatus?: number
   readonly devices?: unknown
@@ -243,6 +245,14 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
     if (request.operation === "monitoring.get") return { ok: false, code: "unknown_operation", message: "Monitoring is not reported by this fixture" }
     if (request.operation === "keepAwake.get") return { ok: true, value: { data: { state: "unsupported" } } }
     if (request.operation === "coordination.settings") return { ok: true, value: { data: { enabled: false, categories: [] } } }
+    if (request.operation === "coordination.list") return { ok: true, value: { data: [] } }
+    if (request.operation === "integration.switches.get")
+      return { ok: true, value: { data: { plugins: true, mcpServers: true } } }
+    if (request.operation === "mcp.list" || request.operation === "mcp.resource.catalog") {
+      const location = { directory: "/work", project: { id: "prj_fixture", directory: "/work" } }
+      const data = request.operation === "mcp.list" ? [] : { resources: [], templates: [] }
+      return { ok: true, value: { location, data } }
+    }
     if (request.operation === "catalog.get")
       return {
         ok: true,
@@ -273,6 +283,12 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
     if (request.operation === "session.subagent.list")
       return { ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }
     if (request.operation === "session.team.shell.list") return { ok: true, value: { data: [], truncated: false } }
+    if (request.operation === "session.family.activity") {
+      const children = request.input?.sessionIDs ?? []
+      if (!request.sessionID || !Array.isArray(children) || !children.every(id => typeof id === "string"))
+        throw new Error("Family activity requires a root and an ordered list of Session IDs")
+      return { ok: true, value: { data: [request.sessionID, ...children].map(sessionID => ({ sessionID, executing: false })) } }
+    }
     if (request.operation === "session.team.economics") return { ok: true, value: { data: [] } }
     if (request.operation === "session.promptCosts")
       return { ok: true, value: { data: { units: [], unattributed: emptyBreakdown, history: "retained" } } }
@@ -472,12 +488,23 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
   }
   const baseMe = (options.me ?? defaultMe) as { readonly devices?: unknown }
 
-  const server = Bun.serve<{ deviceID: string; peer?: BinarySocket }>({
+  const devices = new WeakMap<BinarySocket, string>()
+  const server = Bun.serve<{ deviceID: string; peer?: BinarySocket; attachment?: URL; wire?: ReturnType<typeof createMoqAttachmentWire> }>({
     port: 0,
     hostname: "127.0.0.1",
     fetch(request, self) {
       const url = new URL(request.url)
       record({ kind: "http", path: url.pathname })
+      if (options.moqAttachments && url.pathname.startsWith("/api/remote/devices/")) {
+        const peer = [...sockets].find(socket => socket.connection.connectionEpoch === url.searchParams.get("connectionEpoch"))
+        const deviceID = peer && devices.get(peer)
+        const read = peer?.requests().find(entry => entry.id === url.searchParams.get("requestID"))
+        if (!peer || !deviceID || read?.operation !== "session.attachment.read" || !read.sessionID || typeof read.input?.digest !== "string" ||
+          url.pathname !== `/api/remote/devices/${deviceID}/sessions/${read.sessionID}/attachments/${read.input.digest}` ||
+          url.searchParams.get("transferID") !== `fixture-${read.id}` || request.headers.get("sec-websocket-protocol") !== moqAttachmentProtocol) return new Response(null, { status: 403 })
+        if (self.upgrade(request, { data: { peer, deviceID, attachment: url }, headers: { "Sec-WebSocket-Protocol": moqAttachmentProtocol } })) return undefined
+        return new Response(null, { status: 400 })
+      }
       if (url.pathname === RemoteWebSocketPath.client) {
         const deviceID = url.searchParams.get("device") ?? ""
         const offered = request.headers.get("sec-websocket-protocol")?.split(",").map((token) => token.trim()) ?? []
@@ -512,6 +539,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
     },
     websocket: {
       close(socket, code, reason) {
+        if (socket.data.attachment) { socket.data.wire?.close(); return }
         record({ kind: "close", code })
         closeEvents.push({ code, reason, moqClose: socket.data.peer?.moqClose })
         if (socket.data.peer) {
@@ -520,6 +548,27 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
         }
       },
       open(socket) {
+        const url = socket.data.attachment
+        if (url) {
+          const wire = createMoqAttachmentWire({
+            namespace: "ycoding/attachment", track: url.searchParams.get("transferID")!,
+            socket: {
+              send: data => {
+                if (!(data instanceof Uint8Array)) throw new Error("Expected binary attachment frame")
+                socket.send(data)
+              },
+              close: code => socket.close(code),
+            },
+            open: async () => {
+              const response = socket.data.peer!.readHttp(url)
+              if (!response.ok || !response.body) throw new Error("Attachment binding unavailable")
+              return response.body
+            },
+          })
+          socket.data.wire = wire
+          wire.start()
+          return
+        }
         record({ kind: "open" })
         connections += 1
         const peer = new BinarySocket(
@@ -591,9 +640,14 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
         }
         peer.open()
         socket.data.peer = peer
+        devices.set(peer, socket.data.deviceID)
         sockets.add(peer)
       },
       message(socket, raw) {
+        if (socket.data.wire) {
+          socket.data.wire.receive(typeof raw === "string" ? raw : Uint8Array.from(raw).buffer)
+          return
+        }
         const peer = socket.data.peer!
         const before = peer.sent.length
         peer.accept(typeof raw === "string" ? raw : Uint8Array.from(raw).buffer)

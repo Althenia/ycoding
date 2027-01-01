@@ -1,32 +1,15 @@
+#[path = "support/fresh_process.rs"]
+mod fresh_process;
 #[path = "support/production_owner.rs"]
 mod production_owner;
 
-use std::{collections::BTreeMap, process::Command};
+use fresh_process::run_in_fresh_process;
+use std::collections::BTreeMap;
 use ycoding_core::{
     resources::{catalog::models_dev, config},
     ycoding_store::{Metadata, Options, Store},
 };
 use ycoding_runtime::{Core, Production};
-
-fn run_in_fresh_process(test: &str) -> bool {
-    const CHILD: &str = "YCODING_GOAL_DECISIONS_BINDING_CHILD";
-    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test)) {
-        return false;
-    }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(CHILD, test)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("test result: ok. 1 passed"),
-        "isolated {test} ended with {}\n{stdout}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    true
-}
 
 struct Fixture {
     core: Core,

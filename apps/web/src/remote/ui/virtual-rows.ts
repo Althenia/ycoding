@@ -83,6 +83,7 @@ export type RowVirtualizerInput = {
   readonly overscan: number
   readonly scrollPaddingStart?: number
   readonly scrollEndThreshold?: number
+  readonly useScrollendEvent?: boolean
   readonly layout?: () => unknown
   readonly compensate?: () => boolean
   readonly retainWindow?: () => boolean
@@ -158,6 +159,7 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
     overscan: input.overscan,
     scrollPaddingStart: input.scrollPaddingStart ?? 0,
     get scrollEndThreshold() { return !frozen() && input.compensate?.() === false ? input.scrollEndThreshold ?? 1 : -1 },
+    useScrollendEvent: input.useScrollendEvent === true && typeof HTMLElement !== "undefined" && "onscrollend" in HTMLElement.prototype,
     anchorTo: "end",
     useAnimationFrameWithResizeObserver: true,
     get rangeExtractor() {
@@ -206,6 +208,10 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
     if (frozen() || input.compensate?.() === false) return false
     const offset = input.scroller()?.scrollTop ?? instance.scrollOffset ?? 0
+    if (item.start < offset && item.end > offset) {
+      const focused = focusedIndex()
+      if (focused !== undefined && item.index < focused && instance.range && focused <= instance.range.endIndex) return true
+    }
     return compensatesSizeChange({ cached: instance.itemSizeCache.has(item.key), start: item.start, end: item.end, offset, reflow: reflowing() })
   }
 

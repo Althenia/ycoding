@@ -1277,6 +1277,10 @@
   },
   "embedded": [
     {
+      "component": "YEcho SDK and policy core 2.0.0 (AGPL-3.0-only)",
+      "path": "vendor/yecho-v2/NOTICE"
+    },
+    {
       "component": "JSONC scanner derived from node-jsonc-parser",
       "path": "apps/core/src/resources/config/JSONC-LICENSE.txt"
     },
@@ -1411,12 +1415,20 @@
     "file": "texts/models-dev-LICENSE.txt",
     "sha256": "dc2dc41c9fea2fd3c41c21c6f484844cab367800b88ff24781f980ad3a9d160a"
   },
-  "embeddingModel": {
-    "component": "BAAI/bge-small-en-v1.5 embedding model (MIT per its model card; ONNX export Xenova/bge-small-en-v1.5 downloaded on request)",
-    "url": "https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/897baa67c0ffddbfccf4e6776ff55310d67809d4/LICENSE",
-    "file": "texts/flagembedding-LICENSE.txt",
-    "sha256": "587a673933425dbc36ec61268d3b954051b2d3ef3c9b322ede357976055ffdd5"
-  },
+  "embeddingModels": [
+    {
+      "component": "BAAI/bge-small-en-v1.5 embedding model (MIT per its model card; ONNX export Xenova/bge-small-en-v1.5 downloaded on request)",
+      "url": "https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/897baa67c0ffddbfccf4e6776ff55310d67809d4/LICENSE",
+      "file": "texts/flagembedding-LICENSE.txt",
+      "sha256": "587a673933425dbc36ec61268d3b954051b2d3ef3c9b322ede357976055ffdd5"
+    },
+    {
+      "component": "intfloat/multilingual-e5-small embedding model (MIT per its model card; downloaded on request, not bundled)",
+      "url": "https://huggingface.co/intfloat/multilingual-e5-small/blob/614241f622f53c4eeff9890bdc4f31cfecc418b3/README.md",
+      "file": "texts/multilingual-e5-small.txt",
+      "sha256": "b84e7d51ebbf8a50ac6ec4319e4910dd161fc16449c177b54c2b55108b6b8646"
+    }
+  ],
   "elections": [
     {
       "crate": "glidesort",

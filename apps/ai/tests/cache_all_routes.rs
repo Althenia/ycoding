@@ -345,7 +345,7 @@ fn claude_code_sign_in_keeps_sent_input_and_billing_block_across_steps() {
 }
 
 #[test]
-fn gemini_and_antigravity_keep_sent_input_without_cache_markers() {
+fn gemini_keeps_sent_input_without_cache_markers() {
     let gemini = Request::new(
         ycoding_ai::google::route(ycoding_ai::google::Config {
             api_key: Some(Credential::value("fixture")),
@@ -353,24 +353,8 @@ fn gemini_and_antigravity_keep_sent_input_without_cache_markers() {
         })
         .model("gemini-3.8-flash"),
     );
-    let antigravity = Request::new(
-        ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
-            access_token: Credential::value("fixture"),
-            identity: ycoding_ai::google_interactions::Identity {
-                user_agent: "fixture".into(),
-                google_api_client: "fixture".into(),
-            },
-            defaults: Default::default(),
-        })
-        .model("gemini-4-neon"),
-    );
-    for (name, field, request) in [
-        ("gemini", "contents", gemini),
-        ("antigravity interactions", "input", antigravity),
-    ] {
-        let body = append_only(name, field, request);
-        assert_eq!(marks(&body, "cache_control"), 0, "{name}");
-    }
+    let body = append_only("gemini", "contents", gemini);
+    assert_eq!(marks(&body, "cache_control"), 0);
 }
 
 #[test]
@@ -534,17 +518,6 @@ fn input_denominators_follow_the_provider_not_output_or_context_totals() {
 
 #[test]
 fn a_reported_cache_count_alone_is_not_an_input_denominator() {
-    let interactions = Request::new(
-        ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
-            access_token: Credential::value("fixture"),
-            identity: ycoding_ai::google_interactions::Identity {
-                user_agent: "fixture".into(),
-                google_api_client: "fixture".into(),
-            },
-            defaults: Default::default(),
-        })
-        .model("gemini-4-neon"),
-    );
     for (request, frame) in [
         (
             request(Route::openai_responses(), None, "gpt-6.3-astra"),
@@ -561,10 +534,6 @@ fn a_reported_cache_count_alone_is_not_an_input_denominator() {
                 "gemini-3.8-flash",
             ),
             r#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"cachedContentTokenCount":6}}"#,
-        ),
-        (
-            interactions,
-            r#"{"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_cached_tokens":6}}}"#,
         ),
     ] {
         let usage = settled_usage(&request, &[frame]);

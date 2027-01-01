@@ -82,6 +82,8 @@ Use Daedalus for frontend reviews. Follow the [repository review checks](../../A
 
 ## Checks
 
+Native scene drivers and examples require an independently isolated macOS test session with `YCODING_TEST_ISOLATED_MACOS=1` before launch, even for offscreen runs. The variable does not create isolation. Without that environment, use the static `fixture_windows` checks and non-window controller checks only. No foreground paths run as part of unattended verification.
+
 Run from the repository root; the GPUI suites need macOS.
 
 ```sh

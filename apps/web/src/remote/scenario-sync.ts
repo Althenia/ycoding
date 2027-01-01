@@ -186,6 +186,7 @@ export function scenarioOutcome(outcome: RemoteRequestOutcome): ScenarioOutcome 
   if (outcome.status === "ok") return "saved"
   if (outcome.status === "unavailable") return "offline"
   if (outcome.status === "unknown") return "unknown"
+  if (outcome.error.code === "conflict") return "conflict"
   if (outcome.error.message.includes("limit: count")) return "count"
   if (outcome.error.message.includes("limit: bytes")) return "bytes"
   if (outcome.error.message.includes("Scenario head is") || outcome.error.message.includes("different content")) return "conflict"

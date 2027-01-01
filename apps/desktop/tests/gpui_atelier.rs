@@ -4,6 +4,8 @@
 //! fixture (the same synthetic Session the screenshots use) in its own process, because AppKit
 //! allows one application run per process, and reads the scene manifest the fixture writes.
 
+mod fixture_guard;
+
 use std::{collections::BTreeMap, fs, path::PathBuf, process::Command, sync::Mutex};
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -230,12 +232,7 @@ fn bottom(rect: Rect) -> f32 {
 }
 
 fn fixture() -> PathBuf {
-    let executable = std::env::current_exe().expect("test executable");
-    executable
-        .ancestors()
-        .map(|directory| directory.join("examples/visual_scene"))
-        .find(|example| example.is_file())
-        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene")
+    fixture_guard::scene()
 }
 
 fn scene_manifest(scene: &str, viewport: (u32, u32)) -> serde_json::Value {

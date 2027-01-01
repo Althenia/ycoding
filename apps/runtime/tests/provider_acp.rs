@@ -1196,21 +1196,26 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
     );
     for response in [one, two] {
         let models = array(field(&response, "data"));
-        let model = models.iter().find(|model| {
-            optional(model, "providerID").and_then(string) == Some("antigravity")
-                && optional(model, "id").and_then(string) == Some("gemini-4-neon")
-        });
-        let model = model.expect("the authenticated backend did not list Antigravity models");
+        let mut listed = models
+            .iter()
+            .filter(|model| optional(model, "providerID").and_then(string) == Some("antigravity"));
+        let model = listed.next().expect("missing authenticated ACP model");
+        assert!(listed.next().is_none());
+        assert_eq!(string(field(model, "id")), Some("gemini-4-neon"));
+        assert_eq!(string(field(model, "package")), Some(ACP_PACKAGE));
+        assert_eq!(field(model, "enabled"), &JsonValue::Bool(false));
         assert_eq!(
             field(field(model, "limit"), "context"),
             &JsonValue::Number(100_000.0),
             "the public ACP catalog must expose YCoding's effective context window"
         );
         let variants = array(field(model, "variants"));
-        assert!(
+        assert_eq!(
             variants
                 .iter()
-                .any(|variant| optional(variant, "id").and_then(string) == Some("low"))
+                .map(|variant| string(field(variant, "id")).unwrap())
+                .collect::<Vec<_>>(),
+            ["low", "high"]
         );
     }
     let (_, providers) = futures_util::join!(
@@ -1258,20 +1263,8 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
     assert!(runtime.wait().success());
 }
 
-include!(concat!(env!("OUT_DIR"), "/antigravity_identity.rs"));
-
 #[compio::test]
-async fn antigravity_switches_between_acp_and_oauth_profiles_in_every_location_for_the_built_identity()
- {
-    let identity = ANTIGRAVITY_IDENTITY
-        .iter()
-        .all(|(_, value)| value.is_some());
-    assert!(
-        identity
-            || ANTIGRAVITY_IDENTITY
-                .iter()
-                .all(|(_, value)| value.is_none())
-    );
+async fn antigravity_stays_on_acp_across_locations_with_legacy_profiles() {
     let directory = launcher::Directory::new();
     let configured = directory.0.join("configured");
     std::fs::create_dir(&configured).unwrap();
@@ -1286,7 +1279,7 @@ async fn antigravity_switches_between_acp_and_oauth_profiles_in_every_location_f
     });
     let (mut runtime, _, client, default_scope) = spawn_server(&directory, None, true).await;
     let scopes = [default_scope, configured_scope];
-    expect_antigravity_route(&client, &scopes, identity, ACP_PACKAGE).await;
+    expect_antigravity_acp(&client, &scopes).await;
     client.shutdown().await.unwrap();
     drop(runtime.child.stdin.take());
     assert!(runtime.wait().success());
@@ -1316,8 +1309,8 @@ async fn antigravity_switches_between_acp_and_oauth_profiles_in_every_location_f
     store.shutdown().unwrap();
 
     let (mut runtime, _, client, _) = spawn_server(&directory, None, true).await;
-    expect_antigravity_route(&client, &scopes, identity, OAUTH_PACKAGE).await;
-    for (label, package) in [("first", OAUTH_PACKAGE), ("second", ACP_PACKAGE)] {
+    expect_antigravity_acp(&client, &scopes).await;
+    for label in ["first", "second"] {
         call(
             &client,
             "credential.remove",
@@ -1325,7 +1318,7 @@ async fn antigravity_switches_between_acp_and_oauth_profiles_in_every_location_f
             &format!(r#"{{"params":{{"credentialID":"crd_antigravity_{label}"}},"query":{{}}}}"#),
         )
         .await;
-        expect_antigravity_route(&client, &scopes, identity, package).await;
+        expect_antigravity_acp(&client, &scopes).await;
     }
     for (index, location) in [directory.0.join("project"), configured].iter().enumerate() {
         let created = call(
@@ -1364,22 +1357,15 @@ async fn antigravity_switches_between_acp_and_oauth_profiles_in_every_location_f
 }
 
 const ACP_PACKAGE: &str = ycoding_core::tools::builtin::antigravity::PACKAGE;
-const OAUTH_PACKAGE: &str = "@ycoding-ai/ai/providers/antigravity";
 
-async fn expect_antigravity_route(
-    client: &Client,
-    scopes: &[Scope],
-    identity: bool,
-    package: &str,
-) {
+async fn expect_antigravity_acp(client: &Client, scopes: &[Scope]) {
     let query = r#"{"query":{}}"#;
     for scope in scopes {
         let integrations = call(client, "integration.list", scope.clone(), query).await;
-        assert_eq!(
-            array(field(&integrations, "data"))
+        assert!(
+            !array(field(&integrations, "data"))
                 .iter()
-                .any(|item| optional(item, "id").and_then(string) == Some("antigravity")),
-            identity
+                .any(|item| optional(item, "id").and_then(string) == Some("antigravity"))
         );
         let providers = call(client, "provider.list", scope.clone(), query).await;
         assert_eq!(
@@ -1388,7 +1374,7 @@ async fn expect_antigravity_route(
                 .filter(|provider| optional(provider, "id").and_then(string) == Some("antigravity"))
                 .map(|provider| optional(provider, "package").and_then(string))
                 .collect::<Vec<_>>(),
-            [Some(package)]
+            [Some(ACP_PACKAGE)]
         );
         let models = call(client, "model.list", scope.clone(), query).await;
         assert_eq!(
@@ -1399,7 +1385,7 @@ async fn expect_antigravity_route(
                         && optional(model, "id").and_then(string) == Some("gemini-4-neon")
                 })
                 .and_then(|model| optional(model, "package").and_then(string)),
-            Some(package)
+            Some(ACP_PACKAGE)
         );
         let provider = call(
             client,
@@ -1410,9 +1396,8 @@ async fn expect_antigravity_route(
         .await;
         assert_eq!(
             optional(field(&provider, "data"), "package").and_then(string),
-            Some(package)
+            Some(ACP_PACKAGE)
         );
-        let expected = (package == ACP_PACKAGE).then_some("local_client_rpc");
         let mut observed = None;
         for _ in 0..200 {
             observed = client
@@ -1436,24 +1421,19 @@ async fn expect_antigravity_route(
                     .filter_map(|item| optional(item, "source").and_then(string).map(str::to_owned))
                     .collect::<Vec<_>>()
                 });
-            if observed.as_ref().is_some_and(|sources| {
-                sources
-                    .iter()
-                    .map(String::as_str)
-                    .find(|source| *source == "local_client_rpc")
-                    == expected
-            }) {
+            if observed
+                .as_ref()
+                .is_some_and(|sources| sources.iter().any(|source| source == "local_client_rpc"))
+            {
                 break;
             }
             ycoding_core::exec::sleep(Duration::from_millis(50)).await;
         }
         assert!(
-            observed.as_ref().is_some_and(|sources| sources
-                .iter()
-                .map(String::as_str)
-                .find(|source| *source == "local_client_rpc")
-                == expected),
-            "{package} quota sources {observed:?}"
+            observed
+                .as_ref()
+                .is_some_and(|sources| sources.iter().any(|source| source == "local_client_rpc")),
+            "ACP quota sources {observed:?}"
         );
     }
 }

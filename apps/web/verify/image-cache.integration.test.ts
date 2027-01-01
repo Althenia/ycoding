@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { launchBrowser, decodeNumber, type Page } from "./cdp"
+import { imageFixture } from "./image-result-fixture"
 
 const port = 4437
 const executable = process.env.YCODING_WEB_CHROME
@@ -87,3 +88,72 @@ test("downloads verified transcript file bytes with the original filename", asyn
     expect(await page.evaluate(`window.downloaded`)).toEqual({ name: "notes.txt", type: "application/octet-stream", text: "A".repeat(512) })
   } finally { await page.close() }
 }, 30_000)
+
+const imageReads = `requestLog.filter(entry => entry.operation === 'session.attachment.read').length`
+const imageActions = `.image-results :is([aria-label^="Download"], [aria-label^="Attach"], [aria-label^="Open image"]):not([disabled])`
+const show = async (page: Page, mode: Parameters<typeof imageFixture>[0]) => {
+  const fixture = await imageFixture(mode)
+  await page.evaluate(`responseSnapshot(${JSON.stringify(fixture.messages)}, [], ${mode === "running"})`)
+}
+async function withImages(response: string, check: (page: Page) => Promise<void>) {
+  const page = await browser!.openPage()
+  try {
+    await page.setReducedMotion(true)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=connected-evidence-1440&sessionView=focus&gates=none&generatedImage=${response}`)
+    await wait(page, `window.responseSnapshot && document.querySelector('.composer-resident:not([inert]) .composer__input')`)
+    await check(page)
+    expect(await page.evaluate(`requestLog.filter(entry => ['session.prompt','session.attachment.upload','session.command','session.switchModel'].includes(entry.operation)).length`)).toBe(0)
+  } finally { await page.close() }
+}
+
+test("subscription images: Stop interrupts the active step once and cancelled or malformed results never acquire bytes", async () => {
+  await withImages("ok", async page => {
+    await show(page, "running")
+    await wait(page, `document.querySelector('.image-results button:not([disabled])')?.textContent.includes('Stop this step')`)
+    expect(await page.evaluate(`document.querySelector('.image-results').textContent`)).toContain("Creating image")
+    expect(await page.evaluate(`/private-|[0-9]+%/.test(document.querySelector('.image-results').textContent)`)).toBe(false)
+    await page.evaluate(`(() => { const button = document.querySelector('.image-results button'); button.click(); button.click() })()`)
+    await wait(page, `requestLog.some(entry => entry.operation === 'session.interrupt')`)
+    expect(await page.evaluate(`requestLog.filter(entry => entry.operation === 'session.interrupt').map(entry => entry.input)`)).toEqual([{ signalOnly: true }])
+    await show(page, "failed")
+    await wait(page, `document.querySelector('.image-results')?.textContent.includes('Image cancelled')`)
+    expect(await page.evaluate(`document.querySelector('${imageActions}') === null`)).toBe(true)
+    await show(page, "invalid")
+    await wait(page, `document.querySelector('.image-results')?.textContent.includes('Image result unavailable')`)
+    expect(await page.evaluate(`document.querySelector('${imageActions}') === null && !document.body.innerHTML.includes('private-link')`)).toBe(true)
+    expect(await page.evaluate(imageReads)).toBe(0)
+  })
+}, 60_000)
+
+test("subscription images: corrupt bytes need explicit read retry, dimensions must match and reprojection keeps the open image", async () => {
+  await withImages("corrupt", async page => {
+    await show(page, "direct")
+    await wait(page, `document.querySelector('.image-result .transcript-image__unavailable button')?.textContent.includes('Retry')`)
+    expect(await page.evaluate(`document.querySelector('${imageActions}') === null`)).toBe(true)
+    expect(await page.evaluate(imageReads)).toBe(1)
+    await page.evaluate(`document.querySelector('.image-result .transcript-image__unavailable button').click()`)
+    await wait(page, `document.querySelector('.image-result .transcript-image img')?.naturalWidth > 0`)
+    await page.evaluate(`window.imageTrigger = document.querySelector('.image-result .transcript-image'); imageTrigger.click()`)
+    await wait(page, `document.querySelector('.transcript-lightbox[open] img')?.naturalWidth === 512`)
+    await show(page, "direct")
+    expect(await page.evaluate(`imageTrigger === document.querySelector('.image-result .transcript-image') && !!document.querySelector('.transcript-lightbox[open]')`)).toBe(true)
+    expect(await page.evaluate(imageReads)).toBe(2)
+    await page.pressEscape()
+    await show(page, "dimensions")
+    await wait(page, `imageReleases() === 3 && document.querySelector('.image-result .transcript-image__unavailable button')`)
+    expect(await page.evaluate(`document.querySelector('${imageActions}') === null`)).toBe(true)
+  })
+}, 60_000)
+
+test("subscription images: replacement of a pending result releases the stale read without offering its image", async () => {
+  await withImages("hold", async page => {
+    await show(page, "direct")
+    await wait(page, `${imageReads} === 1`)
+    await show(page, "failed")
+    await wait(page, `document.querySelector('.image-results')?.textContent.includes('Image cancelled')`)
+    await page.evaluate(`releaseImage()`)
+    await wait(page, `imageReleases() === 1`)
+    expect(await page.evaluate(`document.querySelector('${imageActions}') === null`)).toBe(true)
+    expect(await page.evaluate(imageReads)).toBe(1)
+  })
+}, 60_000)

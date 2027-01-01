@@ -16,6 +16,7 @@ pub enum ProjectTaskAction {
 pub struct ProjectSubagent {
     pub root_id: String,
     pub session_id: String,
+    pub run: u64,
     pub title: String,
     pub state: String,
     pub started_at: Option<u64>,
@@ -40,6 +41,7 @@ impl ProjectSubagent {
         StoppedTarget::Task {
             root_id: self.root_id.clone(),
             session_id: self.session_id.clone(),
+            run: self.run,
             started_at: self.started_at,
         }
     }
@@ -108,6 +110,7 @@ pub enum StoppedTarget {
     Task {
         root_id: String,
         session_id: String,
+        run: u64,
         started_at: Option<u64>,
     },
     Shell {
@@ -157,6 +160,7 @@ pub enum PlannedTarget {
     Task {
         root_id: String,
         session_id: String,
+        run: u64,
         stamp: StoppedTarget,
         stopped_at: Option<u64>,
     },
@@ -275,6 +279,8 @@ pub fn parse_subagent_row(row: &Value, root_id: &str) -> Result<ProjectSubagent,
     Ok(ProjectSubagent {
         root_id: root_id.to_owned(),
         session_id,
+        run: crate::workspace::task_run(row)
+            .ok_or_else(|| "Task run changed. Refresh the Project before acting.".to_owned())?,
         title,
         state,
         started_at,
@@ -304,6 +310,7 @@ pub fn plan_targets(
                         targets.push(PlannedTarget::Task {
                             root_id: family.root_id.clone(),
                             session_id: task.session_id.clone(),
+                            run: task.run,
                             stamp: task.stamp(),
                             stopped_at: task.updated.or(task.started_at),
                         });
@@ -342,6 +349,7 @@ pub fn plan_targets(
                         targets.push(PlannedTarget::Task {
                             root_id: family.root_id.clone(),
                             session_id: task.session_id.clone(),
+                            run: task.run,
                             stamp,
                             stopped_at: task.updated.or(task.started_at),
                         });

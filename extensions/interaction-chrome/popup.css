@@ -257,6 +257,7 @@ body:has(> .deck-body[hidden]) .deck-foot {
 
 .status-value[data-state="disconnected"]::before { margin: 0; }
 #connect { min-height: max(40px, var(--target-h)); margin-top: 4px; }
+#allow-downloads { grid-column: 1 / -1; justify-self: start; font-size: 12px; }
 #forget { justify-self: start; color: var(--muted); font-size: 12px; }
 
 .btn,

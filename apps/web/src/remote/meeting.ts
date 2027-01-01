@@ -122,7 +122,8 @@ export const validMeet = (value: string) => /^(?:https:\/\/meet\.google\.com\/)?
 const validMode = (mode: string) => participation.some(entry => entry.value === mode)
 const validSource = (source?: string): source is MeetingSource => source === "meet-tab" || source === "system-audio"
 export function validJoin(join: Join) {
-  return validMeet(join.meet) && validMode(join.mode) && typeof join.speaking_enabled === "boolean" && (join.source === undefined || validSource(join.source))
+  return validMeet(join.meet) && validMode(join.mode) && typeof join.speaking_enabled === "boolean" && (join.source === undefined || validSource(join.source)) &&
+    (join.include_mic === undefined || typeof join.include_mic === "boolean")
 }
 
 function isLosslessLike(value: object): value is LosslessString {
@@ -790,6 +791,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
       throw cause
     }
     update(owner, owner.scope, snapshot, action.operation === "meeting.join")
+    if (action.operation === "meeting.join" && phaseOf(snapshot) === "denied") throw new Error(textOf(snapshot.reason) || "Admission denied. No recording started.")
     if ((control?.action === "capture" || control?.action === "retry" && owner.hostOffer) && !captureStateOf(snapshot)) throw new Error(missingCapture)
     if (action.operation === "meeting.prompt") {
       uncertain.delete(action.operation)
@@ -811,13 +813,14 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
     await switchAgent(target, hold)
     open(bind(target))
   })
-  const start = (scope: QueryScope, workspaceID: string, setup: MeetingSetup, agent: string, join: Join | undefined, open: (id: string) => void, selection?: Room["selection"]) => busy(async () => {
+  const start = (scope: QueryScope, workspaceID: string, setup: MeetingSetup, agent: string, join: Join | undefined, open: (id: string) => void, selection?: Room["selection"], stillReviewed?: (snapshot: MeetingSnapshot) => boolean) => busy(async () => {
     const bound = room()
     if (bound?.scope.deviceID === scope.deviceID && bound.workspaceID === workspaceID && (activeMeeting(bound.snapshot) || phaseOf(bound.snapshot) === "ready")) throw new Error("Return to the current meeting before starting another recording.")
     if (heldAgent(scope, workspaceID)) throw new Error("Retry the selected agent on the existing private Session.")
     if (![setup.live_provider, setup.live_model, setup.live_profile, setup.voice].every(value => value === undefined || validLabel(value))) throw new Error(labelIssue)
     if (join && !validJoin(join)) throw new Error("Check the Google Meet link or code and participation mode.")
     if (join && liveTranslate(setup.live_model ?? meetingReadiness()?.model) && !privateCopilot(join)) throw new Error(translationIssue)
+    const participant = join && { ...join }
     const offer = !join && selection ? captureChoice(selection.source, selection.includeMic) : undefined
     if (offer && !matching(scope)) throw new Error(unsupportedCapture)
     const snapshot = await mutate(scope, workspaceID, "meeting.start", offer ?? setup)
@@ -827,9 +830,12 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
       setHolds(items => [...items, hold])
       await switchAgent(target, hold)
     }
-    open(bind({ ...target, selection, hostOffer: !!offer || target.hostOffer }))
+    const reviewed = !participant || !stillReviewed || stillReviewed(snapshot)
+    const session = bind({ ...target, selection, hostOffer: !!offer || target.hostOffer })
+    if (!reviewed) throw new Error("The room or voice changed. Check the current details before joining. No participant joined.")
+    open(session)
     if (offer && !captureStateOf(snapshot)) throw new Error(missingCapture)
-    if (join) await perform({ operation: "meeting.join", input: join })
+    if (participant) await perform({ operation: "meeting.join", input: participant })
   })
   const readRoom = (notes: boolean, known?: MeetingSnapshot) => {
     const owner = room()
@@ -959,7 +965,7 @@ export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMa
   }
   const cardItem = (card: MeetingCard) => {
     const item = parseMeetingSummaryResponse(card.meeting)
-    if (!item) throw new Error("Meeting details are incomplete. Refresh the history.")
+    if (!item) throw new Error("Could not read this meeting’s summary. Refresh the history.")
     return { ...item, source: textOf(card.source), coverage: textOf(card.coverage), unresolved: card.unresolved }
   }
   const review = async (scope: QueryScope, workspaceID: string, query: ReviewQuery) => {

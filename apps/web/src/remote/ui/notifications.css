@@ -396,7 +396,6 @@
 
 @media (max-width: 479px) {
   .yc-notification-panel__spacer { min-inline-size: var(--yc-space-2); }
-  .yc-notification { gap: var(--yc-space-1); }
   .yc-toasts { --yc-toast-gap: var(--yc-space-2); }
 }
 

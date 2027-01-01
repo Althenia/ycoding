@@ -22,7 +22,6 @@ use ycoding_protocol::connection::Budgets;
 pub mod trials;
 
 include!(concat!(env!("OUT_DIR"), "/bundled_models.rs"));
-include!(concat!(env!("OUT_DIR"), "/antigravity_identity.rs"));
 
 pub const BETA_NAMESPACE: &str = "ycoding-beta";
 pub(crate) const FRONTEND_EXECUTABLE_KEY: &str = "YCODING_FRONTEND_EXECUTABLE";
@@ -1024,11 +1023,6 @@ fn runtime_environment(
                 && key != FRONTEND_EXECUTABLE_KEY
                 && key != "YCODING_FRONTEND_ARGUMENTS"
         })
-        .chain(
-            ANTIGRAVITY_IDENTITY
-                .into_iter()
-                .filter_map(|(name, value)| value.map(|value| (name.into(), value.into()))),
-        )
         .collect()
 }
 
@@ -1206,8 +1200,9 @@ fn run_started(
         None
     };
     let body = run_bootstrap(&config, runtime, &mut managed, parent, started);
+    let exit_code = if body.is_ok() { 0 } else { 1 };
     let cleanup = match managed.as_mut() {
-        Some(managed) => runtime.block_on(managed.finish(pending_signals)),
+        Some(managed) => runtime.block_on(managed.finish(pending_signals, exit_code)),
         None => Ok(()),
     };
     launch_results([body, cleanup])
@@ -1309,6 +1304,9 @@ fn run_bootstrap(
         }
     };
     ycoding_core::ycoding_crash::correlate(diagnostics.run());
+    if let Some(managed) = managed.as_mut() {
+        managed.record_start(config, diagnostics.run());
+    }
     let mut memory = match ycoding_core::observability::memory::start(diagnostics.debug_enabled()) {
         Ok(memory) => memory,
         Err(error) => {
@@ -1596,6 +1594,7 @@ async fn boot_failure(
     match (managed, failure) {
         (Some(managed), BootFailure::Retained(error)) => managed.failure(config, error).await,
         (Some(managed), BootFailure::Refused(error)) => {
+            managed.stop_reason.record("boot_failure", None);
             let recorded = managed.record_failure(config, &error);
             let closed = managed.close_http().await;
             launch_results([Err(error), recorded, closed])
@@ -1611,6 +1610,9 @@ struct ManagedLaunch {
     registration: Registration,
     control: Option<Arc<crate::health::Control>>,
     stop: Arc<WaitQueue>,
+    stop_reason: StopReason,
+    stale_registration: bool,
+    lifecycle: Option<LifecycleRun>,
     stopped: see::sync::Receiver<bool>,
     signals: Option<TaskHandle<(io::Result<()>, Option<Signals>)>>,
     watcher: Option<TaskHandle<()>>,
@@ -1720,7 +1722,8 @@ impl ManagedLaunch {
             Err(error) => return Err(error.into()),
         };
         let identity = process_identity(config)?;
-        let signals = shutdown_signals()?;
+        let stop_reason = StopReason::new();
+        let signals = shutdown_signals(stop_reason.clone())?;
         let stop = Arc::new(WaitQueue::new());
         let control = crate::health::Control::install(true, &identity, stop.clone())?;
         let (server, state) = server::serve_managed(
@@ -1735,11 +1738,13 @@ impl ManagedLaunch {
         let liveness = {
             let state = state.clone();
             let stop = stop.clone();
+            let stop_reason = stop_reason.clone();
             crate::liveness::Supervisor::start(
                 CorePool::global(),
                 crate::liveness::Bounds::production(),
                 deadline.clone(),
                 move || {
+                    stop_reason.record("liveness_wedge", None);
                     let _ = state.stopping();
                     stop.wake();
                 },
@@ -1753,6 +1758,11 @@ impl ManagedLaunch {
                 return launch_results([Err(error.into()), stopping, closed]).map(|()| None);
             }
         };
+        let stale_registration = config
+            .state_dir
+            .join(service_filename(&config.channel))
+            .symlink_metadata()
+            .is_ok();
         let registration = (if config.password_generated {
             persist_service_password(config)
         } else {
@@ -1767,13 +1777,23 @@ impl ManagedLaunch {
                 return launch_results([Err(error), stopping, closed]).map(|()| None);
             }
         };
-        let watcher = spawn_registration_watch(registration.clone(), stop.clone());
+        let watcher =
+            spawn_registration_watch(registration.clone(), stop.clone(), stop_reason.clone());
         let (halted, stopped) = see::sync::channel(false);
         let signal_state = state.clone();
         let signal_stop = stop.clone();
+        let signal_stop_reason = stop_reason.clone();
+        let signal_control = control.clone();
         let signal_deadline = deadline.clone();
         let signals = ycoding_core::exec::spawn(async move {
-            let pending = wait_for_shutdown(Mode::Service, signal_stop, signals).await;
+            let pending = wait_for_shutdown(
+                Mode::Service,
+                signal_stop,
+                signals,
+                signal_stop_reason,
+                Some(signal_control),
+            )
+            .await;
             signal_deadline.arm();
             let result = signal_state.stopping();
             let _ = halted.send_replace(true);
@@ -1786,6 +1806,9 @@ impl ManagedLaunch {
             registration,
             control: Some(control),
             stop,
+            stop_reason,
+            stale_registration,
+            lifecycle: None,
             stopped,
             signals: Some(signals),
             watcher: Some(watcher),
@@ -1793,6 +1816,15 @@ impl ManagedLaunch {
             reactor: Some(reactor),
             _election: election,
         }))
+    }
+
+    fn record_start(&mut self, config: &LaunchConfig, run: &str) {
+        self.lifecycle = Some(LifecycleRun::start(
+            config,
+            &self.identity,
+            run,
+            self.stale_registration,
+        ));
     }
 
     fn record_failure(
@@ -1825,6 +1857,7 @@ impl ManagedLaunch {
         config: &LaunchConfig,
         error: LaunchError,
     ) -> Result<(), LaunchError> {
+        self.stop_reason.record("boot_failure", None);
         let recorded = self.record_failure(config, &error);
         let published = self.state.failed().map_err(LaunchError::from);
         let stopped = if published.is_ok() {
@@ -1884,6 +1917,16 @@ impl ManagedLaunch {
             Ok(connector) => connector,
             Err(error) => return self.failure(config, error).await,
         };
+        #[cfg(target_os = "macos")]
+        if let Some(core) = services.core.as_ref()
+            && !core.repair
+            && let Some(global) = core.global_configuration.as_ref()
+            && global.live_control().login_agent
+            && let Some(authority) = core.interaction.as_ref()
+            && authority.register_login_agent().await.is_err()
+        {
+            tracing::warn!("Interaction shortcut login agent could not be registered");
+        }
         let stopped = self.wait().await;
         let local = self.close_http().await;
         let remote = stop_connector(connector).await;
@@ -1904,7 +1947,11 @@ impl ManagedLaunch {
         launch_results([stopping, withdrawn, closed])
     }
 
-    async fn finish(&mut self, pending_signals: &mut Option<Signals>) -> Result<(), LaunchError> {
+    async fn finish(
+        &mut self,
+        pending_signals: &mut Option<Signals>,
+        exit_code: u8,
+    ) -> Result<(), LaunchError> {
         self.stop.wake();
         let signals = match self.signals.take() {
             Some(signals) => match signals.await {
@@ -1935,12 +1982,21 @@ impl ManagedLaunch {
             }
             None => Ok(()),
         };
+        let client_stopped = self
+            .control
+            .as_ref()
+            .is_some_and(|control| control.client_stopped());
         drop(self.control.take());
         drop(self.liveness.take());
         drop(self.reactor.take());
         let local = self.close_http().await;
         let registration = self.registration.remove_if_owned();
-        launch_results([signals, watcher, local, registration])
+        let result = launch_results([signals, watcher, local, registration]);
+        if let Some(lifecycle) = self.lifecycle.take() {
+            let final_exit = if result.is_ok() { exit_code } else { 1 };
+            lifecycle.record_stop(&self.stop_reason, client_stopped, final_exit);
+        }
+        result
     }
 }
 
@@ -1982,7 +2038,8 @@ async fn serve_until_stopped(
     let publication_started = Instant::now();
     let identity = services.identity.clone();
     let listener = bind(config).await?;
-    let signals = shutdown_signals()?;
+    let stop_reason = StopReason::new();
+    let signals = shutdown_signals(stop_reason.clone())?;
     let stop = Arc::new(WaitQueue::new());
     let control = crate::health::Control::install(false, &identity, stop.clone())?;
     let url = format!("http://{}", listener.local_addr()?);
@@ -2008,7 +2065,16 @@ async fn serve_until_stopped(
     guard_disk();
     let _ = announce.send_replace(true);
     cleanup_store_rollback_after_readiness(config, store_metadata).await;
-    let mut shutdown = std::pin::pin!(wait_for_shutdown(config.mode, stop, signals).fuse());
+    let mut shutdown = std::pin::pin!(
+        wait_for_shutdown(
+            config.mode,
+            stop,
+            signals,
+            stop_reason,
+            Some(control.clone())
+        )
+        .fuse()
+    );
     let mut start =
         std::pin::pin!(async { start_connector(&services, &url, &config.roots.data) }.fuse());
     let started = futures_util::select_biased! {
@@ -2111,14 +2177,50 @@ struct Signals {
     _task: TaskHandle<()>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StopRecord {
+    reason: &'static str,
+    signal: Option<i32>,
+}
+
+#[derive(Clone)]
+struct StopReason(Arc<std::sync::OnceLock<StopRecord>>);
+
+impl StopReason {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::OnceLock::new()))
+    }
+
+    fn record(&self, reason: &'static str, signal: Option<i32>) {
+        let _ = self.0.set(StopRecord { reason, signal });
+    }
+
+    fn get(&self) -> Option<&StopRecord> {
+        self.0.get()
+    }
+}
+
 #[cfg(unix)]
-fn shutdown_signals() -> io::Result<Signals> {
+fn signal_stop_reason(signal: libc::c_int) -> &'static str {
+    match signal {
+        libc::SIGTERM => "signal_term",
+        libc::SIGINT => "signal_int",
+        libc::SIGHUP => "signal_hup",
+        _ => "signal_other",
+    }
+}
+
+#[cfg(unix)]
+fn shutdown_signals(stop_reason: StopReason) -> io::Result<Signals> {
     let (tx, rx) = futures_channel::oneshot::channel();
-    let handlers =
-        ycoding_core::ycoding_crash::signals::install(&[libc::SIGINT, libc::SIGTERM], move || {
+    let handlers = ycoding_core::ycoding_crash::signals::install_with_signal(
+        &[libc::SIGINT, libc::SIGTERM],
+        move |signal| {
+            stop_reason.record(signal_stop_reason(signal), Some(signal));
             crate::liveness::Deadline::process().arm();
             let _ = tx.send(());
-        })?;
+        },
+    )?;
     Ok(Signals {
         triggered: rx,
         _handlers: handlers,
@@ -2126,10 +2228,11 @@ fn shutdown_signals() -> io::Result<Signals> {
 }
 
 #[cfg(not(unix))]
-fn shutdown_signals() -> io::Result<Signals> {
+fn shutdown_signals(stop_reason: StopReason) -> io::Result<Signals> {
     let (tx, rx) = futures_channel::oneshot::channel();
     let task = ycoding_core::exec::spawn(async move {
         let _ = compio::signal::ctrl_c().await;
+        stop_reason.record("signal_int", None);
         crate::liveness::Deadline::process().arm();
         let _ = tx.send(());
     });
@@ -2143,7 +2246,10 @@ async fn wait_for_shutdown(
     mode: Mode,
     stop: Arc<WaitQueue>,
     mut signals: Signals,
+    stop_reason: StopReason,
+    control: Option<Arc<crate::health::Control>>,
 ) -> Option<Signals> {
+    let stdin_reason = stop_reason.clone();
     let stdin_closed = async {
         if mode != Mode::Stdio {
             std::future::pending::<()>().await;
@@ -2160,6 +2266,7 @@ async fn wait_for_shutdown(
                     Ok(_) => continue,
                 }
             }
+            stdin_reason.record("stdin_closed", None);
             crate::liveness::Deadline::process().arm();
             let _ = sender.send(());
         });
@@ -2170,15 +2277,36 @@ async fn wait_for_shutdown(
     let mut stdin_wait = std::pin::pin!(stdin_closed.fuse());
     futures_util::select! {
         _ = signal => {
-            tracing::info!("runtime stopping on a termination signal");
+            let record = stop_reason.get().copied().unwrap_or(StopRecord {
+                reason: "signal_other",
+                signal: None,
+            });
+            tracing::info!(
+                reason = record.reason,
+                signal = record.signal,
+                "runtime stopping on a termination signal"
+            );
             None
         }
         _ = stop_wait => {
-            tracing::info!("runtime stopping on a stop request");
+            if stop_reason.get().is_none() {
+                if control.as_ref().is_some_and(|control| control.client_stopped()) {
+                    stop_reason.record("client_stop", None);
+                } else {
+                    stop_reason.record("stop_request", None);
+                }
+            }
+            let reason = stop_reason.get().map_or("stop_request", |record| record.reason);
+            if reason == "liveness_wedge" || reason.starts_with("registration_") {
+                tracing::warn!(reason, "runtime stopping on internal trigger");
+            } else {
+                tracing::info!(reason, "runtime stopping on a stop request");
+            }
             Some(signals)
         }
         _ = stdin_wait => {
-            tracing::info!("runtime stopping because stdin closed");
+            stop_reason.record("stdin_closed", None);
+            tracing::info!(reason = "stdin_closed", "runtime stopping because stdin closed");
             Some(signals)
         }
     }
@@ -2189,6 +2317,325 @@ struct Registration {
     file: PathBuf,
     discovery: Option<PathBuf>,
     info: JsonValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnershipLoss {
+    Missing,
+    Unreadable,
+    Malformed,
+    IdentityMismatch,
+}
+
+impl OwnershipLoss {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "registration_missing",
+            Self::Unreadable => "registration_unreadable",
+            Self::Malformed => "registration_malformed",
+            Self::IdentityMismatch => "registration_replaced",
+        }
+    }
+}
+
+const LIFECYCLE_LOG_LIMIT: u64 = 256 * 1024;
+const CRASH_LOOP_THRESHOLD: u32 = 3;
+
+struct LifecycleRun {
+    marker_path: PathBuf,
+    log_path: PathBuf,
+    run: String,
+    pid: u64,
+    version: String,
+    channel: String,
+    started_at_ms: i64,
+    started_at: Instant,
+    consecutive_abnormal: u32,
+}
+
+impl LifecycleRun {
+    fn start(
+        config: &LaunchConfig,
+        identity: &Identity,
+        run_id: &str,
+        stale_registration: bool,
+    ) -> Self {
+        let marker_path = config.state_dir.join(format!(
+            "runtime-run-service-{}.json",
+            channel_key(&config.channel)
+        ));
+        let log_path = config.roots.log.join("runtime-lifecycle.log");
+        let run = sanitize_token(run_id, 64);
+        let version = sanitize_token(&config.version, 64);
+        let channel = sanitize_token(&config.channel, 64);
+        let pid = identity.pid;
+        let started_at_ms = now_unix_ms();
+        let started_at = Instant::now();
+
+        let previous = std::fs::symlink_metadata(&marker_path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() <= 4096)
+            .and_then(|_| read_json_file(&marker_path));
+        let mut consecutive_abnormal = 0u32;
+        let mut upgraded_from = None::<String>;
+        if let Some(prev) = previous.as_ref() {
+            let prev_state = json_string(prev, "state");
+            let prev_run =
+                sanitize_token(json_string(prev, "run").as_deref().unwrap_or("unknown"), 64);
+            let prev_pid = json_u64(prev, "pid").unwrap_or(0);
+            let prev_version = json_string(prev, "version")
+                .map(|value| sanitize_token(&value, 64))
+                .unwrap_or_default();
+            let prev_abnormal = u32::try_from(json_u64(prev, "consecutiveAbnormal").unwrap_or(0))
+                .unwrap_or(u32::MAX);
+            if prev_state.as_deref() == Some("running") {
+                let version_changed = !prev_version.is_empty() && prev_version != version;
+                let pid_reused = is_pid_alive(prev_pid);
+                consecutive_abnormal = prev_abnormal.saturating_add(1);
+                let crash_loop = consecutive_abnormal >= CRASH_LOOP_THRESHOLD;
+                let line = format!(
+                    "ts={started_at_ms} event=previous_unclean run={run} pid={pid} previous_run={prev_run} previous_pid={prev_pid} category=unexpected_exit stale_registration={stale_registration} version_changed={version_changed} pid_reused={pid_reused} consecutive_abnormal={consecutive_abnormal} crash_loop={crash_loop}\n"
+                );
+                append_lifecycle_line(&log_path, &line);
+                tracing::warn!(
+                    previous_run = %prev_run,
+                    previous_pid = prev_pid,
+                    stale_registration,
+                    version_changed,
+                    pid_reused,
+                    consecutive_abnormal,
+                    crash_loop,
+                    "previous managed runtime did not shut down cleanly"
+                );
+                if version_changed {
+                    upgraded_from = Some(prev_version);
+                }
+            } else if prev_state.as_deref() == Some("stopped") {
+                if !prev_version.is_empty() && prev_version != version {
+                    upgraded_from = Some(prev_version);
+                    consecutive_abnormal = 0;
+                } else {
+                    consecutive_abnormal = prev_abnormal;
+                }
+            }
+        }
+
+        let mut start_line = format!(
+            "ts={started_at_ms} event=start run={run} pid={pid} version={version} channel={channel} consecutive_abnormal={consecutive_abnormal}"
+        );
+        if let Some(prev_version) = &upgraded_from {
+            start_line.push_str(&format!(" upgraded_from={prev_version}"));
+        }
+        start_line.push('\n');
+        append_lifecycle_line(&log_path, &start_line);
+
+        let mut object = JsonObject::new();
+        object.insert(
+            LosslessString::from("run"),
+            JsonValue::String(LosslessString::from(run.as_str())),
+        );
+        object.insert(LosslessString::from("pid"), JsonValue::Number(pid as f64));
+        object.insert(
+            LosslessString::from("version"),
+            JsonValue::String(LosslessString::from(version.as_str())),
+        );
+        object.insert(
+            LosslessString::from("channel"),
+            JsonValue::String(LosslessString::from(channel.as_str())),
+        );
+        object.insert(
+            LosslessString::from("startedAtMs"),
+            JsonValue::Number(started_at_ms as f64),
+        );
+        object.insert(
+            LosslessString::from("state"),
+            JsonValue::String(LosslessString::from("running")),
+        );
+        object.insert(
+            LosslessString::from("consecutiveAbnormal"),
+            JsonValue::Number(consecutive_abnormal as f64),
+        );
+        let contents = format!("{}\n", stringify_json(&JsonValue::Object(object)));
+        if let Err(error) = write_private(&marker_path, contents.as_bytes()) {
+            tracing::warn!(%error, "could not write runtime lifecycle marker");
+        }
+
+        Self {
+            marker_path,
+            log_path,
+            run,
+            pid,
+            version,
+            channel,
+            started_at_ms,
+            started_at,
+            consecutive_abnormal,
+        }
+    }
+
+    fn record_stop(&self, stop_reason: &StopReason, client_stopped: bool, exit_code: u8) {
+        let stopped_at_ms = now_unix_ms();
+        let uptime_ms = self.started_at.elapsed().as_millis() as u64;
+        let (reason, signal) = match stop_reason.get() {
+            Some(record) => (record.reason, record.signal),
+            None if client_stopped => ("client_stop", None),
+            None if exit_code != 0 => ("shutdown_failure", None),
+            None => ("stop_request", None),
+        };
+        let clean = exit_code == 0
+            && matches!(
+                reason,
+                "client_stop"
+                    | "signal_term"
+                    | "signal_int"
+                    | "signal_hup"
+                    | "stdin_closed"
+                    | "stop_request"
+            );
+        let next_abnormal = if clean {
+            0
+        } else if reason == "liveness_wedge" || exit_code != 0 {
+            self.consecutive_abnormal.saturating_add(1)
+        } else {
+            self.consecutive_abnormal
+        };
+        let mut line = format!(
+            "ts={stopped_at_ms} event=stop run={} pid={} reason={reason} exit_code={exit_code} uptime_ms={uptime_ms} consecutive_abnormal={next_abnormal}",
+            self.run, self.pid
+        );
+        if let Some(sig) = signal {
+            line.push_str(&format!(" signal={sig}"));
+        }
+        line.push('\n');
+        append_lifecycle_line(&self.log_path, &line);
+
+        let mut object = JsonObject::new();
+        object.insert(
+            LosslessString::from("run"),
+            JsonValue::String(LosslessString::from(self.run.as_str())),
+        );
+        object.insert(
+            LosslessString::from("pid"),
+            JsonValue::Number(self.pid as f64),
+        );
+        object.insert(
+            LosslessString::from("version"),
+            JsonValue::String(LosslessString::from(self.version.as_str())),
+        );
+        object.insert(
+            LosslessString::from("channel"),
+            JsonValue::String(LosslessString::from(self.channel.as_str())),
+        );
+        object.insert(
+            LosslessString::from("startedAtMs"),
+            JsonValue::Number(self.started_at_ms as f64),
+        );
+        object.insert(
+            LosslessString::from("stoppedAtMs"),
+            JsonValue::Number(stopped_at_ms as f64),
+        );
+        object.insert(
+            LosslessString::from("state"),
+            JsonValue::String(LosslessString::from("stopped")),
+        );
+        object.insert(
+            LosslessString::from("stopReason"),
+            JsonValue::String(LosslessString::from(reason)),
+        );
+        object.insert(
+            LosslessString::from("exitCode"),
+            JsonValue::Number(exit_code as f64),
+        );
+        object.insert(
+            LosslessString::from("consecutiveAbnormal"),
+            JsonValue::Number(next_abnormal as f64),
+        );
+        if let Some(sig) = signal {
+            object.insert(
+                LosslessString::from("signal"),
+                JsonValue::Number(sig as f64),
+            );
+        }
+        let contents = format!("{}\n", stringify_json(&JsonValue::Object(object)));
+        if let Err(error) = write_private(&self.marker_path, contents.as_bytes()) {
+            tracing::warn!(%error, "could not update runtime lifecycle marker");
+        }
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn channel_key(channel: &str) -> String {
+    match channel {
+        "latest" | "local" | "beta" => channel.to_string(),
+        _ => sha1_hex(channel.as_bytes()),
+    }
+}
+
+fn sanitize_token(value: &str, max: usize) -> String {
+    let sanitized: String = value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-'))
+        .take(max)
+        .collect();
+    if sanitized.is_empty() {
+        "unknown".into()
+    } else {
+        sanitized
+    }
+}
+
+fn is_pid_alive(pid: u64) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return false;
+        }
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn append_lifecycle_line(path: &Path, line: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.is_file() {
+            return;
+        }
+        if meta.len() + line.len() as u64 > LIFECYCLE_LOG_LIMIT
+            && std::fs::rename(path, path.with_extension("log.1")).is_err()
+        {
+            return;
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(mut file) = options.open(path) else {
+        return;
+    };
+    let _ = std::io::Write::write_all(&mut file, line.as_bytes());
 }
 
 impl Registration {
@@ -2272,17 +2719,36 @@ impl Registration {
         Ok(())
     }
 
+    fn check_ownership(&self) -> Result<(), OwnershipLoss> {
+        let contents = match std::fs::read_to_string(&self.file) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(OwnershipLoss::Missing);
+            }
+            Err(_) => return Err(OwnershipLoss::Unreadable),
+        };
+        let current = parse_json(&contents).map_err(|_| OwnershipLoss::Malformed)?;
+        let matches = ["id", "version", "url", "password"]
+            .into_iter()
+            .all(|key| json_string(&current, key) == json_string(&self.info, key))
+            && json_u64(&current, "pid") == json_u64(&self.info, "pid");
+        if matches {
+            Ok(())
+        } else {
+            Err(OwnershipLoss::IdentityMismatch)
+        }
+    }
+
     fn owns(&self) -> bool {
-        read_json_file(&self.file).is_some_and(|current| {
-            ["id", "version", "url", "password"]
-                .into_iter()
-                .all(|key| json_string(&current, key) == json_string(&self.info, key))
-                && json_u64(&current, "pid") == json_u64(&self.info, "pid")
-        })
+        self.check_ownership().is_ok()
     }
 }
 
-fn spawn_registration_watch(registration: Registration, stop: Arc<WaitQueue>) -> TaskHandle<()> {
+fn spawn_registration_watch(
+    registration: Registration,
+    stop: Arc<WaitQueue>,
+    stop_reason: StopReason,
+) -> TaskHandle<()> {
     ycoding_core::exec::spawn(async move {
         let source = registration.clone();
         let mut subscription = ycoding_core::exec::spawn_blocking(move || {
@@ -2305,10 +2771,10 @@ fn spawn_registration_watch(registration: Registration, stop: Arc<WaitQueue>) ->
         .ok()
         .flatten();
         let initial = registration.clone();
-        if matches!(
-            ycoding_core::exec::spawn_blocking(move || initial.owns()).await,
-            Ok(false)
-        ) {
+        if let Ok(Err(loss)) =
+            ycoding_core::exec::spawn_blocking(move || initial.check_ownership()).await
+        {
+            stop_reason.record(loss.reason(), None);
             stop.wake();
             return;
         }
@@ -2330,9 +2796,21 @@ fn spawn_registration_watch(registration: Registration, stop: Arc<WaitQueue>) ->
                 ycoding_core::exec::sleep(Duration::from_secs(30)).await;
             }
             let check = registration.clone();
-            match ycoding_core::exec::spawn_blocking(move || check.owns()).await {
-                Ok(true) => {}
-                Ok(false) => {
+            match ycoding_core::exec::spawn_blocking(move || check.check_ownership()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(OwnershipLoss::Malformed)) => {
+                    ycoding_core::exec::sleep(Duration::from_millis(150)).await;
+                    let retry = registration.clone();
+                    if let Ok(Err(loss)) =
+                        ycoding_core::exec::spawn_blocking(move || retry.check_ownership()).await
+                    {
+                        stop_reason.record(loss.reason(), None);
+                        stop.wake();
+                        return;
+                    }
+                }
+                Ok(Err(loss)) => {
+                    stop_reason.record(loss.reason(), None);
                     stop.wake();
                     return;
                 }
@@ -3281,13 +3759,7 @@ mod frontend_launch_tests {
         .unwrap() else {
             panic!("expected launch configuration")
         };
-        let mut expected =
-            std::collections::BTreeMap::from([("PATH".into(), "synthetic-path".into())]);
-        expected.extend(
-            super::ANTIGRAVITY_IDENTITY
-                .into_iter()
-                .filter_map(|(name, value)| value.map(|value| (name.into(), value.into()))),
-        );
+        let expected = std::collections::BTreeMap::from([("PATH".into(), "synthetic-path".into())]);
         assert_eq!(production_environment(&empty, inherited()), expected);
     }
 

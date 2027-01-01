@@ -118,6 +118,20 @@ class ModelBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "MPS was requested but is unavailable"):
             worker.resolve_device("mps", Hardware(False, False))
 
+    def test_missing_hub_reports_the_interpreter_setting(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as directory:
+            process = subprocess.run(
+                [sys.executable, "-I", "-B", "-S", "-c", Path(worker.__file__).read_text()],
+                input=json.dumps({"id": "1", "op": "inventory", "cacheDir": directory}) + "\n",
+                text=True, capture_output=True, check=True, timeout=10,
+            )
+        result = json.loads(process.stdout)
+        self.assertFalse(result["ok"])
+        self.assertIn("huggingface_hub", result["error"])
+        self.assertIn("transcription.pythonExecutable", result["error"])
+
     def test_rejects_unsupported_model_before_loading_modules(self):
         with self.assertRaisesRegex(ValueError, "Unsupported Whisper model"):
             worker.require_model("some/arbitrary-model", [])

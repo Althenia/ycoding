@@ -37,81 +37,13 @@ use ycoding_ai::{
     auth::{Auth, Credential, ProviderAuth},
     cache::{Hint, MessageStrategy, Policy},
     llm::{
-        Event, Media, MediaData, Message, Model, Part, Request, Role, ToolCall, ToolDefinition,
-        ToolResult, ToolResultValue,
+        Event, Media, MediaData, Message, Model, Part, Request, Role, ToolDefinition, ToolResult,
+        ToolResultValue,
     },
     providers::{self, Api, Config, OpenAIConfig, OpenRouterConfig, Transport},
     route::{Attempt, AttemptPhase, Executor, Route},
 };
 use ycoding_schema::{parse_json, stringify_json};
-
-#[test]
-fn interactions_local_calls_require_action_completion() {
-    let route = ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
-        access_token: Credential::value("fixture"),
-        identity: ycoding_ai::google_interactions::Identity {
-            user_agent: "fixture".into(),
-            google_api_client: "fixture".into(),
-        },
-        defaults: Default::default(),
-    });
-    let request = Request::new(route.model("fixture"));
-    let mut parser = request.model.route.protocol.parser(&request);
-    let mut events = Vec::new();
-    for frame in [
-        r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"one","name":"lookup"}}"#,
-        r#"{"event_type":"step.delta","index":0,"delta":{"arguments":"{}"}}"#,
-        r#"{"event_type":"step.stop","index":0}"#,
-        r#"{"event_type":"step.start","index":1,"step":{"type":"function_call","id":"two","name":"lookup"}}"#,
-        r#"{"event_type":"interaction.completed","interaction":{"status":"requires_action","usage":{"total_input_tokens":7}}}"#,
-    ] {
-        events.extend(parser.push(&parse_json(frame).unwrap()).unwrap());
-    }
-    let result = ycoding_ai::llm::Response::from_events(events).unwrap();
-    assert_eq!(
-        result.finish_reason,
-        ycoding_ai::llm::FinishReason::Incomplete
-    );
-    assert_eq!(result.usage.unwrap().input_tokens, Some(7.0));
-    assert!(
-        !result
-            .events
-            .iter()
-            .any(|event| matches!(event, Event::ToolCall(_)))
-    );
-    for status in [
-        None,
-        Some("incomplete"),
-        Some("completed"),
-        Some("requires_action"),
-    ] {
-        let mut parser = request.model.route.protocol.parser(&request);
-        let mut events = Vec::new();
-        for frame in [
-            r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call","name":"lookup"}}"#,
-            r#"{"event_type":"step.delta","index":0,"delta":{"arguments":"{}"}}"#,
-            r#"{"event_type":"step.stop","index":0}"#,
-        ] {
-            events.extend(parser.push(&parse_json(frame).unwrap()).unwrap());
-        }
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, Event::ToolCall(_)))
-        );
-        if let Some(status) = status {
-            events.extend(parser.push(&parse_json(&format!(r#"{{"event_type":"interaction.completed","interaction":{{"status":"{status}"}}}}"#)).unwrap()).unwrap());
-            assert_eq!(
-                events
-                    .iter()
-                    .any(|event| matches!(event, Event::ToolCall(_))),
-                status == "requires_action"
-            );
-        } else {
-            assert!(parser.finish().is_err());
-        }
-    }
-}
 
 const ROUTES: &[(&str, &str, &str)] = &[
     ("openai-responses", "responses", "/v1/responses"),
@@ -273,6 +205,33 @@ fn observed_executor(replay: &Replay) -> (Executor, Arc<Mutex<Vec<Attempt>>>) {
 }
 
 #[test]
+fn antigravity_rejects_the_retired_http_protocol_before_encoding() {
+    struct Retired;
+    impl ycoding_ai::route::Protocol for Retired {
+        fn id(&self) -> &'static str {
+            "google-interactions"
+        }
+        fn lower(&self, _: &Request) -> Result<ycoding_schema::JsonValue, ycoding_ai::Error> {
+            panic!("retired HTTP route reached request encoding")
+        }
+        fn parser(&self, _: &Request) -> Box<dyn ycoding_ai::route::StreamParser> {
+            unreachable!()
+        }
+    }
+    let mut route = Route::openai_chat();
+    route.id = "antigravity-interactions".into();
+    route.provider = ycoding_schema::provider::Id("antigravity".into());
+    route.protocol = Arc::new(Retired);
+    let request = Request::new(route.model("fixture-model"));
+    let error = request.model.route.prepare(&request).unwrap_err();
+    assert_eq!(
+        error.reason,
+        ycoding_ai::provider_error::Reason::InvalidRequest
+    );
+    assert_eq!(error.message, ycoding_schema::provider::RETIRED_DIAGNOSTIC);
+}
+
+#[test]
 fn canonical_acp_language_route_prepares_without_enabling_legacy_http() {
     struct Acp;
     impl ycoding_ai::route::LanguageAttempt for Acp {
@@ -302,313 +261,6 @@ fn canonical_acp_language_route_prepares_without_enabling_legacy_http() {
     let mut altered = request.clone();
     Arc::make_mut(&mut altered.model.route).auth = Auth::bearer(Credential::value("fixture"));
     assert!(altered.model.route.prepare(&altered).is_err());
-}
-
-#[compio::test]
-async fn antigravity_interactions_uses_direct_identity_body_and_sse() {
-    let frames = concat!(
-        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
-        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"considering\"}}}\n\n",
-        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"signed-thought\"}}\n\n",
-        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
-        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}\n\n",
-        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"direct answer\"}}\n\n",
-        "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
-        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_fixture\",\"status\":\"completed\",\"usage\":{\"total_input_tokens\":7,\"total_output_tokens\":3,\"total_cached_tokens\":2,\"total_thought_tokens\":1,\"total_tokens\":11}}}\n\n",
-        "data: [DONE]\n\n",
-    );
-    let usage_cases = [
-        (r#""total_cached_tokens":2,"#, Some(2.0), 5.0),
-        (r#""total_cached_tokens":0,"#, Some(0.0), 7.0),
-        (r#""total_cached_tokens":null,"#, None, 7.0),
-        ("", None, 7.0),
-    ];
-    let replay = Replay::start(
-        usage_cases
-            .iter()
-            .map(|(field, _, _)| {
-                Reply::stream(
-                    "/v1beta/interactions:createPerUserQuota",
-                    frames.replace(r#""total_cached_tokens":2,"#, field),
-                )
-            })
-            .collect(),
-    )
-    .await;
-    let mut route =
-        ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
-            access_token: Credential::value("fixture-access"),
-            identity: ycoding_ai::google_interactions::Identity {
-                user_agent: "fixture-user-agent".into(),
-                google_api_client: "fixture-api-client".into(),
-            },
-            defaults: Default::default(),
-        });
-    route.endpoint.base_url = format!("{}/v1beta", replay.base);
-    let mut input = Request::new(route.model("gemini-4-neon"));
-    input.system.push("Follow the contract.".into());
-    input.messages.push(Message::user("Use the tool."));
-    input
-        .messages
-        .push(Message::assistant(vec![Part::ToolCall(ToolCall {
-            id: "call_fixture".into(),
-            name: "lookup".into(),
-            input: parse_json(r#"{"query":"fixture"}"#).unwrap(),
-            provider_executed: None,
-            provider_metadata: None,
-        })]));
-    input.messages.push(Message::new(
-        Role::Tool,
-        vec![Part::ToolResult(ToolResult {
-            id: "call_fixture".into(),
-            name: "lookup".into(),
-            result: ToolResultValue::Text(parse_json(r#""result""#).unwrap()),
-            cache: None,
-            provider_executed: None,
-            provider_metadata: None,
-            output: None,
-        })],
-    ));
-    input.messages.push(Message::user("Return a value."));
-    input.tools.push(tool());
-    input
-        .http
-        .headers
-        .insert("x-goog-api-key".into(), "must-not-leak".into());
-    input
-        .http
-        .headers
-        .insert("x-goog-user-project".into(), "must-not-leak".into());
-    input
-        .http
-        .headers
-        .insert("dpop".into(), "must-not-leak".into());
-    let executor = Executor::new(replay.client());
-    for (_, read, uncached) in usage_cases {
-        let response = executor.generate(&input).await.unwrap();
-        assert_eq!(response.text().as_str(), Some("direct answer"));
-        let usage = response.usage.unwrap();
-        assert_eq!(usage.input_tokens, Some(7.0));
-        assert_eq!(usage.non_cached_input_tokens, Some(uncached));
-        assert_eq!(usage.cache_read_input_tokens, read);
-        assert_eq!(usage.cache_write_input_tokens, None);
-        assert!(response.events.iter().any(|event| matches!(
-            event,
-            ycoding_ai::llm::Event::ReasoningEnd(block)
-                if block.provider_metadata == Some(ycoding_schema::parse_json(
-                    r#"{"google":{"thoughtSignature":"signed-thought"}}"#
-                ).unwrap())
-        )));
-    }
-    let captured = replay.finish().await;
-    assert_eq!(captured.len(), usage_cases.len());
-    assert!(captured.iter().all(|call| call.body == captured[0].body));
-    let body: serde_json::Value = serde_json::from_str(&captured[0].body).unwrap();
-    assert_eq!(body["model"], "gemini-4-neon");
-    assert_eq!(body["store"], false);
-    assert_eq!(body["stream"], true);
-    assert_eq!(body["system_instruction"], "Follow the contract.");
-    assert_eq!(body["input"][0]["type"], "user_input");
-    assert_eq!(body["input"][1]["type"], "thought");
-    assert_eq!(
-        body["input"][1]["signature"],
-        "skip_thought_signature_validator"
-    );
-    assert_eq!(body["input"][2]["type"], "function_call");
-    assert_eq!(body["input"][3]["type"], "function_result");
-    assert_eq!(body["input"][4]["type"], "user_input");
-    assert_eq!(body["tools"][0]["name"], "lookup");
-    let headers = captured[0].headers.to_lowercase();
-    for expected in [
-        "authorization: bearer fixture-access",
-        "user-agent: fixture-user-agent",
-        "x-goog-api-client: fixture-api-client",
-        "accept: text/event-stream",
-    ] {
-        assert!(headers.contains(expected), "missing {expected}: {headers}");
-    }
-    for forbidden in ["x-goog-api-key", "x-goog-user-project", "dpop:"] {
-        assert!(
-            !headers.contains(forbidden),
-            "leaked {forbidden}: {headers}"
-        );
-    }
-    assert!(!headers.contains("x-openclaw-"));
-}
-
-#[compio::test]
-async fn antigravity_plan_billing_failure_is_terminal_authentication_without_api_key_fallback() {
-    let replay = Replay::start(vec![Reply::json(
-        "POST",
-        "/v1beta/interactions:createPerUserQuota",
-        402,
-        r#"{"error":{"message":"AI Ultra plan required"}}"#,
-    )])
-    .await;
-    let mut route =
-        ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
-            access_token: Credential::value("fixture-access"),
-            identity: ycoding_ai::google_interactions::Identity {
-                user_agent: "fixture-user-agent".into(),
-                google_api_client: "fixture-api-client".into(),
-            },
-            defaults: Default::default(),
-        });
-    route.endpoint.base_url = format!("{}/v1beta", replay.base);
-    let error = Executor::new(replay.client())
-        .generate(&Request::new(route.model("gemini-4-neon")))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.reason,
-        ycoding_ai::provider_error::Reason::Authentication
-    );
-    assert_eq!(error.status, Some(402));
-    assert!(error.http.is_some());
-    let captured = replay.finish().await;
-    assert_eq!(captured.len(), 1);
-    let body: serde_json::Value = serde_json::from_str(&captured[0].body).unwrap();
-    assert!(body.get("system_instruction").is_none());
-}
-
-#[compio::test]
-async fn antigravity_interactions_preserves_error_metadata_thinking_level_usage_and_sse_errors() {
-    let frames = concat!(
-        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
-        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
-        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
-        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_fixture\",\"status\":\"completed\",\"usage\":{\"total_input_tokens\":10,\"total_output_tokens\":4,\"total_thought_tokens\":2,\"total_tokens\":16}}}\n\n",
-        "data: [DONE]\n\n",
-    );
-    let sse_error = "data: {\"event_type\":\"error\",\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Quota exceeded for requests per minute\",\"details\":[{\"retryDelay\":\"5s\"}]}}\n\n";
-    let replay = Replay::start(vec![
-        Reply::stream("/v1beta/interactions:createPerUserQuota", frames),
-        Reply {
-            headers: "X-Request-ID: ag-req-429\r\nRetry-After: 20\r\n",
-            ..Reply::json(
-                "POST",
-                "/v1beta/interactions:createPerUserQuota",
-                429,
-                r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Reached today's PerDay quota"}}"#,
-            )
-        },
-        Reply::stream("/v1beta/interactions:createPerUserQuota", sse_error),
-    ])
-    .await;
-    let mut route =
-        ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
-            access_token: Credential::value("fixture-access"),
-            identity: ycoding_ai::google_interactions::Identity {
-                user_agent: "fixture-user-agent".into(),
-                google_api_client: "fixture-api-client".into(),
-            },
-            defaults: Default::default(),
-        });
-    route.endpoint.base_url = format!("{}/v1beta", replay.base);
-
-    let mut input = Request::new(route.model("gemini-4-neon"));
-    input.provider_options =
-        Some(parse_json(r#"{"antigravity":{"thinkingLevel":"high"}}"#).unwrap());
-    input.messages.push(Message::user("check"));
-
-    let executor = Executor::new(replay.client());
-    let mut stream = executor.stream(&input).await.unwrap();
-    let mut events = Vec::new();
-    while let Some(event) = stream.next().await.unwrap() {
-        events.push(event);
-    }
-    let reported = stream.reported_usage().expect("reported usage on stream");
-    assert_eq!(reported.input_tokens, Some(10.0));
-    assert_eq!(reported.non_cached_input_tokens, Some(10.0));
-    assert_eq!(reported.cache_read_input_tokens, None);
-    assert_eq!(reported.output_tokens, Some(6.0));
-    assert_eq!(reported.reasoning_tokens, Some(2.0));
-    let response = ycoding_ai::llm::Response::from_events(events).unwrap();
-    assert_eq!(response.usage, Some(reported));
-
-    let daily_err = executor.generate(&input).await.unwrap_err();
-    assert_eq!(
-        daily_err.reason,
-        ycoding_ai::provider_error::Reason::QuotaExceeded
-    );
-    assert_eq!(daily_err.status, Some(429));
-    assert_eq!(daily_err.code.as_deref(), Some("resource_exhausted"));
-    assert_eq!(daily_err.retry_after_ms, Some(20_000.0));
-    assert_eq!(
-        daily_err
-            .http
-            .as_ref()
-            .and_then(|http| http.request_id.as_deref()),
-        Some("ag-req-429")
-    );
-
-    let stream_err = executor.generate(&input).await.unwrap_err();
-    assert_eq!(
-        stream_err.reason,
-        ycoding_ai::provider_error::Reason::RateLimit
-    );
-    assert_eq!(stream_err.status, Some(429));
-    assert_eq!(stream_err.code.as_deref(), Some("RESOURCE_EXHAUSTED"));
-    assert_eq!(stream_err.retry_after_ms, Some(5_000.0));
-
-    let captured = replay.finish().await;
-    assert_eq!(captured.len(), 3);
-    let body: serde_json::Value = serde_json::from_str(&captured[0].body).unwrap();
-    assert_eq!(body["generation_config"]["thinking_level"], "high");
-    assert_eq!(body["generation_config"]["thinking_summaries"], "auto");
-}
-
-#[test]
-fn antigravity_interactions_keeps_mid_conversation_system_chronological_without_mutating_system_instruction()
- {
-    let route = ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
-        access_token: Credential::value("fixture-access"),
-        identity: ycoding_ai::google_interactions::Identity {
-            user_agent: "fixture-user-agent".into(),
-            google_api_client: "fixture-api-client".into(),
-        },
-        defaults: Default::default(),
-    });
-
-    let mut first_request = Request::new(route.model("gemini-4-neon"));
-    first_request.system = vec!["Base".into()];
-    first_request.messages = vec![Message::user("u1")];
-    let first: serde_json::Value =
-        serde_json::from_str(&route.prepare(&first_request).unwrap().encoded_body).unwrap();
-    assert_eq!(first["system_instruction"], "Base");
-
-    let mut second_request = Request::new(route.model("gemini-4-neon"));
-    second_request.system = vec!["Base".into()];
-    second_request.messages = vec![
-        Message::user("u1"),
-        Message::assistant(vec![Part::Text("a1".into())]),
-        Message::system("SessionState updated"),
-        Message::user("u2"),
-    ];
-    let second: serde_json::Value =
-        serde_json::from_str(&route.prepare(&second_request).unwrap().encoded_body).unwrap();
-    assert_eq!(
-        second["system_instruction"], "Base",
-        "mid-conversation system message mutated system_instruction: {second}"
-    );
-    let input = second["input"].as_array().unwrap();
-    assert_eq!(input[0], first["input"][0]);
-    let a1_pos = input
-        .iter()
-        .position(|item| item.to_string().contains("\"a1\""))
-        .unwrap();
-    let sys_pos = input
-        .iter()
-        .position(|item| item.to_string().contains("SessionState updated"))
-        .expect("mid-conversation system update missing from chronological input");
-    let u2_pos = input
-        .iter()
-        .position(|item| item.to_string().contains("\"u2\""))
-        .unwrap();
-    assert!(
-        a1_pos < sys_pos && sys_pos < u2_pos,
-        "expected chronological order a1 ({a1_pos}) < system ({sys_pos}) < u2 ({u2_pos}): {input:?}"
-    );
 }
 
 #[test]

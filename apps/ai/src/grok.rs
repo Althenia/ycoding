@@ -9,8 +9,8 @@ use crate::{
     websocket::JsonTransport,
 };
 use http::header::HeaderMap;
-use std::sync::Arc;
-use ycoding_schema::{JsonValue, LosslessString};
+use std::{collections::BTreeMap, sync::Arc};
+use ycoding_schema::{JsonObject, JsonValue, LosslessString, stringify_json};
 
 pub const BASE_URL: &str = "https://api.x.ai/v1";
 pub const PACKAGE: &str = "@ycoding-ai/ai/providers/grok";
@@ -120,6 +120,7 @@ impl Protocol for GrokResponses {
         Box::new(GrokParser {
             inner: OpenAIResponses.parser(request),
             model: None,
+            output_ids: BTreeMap::new(),
         })
     }
     fn terminal(&self, event: &JsonValue) -> bool {
@@ -140,17 +141,110 @@ impl Protocol for GrokResponses {
 struct GrokParser {
     inner: Box<dyn StreamParser>,
     model: Option<JsonValue>,
+    output_ids: BTreeMap<usize, LosslessString>,
 }
+
+fn normalize_error(event: &JsonValue) -> JsonValue {
+    let nested = get(event, "error")
+        .filter(|value| !matches!(value, JsonValue::Null))
+        .or_else(|| get(event, "response").and_then(|response| get(response, "error")));
+    let field = |key| {
+        [Some(event), nested]
+            .into_iter()
+            .flatten()
+            .find_map(|value| {
+                get(value, key)
+                    .and_then(json::text)
+                    .filter(|s| !s.is_empty())
+            })
+    };
+    let message = field("message").or_else(|| nested.and_then(json::text));
+    let status = [
+        get(event, "status"),
+        get(event, "status_code"),
+        get(event, "code"),
+        nested.and_then(|error| get(error, "code")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(json::number)
+    .find(|n| (400.0..=599.0).contains(n) && n.fract() == 0.0);
+    let mut code = field("code").or_else(|| {
+        nested
+            .and_then(|e| get(e, "type"))
+            .and_then(json::text)
+            .filter(|kind| *kind != "error" && (*kind != "api_error" || status.is_none()))
+    });
+    if code == Some("api_error")
+        && message.is_some_and(|text| text.starts_with("Request validation error:"))
+    {
+        code = Some("invalid_request_error");
+    }
+    let mut normalized = json::object([("type", s("error"))]);
+    if let Some(code) = code {
+        json::set(&mut normalized, "code", s(code));
+    }
+    if let Some(status) = status {
+        json::set(&mut normalized, "status", JsonValue::Number(status));
+    }
+    if let Some(message) = message {
+        json::set(&mut normalized, "message", s(message));
+    }
+    if let Some(usage) = get(event, "response").and_then(|response| get(response, "usage")) {
+        json::set(
+            &mut normalized,
+            "response",
+            json::object([("usage", usage.clone())]),
+        );
+    }
+    normalized
+}
+
+fn normalize_arguments(value: &mut JsonValue) {
+    if let Some(args @ JsonValue::Object(_)) = get(value, "arguments") {
+        let text = stringify_json(args);
+        json::set(value, "arguments", s(text));
+    }
+}
+
+fn optional_counts(fields: &mut JsonObject, keys: &[&str]) {
+    for key in keys {
+        let key = (*key).into();
+        if fields
+            .get(&key)
+            .is_some_and(|value| !matches!(value, JsonValue::Number(_)))
+        {
+            fields.remove(&key);
+        }
+    }
+}
+
 /// xAI's Responses stream is a superset of OpenAI's, so a listed field can arrive with a type
 /// the strict OpenAI validator rejects (for example a numeric `item_id` or an object `arguments`).
-/// Drop any listed key whose value has the wrong type before settlement so the event still parses;
+/// Normalize supported variants and drop ill-typed optional metadata before settlement;
 /// unknown extra fields are already ignored by the validator.
 fn tolerant(event: &JsonValue) -> JsonValue {
-    let JsonValue::Object(_) = event else {
+    let JsonValue::Object(fields) = event else {
         return event.clone();
     };
-    let mut event = event.clone();
-    for key in ["type", "delta", "text", "item_id", "arguments", "refusal"] {
+    let kind = get(event, "type");
+    let mut event = if matches!(kind.and_then(json::text), Some("error" | "response.failed"))
+        || kind.is_none() && get(event, "error").is_some_and(|e| !matches!(e, JsonValue::Null))
+    {
+        normalize_error(event)
+    } else if kind.is_none()
+        && fields
+            .iter()
+            .all(|(k, _)| matches!(k.as_str(), Some("message" | "error")))
+    {
+        return json::object([("type", s("ignored"))]);
+    } else {
+        event.clone()
+    };
+    if kind.and_then(json::text) == Some("response.function_call_arguments.done") {
+        normalize_arguments(&mut event);
+    }
+    for key in ["delta", "text", "item_id", "refusal"] {
         if get(&event, key).is_some_and(|value| !matches!(value, JsonValue::String(_))) {
             event = json::remove(&event, &[key]);
         }
@@ -163,6 +257,12 @@ fn tolerant(event: &JsonValue) -> JsonValue {
         }
     }
     for key in ["content_index", "summary_index"] {
+        if let Some(index) = get(&event, key)
+            .and_then(json::text)
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            json::set(&mut event, key, JsonValue::Number(index.into()));
+        }
         if get(&event, key).is_some_and(|value| !matches!(value, JsonValue::Number(_))) {
             event = json::remove(&event, &[key]);
         }
@@ -171,13 +271,24 @@ fn tolerant(event: &JsonValue) -> JsonValue {
         let item = tolerant_item(&item);
         json::set(&mut event, "item", item);
     }
-    if let Some(response) = get(&event, "response").cloned()
-        && let Some(JsonValue::Array(items)) = get(&response, "output").cloned()
+    if let JsonValue::Object(fields) = &mut event
+        && let Some(JsonValue::Object(response)) = fields.get_mut(&"response".into())
     {
-        let output = items.iter().map(tolerant_item).collect::<Vec<_>>();
-        let mut response = response;
-        json::set(&mut response, "output", JsonValue::Array(output));
-        json::set(&mut event, "response", response);
+        if let Some(JsonValue::Array(items)) = response.get_mut(&"output".into()) {
+            for item in items {
+                *item = tolerant_item(item);
+            }
+        }
+        if let Some(JsonValue::Object(usage)) = response.get_mut(&"usage".into()) {
+            optional_counts(usage, &["input_tokens", "output_tokens", "total_tokens"]);
+            if let Some(JsonValue::Object(input)) = usage.get_mut(&"input_tokens_details".into()) {
+                optional_counts(input, &["cached_tokens", "cache_write_tokens"]);
+            }
+            if let Some(JsonValue::Object(output)) = usage.get_mut(&"output_tokens_details".into())
+            {
+                optional_counts(output, &["reasoning_tokens"]);
+            }
+        }
     }
     event
 }
@@ -187,16 +298,15 @@ fn tolerant_item(item: &JsonValue) -> JsonValue {
         return item.clone();
     };
     let mut item = item.clone();
-    for key in [
-        "type",
-        "id",
-        "call_id",
-        "name",
-        "arguments",
-        "status",
-        "container_id",
-        "server_label",
-    ] {
+    if get(&item, "type").and_then(json::text) == Some("function_call") {
+        normalize_arguments(&mut item);
+    }
+    for key in ["call_id", "name", "arguments", "status"] {
+        if get(&item, key) == Some(&JsonValue::Null) {
+            item = json::remove(&item, &[key]);
+        }
+    }
+    for key in ["id", "container_id", "server_label"] {
         if get(&item, key).is_some_and(|value| !matches!(value, JsonValue::String(_))) {
             item = json::remove(&item, &[key]);
         }
@@ -233,7 +343,27 @@ impl StreamParser for GrokParser {
         {
             self.model = Some(model.clone());
         }
-        let events = self.inner.push(&tolerant(event))?;
+        let mut frame = tolerant(event);
+        if let Some(index) = crate::openai_options::safe_integer(get(event, "output_index")) {
+            let kind = get(event, "type").and_then(json::text).unwrap_or_default();
+            if kind == "response.output_item.added" {
+                if let Some(id) = get(&frame, "item")
+                    .and_then(|item| get(item, "id"))
+                    .and_then(json::string)
+                    .filter(|id| !id.is_empty())
+                {
+                    self.output_ids.insert(index, id.clone());
+                }
+            } else if (kind.starts_with("response.reasoning_")
+                || kind.starts_with("response.output_text.")
+                || kind.starts_with("response.refusal.")
+                || kind.starts_with("response.content_part."))
+                && let Some(id) = self.output_ids.get(&index)
+            {
+                json::set(&mut frame, "item_id", s(id.clone()));
+            }
+        }
+        let events = self.inner.push(&frame)?;
         Ok(self.annotate(events))
     }
     fn finish(&mut self) -> Result<Vec<Event>, Error> {

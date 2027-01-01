@@ -38,12 +38,14 @@ afterAll(async () => {
 
 describe("remote Office presentation", () => {
   test("Fit keeps the whole floor inside the real shell with notices, short heights and resize", async () => {
-    const page = await openRemote("view=chat&promptOutcome=unknown&inspectOffice=1")
+    const page = await openRemote("view=chat&promptOutcome=unknown&inspectOffice=1#answer=dev_studio/ses_fixture/msg_absent/0/cooler")
     try {
       await page.evaluate(`document.querySelector('.fixture__banner').style.display='none';document.querySelector('.fixture__controls').style.display='none'`)
       expect(await until(page, `document.querySelector('.composer__input')!==null`)).toBe(true)
+      expect(await until(page, `document.querySelector('.workspace__scroll > .notice-strip')?.textContent.includes('This answer is not available on this device') === true`)).toBe(true)
       await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(button=>button.textContent.toLowerCase().includes('disconnect and reconnect')).click()`)
-      expect(await until(page, `document.querySelector('.workspace__scroll > .notice-strip')!==null`)).toBe(true)
+      expect(await until(page, `document.querySelector('[role="status"][aria-label="Connection update"]')?.textContent.includes('Reconnected.') === true`)).toBe(true)
+      expect(await page.evaluate(`document.querySelectorAll('.workspace__scroll > .notice-strip').length`)).toBe(1)
       await choosePresentation(page, "Office")
       expect(await until(page, `!!window.__officeGame?.scene.getScene('office').latestFrames.length`, 150)).toBe(true)
       expect(await until(page, `document.querySelector('.office-workspace').parentElement.getAnimations().every(animation=>animation.playState==='finished')`)).toBe(true)
@@ -526,28 +528,30 @@ describe("remote Office presentation", () => {
   }, 90_000)
 
   test("phone presentation remains Conversation even when Office is preferred", async () => {
-    const page = await openRemote("view=chat&presentation=office", 390)
+    const page = await openRemote("view=chat&presentation=office", 390, async (target) => {
+      await target.setCoarsePointer(true)
+      await target.setViewport(390, 844)
+    }, 'main.phone[data-phone-screen="focus"] .phone__page[aria-busy="false"]')
     try {
-      await page.setCoarsePointer(true)
-      await page.setViewport(390, 844)
-      expect(await until(page, `document.querySelector('.conversation-pane')!==null&&document.querySelector('.composer')!==null`)).toBe(true)
+      expect(await until(page, `document.querySelector('.phone-compose')!==null&&document.querySelector('.composer__input')!==null`)).toBe(true)
       expect(await page.evaluate(`document.querySelectorAll('.office-workspace,.office-canvas-host canvas').length`)).toBe(0)
     } finally { await page.close() }
   }, 30_000)
 
   test("200% zoom uses the phone Conversation surface without horizontal overflow", async () => {
-    const page = await openRemote("view=chat&presentation=office", 720)
+    const page = await openRemote("view=chat&presentation=office", 720, async (target) => {
+      await target.setViewport(720, 450)
+    }, 'main.phone[data-phone-screen="focus"] .phone__page[aria-busy="false"]')
     try {
-      await page.setViewport(720, 450)
-      expect(await until(page, `document.querySelector('.conversation-pane')!==null&&document.querySelector('.composer')!==null`, 150)).toBe(true)
+      expect(await until(page, `document.querySelector('.phone-compose')!==null&&document.querySelector('.composer__input')!==null`, 150)).toBe(true)
       const layout = await page.evaluate(`(() => {
         return {
           overflow: document.documentElement.scrollWidth > innerWidth,
-          targets: [...document.querySelectorAll('.composer button')].map((element) => element.getBoundingClientRect().height),
+          targets: [...document.querySelectorAll('.phone-compose button')].map((element) => element.getBoundingClientRect().height),
         }
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, overflow: (decodeBoolean)(record["overflow"]), targets: (decodeArray(decodeNumber))(record["targets"]) } })
       expect(layout.overflow).toBe(false)
-      expect(await page.evaluate(`document.querySelectorAll('.office-workspace').length`)).toBe(0)
+      expect(await page.evaluate(`document.querySelectorAll('.office-workspace,.office-canvas-host canvas').length`)).toBe(0)
       expect(layout.targets.some((height) => height >= 44)).toBe(true)
     } finally {
       await page.close()
@@ -701,7 +705,7 @@ async function until(page: Page, expression: string, attempts = 300): Promise<bo
   return false
 }
 
-async function openRemote(query: string, width = 1440, prepare?: (page: Page) => Promise<unknown>) {
+async function openRemote(query: string, width = 1440, prepare?: (page: Page) => Promise<unknown>, mount = ".app") {
   if (!browser) throw new Error("Browser was not initialized")
   const page = await browser.openPage()
   await page.setViewport(width, 900)
@@ -709,7 +713,7 @@ async function openRemote(query: string, width = 1440, prepare?: (page: Page) =>
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
   await page.evaluate(`document.readyState === 'complete' || new Promise(resolve => window.addEventListener('load', () => resolve(true), { once: true }))`)
   for (let attempt = 0; attempt < 300; attempt += 1) {
-    if (await page.evaluate(`document.querySelector('.app') !== null`)) return page
+    if (await page.evaluate(`document.querySelector(${JSON.stringify(mount)}) !== null`)) return page
     await Bun.sleep(100)
   }
   await page.close()
@@ -786,10 +790,9 @@ test("Office floor fits the three reference sizes, routes to settings and follow
   try {
     await page.setReducedMotion(true)
     expect(await until(page, `!!document.querySelector('#opsNav')`)).toBe(true)
-    await page.setViewport(375, 812)
     await officeJump(page, 87)
     expect(await until(page, `document.querySelectorAll('.office-floor__desk').length === 3`)).toBe(true)
-    for (const [width, height, span, tall] of [[375, 812, 339, 302], [950, 816, 613, 306], [1363, 936, 924, 306]] as const) {
+    for (const [width, height, span, tall] of [[950, 816, 613, 306], [1363, 936, 924, 306]] as const) {
       await page.setViewport(width, height)
       expect(await until(page, `(() => { document.querySelector('.team-control__panel:not(.team-control--exiting) .reader-panel__collapse')?.click(); return !document.querySelector('.team-control__panel') })()`)).toBe(true)
       expect(await until(page, `(() => {
@@ -798,7 +801,7 @@ test("Office floor fits the three reference sizes, routes to settings and follow
       })()`), `Office geometry at ${width}`).toBe(true)
       await Bun.write(join(captures, `desks-${width}.png`), Buffer.from(await page.screenshot(), "base64"))
     }
-    await page.setViewport(375, 812)
+    await page.setViewport(950, 816)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.office-floor .preferences__inner')).animationName`)).toBe("none")
     await pressOffice(page, '.office-floor__desk[data-session-id="ses_second"]')
     await pressOffice(page, '.office-floor__settings')
@@ -817,24 +820,27 @@ test("Office floor fits the three reference sizes, routes to settings and follow
     expect(await until(page, `document.querySelector('.office-floor__task')?.textContent.includes('Fix flaky suite')`)).toBe(true)
     await pressOffice(page, '.office-floor__task')
     expect(await until(page, `document.querySelector('[data-detail=agent] .team-ops__detail-desc')?.textContent === 'Fix flaky suite'`)).toBe(true)
+    await page.setViewport(375, 812)
+    expect(await until(page, `document.querySelector('main.phone') !== null && document.querySelector('.office-floor') === null && document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
   } finally { await page.close() }
 }, 60_000)
 
 test("Office floor uses a single header and an unclipped close button with the selected page in view", async () => {
-  const page = await openRemote("view=chat&team=two&presentation=conversation&theme=light", 375)
+  const page = await openRemote("view=chat&team=two&presentation=conversation&theme=light", 950)
   try {
     expect(await until(page, `!!document.querySelector('#opsNav')`)).toBe(true)
     await officeJump(page, 87)
     expect(await until(page, `document.querySelectorAll('.office-floor__desk').length === 3`)).toBe(true)
-    for (const width of [375, 950, 1363]) {
+    for (const width of [950, 1363]) {
       await page.setViewport(width, 900)
       expect(await until(page, `(() => {
         const bar = document.querySelector('.office-bar'), row = document.querySelector('.office-floor .preferences__rail [aria-current=page]')
         const bounds = row.closest('nav').getBoundingClientRect(), selected = row.getBoundingClientRect()
         return !document.querySelector('.app__head .top-bar')?.getClientRects().length && bar.lastElementChild.getBoundingClientRect().right <= innerWidth &&
-          (innerWidth <= 760 || (selected.top >= bounds.top && selected.bottom <= bounds.bottom))
+          selected.top >= bounds.top && selected.bottom <= bounds.bottom
       })()`, 15), `header and selected row at ${width}`).toBe(true)
     }
+
     await page.evaluate(`document.querySelector('.office-floor__desk[data-session-id="ses_second"]').focus()`)
     await page.pressKey("Enter", "Enter", 13, "\r")
     expect(await page.evaluate(`document.querySelector('.office-floor__task')?.dataset.sessionId`)).toBe("ses_second")
@@ -843,6 +849,8 @@ test("Office floor uses a single header and an unclipped close button with the s
     await page.pressEscape()
     expect(await until(page, `!!document.querySelector('.conversation-pane') && !document.querySelector('.office-floor')`)).toBe(true)
     expect(await page.evaluate(`performance.getEntriesByType('resource').some(entry => entry.name.includes('/office/create-game'))`)).toBe(false)
+    await page.setViewport(375, 900)
+    expect(await until(page, `document.querySelector('main.phone') !== null && document.querySelector('.office-floor') === null && document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
   } finally { await page.close() }
 }, 35_000)
 

@@ -7,21 +7,6 @@ use crate::resources::{auth, credential};
 use std::collections::BTreeMap;
 use ycoding_schema::{DomainDecode, DomainEncode, JsonValue, model, provider};
 
-fn antigravity_route(saved: &[credential::Info]) -> crate::tools::builtin::antigravity::Route {
-    let oauth = saved.iter().any(|selected| {
-        selected.integration_id().as_str() == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
-            && matches!(
-                selected.secret().domain(),
-                Ok(ycoding_schema::credential::Value::OAuth(_))
-            )
-    });
-    if oauth {
-        crate::tools::builtin::antigravity::Route::OAuth
-    } else {
-        crate::tools::builtin::antigravity::Route::Acp
-    }
-}
-
 #[derive(Clone)]
 enum InventoryEntry {
     Provider(ProviderRecord),
@@ -79,7 +64,6 @@ impl AccountCatalog {
         credentials: &credential::Service,
     ) -> Result<(), models_dev::Error> {
         let saved = credentials.all().map_err(|_| models_dev::Error::Storage)?;
-        catalog.set_antigravity_route(antigravity_route(&saved));
         let anthropic_route = catalog.anthropic_route();
         for inventory in &self.accounts {
             if inventory
@@ -168,7 +152,6 @@ impl AccountCatalog {
         force: bool,
     ) -> Result<Vec<DiscoveryDiagnostic>, models_dev::Error> {
         let saved = credentials.all().map_err(|_| models_dev::Error::Storage)?;
-        catalog.set_antigravity_route(antigravity_route(&saved));
         if let Some(claude) = &self.claude {
             claude.retain_discovery_errors(&saved);
         }
@@ -695,6 +678,30 @@ impl AccountCatalog {
             }
             let mut model = super::empty_model(provider.clone(), id.into())?;
             model.package = Some(ycoding_ai::grok::PACKAGE.into());
+            let aliases = strings(row, "aliases");
+            let levels = field(row, "id")
+                .and_then(text)
+                .into_iter()
+                .chain(aliases.iter().map(String::as_str))
+                .find_map(grok_efforts)
+                .unwrap_or_default();
+            model.variants = levels
+                .iter()
+                .map(|level| {
+                    Ok(model::Variant {
+                        id: (*level).into(),
+                        settings: Some(provider::Settings::decode(&object(&[(
+                            "providerOptions",
+                            object(&[(
+                                "openai",
+                                object(&[("reasoningEffort", (*level).encode())]),
+                            )]),
+                        )]))?),
+                        headers: None,
+                        body: None,
+                    })
+                })
+                .collect::<Result<_, models_dev::Error>>()?;
             model.capabilities.tools = true;
             model.capabilities.input = strings(row, "input_modalities")
                 .into_iter()
@@ -707,6 +714,46 @@ impl AccountCatalog {
         Ok(models)
     }
 }
+fn grok_efforts(id: &str) -> Option<&'static [&'static str]> {
+    let family = id
+        .rsplit_once('-')
+        .filter(|(_, suffix)| suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(id, |(family, _)| family);
+    match family {
+        "grok-4.3" => Some(&["none", "low", "medium", "high", "xhigh"]),
+        "grok-4.5" | "grok-4.6" | "grok-4.7" | "grok-4.20-multi-agent" => {
+            Some(&["low", "medium", "high", "xhigh"])
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn grok_efforts_follow_the_model_not_a_similar_prefix() {
+    let levels = ["low", "medium", "high", "xhigh"];
+    for id in [
+        "grok-4.7",
+        "grok-4.7-0709",
+        "grok-4.6",
+        "grok-4.5",
+        "grok-4.20-multi-agent-0309",
+    ] {
+        assert_eq!(grok_efforts(id), Some(levels.as_slice()), "{id}");
+    }
+    assert_eq!(
+        grok_efforts("grok-4.3").unwrap(),
+        ["none", "low", "medium", "high", "xhigh"]
+    );
+    for id in [
+        "grok-4.70",
+        "grok-4.7-fast",
+        "grok-4.20-0309-non-reasoning",
+        "grok-code-fast-2",
+    ] {
+        assert!(grok_efforts(id).is_none(), "{id}");
+    }
+}
+
 fn persistent_effort(model: &mut model::Info, row: &JsonValue) {
     let Some(JsonValue::Array(levels)) = field(row, "supported_reasoning_levels") else {
         return;

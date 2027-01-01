@@ -288,6 +288,24 @@ test("FocusContext passes real goal.text and renders child.gapNote plus exact to
   expect(css).toMatch(/\.focus-context__breakdown-part\s+\.focus-context__gap-note\s*\{[\s\S]*?grid-column:\s*1\s*\/\s*-1;/)
 })
 
+test("a recovering Session usage read is busy only on the selected Session and does not announce a terminal failure", () => {
+  const state = { view: screenshot, connection: { kind: "connected", deviceName: "Studio" } } as const
+  const failure = { code: "service_unavailable", message: "This Usage report is queued for preparation" }
+  const recovering = { sessionID: "ses_a", unavailable: true, recovering: true, failure } as const
+  const pending = render({ ...state, sessionUsage: recovering })
+  expect(pending).toMatch(/<section[^>]*aria-labelledby="focus-context-usage"[^>]*aria-busy="true"/)
+  expect(pending).toMatch(/role="status"[^>]*>Reading Session usage…/)
+  expect(text(pending)).not.toMatch(/read failed|Refresh context to try again|\$0\.00/)
+  expect(pending).not.toContain('title="Session usage read failed"')
+  const other = render({ ...state, sessionUsage: { ...recovering, sessionID: "ses_other" } })
+  expect(other).not.toContain('aria-busy="true"')
+  const exhausted = render({ ...state, sessionUsage: { sessionID: "ses_a", unavailable: true, failure } })
+  expect(exhausted).not.toContain('aria-busy="true"')
+  expect(exhausted).toContain('role="alert" data-failure-code="service_unavailable"')
+  expect(text(exhausted)).toContain("The latest Session usage read failed: This Usage report is queued for preparation. Refresh context to try again.")
+  expect(text(exhausted)).not.toContain("Reading Session usage")
+})
+
 test("failed initial Session usage read shows alert without contradictory Reading Session usage fallback", () => {
   const failedInitial = render({
     view: screenshot,

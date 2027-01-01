@@ -583,7 +583,7 @@ resume_same_release() (
 )
 
 stable_rust_version() {
-  LC_ALL=C awk '
+  LC_ALL=C awk -v best="$version" -v page_size="${2:-20}" '
     function token(   result) {
       while (1) {
         sub(/^[ \t\r]+/, "", line)
@@ -654,16 +654,19 @@ stable_rust_version() {
     BEGIN {
       if (token() != "[") exit 1
       item = token()
-      while (1) {
-        if (++releases > 20 || item != "{") exit 1
+      while (item != "]") {
+        if (++releases > page_size || item != "{") exit 1
         release()
         item = token()
         if (item == "]") break
         if (item != ",") exit 1
         item = token()
+        if (item == "]") exit 1
       }
-      if (token() != "" || best == "" || ambiguous) exit 1
-      print best
+      if (token() != "" || ambiguous) exit 1
+      if (best != "") print best
+      if (releases == page_size) exit 42
+      if (best == "") exit 43
     }
   ' "$1"
 }
@@ -1126,10 +1129,22 @@ command -v tar >/dev/null 2>&1 || fail "tar is required"
 version=${YCODING_VERSION:-}
 if [ -z "$version" ]; then
   temporary=$(mktemp -d "${TMPDIR:-/tmp}/ycoding-install.XXXXXX") || fail "Failed to create a temporary directory"
-  status_code=$(curl --proto '=https' --proto-redir '=https' --max-filesize 2097152 -fsS -o "$temporary/releases" -w '%{http_code}' "https://api.github.com/repos/$repository/releases?per_page=20") ||
-    fail "Failed to fetch the GitHub release list"
-  [ "$status_code" = 200 ] && [ "$(wc -c < "$temporary/releases")" -le 2097152 ] || fail "Invalid GitHub release list response"
-  version=$(stable_rust_version "$temporary/releases") || fail "Invalid GitHub release list or no stable Rust release found"
+  endpoint="https://api.github.com/repos/$repository/releases?per_page=20"
+  url=$endpoint
+  page=1
+  while :; do
+    status_code=$(curl --disable --proto '=https' --proto-redir '=https' --max-redirs 0 --max-time 6 --max-filesize 2097152 -fsS -o "$temporary/releases" -w '%{http_code}' "$url") ||
+      fail "Incomplete GitHub release list: failed to fetch page $page"
+    [ "$status_code" = 200 ] && [ "$(wc -c < "$temporary/releases")" -le 2097152 ] || fail "Invalid GitHub release list response"
+    if version=$(stable_rust_version "$temporary/releases"); then break; else result=$?; fi
+    case "$result" in
+      42) [ "$page" -lt 8 ] || fail "Incomplete GitHub release list: page limit reached" ;;
+      43) fail "GitHub release list: no stable Rust release found" ;;
+      *) fail "Invalid GitHub release list" ;;
+    esac
+    page=$((page + 1))
+    url="$endpoint&page=$page"
+  done
 fi
 
 printf '%s\n' "$version" | valid_version ||
@@ -1259,7 +1274,7 @@ case "$target" in
 esac
 
 case "$version" in
-  "$mac_alpha" | 0.5.0-alpha.2 | 0.5.0-alpha.3 | 0.5.0-alpha.4 | 0.5.0-alpha.5 | 0.5.0-alpha.6 | 0.5.0-alpha.7)
+  "$mac_alpha" | 0.5.0-alpha.2 | 0.5.0-alpha.3 | 0.5.0-alpha.4 | 0.5.0-alpha.5 | 0.5.0-alpha.6 | 0.5.0-alpha.7 | 0.5.0-alpha.8)
     [ "$target" = darwin-arm64 ] || fail "YCoding $version is available only for Apple Silicon."
     ;;
 esac

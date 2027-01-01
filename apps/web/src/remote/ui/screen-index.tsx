@@ -218,6 +218,9 @@ export function ScreenGuide(props: {
   </Show>
 }
 
+type DirectoryPosition = { query: string; top: number; focused?: string; start?: number; end?: number }
+const rotating = new WeakMap<Document, DirectoryPosition>()
+
 export function ScreenIndexDialog(props: {
   readonly onGuide: () => void
   readonly unscoped?: boolean
@@ -232,12 +235,23 @@ export function ScreenIndexDialog(props: {
 }): JSX.Element {
   let dialog: HTMLDialogElement | undefined
   let grid: HTMLDivElement | undefined
+  let phone = false
   const [query, setQuery] = createSignal("")
-  createEffect(() => {
-    if (props.open) setQuery("")
-  })
+  createRenderEffect(on(() => props.open, open => { if (!open) setQuery("") }))
   onCleanup(() => {
-    if (dialog?.open && typeof dialog.close === "function") dialog.close()
+    if (!dialog?.open) return
+    const doc = dialog.ownerDocument
+    if (props.open && phone !== (getComputedStyle(doc.documentElement).getPropertyValue("--yc-phone-layout").trim() === "1")) {
+      const active = doc.activeElement
+      const input = dialog.querySelector<HTMLInputElement>("#idxQ")
+      const button = active instanceof HTMLButtonElement && dialog.contains(active) ? active : undefined
+      const focused = button?.dataset.screen ? `.${button.classList.contains("jump-to") ? "jump-to" : "screen-check"}[data-screen="${button.dataset.screen}"]`
+        : button?.matches(".index-close") ? ".index-close" : button?.matches(".primary") ? ".primary" : button ? '[data-action="guide"]' : undefined
+      const position = { query: query(), top: grid?.scrollTop ?? 0, focused, start: input?.selectionStart ?? undefined, end: input?.selectionEnd ?? undefined }
+      rotating.set(doc, position)
+      queueMicrotask(() => { if (rotating.get(doc) === position) rotating.delete(doc) })
+    }
+    dialog.close()
   })
   const filtered = createMemo(() => filterScreenGroups(SCREEN_GROUPS, query()))
   const visibleNumbers = createMemo(() => new Set(filtered().groups.flatMap((group) => group.items.map((item) => item.number))))
@@ -251,6 +265,7 @@ export function ScreenIndexDialog(props: {
     return `${count} ${count === 1 ? "match" : "matches"}`
   }
   const handleDialogKey = (event: KeyboardEvent & { currentTarget: HTMLDialogElement }) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
     if (event.key === "Escape") {
       event.preventDefault()
       event.stopPropagation()
@@ -277,9 +292,19 @@ export function ScreenIndexDialog(props: {
           dialog = element
           if (element.open) return
           if (typeof element.showModal === "function") {
+            const position = rotating.get(document)
+            rotating.delete(document)
+            if (position) setQuery(position.query)
             queueMicrotask(() => {
               if (!element.isConnected || !props.open) return
+              phone = !!element.closest(".phone")
               if (!element.open) element.showModal()
+              if (position) {
+                if (grid) grid.scrollTop = position.top
+                if (position.start !== undefined && position.end !== undefined) element.querySelector<HTMLInputElement>("#idxQ")?.setSelectionRange(position.start, position.end)
+                if (position.focused) element.querySelector<HTMLButtonElement>(position.focused)?.focus()
+                return
+              }
               if (props.reviewAt !== undefined) {
                 element.querySelector<HTMLElement>(".screen-link.here")?.scrollIntoView({ block: "nearest" })
               }
@@ -316,7 +341,7 @@ export function ScreenIndexDialog(props: {
               if (grid) grid.scrollTop = 0
             }}
             onKeyDown={(event) => {
-              if (event.key !== "Enter") return
+              if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.defaultPrevented || event.repeat) return
               event.preventDefault()
               const first = filtered().groups[0]?.items[0]
               if (first) props.onJump(first.number)
@@ -407,7 +432,10 @@ export function ScreenReviewBar(props: {
     <Show when={entry()}>
       {(current) => (
         <div id="checkBar" role="region" aria-label="Screen review bar">
-          <button type="button" class="nav-item" data-action="screens" aria-haspopup="dialog" onClick={props.onOpenIndex}>
+          <button type="button" class="nav-item" data-action="screens" aria-label={`Screens ${current().number} / ${SCREEN_COUNT}`} aria-haspopup="dialog" onClick={event => {
+            event.currentTarget.focus({ preventScroll: true })
+            props.onOpenIndex()
+          }}>
             <GridGlyph />
             <span>Screens</span>
             {` ${current().number} / ${SCREEN_COUNT}`}

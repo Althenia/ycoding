@@ -11,7 +11,7 @@ tags:
 - session-handoff
 generated:
   by: agent:ycoding
-  at: '2026-12-30T20:19:52+00:00'
+  at: '2027-01-01T07:18:50+00:00'
 verified: []
 sources:
 - id: review
@@ -32,7 +32,10 @@ sources:
   resource: repo:///docs/meeting-intelligence.md#configuration
 ---
 
+
 ## Evidence and review
+
+The optional local Whisper worker uses the configured Python interpreter with pinned dependencies. Transcription requires an existing local model; installation is a separate operation.[^speech]
 
 The native Meeting service owns history. Opening a saved review does not open a device, run analysis or submit work. The [v5 read](./session-protocol.md) pages cards or timed moments and their findings, separately from explicit changes.[^wire][^review]
 
@@ -56,11 +59,11 @@ When corrected or reanalyzed evidence invalidates the reviewed scope, the previo
 
 Private work stays out of room speech. Workspaces at the same real path have separate Meeting histories when explicitly bound, but may share a YMinutes package store. Providers and configured document servers can receive evidence. A saved passive capture ID protects the meeting from deletion and retention even after restart. Deletion and expiry remove the local Meeting records and live Ask history. Core removes private analysis and its Ask children and reconciles interrupted cleanup against retained meetings on startup. Source recordings, YMinutes packages, external documents and independent Sessions remain.[^lifecycle]
 
+[^speech]: repo:///docs/meeting-intelligence.md#configuration
 [^wire]: repo:///specs/wire-operation-inventory.md#engineering-review
 [^review]: repo:///docs/meeting-intelligence.md#engineering-review
 [^setup]: repo:///docs/meeting-intelligence.md#yminutes-setup
 [^mcp]: repo:///specs/plugin-mcp.md#meeting-consumer
 [^live]: repo:///docs/meeting-intelligence.md#joining-and-operating
-[^speech]: repo:///docs/meeting-intelligence.md#configuration
 [^work]: repo:///docs/meeting-intelligence.md#linked-work
 [^lifecycle]: repo:///docs/meeting-intelligence.md#persistence-privacy-and-recovery

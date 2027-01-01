@@ -590,7 +590,14 @@
 .voice-page__speed input[type="range"] {
   flex: 1;
   min-inline-size: 140px;
+  min-block-size: var(--yc-space-6);
   accent-color: var(--vp-accent-graphic);
+}
+
+@media (pointer: coarse) {
+  .voice-page__speed input[type="range"] {
+    min-block-size: var(--yc-hit-min);
+  }
 }
 
 .voice-page__speed output {

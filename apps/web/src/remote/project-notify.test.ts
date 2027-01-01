@@ -41,6 +41,22 @@ test("changing one project leaves other projects and sessions without a project 
   expect(readFilter(storage)).toEqual(masterOnly)
 })
 
+test("a restricted project cannot leak a notification through the default while membership is loading", () => {
+  const notify = (filter: NotificationFilter, sessionID: string | undefined, available?: readonly ProjectBundle[]) => projectDelivery({
+    fallback: { scope: "all" }, projects: { prj_a: filter }, groups: available, sessionID,
+    parentOf: id => parents[id], kind: "completion",
+  })
+  for (const filter of [masterOnly, setScope(masterOnly, "selected"), { scope: "all", categories: ["question"] } as const]) {
+    expect(notify(filter, "ses_a_member_child")).toBe(false)
+    expect(notify(filter, "ses_a_member", groups)).toBe(false)
+    expect(notify(filter, "ses_b_member", groups)).toBe(true)
+    expect(notify(filter, "ses_loose", [])).toBe(true)
+    expect(notify(filter, undefined)).toBe(true)
+  }
+  expect(notify({ scope: "all" }, "ses_loose")).toBe(true)
+  expect(notify({ scope: "all", categories: ["completion"] }, "ses_a_member")).toBe(true)
+})
+
 test("a project choice is read back after a reload", () => {
   const storage = memoryStorage()
   writeProjectFilter(storage, "prj_a", masterOnly)

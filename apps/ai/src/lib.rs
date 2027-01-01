@@ -11,7 +11,6 @@ mod gemini_media;
 mod gemini_schema;
 pub mod google;
 pub mod google_images;
-pub mod google_interactions;
 pub mod grok;
 pub mod image;
 pub mod image_providers;

@@ -479,7 +479,7 @@ mod tests {
                 &free,
                 &missing_input,
                 &tokens(Some(&missing_input)),
-                "antigravity-interactions",
+                "gemini",
                 None
             ),
             None
@@ -490,13 +490,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            estimated_cost_from_llm(
-                &free,
-                &zero,
-                &tokens(Some(&zero)),
-                "antigravity-interactions",
-                None
-            ),
+            estimated_cost_from_llm(&free, &zero, &tokens(Some(&zero)), "gemini", None),
             Some(0.0)
         );
     }

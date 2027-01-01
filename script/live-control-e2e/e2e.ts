@@ -1,3 +1,4 @@
+import { requireIsolatedMac } from "./isolation"
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { featureOff } from "./feature-off"
@@ -299,4 +300,7 @@ async function main() {
   console.log(JSON.stringify({ evidence, recordings: ["complete-non-openai-path.mov", "interrupted-command.mov"].map((name) => ({ name, present: existsSync(path.join(evidence, name)) })) }))
 }
 
-if (import.meta.main) await main()
+if (import.meta.main) {
+  requireIsolatedMac()
+  await main()
+}

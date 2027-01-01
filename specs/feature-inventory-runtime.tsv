@@ -218,11 +218,12 @@ route.ai_sdk	Provider route · Language plugin	1	instrumented	ai-sdk:*
 route.anthropic_messages	Provider route · anthropic-messages	1	instrumented	anthropic-messages
 route.antigravity_acp	Provider route · antigravity-acp	1	instrumented	antigravity-acp
 route.antigravity_acp_images	Provider route · antigravity-acp-images	1	instrumented	antigravity-acp-images
-route.antigravity_interactions	Provider route · antigravity-interactions	1	instrumented	antigravity-interactions
 route.chatgpt_images	Provider route · chatgpt-images	1	instrumented	chatgpt-images
 route.claude_agent	Provider route · claude-agent	1	instrumented	claude-agent
 route.flow	Provider route · flow	1	instrumented	flow
 route.gemini	Provider route · gemini	1	instrumented	gemini
+route.grok_responses	Provider route · grok-responses	1	instrumented	grok-responses
+route.grok_websocket_responses	Provider route · grok-websocket-responses	1	instrumented	grok-websocket-responses
 route.openai_chat	Provider route · openai-chat	1	instrumented	openai-chat
 route.openai_codex_responses	Provider route · openai-codex-responses	1	instrumented	openai-codex-responses
 route.openai_codex_websocket_responses	Provider route · openai-codex-websocket-responses	1	instrumented	openai-codex-websocket-responses

@@ -203,7 +203,7 @@ impl Network for SystemNetwork {
             if input.hostname != input.servername || !is_public_address(input.address) {
                 return Err(rejected());
             }
-            let _ = compio::rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let client = crate::exec::http_client_builder()
                 .use_rustls_default()
                 .no_proxy()

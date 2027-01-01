@@ -40,6 +40,42 @@ async function setup(handler: (operation: string, sessionID?: string, cursor?: u
 }
 
 describe("remote team facts", () => {
+  test("a mixed paused page and v2 task notices keep the selected Team connected and read-only", async () => {
+    const page = (state: string, revision: number) => ({
+      data: [{ ...task("ses_child", "ses_a", state), revision, run: 1, runStartedAt: 1 }, task("ses_sibling")],
+      summary: { total: 2, active: 2, running: state === "paused" ? 1 : 2, waiting: 0, paused: state === "paused" ? 1 : 0, failed: 0 }, cursor: {},
+    })
+    const replies = [page("running", 1), page("paused", 2), page("running", 3)]
+    const h = await setup(() => ({ ok: true, value: replies.shift() }), undefined,
+      request => request.operation === "session.subagent.message" ? { ok: true, value: { data: task("ses_child") } } : "default")
+    const notice = { kind: "INDEX_NOTICE_TASK", parent_id: "ses_a", session_id: "ses_child", event_type: "session.task.updated.2" }
+    const rows = () => h.store.state().team?.tasks.map(row => [row.sessionID, row.state, row.revision])
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.status === "ready")
+      const generation = h.store.state().generation
+      const handlers = h.transportHandlers.at(-1)!
+      expect(rows()).toEqual([["ses_child", "running", 1], ["ses_sibling", "running", 1]])
+      handlers.onIndexNotices?.([{ ...notice, detail: "paused" }])
+      await waitFor(() => replies.length === 1 && !h.store.state().team?.refreshing)
+      expect(h.store.state().team).toMatchObject({ rootID: "ses_a", status: "ready", total: 2, activeTotal: 2 })
+      expect(rows()).toEqual([["ses_child", "paused", 2], ["ses_sibling", "running", 1]])
+      expect(officeInputFromRemote(h.store.state()).team?.members.map(row => row.state)).toEqual(["paused", "running"])
+      expect((await h.store.messageSubagent("ses_child", "Steer")).status).toBe("failed")
+      expect((await h.store.resumeSubagent("ses_child")).status).toBe("failed")
+      expect((await h.store.removeSubagent("ses_child")).status).toBe("failed")
+      expect((await h.store.answerSubagent("ses_child", "qst_stale", "Proceed")).status).toBe("failed")
+      handlers.onIndexNotices?.([{ ...notice, detail: "unpaused" }])
+      await waitFor(() => replies.length === 0 && !h.store.state().team?.refreshing)
+      expect(rows()).toEqual([["ses_child", "running", 3], ["ses_sibling", "running", 1]])
+      expect(h.store.state()).toMatchObject({ generation, activeSessionID: "ses_a", transport: { kind: "open" }, teamCues: [] })
+      expect(h.relay.requests.filter(row => row.operation.startsWith("session.subagent.")).map(row => [row.operation, row.sessionID]))
+        .toEqual(Array.from({ length: 3 }, () => ["session.subagent.list", "ses_a"]))
+      expect(h.sent).not.toContain("session.archive")
+    } finally { await h.stop() }
+  })
+
   test("Restart on a cancelled subagent sends it one restart message, however often it is clicked", async () => {
     const h = await setup(() => ({ ok: true, value: { data: [task("ses_child", "ses_a", "cancelled")], summary: { total: 1, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
       request => request.operation === "session.subagent.message" ? { ok: true, value: { data: task("ses_child", "ses_a", "running") } } : "default")

@@ -55,7 +55,7 @@
 .office-floor .preferences__rail h3 { font-size: 11px; letter-spacing: .065em; margin-block: 18px 10px; }
 .office-floor .preferences__rail nav button { font-size: 14.5px; }
 .office-floor .preferences__rail > button svg:last-child { margin-inline-start: auto; }
-.office-floor .preferences__body { container-type: inline-size; min-inline-size: 0; padding: clamp(26px,4vw,55px) clamp(22px,5.1vw,100px) 72px; }
+.office-floor .preferences__body { container-type: inline-size; min-inline-size: 0; padding: clamp(14px,2vw,24px) clamp(22px,5.1vw,100px) 24px; }
 @keyframes office-arrive { from { transform:translateY(6px); opacity:.16; } to { transform:none; opacity:1; } }
 .office-floor .preferences__inner { max-inline-size: 945px; }
 @media (prefers-reduced-motion:no-preference) {
@@ -162,7 +162,20 @@
 .office-floor__task b { font-weight: 540; letter-spacing: -.01em; }
 .office-floor__task small { display: block; margin-block-start: 3px; font-weight: 435; font-size: 14px; color: var(--yc-ink-secondary); }
 .office-floor__actions { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; }
-.office-floor__actions button { min-block-size: 39px; padding-inline: 14px; gap: 9px; border: 1px solid var(--floor-edge); background: var(--floor-action); font: 550 14px/1.45 var(--yc-font-sans); }
+.office-floor__actions button,
+.office-floor__actions > .office-floor__more > summary { min-block-size: 39px; padding-inline: 14px; gap: 9px; border: 1px solid var(--floor-edge); border-radius: 10px; background: var(--floor-action); font: 550 14px/1.45 var(--yc-font-sans); }
+.office-floor__actions > .office-floor__more > summary { display: inline-flex; align-items: center; min-inline-size: var(--yc-space-6); }
+@media (pointer: coarse) {
+  .office-floor__actions button,
+  .office-floor__actions > .office-floor__more > summary { min-inline-size: var(--yc-hit-min); min-block-size: var(--yc-hit-min); }
+}
+@media (min-width: 761px) and (max-height: 850px) {
+  .office-floor .preferences__body { padding-block: 6px 8px; }
+  .office-floor .preferences__heading { margin-block-end: 6px; }
+  .office-floor__stack { gap: 6px; }
+  .office-floor__card { padding: 6px 16px; }
+  .office-floor__task { min-block-size: 44px; padding: 4px 5px; }
+}
 .office-floor__actions .office-floor__map { margin-inline-start: auto; }
 .office-floor button:disabled { opacity: .62; }
 @media (hover:hover) {

@@ -610,10 +610,12 @@ struct Platforms {
     chrome: Option<Arc<chrome::Transport>>,
 }
 impl Platforms {
-    fn chrome_ready(&self) -> bool {
-        self.macos_probe
-            .as_ref()
-            .is_some_and(|probe| *probe.ready.borrow() == Some(true))
+    fn chrome_ready(&self) -> Option<&Arc<macos::Adapter>> {
+        self.macos.as_ref().filter(|_| {
+            self.macos_probe
+                .as_ref()
+                .is_some_and(|probe| *probe.ready.borrow() == Some(true))
+        })
     }
 }
 struct Cleanup {
@@ -647,6 +649,9 @@ impl Authority {
         macos: Option<Arc<macos::Adapter>>,
         profiles: std::path::PathBuf,
     ) -> Result<(), Error> {
+        if self.state.lock().unwrap_or_else(|e| e.into_inner()).closed {
+            return Err(Error("unavailable"));
+        }
         if self
             .platforms
             .lock()
@@ -664,7 +669,7 @@ impl Authority {
             let adapter = macos.clone();
             let timeout_cancel = cancel.clone();
             let task = crate::exec::spawn(async move {
-                let mut probe = pin!(adapter.available(cancelled).fuse());
+                let mut probe = pin!(adapter.preflight(cancelled).fuse());
                 let available = {
                     let mut sleep_fut = pin!(crate::exec::sleep(Duration::from_secs(10)).fuse());
                     futures_util::select! {
@@ -673,8 +678,13 @@ impl Authority {
                     }
                 };
                 let available = match available {
-                    Some(available) => available,
+                    Some(true) => true,
+                    Some(false) => {
+                        tracing::info!("Interaction helper failed passive file or signature check");
+                        false
+                    }
                     None => {
+                        tracing::info!("Interaction helper verification timed out");
                         let _ = timeout_cancel.send_replace(true);
                         probe.await;
                         false
@@ -711,10 +721,11 @@ impl Authority {
                 Err(Error("origin_changed"))
             };
         }
-        if !platforms.chrome_ready() {
+        let Some(macos) = platforms.chrome_ready().cloned() else {
             return Ok(None);
-        }
-        let chrome = chrome::Transport::new(self, origin, platforms.profiles.clone())?;
+        };
+        let chrome =
+            chrome::Transport::new_bound(self, &macos, origin, platforms.profiles.clone())?;
         platforms.chrome = Some(chrome.clone());
         Ok(Some(chrome))
     }
@@ -734,8 +745,9 @@ impl Authority {
                     Err(Error("origin_changed"))
                 };
             }
-            if platforms.chrome_ready() {
-                let chrome = chrome::Transport::new(self, origin, platforms.profiles.clone())?;
+            if let Some(macos) = platforms.chrome_ready().cloned() {
+                let chrome =
+                    chrome::Transport::new_bound(self, &macos, origin, platforms.profiles.clone())?;
                 platforms.chrome = Some(chrome.clone());
                 return Ok(Some(chrome));
             }
@@ -750,6 +762,29 @@ impl Authority {
         };
         let _ = ready.wait_for(Option::is_some).await;
         self.bind_chrome(origin)
+    }
+    pub(super) async fn verify_native_helper(&self, helper: &Arc<macos::Adapter>) -> bool {
+        if self.state.lock().unwrap_or_else(|e| e.into_inner()).closed {
+            return false;
+        }
+        let (cancel, cancelled) = watch::channel(false);
+        let mut shutdown = helper.subscribe_cancel();
+        let mut probe = pin!(helper.available(cancelled).fuse());
+        let mut sleep_fut = pin!(crate::exec::sleep(Duration::from_secs(10)).fuse());
+        let mut stop_fut = pin!(shutdown.wait_for(|v| *v).fuse());
+        let available = futures_util::select! {
+            available = probe => Some(available),
+            () = sleep_fut => None,
+            _ = stop_fut => None,
+        };
+        match available {
+            Some(available) => available,
+            None => {
+                let _ = cancel.send_replace(true);
+                probe.await;
+                false
+            }
+        }
     }
     pub fn register(self: &Arc<Self>, key: &str, driver: Arc<dyn Driver>) -> Result<Native, Error> {
         if key != driver.platform() && !(key == "chrome-isolated" && driver.platform() == "chrome")
@@ -819,11 +854,22 @@ impl Authority {
             .map(|e| e.intent.subscribe())
     }
     pub fn capabilities(&self) -> Value {
+        let macos_probe_ready = self
+            .platforms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|platforms| platforms.macos_probe.as_ref())
+            .map(|probe| *probe.ready.borrow());
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Value::Object(
             state
                 .drivers
                 .iter()
+                .filter(|(key, _)| {
+                    !(key.as_str() == "macos"
+                        && matches!(macos_probe_ready, Some(None | Some(false))))
+                })
                 .map(|(key, driver)| (key.clone(), driver.capabilities().report()))
                 .collect(),
         )
@@ -3365,6 +3411,22 @@ mod tests {
     use maitake_sync::WaitQueue;
     use std::time::Instant;
 
+    #[compio::test]
+    async fn passive_interaction_status_never_reopens_a_closed_authority() {
+        let authority = Authority::new(Options::default());
+        let path = std::env::temp_dir().join(uuid().unwrap());
+        let session = uuid().unwrap();
+        authority.mount_platforms(None, path.clone()).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(authority.status(&session)["state"], "unavailable");
+            assert!(!authority.owns_resources(&session));
+            assert!(authority.capabilities().as_object().unwrap().is_empty());
+        }
+        assert!(!path.exists());
+        authority.shutdown().await.unwrap();
+        assert!(authority.mount_platforms(None, path).await.is_err());
+    }
+
     #[cfg(unix)]
     fn synthetic_helper(directory: &std::path::Path, verify: macos::Verify) -> Arc<macos::Adapter> {
         use std::os::unix::fs::PermissionsExt;
@@ -3462,6 +3524,32 @@ done
 
         authority.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn capabilities_omit_macos_when_installed_helper_is_missing() {
+        let directory =
+            std::env::temp_dir().join(format!("ycoding-interaction-missing-{}", uuid().unwrap()));
+        let missing = directory.join(macos::APPLICATION);
+        assert!(!missing.exists());
+        let adapter = macos::Adapter::installed(missing, macos::SIGNING_SHA1).unwrap();
+        let authority = Authority::new(Options::default());
+        authority
+            .mount_platforms(Some(adapter), directory.join("profiles.json"))
+            .await
+            .unwrap();
+        assert!(authority.capabilities().get("macos").is_none());
+        assert!(
+            authority
+                .bind_chrome_async("http://127.0.0.1:4096")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(authority.capabilities().get("macos").is_none());
+        assert!(!directory.exists());
+        authority.shutdown().await.unwrap();
     }
 
     #[cfg(unix)]

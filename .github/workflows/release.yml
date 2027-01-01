@@ -285,33 +285,8 @@ jobs:
 
       - name: Compile Apple Silicon release runtime
         id: compile-runtime
-        env:
-          YCODING_ANTIGRAVITY_CLIENT_ID: ${{ secrets.YCODING_ANTIGRAVITY_CLIENT_ID }}
-          YCODING_ANTIGRAVITY_CLIENT_SECRET: ${{ secrets.YCODING_ANTIGRAVITY_CLIENT_SECRET }}
-          YCODING_ANTIGRAVITY_USER_AGENT: ${{ secrets.YCODING_ANTIGRAVITY_USER_AGENT }}
-          YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT: ${{ secrets.YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import sys
-
-          names = [
-              "YCODING_ANTIGRAVITY_CLIENT_ID",
-              "YCODING_ANTIGRAVITY_CLIENT_SECRET",
-              "YCODING_ANTIGRAVITY_USER_AGENT",
-              "YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT",
-          ]
-          invalid = [
-              name
-              for name in names
-              if not os.environ.get(name, "").strip()
-              or any(ord(char) < 32 or ord(char) == 127 for char in os.environ.get(name, ""))
-          ]
-          if invalid:
-              print("Missing or invalid Antigravity identity: " + ", ".join(invalid), file=sys.stderr)
-              raise SystemExit(1)
-          PY
           rm -f "$RUNNER_TEMP/ycoding-runtime" "$RUNNER_TEMP/ycoding-chrome-host"
           cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime --bin ycoding-chrome-host
           target=$(cargo metadata --locked --manifest-path Cargo.toml --no-deps --format-version 1 | jq -er .target_directory)

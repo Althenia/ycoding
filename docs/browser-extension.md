@@ -74,7 +74,7 @@ If the target is selected at dispatch, control pauses with `user_takeover`. Swit
 
 ### Google Flow video jobs
 
-The bundled extension does not implement [the Flow protocol](../specs/interaction.md#google-flow-adapter). A paired browser alone cannot enable video generation. The requirements below apply only to a Flow-capable extension and a runtime built with `subscription-media`.
+The bundled extension includes [the Flow adapter](../specs/interaction.md#google-flow-adapter), declares `downloads` only as an optional permission (no `history`), and advertises `flowVersion: 1` only after you grant `downloads` from **Allow Flow downloads** in the popup and `chrome.downloads.{download,search,cancel}` are available. **Connect** never requests `downloads`. Revoking `downloads` immediately disables Flow and stops active download tracking. The default runtime enables `subscription-media` and registers `video_gen` and `image_gen`; a deliberate feature-off build (`--no-default-features`) omits them and a paired browser alone cannot enable them there.
 
 Pair the Chrome profile signed in to the Google account you want to use. **Connected** means the profile can reach YCoding. It does not establish Flow access or identify the account used by Antigravity. The extension must advertise [Flow transfer support](../specs/interaction.md#google-flow-adapter). Before starting, check the [subscription and local verification requirements](./configuration.md#subscription-media), including `ffmpeg` and `ffprobe` on the Mac running YCoding.
 

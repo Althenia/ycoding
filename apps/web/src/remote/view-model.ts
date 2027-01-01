@@ -10,11 +10,12 @@
 import type { CreateEnrollmentResponse, ProviderAuthInfo, RemoteDotsComputerTarget, RemoteDotsStatus } from "@ycoding-ai/remote"
 import type { Evidence } from "@ycoding-ai/remote/atelier"
 import { toolDisplayName } from "./presentation/tool-display"
+import { mediaLabels } from "./presentation/media-results"
 import { approvalModeWord, executionModeWord, type AutonomyMode, type ExecutionMode } from "./autonomy"
 import type { ProviderAuthState } from "./provider-auth"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "./transport"
 import { describeOutcome } from "./outcome"
-import type { LiveCause, PendingMutation, SessionLive } from "./store"
+import type { LiveCause, PendingMutation, RemoteStoreState, SessionLive } from "./store"
 import { dotSteerDisplay, formatPartDuration, toolSummary, transcriptPartVisible, type FormAnswerView, type FormFieldView, type FormView, type MessageAttachment, type RemoteMessageView, type SessionView, type ShellOutputFetch, type ShellOutputView } from "./projection"
 
 export type FormDraft = Readonly<Record<string, FormAnswerView[string] | undefined>>
@@ -90,9 +91,9 @@ export function dotsConnectionView(input: { readonly status?: RemoteDotsStatus; 
     canDetach: input.online && !input.loading && !input.pending && !input.error && status?.access.enabled === true && status.computer?.state === "attached",
     refreshing: input.refreshing,
     detachAction: "Detach this computer from Dots tasks",
-    detachConfirmation: "This computer will stop running Dots tasks. Other computers stay connected. Continue?",
+    detachScope: "This computer will stop running Dots tasks. Other computers stay connected.",
     attachAction: "Use this computer for Dots tasks",
-    attachConfirmation: "Other computers stay connected. Choose which computer runs a Dots task in ChatGPT. Continue?",
+    attachScope: "Other computers stay connected. Choose which computer runs a Dots task in ChatGPT.",
     notice: !input.online ? "Reconnect to this machine to read or change Dots."
       : input.pending ? "Changing Dots access…"
       : input.loading ? "Loading Dots connection…"
@@ -100,7 +101,7 @@ export function dotsConnectionView(input: { readonly status?: RemoteDotsStatus; 
   }
 }
 
-function confirmationValid(state: "attached" | "detached", input: { readonly status?: RemoteDotsStatus; readonly online: boolean; readonly error?: string; readonly target?: RemoteDotsComputerTarget }) {
+function computerTargetValid(state: "attached" | "detached", input: { readonly status?: RemoteDotsStatus; readonly online: boolean; readonly error?: string; readonly target?: RemoteDotsComputerTarget }) {
   const computer = input.status?.computer
   const current = computer?.target
   const same = current === input.target
@@ -108,12 +109,12 @@ function confirmationValid(state: "attached" | "detached", input: { readonly sta
   return input.online && !input.error && input.status?.access.enabled === true && computer?.state === state && same
 }
 
-export function attachConfirmationValid(input: { readonly status?: RemoteDotsStatus; readonly online: boolean; readonly error?: string; readonly target?: RemoteDotsComputerTarget }) {
-  return confirmationValid("detached", input)
+export function attachTargetValid(input: { readonly status?: RemoteDotsStatus; readonly online: boolean; readonly error?: string; readonly target?: RemoteDotsComputerTarget }) {
+  return computerTargetValid("detached", input)
 }
 
-export function detachConfirmationValid(input: { readonly status?: RemoteDotsStatus; readonly online: boolean; readonly error?: string; readonly target?: RemoteDotsComputerTarget }) {
-  return confirmationValid("attached", input)
+export function detachTargetValid(input: { readonly status?: RemoteDotsStatus; readonly online: boolean; readonly error?: string; readonly target?: RemoteDotsComputerTarget }) {
+  return computerTargetValid("attached", input)
 }
 
 export function nextMessagePrediction(view: SessionView | undefined, draft: string, dismissedSource?: string) {
@@ -195,6 +196,8 @@ export function messageCopyText(message: RemoteMessageView): string | undefined 
     if (prose !== "") return prose
     const toolLines = message.parts.flatMap((part): readonly string[] => {
       if (part.kind !== "tool") return []
+      const media = mediaLabels(part)
+      if (media.length) return media
       const header = `- **${toolSummary(part)}** (${part.status})`
       const output = part.content.flatMap((block) => block.kind === "text" && block.text.trim() !== "" ? [block.text.trim()] : []).join("\n")
       const detail = part.error ? `Error: ${part.error}` : output
@@ -1242,6 +1245,16 @@ export function relayCloseText(reason: string): string {
   if (category === undefined || (stage === undefined && relayCategories[category] === undefined)) return reason
   const meaning = (stage === undefined ? undefined : relayStages[stage]) ?? relayCategories[category] ?? "The relay closed the connection"
   return stage === undefined ? `${meaning} (${category}, no stage reported)` : `${meaning} (${category} · ${stage})`
+}
+
+export function selectedTranscript(state: RemoteStoreState) {
+  return transcriptPresentation({
+    sessionID: state.activeSessionID,
+    live: state.live,
+    transport: state.transport.kind,
+    connection: state.connection.kind,
+    messages: state.view?.id === state.activeSessionID ? state.view?.messages.length ?? 0 : 0,
+  })
 }
 
 export function transcriptPresentation(input: {

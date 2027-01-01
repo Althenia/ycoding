@@ -3,6 +3,7 @@ import { sessionPage } from "../test/session-pages"
 import { startRelayDouble } from "../test/relay-double"
 import { decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString, launchBrowser, type Page } from "./cdp"
 import { freePort } from "./free-port"
+import { element, idle, input, named, screen, tap, typeText } from "./phone-connected-actions"
 
 const chrome = process.env.YCODING_WEB_CHROME
 if (!chrome) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
@@ -548,17 +549,21 @@ test("MCP app checks only the chosen completed result, retains its text and clos
   } finally { await page.close() }
 }, 30_000)
 
-test("signed-out page search clears first, restores detail focus second, and retains the access-key draft", async () => {
+test("wide signed-out page search clears first, restores detail focus second, and retains the access-key draft", async () => {
   const page = await browser.openPage()
   try {
-    await page.setViewport(375, 812)
+    await page.setViewport(950, 816)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?account=signedout#screen/65`)
     await until(page, `!!document.querySelector('#remote-access-key')`, "sign in")
     await page.evaluate(`(() => {
       const draft = document.querySelector('#remote-access-key')
       draft.value = 'partial'
       draft.dispatchEvent(new Event('input', {bubbles:true}))
-      document.querySelector('.sign-in__layout .preferences__back').click()
+      document.querySelector('#remote-access-key').blur()
+    })()`)
+    await page.pressKey("/", "Slash", 191, "/")
+    await until(page, `document.activeElement?.getAttribute('aria-label') === 'Find a page'`, "wide signed-out search")
+    await page.evaluate(`(() => {
       const search = document.querySelector('.sign-in__layout input[type=search]')
       search.value = 'pair'
       search.dispatchEvent(new Event('input', {bubbles:true}))
@@ -568,6 +573,98 @@ test("signed-out page search clears first, restores detail focus second, and ret
     await page.pressEscape()
     expect(await page.evaluate(`document.activeElement.textContent`, decodeString)).toBe("Sign in")
     expect(await page.evaluate(`document.querySelector('#remote-access-key').value`, decodeString)).toBe("partial")
+  } finally { await page.close() }
+}, 30_000)
+
+test("signed-out page search clears first, restores detail focus second, and retains the access-key draft", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setMobileViewport(375, 812)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?account=signedout#screen/65`)
+    const access = "main.phone.pd-access"
+    const manual = named("Device code", access)
+    const key = `${access} input[type=password]`
+    const dialog = 'dialog[aria-label="All pages"][open]'
+    const search = element(`${dialog} input[type=search][aria-label="Find a page"]`)
+    await until(page, `${screen} === 'signin' && !!${manual}`, "sign in")
+    const route = await page.evaluate(`location.pathname + location.search`)
+    expect(await page.evaluate(`[!!${named("Browser", access)}, !!${named("Workspace invitation", access)}, !!document.querySelector('.app, main.sign-in, .phone__tabs'), document.querySelector('#checkBar strong')?.textContent]`)).toEqual([true, true, false, "Sign in"])
+    await tap(page, element(`${access} details > summary`))
+    expect(await page.evaluate(`document.querySelector('${access} details[open]').innerText`)).toContain("The connected machine runs tools")
+    await tap(page, element(`${access} details > summary`))
+    expect(await page.evaluate(`(() => {
+      const mark = document.querySelector('${access} .phone-mark').getBoundingClientRect()
+      const theme = document.querySelector('${access} [aria-label^="Theme:"]').getBoundingClientRect()
+      return [mark.left, innerWidth - theme.right, theme.width, theme.height, mark.top + mark.height / 2 === theme.top + theme.height / 2,
+        document.querySelector('#checkBar [data-action="check"]').disabled, document.querySelector('#checkBar').getBoundingClientRect().height]
+    })()`)).toEqual([20, 20, 44, 44, true, true, 46])
+    const index = element('#checkBar [data-action="screens"]')
+    await tap(page, index)
+    await until(page, `!!document.querySelector('#directory:modal') && document.activeElement?.id === 'idxQ'`, "signed-out screen directory")
+    expect(await page.evaluate(`[document.querySelectorAll('#directory .jump-to').length, document.querySelectorAll('#directory .screen-check:disabled').length, !!${named("Guided tour", "#directory")}]`)).toEqual([135, 135, true])
+    await page.pressEscape()
+    await until(page, `!document.querySelector('#directory') && document.activeElement === ${index}`, "return to the screen review bar")
+    await tap(page, manual)
+    await until(page, `${screen} === 'code' && !!${element(key)}`, "manual sign-in")
+    expect(await page.evaluate(`${named("Review sign-in", access)}.disabled`)).toBe(true)
+    await input(page, key, "partial")
+    await tap(page, named("All pages", access))
+    await until(page, `document.activeElement === ${search}`, "signed-out page search")
+    await idle(page)
+    const searchBox = () => page.evaluate(`(() => {
+      const box = ${search}.closest('label').getBoundingClientRect()
+      return [box.x, box.y, box.width, box.height]
+    })()`)
+    const initialBox = await searchBox()
+    await typeText(page, "pair")
+    expect(await searchBox()).toEqual(initialBox)
+    expect(await page.evaluate(`Array.from(document.querySelectorAll('${dialog} nav button'), b => b.innerText.trim())`)).toEqual(["Machine & pairing", "Pair a device"])
+    await page.pressKey("Tab", "Tab", 9, undefined, 8)
+    expect(await page.evaluate(`document.activeElement === ${named("Close All pages", dialog)}`)).toBe(true)
+    const closeHint = element(`${dialog} [role="tooltip"]`)
+    expect(await page.evaluate(`${closeHint}?.textContent`)).toBe("Close All pages")
+    await page.pressEscape()
+    expect(await page.evaluate(`!${closeHint} && ${element(dialog)}?.matches(':modal') && document.activeElement === ${named("Close All pages", dialog)}`)).toBe(true)
+    expect(await page.evaluate(`${search}.value`)).toBe("pair")
+    await page.pressEscape()
+    expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`, decodeString)).toBe("Find a page")
+    expect(await page.evaluate(`${search}.value`)).toBe("")
+    expect(await page.evaluate(`document.querySelectorAll('${dialog} nav button').length`)).toBe(135)
+    await page.pressEscape()
+    await until(page, `!document.querySelector('dialog[aria-label="All pages"]') && document.activeElement === document.querySelector('${access} h1')`, "manual sign-in focus restored")
+    expect(await page.evaluate(`document.activeElement.textContent`, decodeString)).toBe("Manual sign-in")
+    expect(await page.evaluate(`${element(key)}.value`, decodeString)).toBe("partial")
+    expect(await page.evaluate(`location.hash`)).toBe("#screen/65")
+    await page.pressKey("/", "Slash", 191, "/")
+    await until(page, `document.activeElement === ${search}`, "keyboard page search")
+    await typeText(page, "no such page")
+    expect(await page.evaluate(`document.querySelector('${dialog} [role=status]').innerText`)).toBe("No matching pages.")
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    expect(await page.evaluate(`document.activeElement === ${search} && location.hash === '#screen/65'`)).toBe(true)
+    await page.pressEscape()
+    await typeText(page, "pair a device")
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await until(page, `!document.querySelector('dialog[aria-label="All pages"]') && location.hash === '#screen/67' && document.querySelector('${access} [role=status]')?.textContent === 'Sign in to open Pair a device.'`, "pairing requires sign-in")
+    expect(await page.evaluate(`location.pathname + location.search`)).toBe(route)
+    expect(await page.evaluate(`${element(key)}.value`)).toBe("partial")
+    await tap(page, named("Review sign-in", access))
+    expect(await page.evaluate(`document.querySelector('${access} [role=alert]').innerText`)).toContain("32-character access key")
+    expect(await page.evaluate(`[${element(key)}.getAttribute('aria-invalid'), document.documentElement.scrollWidth > innerWidth, (location.href + JSON.stringify(history.state) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)).includes('partial'), window.remoteEnrollmentReport(), window.remoteMutationReport()]`)).toEqual(["true", false, false, [], []])
+    expect(await page.evaluate(`performance.getEntriesByType('resource').map(entry => new URL(entry.name).pathname).filter(path => path.startsWith('/api/auth/'))`)).toEqual([])
+    await tap(page, named("Back to sign in", access))
+    await until(page, `${screen} === 'signin' && !!${manual}`, "sign-in methods restored")
+    await tap(page, manual)
+    expect(await page.evaluate(`${element(key)}.value`)).toBe("")
+    await input(page, key, "ABCD".repeat(8))
+    await tap(page, named("Review sign-in", access))
+    expect(await page.evaluate(`[!!${named("Sign in", access)}?.matches(':enabled'), !!${element(key)}, document.body.innerText.includes('ABCD'.repeat(8))]`)).toEqual([true, false, false])
+    await tap(page, named("Cancel", access))
+    expect(await page.evaluate(`[${element(key)}.value, ${named("Review sign-in", access)}.disabled, performance.getEntriesByType('resource').some(entry => new URL(entry.name).pathname.startsWith('/api/auth/'))]`)).toEqual(["", true, false])
+    await page.pressEscape()
+    await until(page, `${screen} === 'signin' && document.activeElement === document.querySelector('${access} h1')`, "sign-in heading after Escape")
+    await tap(page, named("Exit review", "#checkBar"))
+    await until(page, `!location.hash && !document.querySelector('#checkBar') && !!${manual}`, "end signed-out review locally")
+    expect(await page.evaluate(`location.pathname + location.search`)).toBe(route)
   } finally { await page.close() }
 }, 30_000)
 

@@ -1,5 +1,7 @@
 #![cfg(all(target_os = "macos", feature = "visual-fixture"))]
 
+mod fixture_guard;
+
 use std::{collections::BTreeMap, env, fs, process::Command};
 
 #[derive(serde::Deserialize)]
@@ -20,12 +22,7 @@ impl Scene {
 }
 
 fn capture(screen: u16) -> Scene {
-    let test = env::current_exe().expect("test executable");
-    let fixture = test
-        .ancestors()
-        .map(|directory| directory.join("examples/visual_scene"))
-        .find(|path| path.is_file())
-        .expect("build the matching visual_scene example before running this test");
+    let fixture = fixture_guard::scene();
     let name = format!("screen-{screen:02}");
     let output = env::temp_dir().join(format!("gpui-revamp-{}-{name}", std::process::id()));
     fs::create_dir(&output).expect("fresh scene directory");

@@ -440,12 +440,21 @@ impl Supervisor {
         deadline: Arc<Deadline>,
         request_stop: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_with_dispatch(pool, bounds, deadline, None, request_stop)
+    }
+
+    fn start_with_dispatch(
+        pool: Option<Arc<CorePool>>,
+        bounds: Bounds,
+        deadline: Arc<Deadline>,
+        dispatch: Option<tracing::Dispatch>,
+        request_stop: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let thread = exec::WorkerThread::spawn(
             std::thread::Builder::new().name("ycoding-liveness".into()),
             move || {
-                let _dispatch = tracing::dispatcher::set_default(&dispatch);
+                let _dispatch = dispatch.as_ref().map(tracing::dispatcher::set_default);
                 let mut request_stop = Some(request_stop);
                 let mut reported = Vec::new();
                 let mut reported_cores = Vec::new();
@@ -669,7 +678,7 @@ mod tests {
         );
         running.recv_timeout(Duration::from_secs(10)).unwrap();
         let (deadline, _exits) = counting_deadline(Duration::from_secs(60));
-        let supervisor = Supervisor::start(
+        let supervisor = Supervisor::start_with_dispatch(
             Some(pool.clone()),
             Bounds {
                 stall: Duration::from_millis(500),
@@ -679,6 +688,7 @@ mod tests {
                 sample: Duration::from_millis(20),
             },
             deadline,
+            Some(tracing::dispatcher::get_default(Clone::clone)),
             || {},
         )
         .unwrap();
@@ -758,7 +768,7 @@ mod tests {
         let queued = store.client().submit(|_| Ok(())).unwrap();
         let _probe = super::register_store_probe(store.client());
         let (deadline, _exits) = counting_deadline(Duration::from_secs(60));
-        let supervisor = Supervisor::start(
+        let supervisor = Supervisor::start_with_dispatch(
             None,
             Bounds {
                 stall: Duration::from_millis(100),
@@ -768,6 +778,7 @@ mod tests {
                 sample: Duration::from_millis(20),
             },
             deadline,
+            Some(tracing::dispatcher::get_default(Clone::clone)),
             || {},
         )
         .unwrap();
@@ -819,7 +830,7 @@ mod tests {
         let (deadline, _exits) = counting_deadline(Duration::from_secs(60));
         let (stop, stopped) = mpsc::channel();
         let started = Instant::now();
-        let _supervisor = Supervisor::start(
+        let _supervisor = Supervisor::start_with_dispatch(
             None,
             Bounds {
                 stall: Duration::from_millis(500),
@@ -829,6 +840,7 @@ mod tests {
                 load: load_of(load_per_core),
             },
             deadline,
+            Some(tracing::dispatcher::get_default(Clone::clone)),
             move || {
                 let _ = stop.send(());
             },
@@ -1051,7 +1063,7 @@ mod tests {
         let pool = CorePool::new(2).unwrap();
         let (deadline, exits) = counting_deadline(Duration::from_millis(200));
         let (stopped_tx, stopped_rx) = mpsc::channel();
-        let supervisor = Supervisor::start(
+        let supervisor = Supervisor::start_with_dispatch(
             Some(pool.clone()),
             Bounds {
                 stall: Duration::from_secs(1),
@@ -1061,6 +1073,7 @@ mod tests {
                 sample: Duration::from_millis(50),
             },
             deadline.clone(),
+            Some(tracing::dispatcher::get_default(Clone::clone)),
             move || {
                 let _ = stopped_tx.send(Instant::now());
             },
@@ -1326,5 +1339,66 @@ mod tests {
         drop(supervisor);
         drop(stuck);
         drop(slow);
+    }
+
+    #[test]
+    fn supervisor_started_before_global_subscriber_still_emits_logs() {
+        const CHILD: &str = "YCODING_TEST_LATE_GLOBAL_SUBSCRIBER";
+        if std::env::var_os(CHILD).is_some() {
+            let _liveness = exclusive();
+            let probe = register_probe("late_sub_probe", Arc::new(|_| Some("stalled")));
+            let (deadline, _exits) = counting_deadline(Duration::from_secs(30));
+            let supervisor = Supervisor::start(
+                None,
+                Bounds {
+                    stall: Duration::from_millis(20),
+                    critical: Duration::from_secs(60),
+                    ceiling: Duration::from_secs(60),
+                    load: load_of(0.0),
+                    sample: Duration::from_millis(10),
+                },
+                deadline,
+                || {},
+            )
+            .unwrap();
+            let logs = Logs::default();
+            let writer = logs.clone();
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            )
+            .unwrap();
+            let waited = Instant::now();
+            while logs.lines("runtime component stalled").is_empty()
+                && waited.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            drop(supervisor);
+            drop(probe);
+            assert!(
+                !logs.lines("runtime component stalled").is_empty(),
+                "liveness supervisor dropped logs emitted after global subscriber installation"
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "liveness::tests::supervisor_started_before_global_subscriber_still_emits_logs",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

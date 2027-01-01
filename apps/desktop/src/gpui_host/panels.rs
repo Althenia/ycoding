@@ -11,7 +11,7 @@ const MONO: &str = crate::fonts::MONO_FAMILY;
 type Choice = (String, String, bool, Rc<dyn Fn()>);
 
 fn effort_slider(
-    variants: Vec<String>,
+    variants: Vec<Option<String>>,
     current: Option<&str>,
     sender: Sender<Action>,
     palette: ShellPalette,
@@ -20,21 +20,23 @@ fn effort_slider(
 ) -> impl IntoElement {
     use gpui::{DispatchPhase, MouseButton, MouseMoveEvent, MouseUpEvent, canvas, relative};
     use std::cell::Cell;
-    let stops = variants.len();
-    let selected = current
-        .and_then(|name| variants.iter().position(|v| v == name))
-        .map_or(0, |i| i + 1);
+    let stops = variants.len() - 1;
+    let selected = variants
+        .iter()
+        .position(|v| v.as_deref() == current)
+        .unwrap_or(0);
     let drag = window
         .use_keyed_state("effort-drag", cx, |_, _| Rc::new(Cell::new(None::<f32>)))
         .read(cx)
         .clone();
-    let fraction = drag.get().unwrap_or(selected as f32 / stops as f32);
+    let fraction = drag.get().unwrap_or(selected as f32 / stops.max(1) as f32);
     let active = (fraction * stops as f32).round() as usize;
-    let labels = std::iter::once("default".to_string())
-        .chain(variants.iter().map(|v| view::safe_text(v)))
+    let labels = variants
+        .iter()
+        .map(|v| view::safe_text(v.as_deref().unwrap_or("default")))
         .collect::<Vec<_>>();
     let choose = Rc::new(move |index: usize| {
-        let value = index.checked_sub(1).and_then(|i| variants.get(i)).cloned();
+        let value = variants[index].clone();
         let _ = sender.try_send(Action::Variant(value));
     });
     let bounds = Rc::new(Cell::new(Bounds::<gpui::Pixels>::default()));
@@ -137,7 +139,7 @@ fn effort_slider(
             div()
                 .absolute()
                 .top(px(7.))
-                .left(relative(i as f32 / stops as f32))
+                .left(relative(i as f32 / stops.max(1) as f32))
                 .ml(px(-3.))
                 .size(px(6.))
                 .rounded_full()
@@ -3166,8 +3168,13 @@ impl Desktop {
         if let Some(variants) =
             view::variants(item, self.profile.as_deref()).filter(|values| !values.is_empty())
         {
+            let stops = (!item.variant_only())
+                .then_some(None)
+                .into_iter()
+                .chain(variants.into_iter().map(Some))
+                .collect();
             panel = panel.child(option_row("effort").child(effort_slider(
-                variants,
+                stops,
                 self.variant.as_deref(),
                 self.sender.clone(),
                 palette,
@@ -7754,7 +7761,7 @@ mod appearance_tests {
         impl Render for Fixture {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 div().flex().w(px(480.)).child(effort_slider(
-                    vec!["small".into(), "large".into()],
+                    vec![None, Some("small".into()), Some("large".into())],
                     Some("small"),
                     self.0.clone(),
                     presentation::shell_palette("dark", true),
@@ -9768,16 +9775,22 @@ pub(super) fn conversation_section(
                 pinned.is_none(),
                 Action::ConversationAuto,
             ));
-        for (index, item) in catalog.items.iter().filter(|item| item.enabled).enumerate() {
+        for (index, item) in catalog
+            .items
+            .iter()
+            .filter(|item| item.enabled || item.variant_only())
+            .enumerate()
+        {
             list = list.child(choose(
                 format!("conversation-model-{index}"),
                 view::safe_text(&item.name),
                 pinned.is_some_and(|choice| choice.identity == item.identity),
-                Action::ConversationModel(ui::ModelChoice {
-                    identity: item.identity.clone(),
-                    profile: None,
-                    variant: None,
-                }),
+                Action::ConversationModel(crate::model_picker::choose(
+                    &catalog.items,
+                    item,
+                    None,
+                    None,
+                )),
             ));
         }
         group = group.child(list);
@@ -9794,7 +9807,11 @@ pub(super) fn conversation_section(
         palette,
     );
     if let Some(choice) = choice {
-        for variant in std::iter::once(None).chain(variants.iter().cloned().map(Some)) {
+        for variant in (!item.is_some_and(ui::ModelItem::variant_only))
+            .then_some(None)
+            .into_iter()
+            .chain(variants.iter().cloned().map(Some))
+        {
             let label = variant.clone().unwrap_or_else(|| "default".into());
             let selected = choice.variant == variant;
             efforts = efforts.child(settings_pages::pref_segment_button(

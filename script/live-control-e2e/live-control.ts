@@ -1,3 +1,4 @@
+import { requireIsolatedMac } from "./isolation"
 import { snapshot, summarize, window } from "./resources"
 
 export type Status = {
@@ -183,6 +184,7 @@ export async function sustained(api: Api, sessionID: string, generation: string,
 }
 
 if (import.meta.main) {
+  requireIsolatedMac()
   const [server, sessionID, generation, cycles, ...pids] = process.argv.slice(2)
   const cli = process.env.YCODING_LIVE_CLI
   if (!cli || !server || !sessionID || !generation) {

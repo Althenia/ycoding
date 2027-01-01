@@ -878,13 +878,20 @@ url=
 proto=false
 proto_redir=false
 status=false
+bounded=false
+if [ "$1" = --disable ]; then
+  bounded=true
+  shift
+fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) output=$2; shift 2 ;;
     -w) [ "$2" = '%{http_code}' ] || exit 46; status=true; shift 2 ;;
     --proto) [ "$2" = '=https' ] || exit 43; proto=true; shift 2 ;;
     --proto-redir) [ "$2" = '=https' ] || exit 44; proto_redir=true; shift 2 ;;
-    --max-filesize) shift 2 ;;
+    --max-redirs) [ "$2" = 0 ] || exit 50; redirects=false; shift 2 ;;
+    --max-time) [ "$2" = 6 ] || exit 51; timeout=true; shift 2 ;;
+    --max-filesize) size=$2; shift 2 ;;
     -fsS | -fsSL) shift ;;
     -*) exit 47 ;;
     *) [ -z "$url" ] || exit 48; url=$1; shift ;;
@@ -895,6 +902,7 @@ printf '%s\n' "$url" >> "$FIXTURE/requests"
 case "$url" in
   'https://api.github.com/repos/Althenia/ycoding/releases?per_page=20')
     [ "$status" = true ] || exit 49
+    [ "$bounded" = true ] && [ "$redirects" = false ] && [ "$timeout" = true ] && [ "$size" = 2097152 ] || exit 52
     cp "$FIXTURE/releases" "$output"
     printf 200 ;;
   https://github.com/Althenia/ycoding/releases/download/v*/*)

@@ -31,7 +31,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-31T02:36:52+00:00'
+  at: '2027-01-01T12:48:44+00:00'
 verified: []
 ---
 
@@ -59,6 +59,8 @@ OpenAI ChatGPT OAuth requests use the Codex backend, where OpenAI performs infer
 
 A Grok `subscription` OAuth profile uses stateless xAI Responses at `https://api.x.ai/v1` with the access token as the bearer, one-shot WebSocket `response.create` frames and an SSE fallback only when the upgrade fails before sending; xAI performs inference and YCoding runs tools. It never uses an API key, its models come from the profile's own `/v1/models` discovery, and removal revokes the refresh token and reports whether the provider confirmed it.[^runtime-doc][^config-doc]
 
+`model.list` reports reasoning variants for each connected Grok profile. `grok-4.7`, `grok-4.6`, `grok-4.5` and `grok-4.20-multi-agent` offer `low`, `medium`, `high` and `xhigh`. `grok-4.3` also accepts `none`. An explicit selection sets `reasoning.effort`; omission leaves the choice to xAI.[^config-doc][^efficiency-doc]
+
 Anthropic API-key requests use Messages with Anthropic performing inference and YCoding running tools, except Anthropic server tools such as `web_search`, which run at the provider.[^arch-doc][^acp-contract]
 
 A managed Claude Code account on the native Anthropic route uses Messages over HTTP. Anthropic performs inference and YCoding runs tools.[^arch-doc][^acp-contract] The direct route defaults to Claude Code 2.1.358 and selects per-turn controls and mid-conversation tool changes separately for each normalized model ID.[^config-doc][^efficiency-doc] Foreign provider tool history unknown to Anthropic is replayed as assistant text, not as executable tool blocks.[^efficiency-doc]
@@ -67,7 +69,7 @@ A managed Claude Code account whose model carries the package `@ycoding-ai/ai/pr
 
 YCoding starts `claude-agent-acp` and `claude` from `PATH` on macOS and Linux only, and its ACP client answers a Claude Code permission request with `allow_once` only for a call on the `ycoding` server that is on the YCoding Session's authorized tool list and with `reject_once` for any other call.[^acp-contract]
 
-Antigravity ACP is the Antigravity route while no Antigravity OAuth profile is saved: `agy` runs its inner loop in a fresh empty mode-`0700` isolated temporary workspace with `--include-default-customizations=false` and native tools denied in session settings, the provider is suspended on each YCoding MCP tool call, and YCoding runs the tools through the private `ycoding` MCP bridge.[^arch-doc][^acp-contract]
+Antigravity uses only ACP. The official `agy` CLI runs its inner loop in a fresh empty mode-`0700` isolated temporary workspace with `--include-default-customizations=false` and native tools denied in session settings. It pauses on each YCoding MCP tool call while YCoding runs the tools through the private `ycoding` MCP bridge.[^arch-doc][^acp-contract]
 
 The settings that YCoding passes to `agy` set `agentMode` to `""`, `toolPermission` to `"strict"`, and `allowNonWorkspaceAccess` to `false`, deny `read_file(*)`, `write_file(*)`, `command(*)`, `unsandboxed(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, and `subagent(*)`, and ask on `mcp(*)` (text-only steps also deny `mcp(*)`).[^acp-contract]
 
@@ -77,9 +79,9 @@ Every authorized bridge invocation executes through YCoding's permissions, guard
 
 Antigravity ACP inference and capacity probes use a native provider launch without a shell sandbox escalation request or path grant. Session connections retain configured `shell` permissions, ceilings and guardrails. Project coordinator restrictions on tool commands do not classify a native Antigravity launch as a tool call. Shell escalation rules apply to commands run through `shell`, including `agy`, not to native provider launches.[^acp-contract][^config-doc]
 
-YCoding refuses the Antigravity ACP route for a standalone Session and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, or OpenAI Codex OAuth).[^arch-doc]
+YCoding refuses the Antigravity ACP route for a standalone Session and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, Grok OAuth, or OpenAI Codex OAuth).[^arch-doc][^runtime-doc]
 
-The TUI treats Antigravity ACP as connected only when the returned provider and models carry package `antigravity-acp`; with an OAuth profile linked, the ACP row opens profile management and a late or mismatched response is rejected.[^config-doc] Antigravity with a saved OAuth profile sends Google Interactions requests (`antigravity-interactions`, reported under `gemini-prefix-cache`), where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
+`model.list` includes eligible `antigravity` models from the CLI with package `antigravity-acp`. A row with variants and `enabled: false` requires an explicit variant. Legacy OAuth profiles neither suppress discovery nor authorize execution.[^config-doc][^runtime-doc]
 
 Antigravity ACP reports usage per prompt, and its compaction pressure comes from the live ACP conversation only: a continued conversation uses its last reported context `used` (zero included) plus history it has not yet received, capped by the smaller of the effective and reported window; a fresh conversation budgets the bootstrap payload actually sent; samples recorded by other providers, routes or earlier conversations never decide it. It never substitutes prompt token totals for context occupancy (unsampled multi-turn steps keep `context.total` at zero and evaluate tiered pricing against per-request `contextUsed` or the base tier). The CLI route prices reported tokens only at the selected model's exact catalog rates when required billable input and output counts are present, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
 
@@ -88,7 +90,7 @@ Claude Code ACP merges cache-write time-to-live buckets per message before summi
 On every route except the ACP routes, YCoding dispatches every tool other than provider-executed parts and mediates permissions and guardrails.[^arch-doc]
 On every route YCoding owns request assembly, Session history, the tool registry, permissions, guardrails and the durable record, and on the ACP routes the downstream agent also owns its inner loop.[^arch-doc]
 
-When an ACP tool receiver ends, a YCoding tool-result continuation can open a fresh provider Session from retained history and recorded outcomes. Antigravity fits the current request first, then a validated checkpoint or earliest retained user request, then recent history. Direct OAuth does not use the Antigravity ACP byte limit.[^runtime-doc][^acp-contract]
+When an ACP tool receiver ends, a YCoding tool-result continuation can open a fresh provider Session from retained history and recorded outcomes. Antigravity fits the current request first, then a validated checkpoint or earliest retained user request, then recent history.[^runtime-doc][^acp-contract]
 
 ACP can prompt again when the latest current user input is followed only by unanswered assistant output, such as reasoning or a provider-run tool result. It refuses a request that was already answered or superseded by a newer input. Restored skills, Recall, and observations remain context even when encoded in the user role. A selected compaction checkpoint can represent a pruned current input during recovery.[^acp-contract][^acp-lang]
 
@@ -134,7 +136,7 @@ Provider usage diagnostics must not block model execution or expose credentials.
 
 Operational `model_fallback` counts a committed reroute incident, not a skipped candidate or proof that the replacement answered. Machine-wide prepared provider rows use existing request observations without returning provider or request identifiers; latency and throughput carry their own sample counts. These operational counts do not change routing or replace Session request diagnostics.[^fallback-doc][^monitoring-spec]
 
-Only the `subscription-media` build exposes generation tools. Image dispatch distinguishes `chatgpt-images` and `antigravity-acp-images`. The downstream CLI can perform its own inference. With a compatible extension, Flow records at most one provider request per submitted job; an original can still fail local import after remote completion. An attempt count is not a charge.[^efficiency-doc]
+The default `subscription-media` feature exposes generation tools. Image dispatch distinguishes `chatgpt-images` and `antigravity-acp-images`. The downstream CLI can perform its own inference. With a compatible extension, Flow records at most one provider request per submitted job; an original can still fail local import after remote completion. An attempt count is not a charge.[^efficiency-doc]
 
 ## Conversational Voice
 

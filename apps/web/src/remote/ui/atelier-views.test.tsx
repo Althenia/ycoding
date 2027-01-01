@@ -19,11 +19,18 @@ const source = (name: string) => Bun.file(new URL(name, import.meta.url)).text()
 
 test("the selected shell shares one evidence desk across the reader, live transcript and resident composer", async () => {
   const shell = await source("shell.tsx")
-  const frame = shell.split("<EvidenceContext.Provider value={reader.evidence}>")[1]?.split("</EvidenceContext.Provider>")[0]
-  expect(!!frame).toBe(true)
-  expect(frame).toContain("<ReaderPanels room={reader}")
-  expect(frame).toContain("<ConversationView reader={reader}")
-  expect(frame).toContain("<Composer")
+  expect(shell.match(/createReadingRoom\(/g)).toHaveLength(1)
+  const frames = shell.split("<EvidenceContext.Provider value={reader.evidence}>").slice(1).map(body => body.split("</EvidenceContext.Provider>")[0])
+  expect(frames).toHaveLength(2)
+  const wide = frames.find(frame => frame?.includes("<ReaderPanels room={reader}"))
+  expect(wide).toContain("<ReaderPanels room={reader}")
+  expect(wide).toContain("<ConversationView reader={reader}")
+  expect(wide).toMatch(/preserve class="composer-resident">\s*<Composer\s/)
+  const phone = frames.find(frame => frame?.includes("<PhoneWorkspace "))
+  expect(phone).toContain("reader={reader}")
+  const workspace = await source("phone/workspace.tsx")
+  expect(workspace).toContain("<Composer phone={options}")
+  expect(workspace).toContain("<NewSessionComposer phone={options}")
   expect(shell.match(/aria-label="Activity"/g)).toHaveLength(2)
 })
 

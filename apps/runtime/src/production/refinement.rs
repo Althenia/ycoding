@@ -130,8 +130,7 @@ pub(crate) fn compose_refinement(
     let provider = catalog
         .provider(&selected.provider_id)
         .ok_or_else(model_error)?;
-    if catalog.uses_antigravity_cli(&selected)
-        || catalog.uses_antigravity_acp(&selected)
+    if catalog.uses_antigravity_acp(&selected)
         || (selected.provider_id.0.as_str() == Some("anthropic") && catalog.uses_anthropic_acp())
     {
         return Err(Stop::UnsupportedRoute);

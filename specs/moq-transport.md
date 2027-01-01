@@ -150,6 +150,8 @@ A connector whose own event subscription overflows ends only the tracks that sub
 
 ## Native local endpoint discovery
 
+The native client and listener use rustls with the AWS-LC provider and TLS 1.3. A failed certificate pin check ends that handshake. It does not replace the approved pins or prevent later connections with a matching pin.
+
 The runtime binds one UDP socket on the same host as its HTTP listener, at an OS-assigned port, and serves WebTransport with a freshly generated self-signed ECDSA P-256 certificate whose validity is at most 14 days. The certificate is regenerated on every process start and never written to disk.
 
 Authenticated `/api/health` (and `/health`) responses add:

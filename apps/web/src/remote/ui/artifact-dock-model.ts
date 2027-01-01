@@ -1,4 +1,5 @@
 import { artifactType, isManagedArtifactLink } from "../artifact"
+import { mediaLabels } from "../presentation/media-results"
 import type { RemoteMessageView, SessionView } from "../projection"
 import type { TeamTaskView } from "../team-read"
 import {
@@ -365,12 +366,13 @@ export function collectSessionArtifacts(input: {
 
   for (const message of input.messages) {
     if (message.kind === "assistant") {
+      if (message.shortened) continue
       for (const part of message.parts) {
         if (part.kind === "text") {
           scanText(part.text, "message")
           continue
         }
-        if (part.kind !== "tool") continue
+        if (part.kind !== "tool" || mediaLabels(part).length) continue
         for (const candidate of collectToolStrings(part.input)) {
           addCandidate(candidate, true, undefined, "tool")
         }

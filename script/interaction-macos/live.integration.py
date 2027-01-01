@@ -37,7 +37,7 @@ class Helper:
             listener.settimeout(10)
             listener.bind(str(endpoint))
             listener.listen(1)
-            subprocess.run(["open", "-n", "-g", "-a", application, "--args", "--interaction", endpoint, str(os.getpid())], check=True)
+            subprocess.run(["open", "-n", "-g", "-j", "-a", application, "--args", "--interaction", endpoint, str(os.getpid())], check=True)
             self.connection, _ = listener.accept()
         self.connection.settimeout(10)
         self.stream = self.connection.makefile("rb")
@@ -222,7 +222,7 @@ def exercise(application, apps, cycles):
         events = root / "events"
         events.write_text("")
         before = front()
-        subprocess.run(["open", "-g", "-n", "-a", apps / "BuildSettings.app", "--env", f"LIVE_CONTROL_EVENTS={events}"], check=True)
+        subprocess.run(["open", "-n", "-g", "-j", "-a", apps / "BuildSettings.app", "--env", f"LIVE_CONTROL_EVENTS={events}"], check=True)
         os.environ["LIVE_CONTROL_EVENTS_FILE"] = str(events)
         ready = wait(lambda: next((line for line in events.read_text().splitlines() if line.startswith("ready ")), None), "fixture ready")
         pid = int(ready.split()[1])
@@ -241,6 +241,8 @@ def exercise(application, apps, cycles):
 
 
 if __name__ == "__main__":
+    if os.environ.get("YCODING_TEST_ISOLATED_MACOS") != "1":
+        raise SystemExit("Native integration requires an isolated Mac test session")
     if sys.platform != "darwin" or len(sys.argv) not in (3, 4):
         raise SystemExit("usage: live.integration.py <test-approval YCoding Interaction.app> <live-control-testapp dir> [cycles]")
     exercise(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) == 4 else 20)

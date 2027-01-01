@@ -394,7 +394,7 @@ async fn openai_http2_reset_after_output_is_a_transport_failure() {
         .await
         .unwrap();
     });
-    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = cyper::Client::builder()
         .use_rustls_default()
         .http2_prior_knowledge()

@@ -76,14 +76,14 @@ export const defaultVoicePreferences: VoicePreferences = {
 }
 
 const isProvider = (value: unknown): value is VoiceChoice => value === "geminiLive" || value === "openaiRealtime"
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 const oneOf = <T extends string>(options: readonly { readonly id: T }[], value: unknown, fallback: T): T => options.find((option) => option.id === value)?.id ?? fallback
 const offered = (provider: VoiceChoice, value: unknown) => routes[provider].voices.find((voice) => voice.id === value)?.id ?? routes[provider].defaultVoice
 
 function decode(raw: string): VoicePreferences | undefined {
-  const value: unknown = JSON.parse(raw)
-  if (typeof value !== "object" || value === null || !("version" in value) || value.version !== 2) return undefined
-  const record = value as Record<string, unknown>
-  const voices = typeof record.voices === "object" && record.voices !== null ? record.voices as Record<string, unknown> : {}
+  const record: unknown = JSON.parse(raw)
+  if (!isRecord(record) || record.version !== 2) return undefined
+  const voices = isRecord(record.voices) ? record.voices : {}
   const speed = typeof record.speed === "number" && Number.isInteger(record.speed) && record.speed >= 75 && record.speed <= 130 && record.speed % 5 === 0 ? record.speed : 100
   const savedProvider = isProvider(record.provider) ? record.provider : "geminiLive"
   const source = oneOf(voiceSources, record.source, savedProvider)
@@ -227,16 +227,21 @@ export function availableVoiceSources(readiness: VoiceReadiness | undefined) {
   return voiceSources.filter(source => !readiness?.choice || source.id === "device" || source.id === readiness.choice)
 }
 
+export function voiceSourceOptions(readiness: VoiceReadiness | undefined, source: VoiceSource): readonly { id: VoiceSource; label: string; disabled?: boolean }[] {
+  const choices = availableVoiceSources(readiness)
+  if (choices.some(choice => choice.id === source)) return choices
+  return [...choices, { id: source, label: `${voiceRoute(source).label} unavailable`, disabled: true }]
+}
+
 export function voiceSourceChange(source: VoiceSource, readiness: VoiceReadiness | undefined) {
   return { source, chat: source, routeToken: voiceAccount(readiness, source)?.token, ...(source === "device" ? {} : { provider: source }) }
 }
 
 export function clampVoicePreferences(preferences: VoicePreferences, readiness?: VoiceReadiness): VoicePreferences {
   if (preferences.routeToken !== undefined) return preferences
-  if (readiness?.voiceRoutes && preferences.source !== "device") {
+  if (readiness?.voiceRoutes) {
     const account = voiceAccount(readiness, preferences.source)
-    if (account) return { ...preferences, routeToken: account.token }
-    if (voiceAccounts(readiness, preferences.source).length) return preferences
+    return account ? { ...preferences, routeToken: account.token } : preferences
   }
   const allowed = readiness?.choice
   if (!allowed) return preferences

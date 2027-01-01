@@ -1,4 +1,5 @@
-import type { RemoteMessageView } from "./projection"
+import type { AssistantPart, OversizedMessage, RemoteMessageView } from "./projection"
+import { mediaLabels } from "./presentation/media-results"
 
 type Limit = { readonly rows: number; readonly bytes: number }
 
@@ -59,7 +60,10 @@ function stored(message: RemoteMessageView): boolean {
 }
 
 /** The row that stands for a message too large to keep loaded. Its text is read in parts. */
-export const inParts = (message: Pick<RemoteMessageView, "id">): RemoteMessageView => ({ kind: "oversized", id: message.id, projected: true, state: "parts" })
+export const inParts = (message: Pick<RemoteMessageView, "id">): OversizedMessage => ({ kind: "oversized", id: message.id, projected: true, state: "parts" })
+
+export const messageReader = (message: RemoteMessageView | undefined) =>
+  message?.kind === "oversized" ? message : message?.kind === "assistant" ? message.shortened : undefined
 
 /** Replaces every stored row above the row limit. */
 export function shortenRows(messages: readonly RemoteMessageView[]): readonly RemoteMessageView[] {
@@ -94,25 +98,63 @@ export function shortenPage(messages: readonly RemoteMessageView[]): readonly Re
 
 /** The readable text of one message in order, for a device that can only send it whole. */
 export function readableText(message: RemoteMessageView): string {
-  if (message.kind === "assistant") return message.parts.flatMap((part) => part.kind === "tool"
-    ? [`${part.name} ${part.inputText ?? (part.input === undefined ? "" : JSON.stringify(part.input))}`, ...part.content.flatMap((item) => "text" in item && typeof item.text === "string" ? [item.text] : [])]
-    : "text" in part && typeof part.text === "string" ? [part.text] : []).filter((text) => text !== "").join("\n\n")
-  if (message.kind === "shell") return message.command
+  if (message.kind === "assistant") return message.parts.flatMap(part => {
+    if (part.kind !== "tool") return part.kind === "text" ? [part.text] : []
+    if (!publicTool(part)) return []
+    const media = mediaLabels(part)
+    if (media.length) return media
+    return [`${part.name} ${part.inputText ?? JSON.stringify(part.input ?? {})}`,
+      ...part.content.flatMap(item => item.kind === "text" ? [item.text] : item.kind === "image" ? [item.name ?? item.mime] : item.type === "file" ? [item.summary] : []),
+      part.error ?? ""]
+  }).filter(Boolean).join("\n\n")
+  if (message.kind === "shell") return [message.command, message.output?.text].filter(Boolean).join("\n\n")
   return "text" in message && typeof message.text === "string" ? message.text : ""
 }
 
-/** One part as the device sends it. */
-export function readMessagePart(value: unknown) {
+export function publicTool(part: Extract<AssistantPart, { kind: "tool" }>) {
+  return part.name !== "goal" && (part.name !== "skill" || part.status !== "completed" || part.structured?.alreadyActive !== true)
+}
+
+export type MessagePart = {
+  readonly text: string
+  readonly offset: number
+  readonly next?: number
+  readonly total: number
+  readonly revision?: string
+  readonly found?: number
+  readonly foundEnd?: number
+  readonly match?: { readonly start: number; readonly end: number }
+}
+
+const position = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+const utf8 = new TextEncoder()
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true })
+
+export function readMessagePart(value: unknown, wanted: number, search = false): MessagePart | undefined {
   if (typeof value !== "object" || value === null) return undefined
-  const [text, offset, next, total] = ["text", "offset", "next", "total"].map((key): unknown => Reflect.get(value, key))
-  const position = (item: unknown) => typeof item === "number" && Number.isSafeInteger(item) && item >= 0 ? item : typeof item === "bigint" ? Number(item) : undefined
-  const [start, end, size] = [position(offset), position(next), position(total)]
-  if (typeof text !== "string" || start === undefined || size === undefined) return undefined
-  return { text, offset: start, ...(end === undefined ? {} : { next: end }), total: size }
+  const [text, offset, next, total, revision, found, foundEnd] = ["text", "offset", "next", "total", "revision", "found", "foundEnd"].map((key): unknown => Reflect.get(value, key))
+  if (typeof text !== "string" || text.length > messagePart + 3 || typeof revision !== "string" || !revision || utf8.encode(revision).length > 64 ||
+    !position(offset) || !position(total) || offset > total || next !== undefined && !position(next)) return undefined
+  const bytes = utf8.encode(text)
+  const end = offset + bytes.length
+  if (end > total || end < total && !bytes.length || next !== (end < total ? end : undefined) || decoder.decode(bytes) !== text) return undefined
+  const part = { text, offset, total, revision, ...(next === undefined ? {} : { next }) }
+  if (!search) {
+    const start = Math.min(total, wanted)
+    const within = start - offset
+    if (found !== undefined || foundEnd !== undefined || within < 0 || within > 3 || within && (bytes[within]! & 0xc0) !== 0x80 || end > start + messagePart) return undefined
+    return part
+  }
+  if (!position(found) || !position(foundEnd) || found < offset || foundEnd <= found || foundEnd > end || end > offset + messagePart + 3) return undefined
+  const startByte = found - offset
+  const endByte = foundEnd - offset
+  if ((bytes[startByte]! & 0xc0) === 0x80 || (bytes[endByte]! & 0xc0) === 0x80) return undefined
+  const start = decoder.decode(bytes.subarray(0, startByte)).length
+  return { ...part, found, foundEnd, match: { start, end: start + decoder.decode(bytes.subarray(startByte, endByte)).length } }
 }
 
 /** One part of `text`, never inside a character. */
-export function textPart(text: string, offset: number, limit: number) {
+export function textPart(text: string, offset: number, limit: number): MessagePart {
   const boundary = (at: number) => {
     const end = Math.max(0, Math.min(text.length, at))
     const unit = text.charCodeAt(end)
@@ -259,7 +301,7 @@ export class HistoryChanges {
     if (type === "session.input.deleted" && typeof input === "string") return this.#remember(this.#deleted, input, seq)
     const consumed = type === "session.input.consumed" ? Reflect.get(data, "inputIDs") : undefined
     if (Array.isArray(consumed)) consumed.forEach((id) => { if (typeof id === "string") this.#remember(this.#edited, id, seq) })
-    const assistant = Reflect.get(data, "assistantMessageID")
+    const assistant = Reflect.get(data, type === "session.message.rated" ? "messageID" : "assistantMessageID")
     if (typeof assistant === "string") this.#remember(this.#edited, assistant, seq)
   }
 

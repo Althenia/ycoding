@@ -55,6 +55,12 @@ export function footerIdentity(view: SessionView | undefined, labels: { readonly
   ], previous)
 }
 
+export function activityDescription(team: TeamPanelData | undefined): string {
+  const counts = team && activityCounts(team)
+  const say = (n?: number, partial?: boolean) => n === undefined || partial && !n ? "not received" : `${partial ? "at least " : ""}${n}`
+  return `Activity · Active direct subagents: ${say(counts?.subagents, counts?.partialTasks)} · Running shells: ${say(counts?.shells, counts?.partialShells)}`
+}
+
 /** The rest of the left side (defer and running work) and the right-hand meters. */
 export function footerStatus(view: SessionView | undefined, team: TeamPanelData | undefined, sessionModel?: ModelRefView, previous?: FooterStatus): FooterStatus {
   const autonomy = view?.autonomy

@@ -76,7 +76,7 @@ export type Data = {
     }[]
   }
   models: { component: string; url: string; file: string; sha256: string }
-  embeddingModel: { component: string; url: string; file: string; sha256: string }
+  embeddingModels: { component: string; url: string; file: string; sha256: string }[]
 }
 
 export type Input = {
@@ -311,8 +311,9 @@ export async function buildNotice(current: string, input: Input) {
   documents.push(...(await nativeDocuments(input, shipped)))
   documents.push(...(await embeddedDocuments(input)))
   documents.push(...(await vendoredDocuments(input)))
-  documents.push(await modelDocument(input))
-  documents.push(await embeddingModelDocument(input))
+  for (const entry of [input.data.models, ...input.data.embeddingModels]) {
+    documents.push({ text: await verifiedText(input, entry.file, entry.sha256), label: entry.component, source: entry.url })
+  }
   return spliceNotice(current, render(input, prefix, shipped, documents))
 }
 
@@ -627,16 +628,6 @@ async function vendoredDocuments(input: Input) {
     }
   }
   return documents
-}
-
-async function modelDocument(input: Input): Promise<Document> {
-  const entry = input.data.models
-  return { text: await verifiedText(input, entry.file, entry.sha256), label: entry.component, source: entry.url }
-}
-
-async function embeddingModelDocument(input: Input): Promise<Document> {
-  const entry = input.data.embeddingModel
-  return { text: await verifiedText(input, entry.file, entry.sha256), label: entry.component, source: entry.url }
 }
 
 async function verifiedText(input: Input, file: string, sha256: string) {

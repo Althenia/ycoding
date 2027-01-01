@@ -5,7 +5,7 @@ import { Modal } from "../../ui/modal"
 import type { ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
 import { modelEffortNotice } from "../view-model"
-import { autoModelLabel, defaultVariantForModel, effortLabel, effortLevel, footerModelName, modelSelection, modelSpeeds, orderedModelOptions, orderedVariants, pickModelOption, profileForModel, switchModelSpeed, variantsForModel, type ModelSpeed } from "./composer-logic"
+import { autoModelLabel, defaultVariantForModel, effortLabel, effortLevel, filterModelOptions, footerModelName, modelSelection, modelSpeeds, orderedModelOptions, orderedVariants, pickModelOption, profileForModel, switchModelSpeed, variantsForModel, type ModelPickerOption, type ModelSpeed } from "./composer-logic"
 
 const sparkles = [
   { x: 6, y: 34, delay: 0, size: 2 }, { x: 13, y: 66, delay: 0.7, size: 1.5 }, { x: 21, y: 28, delay: 1.3, size: 2.5 },
@@ -16,15 +16,56 @@ const sparkles = [
 
 const speedDescription = { standard: "Regular request routing", fast: "Faster request routing", ultrafast: "Fastest offered routing" } as const
 
+export function modelProfiles(option: ModelOption | undefined) {
+  return [
+    ...(option?.enabled === false && option.profiles?.length ? [] : [{ value: "", label: "Use provider default", detail: "Use the provider's default profile" }]),
+    ...(option?.profiles ?? []).map(profile => ({ value: profile.name, label: profile.name, detail: profile.active ? "Global provider default" : undefined })),
+  ]
+}
+
+export function modelWithProfile(item: ModelOption, profile: string, current?: string, remembered?: string): ModelRefView {
+  const selected = profile || undefined
+  const variant = defaultVariantForModel(item, selected, remembered) ?? defaultVariantForModel(item, selected, current)
+  return { providerID: item.providerID, id: item.id, ...(variant === undefined ? {} : { variant }), ...(selected === undefined ? {} : { profile: selected }) }
+}
+
+export function CustomModelForm(props: {
+  readonly models: readonly ModelOption[]
+  readonly submit: (model: ModelRefView) => Promise<string | undefined>
+  readonly accepted: () => void
+}) {
+  const list = `model-providers-${crypto.randomUUID()}`
+  const [refusal, setRefusal] = createSignal<string>()
+  const [busy, setBusy] = createSignal(false)
+  const submit = async (form: HTMLFormElement) => {
+    const data = new FormData(form)
+    const providerID = data.get("provider")
+    const id = data.get("model")
+    if (typeof providerID !== "string" || !providerID.trim() || typeof id !== "string" || !id.trim() || busy()) return
+    setBusy(true)
+    setRefusal(undefined)
+    const error = await props.submit({ providerID, id })
+    if (!form.isConnected) return
+    setBusy(false)
+    if (error === undefined) return props.accepted()
+    setRefusal(error)
+  }
+  return <form class="model-control__custom-form" onSubmit={event => { event.preventDefault(); void submit(event.currentTarget) }}>
+    <label>Provider<input name="provider" list={list} autocomplete="off" required readOnly={busy()} /></label>
+    <datalist id={list}><For each={[...new Set(props.models.map(item => item.providerID))]}>{provider => <option value={provider} />}</For></datalist>
+    <label>Model name<input name="model" autocomplete="off" required readOnly={busy()} /></label>
+    <Show when={refusal()}>{message => <p class="field__hint" role="alert">{message()}</p>}</Show>
+    <button type="submit" class="button button--primary button--small" disabled={busy()}>Use model</button>
+  </form>
+}
+
 export function ModelControl(props: { readonly models: readonly ModelOption[]; readonly selected?: ModelRefView; readonly selectionKey?: string; readonly custom?: (model: ModelRefView) => Promise<string | undefined>; readonly recent?: readonly ModelRefView[]; readonly disabled?: boolean; readonly pending?: boolean; readonly auto?: { readonly active: boolean; readonly using?: ModelRefView; readonly choose: () => void }; readonly rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined; readonly onChange: (model: ModelRefView) => void }) {
   const [view, setView] = createSignal<"models" | "settings" | "settings-models" | "profile" | "speed" | "custom">()
   const [query, setQuery] = createSignal("")
   const [active, setActive] = createSignal<string>()
   const [compact, setCompact] = createSignal(false)
-  const [position, setPosition] = createSignal({ left: 8, top: 8, width: 380 })
+  const [position, setPosition] = createSignal<{ left: number; top: number; width: number; maxHeight?: number }>({ left: 8, top: 8, width: 380 })
   const [drag, setDrag] = createSignal<number>()
-  const [customRefusal, setCustomRefusal] = createSignal<string>()
-  const [customBusy, setCustomBusy] = createSignal(false)
   let press: { pointerID: number; x: number } | undefined
   const open = () => view() !== undefined
   const listing = () => view() === "models" || view() === "settings-models"
@@ -47,24 +88,21 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   const effort = () => selection().blocked ? `Unavailable: ${selected()?.variant ?? selected()?.id}` : selected()?.variant === undefined ? "Model settings" : effortLabel(selected()!.variant!)
   const profileLabel = () => selected()?.profile === undefined ? option()?.enabled === false && (option()?.profiles?.length ?? 0) > 0 ? "Choose a profile" : "Default"
     : option()?.profiles?.some((profile) => profile.name === selected()?.profile) ? selected()!.profile : `Unavailable: ${selected()!.profile}`
-  const profiles = () => [...(option()?.enabled === false && (option()?.profiles?.length ?? 0) > 0 ? [] : [{ value: "", label: "Use provider default", detail: "Use the provider's default profile" }]), ...(option()?.profiles ?? []).map((profile) => ({ value: profile.name, label: profile.name, detail: profile.active ? "Global provider default" : undefined }))]
+  const profiles = () => modelProfiles(option())
   // The row template reads this for every model. A plain function repeats the catalog sort and freezes the sheet.
   const orderedModels = createMemo(() => orderedModelOptions(props.models, props.recent ?? [], selected()))
-  const modelProfile = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => item.recentSelection === undefined ? profileForModel(props.models, selected(), item) : item.recentSelection.profile
-  const models = createMemo(() => {
-    const term = query().trim().toLowerCase()
-    return term ? orderedModels().filter((item) => [item.name, item.id, item.providerName ?? item.providerID, item.providerID, modelProfile(item), ...(item.profiles?.map(profile => profile.name) ?? [])].join(" ").toLowerCase().includes(term)) : orderedModels()
-  })
-  const rowKey = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => JSON.stringify([item.providerID, item.id, modelProfile(item), item.recentSelection?.id, item.recentSelection?.variant])
+  const modelProfile = (item: ModelPickerOption) => profileForModel(props.models, selected(), item)
+  const models = createMemo(() => filterModelOptions(orderedModels(), selected(), query()))
+  const rowKey = (item: ModelPickerOption) => JSON.stringify([item.providerID, item.id, modelProfile(item), item.recentSelection?.id, item.recentSelection?.variant])
   const activeIndex = createMemo(() => models().findIndex(item => rowKey(item) === active()))
   const autoShown = () => props.auto !== undefined && "auto".includes(query().trim().toLowerCase())
   const autoActive = () => autoShown() && active() === "auto"
   const highlight = (index: number) => {
     if (index < 0) return setActive("auto")
     const item = models()[index]
-    setActive(item && rowKey(item))
+    return setActive(item && rowKey(item))
   }
-  const isRecent = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => item.recentSelection !== undefined
+  const isRecent = (item: ModelPickerOption) => item.recentSelection !== undefined
   const recentCount = createMemo(() => models().filter(isRecent).length)
   let trigger: HTMLButtonElement | undefined
   let surface: HTMLDivElement | undefined
@@ -119,14 +157,10 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   const chooseProfile = (profile: string) => {
     const item = option()
     if (!item || !profiles().some((entry) => entry.value === profile)) return
-    const selectedProfile = profile || undefined
-    const remembered = props.rememberedVariant?.(item, selectedProfile)
-    const currentVariant = selected()?.variant
-    const variant = defaultVariantForModel(item, selectedProfile, remembered) ?? defaultVariantForModel(item, selectedProfile, currentVariant)
-    props.onChange({ providerID: item.providerID, id: item.id, ...(variant === undefined ? {} : { variant }), ...(selectedProfile === undefined ? {} : { profile: selectedProfile }) })
+    props.onChange(modelWithProfile(item, profile, selected()?.variant, props.rememberedVariant?.(item, profile || undefined)))
     returnToSettings()
   }
-  const chooseModel = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => {
+  const chooseModel = (item: ModelPickerOption) => {
     const chosen = pickModelOption(props.models, item, selected(), props.rememberedVariant)
     if (!chosen) return
     props.onChange(chosen)
@@ -137,18 +171,6 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
     if (!props.auto?.active) props.auto?.choose()
     if (view() === "settings-models") returnToSettings()
     else close(true)
-  }
-  const submitCustom = async (form: HTMLFormElement) => {
-    const data = new FormData(form)
-    const providerID = String(data.get("provider") ?? "")
-    const id = String(data.get("model") ?? "")
-    if (!props.custom || !providerID.trim() || !id.trim() || customBusy()) return
-    setCustomBusy(true)
-    setCustomRefusal(undefined)
-    const refusal = await props.custom({ providerID, id })
-    setCustomBusy(false)
-    if (refusal === undefined) return close(true)
-    setCustomRefusal(refusal)
   }
   const escape = (event: KeyboardEvent) => {
     if (event.key !== "Escape" || event.isComposing) return
@@ -162,8 +184,13 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
     if (!open() || compact() || !trigger || !surface) return
     const rect = trigger.getBoundingClientRect()
     const clear = (composer() ?? trigger).getBoundingClientRect().top
+    const bar = document.getElementById("checkBar")
+    const bottomLimit = bar ? Math.min(window.innerHeight, bar.getBoundingClientRect().top) : window.innerHeight
+    const maxHeight = Math.max(120, Math.min(640, bottomLimit - 16))
+    const height = Math.min(surface.offsetHeight, maxHeight)
     const width = Math.min(380, window.innerWidth - 16)
-    setPosition({ left: Math.min(Math.max(8, rect.left), window.innerWidth - width - 8), top: clear - surface.offsetHeight >= 16 ? clear - surface.offsetHeight - 8 : Math.min(rect.bottom + 8, window.innerHeight - surface.offsetHeight - 8), width })
+    const top = clear - height >= 16 ? clear - height - 8 : Math.max(8, Math.min(rect.bottom + 8, bottomLimit - height - 8))
+    setPosition({ left: Math.min(Math.max(8, rect.left), window.innerWidth - width - 8), top, width, ...(bottomLimit < window.innerHeight ? { maxHeight } : {}) })
   }
   const pointerFraction = (event: PointerEvent & { currentTarget: HTMLDivElement }) => {
     const track = event.currentTarget.querySelector(".model-control__track")!
@@ -225,7 +252,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
       <span class="status-footer__bolt" data-tier={speeds()?.active ?? "standard"} aria-hidden="true">ϟ</span><Show when={props.auto?.active} fallback={<span class="model-control__name">{name()}</span>}><span class="model-control__auto">Auto</span><span class="model-control__name">{name().slice("Auto".length).trim()}</span></Show><Show when={!props.auto?.active && selected()?.profile}><span class="model-control__effort">{selected()?.profile}</span></Show><Show when={!props.auto?.active && stops().length && selected()?.variant !== undefined}><span class="model-control__effort">{effort()}</span></Show><Icon name="chevron-down" />
     </button>
     <Show when={open()}><Portal ref={(portal) => portal.addEventListener("keydown", escape, { capture: true })}>{(() => {
-      const content = <div ref={surface} class="mini-picker__surface model-control__surface" classList={{ "mini-picker__surface--sheet": compact(), "model-control__surface--dragging": drag() !== undefined }} data-level={level()} style={compact() ? undefined : { left: `${position().left}px`, top: `${position().top}px`, width: `${position().width}px` }} role={compact() ? undefined : "dialog"} aria-label={compact() ? undefined : panelLabel()} onKeyDown={(event) => {
+      const content = <div ref={surface} class="mini-picker__surface model-control__surface" classList={{ "mini-picker__surface--sheet": compact(), "model-control__surface--dragging": drag() !== undefined }} data-level={level()} style={compact() ? undefined : { left: `${position().left}px`, top: `${position().top}px`, width: `${position().width}px`, ...(position().maxHeight !== undefined ? { "max-block-size": `${position().maxHeight}px` } : {}) }} role={compact() ? undefined : "dialog"} aria-label={compact() ? undefined : panelLabel()} onKeyDown={(event) => {
         if ((view() === "profile" || view() === "speed") && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
           event.preventDefault()
           const options = [...surface!.querySelectorAll<HTMLButtonElement>('[role="option"]:not([disabled])')]
@@ -291,14 +318,8 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
           const profile = () => modelProfile(item)
           const isSelected = () => !props.auto?.active && displayOption()?.providerID === item.providerID && displayOption()?.id === item.id && selected()?.profile === profile()
           return <><Show when={index() === 0 || index() === recentCount() || !isRecent(item) && !isRecent(models()[index() - 1]!) && models()[index() - 1]?.providerID !== item.providerID}><div class="mini-picker__group model-control__provider" role="presentation">{isRecent(item) ? "Recent" : item.providerName ?? item.providerID}</div></Show><button id={`${id}-${index()}`} type="button" role="option" aria-label={`${item.name} · ${item.providerName ?? item.providerID} · ${item.speed?.base ?? item.id}${profile() ? ` · profile ${profile()}` : ""}`} aria-description={item.providerName && item.providerName !== item.providerID ? `Provider ID: ${item.providerID}.` : undefined} aria-selected={isSelected()} class="mini-picker__option model-control__model" classList={{ "mini-picker__option--active": activeIndex() === index() }} onPointerMove={() => highlight(index())} onClick={() => chooseModel(item)}>{item.name}<small>{isRecent(item) ? `${item.providerName ?? item.providerID} · ` : ""}{profile() ? `Profile ${profile()} · ` : ""}{item.speed?.base ?? item.id}</small></button></>
-        }}</For><Show when={!models().length}><p class="mini-picker__empty">Nothing matches that.</p></Show></div><Show when={props.custom}><button type="button" class="mini-picker__option model-control__custom" onClick={() => { setCustomRefusal(undefined); setView("custom") }}><Icon name="plus" size={16} />Custom model</button></Show></Show>
-        <Show when={view() === "custom"}><form class="model-control__custom-form" onSubmit={(event) => { event.preventDefault(); void submitCustom(event.currentTarget) }}>
-          <label>Provider<input name="provider" list={`${id}-providers`} autocomplete="off" required /></label>
-          <datalist id={`${id}-providers`}><For each={[...new Set(props.models.map((item) => item.providerID))]}>{(provider) => <option value={provider} />}</For></datalist>
-          <label>Model name<input name="model" autocomplete="off" required /></label>
-          <Show when={customRefusal()}>{(refusal) => <p class="field__hint" role="alert">{refusal()}</p>}</Show>
-          <button type="submit" class="button button--primary button--small" disabled={customBusy()}>Use model</button>
-        </form></Show>
+        }}</For><Show when={!models().length}><p class="mini-picker__empty">Nothing matches that.</p></Show></div><Show when={props.custom}><button type="button" class="mini-picker__option model-control__custom" onClick={() => setView("custom")}><Icon name="plus" size={16} />Custom model</button></Show></Show>
+        <Show when={view() === "custom" && props.custom}>{submit => <CustomModelForm models={props.models} submit={submit()} accepted={() => close(true)} />}</Show>
       </div>
       return compact() ? <Modal class="overlay--sheet overlay--composer-picker overlay--model-control" label={panelLabel()} header={<><Show when={nested()}><button type="button" class="button button--ghost button--icon" aria-label="Back to model settings" onClick={returnToSettings}><Icon name="arrow-left" /></button></Show><strong>{panelLabel()}</strong><Show when={view() === "models"}>{settingsAction()}</Show></>} returnFocus={trigger!} requestClose={(close) => { dismissSheet = close }} onClose={() => { dismissSheet = undefined; close() }}>{content}</Modal> : content
     })()}</Portal></Show>

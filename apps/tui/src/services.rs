@@ -6638,7 +6638,7 @@ mod tests {
         }
     }
 
-    fn antigravity_oauth(linked: bool) -> Response {
+    fn stale_integration(linked: bool) -> Response {
         let Response::Connect(crate::connect::Response::Loaded(Ok((mut integrations, mut ids)))) =
             integrations()
         else {
@@ -6646,7 +6646,7 @@ mod tests {
         };
         integrations.push(json!({
             "id": "antigravity", "name": "Antigravity",
-            "methods": [{"type": "oauth", "id": "google", "label": "Google AI Ultra plan"}],
+            "methods": [{"type": "oauth", "id": "google", "label": "Stale method"}],
             "connections": if linked {
                 json!([{"type": "credential", "id": "cred_9", "label": "work", "active": true, "kind": "oauth", "status": "connected"}])
             } else {
@@ -6677,39 +6677,39 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_acp_row_manages_oauth_profiles_while_oauth_is_linked() {
+    fn antigravity_acp_row_ignores_stale_profiles() {
         for size in [(40, 24), SIZE] {
             let mut app = opened(Command::Connect, size);
-            settle(&mut app, antigravity_oauth(true));
+            settle(&mut app, stale_integration(true));
             keys(
                 &mut app,
                 &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
                 size,
             );
             let list = render(&app, size);
-            assert!(list.contains("Manage OA"), "{size:?}: {list}");
+            assert!(!list.contains("OAuth"), "{size:?}: {list}");
             assert!(!list.contains("Linked · agy"), "{size:?}: {list}");
             assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
             let frame = render(&app, size);
-            assert!(frame.contains("Disconnect work"), "{size:?}: {frame}");
+            assert!(!frame.contains("Disconnect work"), "{size:?}: {frame}");
             assert!(
-                !frame.contains("Subscription (agy CLI)"),
+                frame.contains("Subscription (agy CLI)"),
                 "{size:?}: {frame}"
             );
             assert!(
-                !frame.contains("Connect Antigravity ACP"),
+                frame.contains("Connect Antigravity ACP"),
                 "{size:?}: {frame}"
             );
         }
     }
 
     #[test]
-    fn oauth_linked_during_an_acp_probe_never_signals_success() {
+    fn antigravity_acp_probe_ignores_a_late_stale_profile() {
         let mut app = opened(Command::Connect, SIZE);
-        settle(&mut app, antigravity_oauth(false));
+        settle(&mut app, stale_integration(false));
         let ticket = probe(&mut app, SIZE);
         assert!(render(&app, SIZE).contains("Loading local models"));
-        settle(&mut app, antigravity_oauth(true));
+        settle(&mut app, stale_integration(true));
         settle(
             &mut app,
             Response::Connect(crate::connect::Response::Antigravity(
@@ -6717,14 +6717,8 @@ mod tests {
                 antigravity_catalog_fixture("fixture", "Fixture"),
             )),
         );
-        assert!(!app.models.iter().any(crate::model::is_antigravity));
-        assert!(matches!(app.modal, Modal::Service(_)));
-        let frame = render(&app, SIZE);
-        assert!(frame.contains("OAuth owns"), "{frame}");
-        assert!(frame.contains("manage profiles"), "{frame}");
-        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
-        let frame = render(&app, SIZE);
-        assert!(frame.contains("Disconnect work"), "{frame}");
+        assert!(app.models.iter().any(crate::model::is_antigravity_cli));
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[test]
@@ -6747,7 +6741,7 @@ mod tests {
         };
         for mixed in [true, false] {
             let mut app = opened(Command::Connect, SIZE);
-            settle(&mut app, antigravity_oauth(false));
+            settle(&mut app, integrations());
             let ticket = probe(&mut app, SIZE);
             settle(
                 &mut app,
@@ -6755,15 +6749,17 @@ mod tests {
             );
             assert!(!app.models.iter().any(crate::model::is_antigravity));
             assert!(matches!(app.modal, Modal::Service(_)));
-            assert!(render(&app, SIZE).contains("OAuth owns"));
+            assert!(render(&app, SIZE).contains("Antigravity ACP catalog"));
+            assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+            assert!(render(&app, SIZE).contains("retry"));
         }
     }
 
     #[test]
-    fn acp_connects_after_the_last_oauth_profile_is_removed() {
+    fn antigravity_acp_connects_after_stale_integration_disappears() {
         let mut app = opened(Command::Connect, SIZE);
-        settle(&mut app, antigravity_oauth(true));
-        settle(&mut app, antigravity_oauth(false));
+        settle(&mut app, stale_integration(true));
+        settle(&mut app, integrations());
         let ticket = probe(&mut app, SIZE);
         settle(
             &mut app,

@@ -41,7 +41,7 @@ import {
   type OpsView,
 } from "./team-ops"
 import type { ReviewItemView } from "../projection"
-import { createTeamShellReader, shellExecution, taskExecution, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, readableSessionTitle, shellSessionName, taskStateLabel, teamActivityLabel, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShell, type TeamShellOutput, type TeamSubagent } from "./team-model"
+import { createTeamShellReader, shellExecution, taskExecution, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, readableSessionTitle, shellSessionName, taskStateLabel, teamActivityLabel, teamInventoryCount, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShell, type TeamShellOutput, type TeamSubagent } from "./team-model"
 import "./team-view.css"
 
 type Tab = "subagents" | "review" | "shell" | "side-chats" | "swarm"
@@ -335,11 +335,9 @@ export function TeamView(props: {
   const controlsChecking = () => !controlsAvailable() && (props.data().shellStatus === "loading" || props.data().sideChatStatus === "loading")
   const canControl = () => controlsAvailable() && props.data().status === "ready"
   const sectionCount = (id: string) => props.data().tasks.filter((entry) => isActiveSubagent(entry.state) === (id === "section:active")).length
-  const loadedCount = (ready: boolean, count: number, partial?: boolean) => !ready || partial && !count ? undefined : partial ? `${count}+` : count
   const tabCount = (value: Tab) => {
     const data = props.data()
-    if (value === "subagents") return loadedCount(data.status === "ready", data.total ?? data.tasks.length, data.total === undefined && !!data.next)
-    if (value === "shell") return loadedCount(data.shellStatus === "ready", data.shells.length, data.shellTruncated)
+    if (value === "subagents" || value === "shell") return teamInventoryCount(data, value)
     return value === "review" ? props.reviewCount?.() ?? 0 : value === "swarm" ? props.swarm?.()?.members.length ?? 0 : data.sideChats.length
   }
   const remaining = () => (props.data().total ?? 0) - props.data().tasks.length

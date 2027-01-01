@@ -1,6 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { launchBrowser, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeOptional, decodeRecord, decodeString } from "./cdp"
+import { launchBrowser, until, type Page, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeOptional, decodeRecord, decodeString } from "./cdp"
 import { OPEN_SESSIONS_MORE } from "./workspace-controls"
+import { element, idle, point } from "./phone-connected-actions"
+
+async function openDestinations(page: Page) {
+  await until(page, `!!document.querySelector('.phone[data-phone-screen="focus"] .phone-transcript')`)
+  await page.evaluate(`(() => { const button = document.querySelector('.phone__heading'); button.focus(); button.click() })()`)
+  await until(page, `!!document.querySelector('dialog.phone-sheet[open] button[aria-label="Find screens"]')`)
+  await page.evaluate(`document.querySelector('dialog.phone-sheet[open] button[aria-label="Find screens"]').click()`)
+  await until(page, `document.querySelectorAll('dialog.phone-sheet[open] .phone-shortcuts button').length === 6 && document.activeElement.matches('[aria-label="Search screens"]')`)
+  await page.evaluate(`Promise.all(document.querySelector('dialog.phone-sheet[open] .overlay__surface').getAnimations().map(animation => animation.finished))`)
+}
 
 const port = 4397
 const executable = process.env.YCODING_WEB_CHROME
@@ -17,6 +27,9 @@ beforeAll(async () => {
       try {
         await warmup.navigate(`http://127.0.0.1:${port}/verify/transcript.html?images=1`)
         await warmup.evaluate(`new Promise((resolve, reject) => { const until = performance.now() + 20000; const ready = () => { if (document.querySelector('.transcript-tool__toggle')) resolve(true); else if (performance.now() > until) reject(new Error('Transcript fixture did not render')); else requestAnimationFrame(ready) }; ready() })`)
+        await warmup.setViewport(1440, 900)
+        await warmup.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&sessionView=focus`)
+        await until(warmup, `!!document.querySelector('.transcript-message') && !!document.querySelector('.composer__row')`)
       } finally { await warmup.close() }
       return
     }
@@ -398,18 +411,17 @@ describe("transcript rendering", () => {
     } finally { await page.close() }
   }, 30_000)
 
-  test("keeps every labeled destination reachable from the phone Sessions sheet at 44px", async () => {
+  test("keeps every labeled destination reachable from the phone Find screens sheet at 44px", async () => {
     const page = await browser!.openPage()
     try {
       await page.setCoarsePointer(true)
       for (const theme of ["light", "dark"] as const) for (const width of [320, 360, 390, 430]) {
         await page.setViewport(width, 844)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=${theme}`)
-        for (let i = 0; i < 300 && !await page.evaluate(`document.querySelector('.top-bar__switcher') !== null`); i++) await Bun.sleep(50)
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&sessionView=focus&theme=${theme}`)
+        await openDestinations(page)
         expect(await page.evaluate(`document.querySelectorAll('.bottom-nav, .bottom-nav__item').length`)).toBe(0)
-        await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
-        for (let i = 0; i < 100 && await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet[open] .destinations__item').length`, decodeNumber) < 6; i++) await Bun.sleep(30)
-        const nav = await page.evaluate(`(() => { const surface = document.querySelector('.overlay--sessions-sheet .overlay__surface').getBoundingClientRect(); const items = [...document.querySelectorAll('.overlay--sessions-sheet .destinations__item')]; return { minHeight: Math.min(...items.map(item => item.getBoundingClientRect().height)), names: items.map(item => item.getAttribute('aria-label') ?? item.textContent.trim()), labelsVisible: items.every(item => item.innerText.trim().length > 0), inside: items.every(item => { const box = item.getBoundingClientRect(); return box.left >= surface.left && box.right <= surface.right && box.right <= innerWidth }) } })()`, (value: unknown) => { const record = decodeRecord(value); return { minHeight: decodeNumber(record["minHeight"]), names: decodeArray(decodeString)(record["names"]), labelsVisible: decodeBoolean(record["labelsVisible"]), inside: decodeBoolean(record["inside"]) } })
+        expect(await page.evaluate(`document.querySelector('dialog.phone-sheet').matches(':modal') && document.querySelector('.phone__scroll').inert`)).toBe(true)
+        const nav = await page.evaluate(`(() => { const surface = document.querySelector('.phone-sheet .overlay__surface').getBoundingClientRect(); const items = [...document.querySelectorAll('.phone-sheet .phone-shortcuts button')]; return { minHeight: Math.min(...items.map(item => item.getBoundingClientRect().height)), names: items.map(item => item.getAttribute('aria-label') ?? item.textContent.trim()), labelsVisible: items.every(item => item.innerText.trim().length > 0), inside: items.every(item => { const box = item.getBoundingClientRect(); return box.width >= 44 && box.left >= surface.left && box.right <= surface.right && box.right <= innerWidth }) } })()`, (value: unknown) => { const record = decodeRecord(value); return { minHeight: decodeNumber(record["minHeight"]), names: decodeArray(decodeString)(record["names"]), labelsVisible: decodeBoolean(record["labelsVisible"]), inside: decodeBoolean(record["inside"]) } })
         expect(nav.minHeight).toBeGreaterThanOrEqual(44)
         expect(nav.names.map((name) => name.replace(", waiting for your decision", ""))).toEqual(["Chat", "Sessions", "Projects", "Workspaces", "Usage", "Settings"])
         expect(nav.labelsVisible).toBe(true)
@@ -419,37 +431,34 @@ describe("transcript rendering", () => {
     } finally { await page.close() }
   }, 45_000)
 
-  test("opens the phone Session switcher as a full-height left drawer in both themes", async () => {
+  test("opens the phone switcher as a full-width bottom sheet in both themes", async () => {
     const page = await browser!.openPage()
     try {
-      const open = async () => {
-        for (let i = 0; i < 300 && !await page.evaluate(`document.querySelector('.top-bar__switcher') !== null`); i++) await Bun.sleep(50)
-        await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
-        for (let i = 0; i < 30 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open]')`); i++) await Bun.sleep(20)
-        await page.evaluate(`Promise.all([...document.querySelector('.overlay--sessions-sheet .overlay__surface').getAnimations()].map(animation => animation.finished))`)
-      }
       for (const theme of ["light", "dark"] as const) {
         for (const [width, height] of [[390, 844], [430, 932]]) {
           await page.setViewport(width!, height!)
-          await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=${theme}`)
-          await open()
-          const geometry = await page.evaluate(`(() => { const dialog = document.querySelector('.overlay--sessions-sheet[open]'); const surface = dialog.querySelector('.overlay__surface'); const rect = surface.getBoundingClientRect(); return { left: rect.left, top: rect.top, bottom: rect.bottom, width: rect.width, animation: getComputedStyle(surface).animationName, focused: dialog.contains(document.activeElement) } })()`, (value: unknown) => { const record = decodeRecord(value); return { left: decodeNumber(record.left), top: decodeNumber(record.top), bottom: decodeNumber(record.bottom), width: decodeNumber(record.width), animation: decodeString(record.animation), focused: decodeBoolean(record.focused) } })
+          await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&sessionView=focus&theme=${theme}`)
+          await openDestinations(page)
+          const geometry = await page.evaluate(`(() => { const dialog = document.querySelector('dialog.phone-sheet[open]'); const surface = dialog.querySelector('.overlay__surface'); const rect = surface.getBoundingClientRect(); return { left: rect.left, top: rect.top, bottom: rect.bottom, width: rect.width, animation: getComputedStyle(surface).animationName, focused: dialog.contains(document.activeElement) } })()`, (value: unknown) => { const record = decodeRecord(value); return { left: decodeNumber(record.left), top: decodeNumber(record.top), bottom: decodeNumber(record.bottom), width: decodeNumber(record.width), animation: decodeString(record.animation), focused: decodeBoolean(record.focused) } })
           expect(geometry.left).toBeCloseTo(0, 0)
-          expect(geometry.top).toBeCloseTo(0, 0)
+          expect(geometry.top).toBeCloseTo(12, 0)
+          expect(await page.evaluate(`getComputedStyle(document.querySelector('.phone-sheet .overlay__surface')).borderTopLeftRadius`)).toBe("27px")
+          expect(await page.evaluate(`document.querySelector('.phone-sheet__head').getBoundingClientRect().height`)).toBe(70)
           expect(geometry.bottom).toBeCloseTo(height!, 0)
-          expect(geometry.width).toBeCloseTo(Math.min(320, width! - 44), 0)
-          expect(geometry.animation).toBe("yc-sessions-drawer-in")
+          expect(geometry.width).toBeCloseTo(width!, 0)
+          expect(geometry.animation).toBe("phone-in")
           expect(geometry.focused).toBe(true)
           await page.pressEscape()
-          for (let i = 0; i < 40 && await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open]') !== null`, decodeBoolean); i++) await Bun.sleep(20)
-          expect(await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open]') === null`)).toBe(true)
+          for (let i = 0; i < 40 && await page.evaluate(`document.querySelector('dialog.phone-sheet[open]') !== null`, decodeBoolean); i++) await Bun.sleep(20)
+          expect(await page.evaluate(`document.querySelector('dialog.phone-sheet[open]') === null`)).toBe(true)
+          await until(page, `document.activeElement === document.querySelector('.phone__heading') && !document.querySelector('.phone__scroll').inert`)
         }
       }
       await page.setReducedMotion(true)
       await page.setViewport(390, 844)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=dark`)
-      await open()
-      expect(await page.evaluate(`getComputedStyle(document.querySelector('.overlay--sessions-sheet .overlay__surface')).animationName`)).toBe("none")
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&sessionView=focus&theme=dark`)
+      await openDestinations(page)
+      expect(await page.evaluate(`getComputedStyle(document.querySelector('dialog.phone-sheet .overlay__surface')).animationName`)).toBe("none")
     } finally { await page.close() }
   }, 45_000)
 
@@ -459,7 +468,24 @@ describe("transcript rendering", () => {
       for (const width of [390, 1440]) {
         await page.setViewport(width, 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&theme=light`)
-        for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.sessions-page__toolbar') && document.querySelector('.sessions-table__row')`); i++) await Bun.sleep(50)
+        if (width === 390) {
+          await until(page, `!!document.querySelector('.phone-chat[data-session-id]')`)
+          await page.evaluate(`document.querySelector('.phone-library__heading [aria-expanded="false"]').click()`)
+          await until(page, `!!document.querySelector('.phone [aria-label="Find a session"]')`)
+          const geometry = await page.evaluate(`(() => {
+            const box = selector => document.querySelector(selector).getBoundingClientRect()
+            const heading = box('.phone__header h1'), title = box('.phone-library__heading'), workspace = box('.phone-library__workspace')
+            const input = box('.pd-search'), status = box('.pd-pick'), rows = box('ul[aria-label="Chats"]')
+            return { count: document.querySelectorAll('.phone-chat').length, aligned: [input, workspace, status].every(b => Math.abs(b.left - rows.left) <= 1 && Math.abs(b.right - rows.right) <= 1), order: heading.top < title.top && title.top < workspace.top && workspace.top < input.top && input.top < status.top && status.top < rows.top, inset: [rows.left, innerWidth - rows.right], overflow: document.documentElement.scrollWidth > innerWidth }
+          })()`, decodeRecord)
+          expect(decodeNumber(geometry.count)).toBeGreaterThan(0)
+          expect(geometry.aligned).toBe(true)
+          expect(geometry.order).toBe(true)
+          expect(geometry.inset).toEqual([20, 20])
+          expect(geometry.overflow).toBe(false)
+          continue
+        }
+        await until(page, `!!document.querySelector('.sessions-page__toolbar') && !!document.querySelector('.sessions-table__row')`)
         await page.evaluate(OPEN_SESSIONS_MORE)
         const result = await page.evaluate(`(() => { const content = document.querySelector('.sessions-page__content').getBoundingClientRect(); const page = document.querySelector('.sessions-page').getBoundingClientRect(); return { rows: document.querySelectorAll('.sessions-table__row').length, left: content.left, right: content.right, pageLeft: page.left, pageRight: page.right, headTop: document.querySelector('.sessions-page .page-head').getBoundingClientRect().top, headingTop: document.querySelector('.sessions-page__title').getBoundingClientRect().top, toolbarTop: document.querySelector('.sessions-page__content .sessions-page__toolbar').getBoundingClientRect().top, filterTop: document.querySelector('.filter-bar').getBoundingClientRect().top } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rows: (decodeNumber)(record["rows"]), left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]), pageLeft: (decodeNumber)(record["pageLeft"]), pageRight: (decodeNumber)(record["pageRight"]), headTop: (decodeNumber)(record["headTop"]), headingTop: (decodeNumber)(record["headingTop"]), toolbarTop: (decodeNumber)(record["toolbarTop"]), filterTop: (decodeNumber)(record["filterTop"]) } })
         expect(result.rows).toBeGreaterThan(0)
@@ -530,11 +556,15 @@ describe("transcript rendering", () => {
     try {
       for (const [width, height] of [[390, 844], [820, 1180]]) {
         await page.setViewport(width!, height!)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=light`)
-        for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.app--conversation.app--selected .transcript-navigation__item')`); i++) await Bun.sleep(50)
-        await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -300 })); root.scrollTop = 0 })()`)
-        for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.app--conversation.app--selected .transcript-message--user')`); i++) await Bun.sleep(50)
-        const geometry = await page.evaluate(`(() => ({ bubbleRight: document.querySelector('.transcript-message--user').getBoundingClientRect().right, columnRight: document.querySelector('.transcript-navigation').getBoundingClientRect().right }))()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, bubbleRight: (decodeNumber)(record["bubbleRight"]), columnRight: (decodeNumber)(record["columnRight"]) } })
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&sessionView=focus&theme=light`)
+        const scroll = width === 390 ? ".phone__scroll" : ".workspace__scroll"
+        const row = width === 390 ? ".phone-prompt__bubble" : ".transcript-message--user"
+        const column = width === 390 ? ".phone-transcript" : ".transcript-navigation"
+        await until(page, `!!document.querySelector('${column} [data-message-id]')`)
+        await page.evaluate(`(() => { const root = document.querySelector('${scroll}'); root.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -300 })); root.scrollTop = 0 })()`)
+        await until(page, `!!document.querySelector('${row}')`)
+        if (width === 390) expect(await page.evaluate(`Math.round(document.querySelector('${row}').getBoundingClientRect().left)`)).toBe(48)
+        const geometry = await page.evaluate(`(() => ({ bubbleRight: document.querySelector('${row}').getBoundingClientRect().right, columnRight: document.querySelector('${column}').getBoundingClientRect().right }))()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, bubbleRight: (decodeNumber)(record["bubbleRight"]), columnRight: (decodeNumber)(record["columnRight"]) } })
         expect(Math.abs(geometry.bubbleRight - geometry.columnRight)).toBeLessThanOrEqual(1)
       }
     } finally { await page.close() }
@@ -545,16 +575,24 @@ describe("transcript rendering", () => {
     try {
       for (const [width, height] of [[390, 844], [820, 1180]]) {
         await page.setViewport(width!, height!)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=light`)
-        for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.composer__input') && document.querySelector('.mini-composer__send')`); i++) await Bun.sleep(50)
-        await page.evaluate(`(() => { const input = document.querySelector('.composer__input'); input.value = 'Inspect the running Session and keep this prompt pending while I review the transcript.'; input.dispatchEvent(new InputEvent('input', { bubbles: true })); document.querySelector('.mini-composer__send').click() })()`)
-        for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('.transcript-message--user .transcript-message__receipt[aria-label="Sent"]')`); i++) await Bun.sleep(50)
-        const geometry = await page.evaluate(`(() => { const row = document.querySelector('.transcript-message--user:has(.transcript-message__receipt[aria-label="Sent"])'); return { processing: document.querySelectorAll('.transcript-message__receipt[aria-label="Sent"]').length, right: row?.getBoundingClientRect().right ?? 0, columnRight: document.querySelector('.transcript-navigation').getBoundingClientRect().right } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, processing: (decodeNumber)(record["processing"]), right: (decodeNumber)(record["right"]), columnRight: (decodeNumber)(record["columnRight"]) } })
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&sessionView=focus&theme=light`)
+        const submit = width === 390 ? '.phone-compose__row [aria-label="Send"]' : '.mini-composer__send'
+        const receipt = width === 390 ? '.phone-prompt__bubble [role="status"][aria-label="Sent"]' : '.transcript-message__receipt[aria-label="Sent"]'
+        const row = width === 390 ? '.phone-prompt__bubble' : '.transcript-message--user'
+        const column = width === 390 ? '.phone-transcript' : '.transcript-navigation'
+        const prompt = "Inspect the running Session and keep this prompt pending while I review the transcript."
+        await until(page, `!!document.querySelector('.composer__input:enabled')`)
+        await page.evaluate(`(() => { const input = document.querySelector('.composer__input'); input.value = ${JSON.stringify(prompt)}; input.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
+        await until(page, `!!document.querySelector('${submit}:enabled')`)
+        await page.evaluate(`document.querySelector('${submit}').click()`)
+        const sent = `Array.from(document.querySelectorAll('${receipt}')).map(node => node.closest('${row}')).filter(node => node?.textContent.includes(${JSON.stringify(prompt)}))`
+        await until(page, `${sent}.length === 1`)
+        const geometry = await page.evaluate(`(() => { const row = ${sent}[0]; return { processing: ${sent}.length, right: row?.getBoundingClientRect().right ?? 0, columnRight: document.querySelector('${column}').getBoundingClientRect().right } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, processing: (decodeNumber)(record["processing"]), right: (decodeNumber)(record["right"]), columnRight: (decodeNumber)(record["columnRight"]) } })
         expect(geometry.processing).toBeGreaterThan(0)
         expect(Math.abs(geometry.right - geometry.columnRight)).toBeLessThanOrEqual(1)
-        await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); if (fixture) { fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden' } const root = document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -200 })); root.scrollTop = 0 })()`)
+        await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); if (fixture) { fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden' } const root = document.querySelector('${width === 390 ? ".phone__scroll" : ".workspace__scroll"}'); root.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -200 })); root.scrollTop = 0 })()`)
         await Bun.sleep(60)
-        await page.evaluate(`document.querySelector('.transcript-message--user:has(.transcript-message__receipt[aria-label="Sent"])')?.scrollIntoView({ block: 'center' })`)
+        await page.evaluate(`${sent}[0]?.scrollIntoView({ block: 'center' })`)
         await Bun.sleep(120)
         await Bun.write(new URL(`../../../.cache/tmp/pending-prompt-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
       }
@@ -583,25 +621,104 @@ describe("transcript rendering", () => {
     } finally { await page.close() }
   })
 
-  test("keeps the jump control above the full composer mount and selector row", async () => {
+  test("keeps the jump control above the full phone composer mount and run row", async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(390, 844)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=light`)
-      for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.mini-composer__mount .composer__mobile-trigger') && document.querySelector('.transcript-navigation__controls')`); i++) await Bun.sleep(50)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&sessionView=focus&transcriptProbe=1&theme=light`)
+      await until(page, `!!document.querySelector('.phone-compose__row') && !!document.querySelector('[data-message-id="probe_tail"]')`)
       await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden' })()`)
-      await page.evaluate(`(() => { document.querySelector('.conversation-pane').style.minHeight = '2600px'; const root = document.querySelector('.workspace__scroll'); root.scrollTop = 900; root.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -200 })); root.scrollTop = 300 })()`)
-      for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('.transcript-navigation__controls--visible') !== null`); i++) await Bun.sleep(25)
-      expect(await page.evaluate(`document.querySelector('.transcript-navigation__controls--visible') !== null`)).toBe(true)
-      await page.evaluate(`new Promise(resolve => setTimeout(resolve, 0)).then(() => Promise.all(document.getAnimations().filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished.catch(() => undefined))))`)
-      const geometry = await page.evaluate(`(() => { const controls = document.querySelector('.transcript-navigation__controls').getBoundingClientRect(); const mount = document.querySelector('.mini-composer__mount').getBoundingClientRect(); const selector = document.querySelector('.composer__mobile-trigger').getBoundingClientRect(); const todo = document.querySelector('.todo-panel__inner')?.getBoundingClientRect(); return { controlBottom: controls.bottom, mountTop: mount.top, selectorTop: selector.top, selectorBottom: selector.bottom, todoTop: todo?.top } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, controlBottom: (decodeNumber)(record["controlBottom"]), mountTop: (decodeNumber)(record["mountTop"]), selectorTop: (decodeNumber)(record["selectorTop"]), selectorBottom: (decodeNumber)(record["selectorBottom"]), ...("todoTop" in record ? { todoTop: (decodeOptional(decodeNumber))(record["todoTop"]) } : {}) } })
+      await until(page, `document.querySelector('.phone__scroll').scrollHeight > 1500`)
+      await page.evaluate(`(() => { const root = document.querySelector('.phone__scroll'); root.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -200 })); root.scrollTop = 300 })()`)
+      await until(page, `!!document.querySelector('.phone-latest [aria-label="Jump to latest"]')`)
+      expect(await page.evaluate(`document.querySelector('.phone-latest [aria-label="Jump to latest"]').getBoundingClientRect().height >= 44`)).toBe(true)
+      await page.evaluate(`document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))`)
+      const geometry = await page.evaluate(`(() => { const controls = document.querySelector('.phone-latest [aria-label="Jump to latest"]').getBoundingClientRect(); const mount = document.querySelector('.mini-composer__mount').getBoundingClientRect(); const selector = document.querySelector('.phone-compose__row').getBoundingClientRect(); const todo = document.querySelector('.phone-compose__run')?.getBoundingClientRect(); return { controlBottom: controls.bottom, mountTop: mount.top, selectorTop: selector.top, selectorBottom: selector.bottom, todoTop: todo?.top } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, controlBottom: (decodeNumber)(record["controlBottom"]), mountTop: (decodeNumber)(record["mountTop"]), selectorTop: (decodeNumber)(record["selectorTop"]), selectorBottom: (decodeNumber)(record["selectorBottom"]), ...("todoTop" in record ? { todoTop: (decodeOptional(decodeNumber))(record["todoTop"]) } : {}) } })
       expect(geometry.controlBottom).toBeLessThanOrEqual(geometry.mountTop - 6)
       expect(geometry.controlBottom).toBeLessThanOrEqual(geometry.selectorTop - 6)
       if (geometry.todoTop !== undefined) expect(geometry.controlBottom).toBeLessThanOrEqual(geometry.todoTop - 6)
+      await page.evaluate(`document.querySelector('.phone-latest [aria-label="Jump to latest"]').click()`)
+      await until(page, `(() => { const root = document.querySelector('.phone__scroll'); return root.scrollHeight - root.clientHeight - root.scrollTop <= 2 && !document.querySelector('.phone-latest [aria-label="Jump to latest"]') })()`)
+      const top = `document.querySelector('.phone-latest [aria-label="Jump to top"]')`
+      expect(await page.evaluate(`!!${top} && ${top}.getBoundingClientRect().height >= 44`)).toBe(true)
+      await page.evaluate(`${top}.click()`)
+      await until(page, `document.querySelector('.phone__scroll').scrollTop <= 1 && !${top} && !!document.querySelector('.phone-latest [aria-label="Jump to latest"]')`)
+      expect(await page.evaluate(`document.querySelector('.composer__input')?.value`)).toBe("")
     } finally { await page.close() }
   })
 
 
+
+  for (const [width, height, theme] of [[390, 844, "light"], [375, 812, "dark"], [320, 568, "light"]] as const) {
+    test(`Jump to latest reaches the last row from the very top while the phone controls change at ${width}px`, async () => {
+      const page = await browser!.openPage()
+      try {
+        await page.setViewport(width, height)
+        await page.setReducedMotion(width !== 390)
+        const open = async (probe: "responseProbe" | "transcriptProbe") => {
+          await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&sessionView=focus&${probe}=1&theme=${theme}`)
+          await until(page, `!!document.querySelector('.phone-compose__row') && !!document.querySelector('.phone-latest') && window.remoteOperationReport?.().operations['session.snapshot'] > 0`)
+          await page.evaluate(`(() => {
+            document.querySelector('.fixture__banner')?.remove()
+            document.querySelector('.fixture__controls')?.remove()
+            Object.assign(document.querySelector('.fixture').style, { height:'100dvh', minHeight:'0', overflow:'hidden' })
+          })()`)
+          await idle(page)
+        }
+        const top = '.phone-latest [aria-label="Jump to top"]'
+        const latest = '.phone-latest [aria-label="Jump to latest"]'
+        const press = async (selector: string) => {
+          const button = await point(page, element(selector))
+          expect(button.width).toBeGreaterThanOrEqual(44)
+          expect(button.height).toBeGreaterThanOrEqual(44)
+          await page.mouse("mouseMoved", button.x, button.y)
+          await page.mouse("mousePressed", button.x, button.y)
+          await page.mouse("mouseReleased", button.x, button.y)
+        }
+        const position = `(() => {
+          const rect = selector => document.querySelector(selector).getBoundingClientRect()
+          const root = document.querySelector('.phone__scroll'), mount = rect('.mini-composer__mount'), slot = rect('.phone-jump-slot')
+          const controls = [...document.querySelectorAll('.phone-latest > button')].map(button => button.getBoundingClientRect())
+          return { top:root.scrollTop, remaining:root.scrollHeight - root.clientHeight - root.scrollTop, slot:slot.height,
+            targets:controls.length, clear:controls.every(button => button.top >= root.getBoundingClientRect().bottom &&
+              mount.top - button.bottom === 8 && rect('.phone-compose__run').top - button.bottom === 8),
+            tail:!!document.querySelector('[data-message-id="probe_tail"]'), draft:document.querySelector('.composer__input').value,
+            latest:!!document.querySelector('${latest}'), overflow:document.documentElement.scrollWidth-innerWidth }
+        })()`
+        await open("responseProbe")
+        expect(await page.evaluate(position, decodeRecord)).toMatchObject({ targets: 0, slot: 0, overflow: 0 })
+        await open("transcriptProbe")
+        await until(page, `!!${element(top)} && !!document.querySelector('[data-message-id="probe_tail"]')`)
+        await idle(page)
+        expect(await page.evaluate(position, decodeRecord)).toMatchObject({ targets: 1, slot: 52, clear: true, latest: false, remaining: 0 })
+        await page.wheel(175, 243, 0, -580)
+        await until(page, `!!${element(latest)} && !!${element(top)}`)
+        await idle(page)
+        expect(await page.evaluate(position, decodeRecord)).toMatchObject({ targets: 2, slot: 52, clear: true, latest: true })
+        await press(top)
+        await until(page, `document.querySelector('.phone__scroll').scrollTop <= 1 && !${element(top)} && !!${element(latest)}`)
+        await idle(page)
+        expect(await page.evaluate(position, decodeRecord)).toMatchObject({ top: 0, targets: 1, slot: 52, clear: true, latest: true, tail: false })
+        await press(latest)
+        await until(page, `!!${element(top)} && !${element(latest)} && !!document.querySelector('[data-message-id="probe_tail"]')`)
+        await idle(page)
+        const frames = await page.evaluate(`(async () => {
+          const frames = []
+          for (let i = 0; i < 5; i++) {
+            await new Promise(resolve => requestAnimationFrame(resolve))
+            frames.push(${position})
+          }
+          return frames
+        })()`, decodeArray(decodeRecord))
+        expect(frames).toHaveLength(5)
+        for (const frame of frames) {
+          expect(frame).toMatchObject({ targets: 1, slot: 52, clear: true, latest: false, tail: true, draft: "", overflow: 0 })
+          expect(Math.abs(decodeNumber(frame.remaining))).toBeLessThanOrEqual(1)
+        }
+        expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+      } finally { await page.close() }
+    }, 30_000)
+  }
 
   test("shows subagent notification status and excerpt without raw JSON or a user bubble", async () => {
     const page = await browser!.openPage()

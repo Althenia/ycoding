@@ -110,6 +110,21 @@ impl Authority {
             .clone()
     }
 
+    pub async fn register_login_agent(&self) -> Result<(), Error> {
+        let adapter = self.mac_adapter().ok_or(Error("unavailable"))?;
+        if !adapter.preflight(adapter.subscribe_cancel()).await {
+            return Err(Error("unavailable"));
+        }
+        crate::exec::spawn_blocking(move || {
+            if *adapter.cancel.borrow() {
+                return Err(Error("stopped"));
+            }
+            login_agent(&adapter.options.application, true).map(drop)
+        })
+        .await
+        .map_err(|_| Error("unavailable"))?
+    }
+
     pub fn update_pill(&self, session: &str, generation: &str) {
         let Some(adapter) = self.mac_adapter() else {
             return;
@@ -638,28 +653,7 @@ impl Adapter {
         if *self.cancel.borrow() || *cancel.borrow() {
             return Err(Error("stopped"));
         }
-        let executable_path = self.options.executable.clone();
-        let (_file, before) = crate::exec::spawn_blocking(move || {
-            let file = std::fs::File::open(&executable_path)?;
-            let metadata = file.metadata()?;
-            std::io::Result::Ok((file, metadata))
-        })
-        .await
-        .map_err(|_| Error("unavailable"))?
-        .map_err(|_| Error("unavailable"))?;
-        if !before.is_file()
-            || !(self.options.verify)(
-                self.options.application.to_string_lossy().into_owned(),
-                cancel.clone(),
-            )
-            .await
-        {
-            return Err(Error("unavailable"));
-        }
-        let after = crate::exec::fs::metadata(&self.options.executable)
-            .await
-            .map_err(|_| Error("unavailable"))?;
-        if !same_file(&before, &after) {
+        if !self.preflight(cancel.clone()).await {
             return Err(Error("unavailable"));
         }
         let weak = Arc::downgrade(self);
@@ -716,6 +710,37 @@ impl Adapter {
             .store(hello["version"] == HELPER_LIVE_VERSION, Ordering::Release);
         *self.capabilities.lock().unwrap_or_else(|e| e.into_inner()) = Some(capabilities);
         Ok(link)
+    }
+    pub(super) fn subscribe_cancel(&self) -> watch::Receiver<bool> {
+        self.cancel.subscribe()
+    }
+    pub async fn preflight(&self, cancel: watch::Receiver<bool>) -> bool {
+        if *self.cancel.borrow() || *cancel.borrow() {
+            return false;
+        }
+        let executable_path = self.options.executable.clone();
+        let opened = crate::exec::spawn_blocking(move || {
+            let file = std::fs::File::open(&executable_path)?;
+            let metadata = file.metadata()?;
+            std::io::Result::Ok((file, metadata))
+        })
+        .await;
+        let Ok(Ok((_file, before))) = opened else {
+            return false;
+        };
+        if !before.is_file()
+            || !(self.options.verify)(
+                self.options.application.to_string_lossy().into_owned(),
+                cancel,
+            )
+            .await
+        {
+            return false;
+        }
+        let Ok(after) = crate::exec::fs::metadata(&self.options.executable).await else {
+            return false;
+        };
+        same_file(&before, &after)
     }
     pub fn on_pill_action(&self, action: PillAction) {
         let _ = self.pill_action.set(action);

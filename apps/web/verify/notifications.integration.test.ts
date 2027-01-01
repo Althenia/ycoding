@@ -1,43 +1,342 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString } from "./cdp"
+import { caseLimit, launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString, serving, until, type Page } from "./cdp"
+import { current, element, idle, named, point, ready, screen } from "./phone-connected-actions"
 
 const port = 4399
 const executable = process.env.YCODING_WEB_CHROME
 if (!executable) throw new Error("Set YCODING_WEB_CHROME to an installed Chromium or Chrome executable.")
-let server: ReturnType<typeof Bun.spawn> | undefined
-let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
+const origin = `http://127.0.0.1:${port}/verify`
+let server: ReturnType<typeof Bun.spawn>
+let browser: Awaited<ReturnType<typeof launchBrowser>>
 
 beforeAll(async () => {
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
-    cwd: new URL("..", import.meta.url).pathname, stdout: "ignore", stderr: "ignore",
+    cwd: new URL("..", import.meta.url).pathname, env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore",
   })
-  const deadline = Date.now() + 20_000
-  while (Date.now() < deadline) {
-    if (server.exitCode !== null) throw new Error(`Notifications fixture exited with code ${server.exitCode}`)
-    if (await fetch(`http://127.0.0.1:${port}/verify/notifications-fixture.html`).then((response) => response.ok, () => false)) {
-      browser = await launchBrowser(executable, 390, 844)
-      return
-    }
-    await Bun.sleep(100)
+  await serving(`${origin}/notifications-fixture.html`)
+  browser = await launchBrowser(executable, 390, 844)
+  const warm = await open(390, "light", "empty")
+  await warm.close()
+}, 90_000)
+afterAll(async () => {
+  try { await browser?.close() } finally {
+    server?.kill()
+    if (server) await server.exited
   }
-  throw new Error("Notifications fixture did not start")
 }, 30_000)
-afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited }, 30_000)
+
+async function capture(page: Page, name: string) {
+  const dir = process.env.YCODING_WEB_CAPTURE_DIR
+  if (dir) await Bun.write(`${dir}/notifications-${name}.png`, Buffer.from(await page.screenshot(), "base64"))
+}
 
 async function open(width: number, theme: "light" | "dark", initial = "seeded", extra = "") {
-  if (!browser) throw new Error("Browser not started")
   const page = await browser.openPage()
   await page.setViewport(width, 844)
   await page.injectOnNewDocument(`localStorage.clear()`)
-  await page.navigate(`http://127.0.0.1:${port}/verify/notifications-fixture.html?theme=${theme}&initial=${initial}${extra}`)
-  const deadline = Date.now() + 8_000
-  while (Date.now() < deadline) {
-    if (await page.evaluate(`document.querySelector('.yc-notification-center__trigger') !== null`)) return page
-    await Bun.sleep(50)
-  }
-  await page.close()
-  throw new Error("Notification center did not mount")
+  await page.navigate(`${origin}/notifications-fixture.html?theme=${theme}&initial=${initial}${extra}`)
+  await until(page, `!!document.querySelector('.yc-notification-center__trigger')`)
+  return page
 }
+
+const run = '.phone__header [aria-label="Run details"]'
+const phoneBell = 'dialog[open][aria-label="Run details"] [aria-label="Notifications"]'
+const sheet = 'dialog.phone-sheet[open][aria-label="Notifications"]'
+const inbox = '[data-suite-surface="notifications-inbox"]'
+const bell = "#yc-notification-panel"
+const trigger = ".yc-notification-center__trigger"
+const show = `${sheet} select[aria-label="Show"]`
+const relay = (parent: string, session = "ses_archived") => `${parent} [data-alert-session="${session}"][data-alert-source="notice"]`
+const rowsIn = (parent: string) => `${parent} [data-read]`
+const panelName = (parent: string) => parent === inbox ? "#70 Inbox" : parent === sheet ? "Run details notifications" : "Desktop bell"
+const reads = `window.requestLog.filter(entry => ['notice.read', 'notice.readAll'].includes(entry.operation)).map(entry => [entry.operation, entry.input?.ids])`
+const dispatched = `window.remoteDeviceRequests.filter(item => ['notice.read','notice.readAll'].includes(item.operation)).map(item => [item.deviceID, item.operation])`
+const pending = ["frm_fixture", "grq_fixture", "per_fixture", "rvw_child", "rvw_delete", "rvw_hosts", "rvw_permission", "rvw_question"]
+const requestIDs = (parent: string) => `Array.from(document.querySelectorAll('${parent} [data-request-id]'), row => row.dataset.requestId).sort()`
+
+async function touch(page: Page, control: string) {
+  const target = await point(page, control)
+  expect(Math.min(target.width, target.height), control).toBeGreaterThanOrEqual(44)
+  await page.evaluate(`(() => {
+    const button = ${control}
+    window.tapHits = []
+    window.observeTap = event => window.tapHits.push(button.contains(event.target))
+    document.addEventListener('click', window.observeTap, true)
+  })()`)
+  await page.touch("touchStart", target.x, target.y)
+  await page.touch("touchEnd")
+  await idle(page)
+  expect(await page.evaluate(`document.removeEventListener('click', window.observeTap, true); window.tapHits`), control).toEqual([true])
+}
+
+async function openPhoneBell(page: Page, unread: number) {
+  await touch(page, element(run))
+  const label = unread ? `Notifications, ${unread} unread` : "Notifications"
+  expect(await page.evaluate(`[${element(phoneBell)}.getAttribute('aria-description'), ${element(phoneBell)}.innerText]`)).toEqual([label, `Notifications\n${label}`])
+  await touch(page, element(phoneBell))
+  await until(page, `!!${element(show)}`)
+  expect(await page.evaluate(`document.querySelectorAll('dialog[open]').length === 1 && ${element(sheet)}.contains(document.activeElement)`)).toBe(true)
+}
+
+async function openCenter(page: Page) {
+  const target = await point(page, element(trigger))
+  await page.mouse("mousePressed", target.x, target.y)
+  await page.mouse("mouseReleased", target.x, target.y)
+  await idle(page)
+  expect(await page.evaluate(`${element(trigger)}.getAttribute('aria-expanded') === 'true' && ${element(bell)}?.inert === false`)).toBe(true)
+}
+
+async function openAlerts(page: Page, parent: string, latency = 0, single = false) {
+  if (parent === bell) await page.setViewport(1440, 900)
+  if (parent !== bell) await page.setMobileViewport(390, 844)
+  await page.injectOnNewDocument(`localStorage.clear()`)
+  const hash = parent === inbox ? "#screen/70" : ""
+  await ready(page, `${origin}/remote.html?view=chat&acceptedPreview=1&${single ? "gates=none" : "review=1"}&sessionView=focus&details=folded&latency=${latency}${hash}`)
+  await until(page, `window.providerAuthState().view?.id === 'ses_fixture' && window.providerAuthState().noticeSync.status === 'ready'`)
+  if (parent !== bell) await current(page, parent === inbox ? "setnotifications" : "focus")
+  if (!single) {
+    await until(page, `window.providerAuthState().view.review?.items?.length === 5 && window.providerAuthState().view.requests.length === 3`)
+    await page.evaluate(`window.remoteStatus([], [])`)
+    await idle(page)
+    await page.evaluate(`window.remoteStatus([], ['ses_archived', 'ses_fixture'])`)
+  }
+  if (single) await page.evaluate(`window.remoteStatus(['ses_running'], ['ses_archived']); window.remoteStatus(['ses_running'], [])`)
+  if (parent === sheet) await openPhoneBell(page, single ? 1 : 10)
+  if (parent === bell) await openCenter(page)
+  await until(page, `!!${element(relay(parent))}`)
+  await idle(page)
+  expect(await page.evaluate(requestIDs(parent))).toEqual(single ? [] : pending)
+  expect(await page.evaluate(`document.querySelectorAll('${parent} [data-read="false"]').length`)).toBe(single ? 1 : 10)
+  expect(await page.evaluate(`${element(relay(parent))}.hasAttribute('data-resolved')`)).toBe(single)
+  expect(await page.evaluate(reads)).toEqual([])
+}
+
+const details = `window.providerAuthState().view`
+const requests = `(${details}.requests.map(item => item.id).concat(${details}.review.items.map(item => item.itemID))).sort()`
+
+async function noDecision(page: Page) {
+  expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  expect(await page.evaluate(`window.requestLog.filter(item => /[.](reply|resolve|cancel|decide)$/.test(item.operation)).map(item => item.operation)`)).toEqual([])
+}
+
+for (const parent of [inbox, sheet, bell]) {
+  const surface = panelName(parent)
+  const row = relay(parent)
+  const dismiss = element(`${row} ${parent === sheet ? ".pd-inbox__dismiss" : ".yc-notification__dismiss"}`)
+  const action = parent === sheet ? ".pd-dismiss" : ".yc-notification__dismiss"
+  const settings = named("Notification settings", inbox)
+  const moved = parent === sheet ? element(show) : parent === inbox ? settings : element(`${bell} .yc-notification-panel__close`)
+  const empty = parent === sheet ? element(show) : parent === inbox ? settings : element(trigger)
+  for (const [focus, behavior] of [
+    ["neighbor", "keeps keyboard focus in the list"],
+    ["moved", "preserves deliberately moved focus"],
+    ["empty", "restores focus with no neighbors left"],
+    ["waiting", "keeps focus on a still waiting Session"],
+  ] as const) {
+    test(`${surface} ${behavior} after a delayed relay dismissal`, async () => {
+      const page = await browser.openPage()
+      try {
+        await openAlerts(page, parent, 250, focus === "empty")
+        if (focus === "neighbor") {
+          await page.evaluate(`window.remoteStatus([], ['ses_fixture'])`)
+          await idle(page)
+          expect(await page.evaluate(`${element(row)}.dataset.resolved`)).toBe("true")
+        }
+        await page.pressKey("Tab", "Tab", 9)
+        await page.evaluate(`(() => {
+          const list = Array.from(document.querySelectorAll('${rowsIn(parent)}'))
+          const index = list.indexOf(${element(row)})
+          window.nextAlert = (list[index + 1] ?? list[index - 1])?.querySelector('${action}')
+          ${dismiss}.focus()
+        })()`)
+        const target = await point(page, dismiss)
+        expect(Math.min(target.width, target.height)).toBeGreaterThanOrEqual(parent === bell ? 24 : 44)
+        expect(await page.evaluate(`document.activeElement === ${dismiss} && ${dismiss}.matches(':focus-visible')`)).toBe(true)
+        expect(await page.evaluate(`window.nextAlert?.disabled === false`)).toBe(focus !== "empty")
+        await page.pressKey("Enter", "Enter", 13, "\r")
+        if (focus === "moved") await page.evaluate(`${moved}.focus()`)
+        expect(await page.evaluate(`[!!${element(row)}, ${dispatched}, ${reads}, document.activeElement === ${focus === "moved" ? moved : dismiss}]`))
+          .toEqual([true, [["dev_studio", "notice.read"]], [], true])
+        await until(page, `!${element(row)}`)
+        await idle(page)
+        expect(await page.evaluate(dispatched)).toEqual([["dev_studio", "notice.read"]])
+        expect(await page.evaluate(reads)).toEqual([["notice.read", [focus === "empty" ? "ntc_1" : "ntc_2"]]])
+        expect(await page.evaluate(requestIDs(parent))).toEqual(focus === "empty" ? [] : pending)
+        const stillWaiting = focus === "waiting" || focus === "moved"
+        expect(await page.evaluate(`Array.from(document.querySelectorAll('${rowsIn(parent)}:not([data-request-id])'), row =>
+          [row.dataset.alertSource, row.dataset.alertSession, row.dataset.read]).sort()`))
+          .toEqual(focus === "empty" ? [] : [["notice", "ses_running", "false"], ...(stillWaiting ? [["waiting", "ses_archived", "true"]] : [])])
+        if (focus === "empty") expect(await page.evaluate(`${element(parent)}.innerText`)).toContain("all caught up")
+        await noDecision(page)
+        const replacement = element(`${parent} [data-alert-source="waiting"][data-alert-session="ses_archived"] ${parent === sheet ? "button.phone-row" : action}`)
+        const expected = { moved, empty, waiting: replacement, neighbor: "window.nextAlert" }[focus]
+        expect(await page.evaluate(`({ focused: document.activeElement === ${expected}, visible: document.activeElement.matches(':focus-visible') })`))
+          .toEqual({ focused: true, visible: true })
+      } finally { await page.close() }
+    }, caseLimit)
+  }
+
+  test(`${surface} keyboard Read all moves focus before its control disappears or becomes disabled`, async () => {
+    const page = await browser.openPage()
+    try {
+      await openAlerts(page, parent)
+      const button = named(parent === bell ? "Read all" : "Mark all read", parent)
+      await page.pressKey("Tab", "Tab", 9)
+      await page.evaluate(`${button}.focus()`)
+      expect(await page.evaluate(`document.activeElement === ${button} && ${button}.matches(':focus-visible')`)).toBe(true)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await idle(page)
+      expect(await page.evaluate(`document.activeElement === ${empty} && document.activeElement.matches(':focus-visible')`)).toBe(true)
+      expect(await page.evaluate(parent === bell ? `!${button}` : `${button}.disabled`)).toBe(true)
+      expect(await page.evaluate(`${element(row)}.dataset.read`)).toBe("true")
+      expect(await page.evaluate(`[document.querySelectorAll('${rowsIn(parent)}').length, document.querySelectorAll('${parent} [data-read="false"]').length]`)).toEqual([9, 0])
+      expect(await page.evaluate(requestIDs(parent))).toEqual(pending)
+      expect(await page.evaluate(requests)).toEqual(pending)
+      expect(await page.evaluate(reads)).toEqual([["notice.read", ["ntc_1"]]])
+      await noDecision(page)
+    } finally { await page.close() }
+  }, caseLimit)
+
+  if (parent !== inbox) test(`${surface} leaves the opener focused when a late relay receipt follows Escape`, async () => {
+    const page = await browser.openPage()
+    try {
+      await openAlerts(page, parent, 500)
+      const opener = element(parent === bell ? trigger : run)
+      await page.pressKey("Tab", "Tab", 9)
+      await page.evaluate(`${dismiss}.focus()`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await page.pressEscape()
+      await until(page, `document.activeElement === ${opener} && !${element(`${parent}:not([inert])`)}`)
+      expect(await page.evaluate(reads)).toEqual([])
+      expect(await page.evaluate(dispatched)).toEqual([["dev_studio", "notice.read"]])
+      await until(page, `${reads}.length === 1`)
+      await idle(page)
+      expect(await page.evaluate(`document.activeElement === ${opener} && !${element(parent)}`)).toBe(true)
+      expect(await page.evaluate(reads)).toEqual([["notice.read", ["ntc_2"]]])
+      expect(await page.evaluate(`window.providerAuthState().notifications.map(item => item.id).sort()`)).toEqual(["ntc_1", "ntc_3"])
+      expect(await page.evaluate(requests)).toEqual(pending)
+      await noDecision(page)
+    } finally { await page.close() }
+  }, caseLimit)
+}
+
+const approval = "A session needs attention. Open it to review."
+const selected = `[window.providerAuthState().activeDeviceID, window.providerAuthState().activeSessionID, ${details}?.id]`
+const original = ["dev_studio", "ses_fixture", "ses_fixture"]
+
+for (const parent of [inbox, sheet]) {
+  const surface = panelName(parent)
+  const phone = parent === sheet
+  const row = relay(parent)
+  const dismiss = element(`${row} ${phone ? ".pd-inbox__dismiss" : ".yc-notification__dismiss"}`)
+  const readAll = named("Mark all read", parent)
+
+  test(`${surface} Read all retains approvals without deciding them; Dismiss only removes the resolved relay notice`, async () => {
+    const page = await browser.openPage()
+    try {
+      await openAlerts(page, parent)
+      const url = await page.evaluate("location.href")
+      expect(await page.evaluate(requests)).toEqual(pending)
+      expect(await page.evaluate(`document.querySelectorAll('${parent} [data-alert-source="notice"]').length`)).toBe(2)
+      expect(await page.evaluate(`${dismiss}.getAttribute('aria-label')`)).toBe(phone ? "Dismiss Archived: release notes" : "Dismiss Needs your attention")
+      await capture(page, phone ? "sheet-unread" : "inbox-unread")
+      await touch(page, readAll)
+      await until(page, `!${element(relay(parent, "ses_running"))}`)
+      expect(await page.evaluate(`${readAll}.disabled`)).toBe(true)
+      expect(await page.evaluate(`document.querySelectorAll('${parent} [data-read="true"]').length`)).toBe(9)
+      expect(await page.evaluate(`document.querySelectorAll('${parent} [data-read="false"]').length`)).toBe(0)
+      expect(await page.evaluate(requestIDs(parent))).toEqual(pending)
+      expect(await page.evaluate(`${element(row)}.hasAttribute('data-resolved')`)).toBe(false)
+      expect(await page.evaluate(reads)).toEqual([["notice.read", ["ntc_1"]]])
+      await page.evaluate(`window.remoteStatus([], ['ses_fixture'])`)
+      await idle(page)
+      expect(await page.evaluate(`${element(row)}.dataset.resolved`)).toBe("true")
+      expect(await page.evaluate(`${element(row)}.innerText`)).toContain("Resolved")
+      await touch(page, dismiss)
+      expect(await page.evaluate(`!!${element(row)}`)).toBe(false)
+      expect(await page.evaluate(`document.querySelectorAll('${rowsIn(parent)}').length`)).toBe(8)
+      expect(await page.evaluate(requestIDs(parent))).toEqual(pending)
+      expect(await page.evaluate(requests)).toEqual(pending)
+      expect(await page.evaluate(reads)).toEqual([["notice.read", ["ntc_1"]], ["notice.read", ["ntc_2"]]])
+      expect(await page.evaluate("location.href")).toBe(url)
+      expect(await page.evaluate(selected)).toEqual(original)
+      await noDecision(page)
+    } finally { await page.close() }
+  }, caseLimit)
+
+  test(`${surface} Enter opens the named Session and keeps its read relay approval on the same machine`, async () => {
+    const page = await browser.openPage()
+    try {
+      await page.setMobileViewport(390, 844)
+      await page.injectOnNewDocument(`localStorage.clear()`)
+      await ready(page, `${origin}/remote.html?view=chat&acceptedPreview=1&gates=none&childTranscript=ready${phone ? "" : "#screen/70"}`)
+      await until(page, `window.providerAuthState().view?.id === 'ses_fixture' && window.providerAuthState().noticeSync.status === 'ready'`)
+      await page.evaluate(`window.remoteStatus([], ['ses_running'])`)
+      if (phone) await openPhoneBell(page, 1)
+      await idle(page)
+      const target = relay(parent, "ses_running")
+      const open = element(`${target} ${phone ? "button.phone-row" : ".yc-notification__open"}`)
+      expect(await page.evaluate(`${open}.innerText`)).toContain("Verify provider auth fallback")
+      expect(await page.evaluate(`${element(target)}.dataset.read`)).toBe("false")
+      await page.pressKey("Tab", "Tab", 9)
+      await page.evaluate(`${open}.focus()`)
+      expect(await page.evaluate(`document.activeElement === ${open} && ${open}.matches(':focus-visible')`)).toBe(true)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await until(page, `${screen} === 'focus' && !document.querySelector('dialog[open]') && ${details}?.id === 'ses_running'`)
+      await idle(page)
+      expect(await page.evaluate(`new URL(location.href).searchParams.get('session_id')`)).toBe("ses_running")
+      expect(await page.evaluate(selected)).toEqual(["dev_studio", "ses_running", "ses_running"])
+      expect(await page.evaluate(`${element(run)}.innerText`)).toContain("Verify provider auth fallback")
+      expect(await page.evaluate(`${element('.phone-transcript')}.innerText`)).toContain("Transcript from ses_running.")
+      await openPhoneBell(page, 0)
+      const read = relay(sheet, "ses_running")
+      expect(await page.evaluate(`${element(read)}.dataset.read`)).toBe("true")
+      expect(await page.evaluate(`${element(`${read} .pd-dismiss`)}.disabled && !${element(`${read} .pd-inbox__dismiss`)}.disabled`)).toBe(true)
+      expect(await page.evaluate(reads)).toEqual([])
+      await noDecision(page)
+    } finally { await page.close() }
+  }, caseLimit)
+}
+
+test("Run details uses distinct 44px Read and Dismiss targets without activating the Session or its pending decisions", async () => {
+  const page = await browser.openPage()
+  try {
+    await openAlerts(page, sheet)
+    const url = await page.evaluate("location.href")
+    const row = relay(sheet)
+    const read = element(`${row} .pd-dismiss`)
+    const dismiss = element(`${row} .pd-inbox__dismiss`)
+    const open = element(`${row} button.phone-row`)
+    expect(await page.evaluate(`[${open}.ariaLabel, ${read}.ariaLabel, ${dismiss}.ariaLabel, ${read}.ariaDescription, ${dismiss}.ariaDescription]`)).toEqual([
+      `Needs your attention · Archived: release notes · ${approval}`, "Mark Archived: release notes read", "Dismiss Archived: release notes",
+      `Needs your attention · ${approval}`, `Needs your attention · ${approval}`,
+    ])
+    const hit = await point(page, open)
+    const check = await point(page, read)
+    const close = await point(page, dismiss)
+    expect(hit.x + hit.width / 2).toBeLessThanOrEqual(check.x - check.width / 2)
+    expect(check.x + check.width / 2).toBeLessThanOrEqual(close.x - close.width / 2)
+    expect(close.x + close.width / 2).toBeLessThanOrEqual(390)
+    await touch(page, read)
+    expect(await page.evaluate(`[${element(row)}.dataset.read, ${read}.disabled, ${dismiss}.disabled, ${element(show)}.options[1].textContent]`)).toEqual(["true", true, false, "Unread · 9"])
+    expect(await page.evaluate(reads)).toEqual([])
+    expect(await page.evaluate(requests)).toEqual(pending)
+    await touch(page, element(`${sheet} [aria-label="Close Notifications"]`))
+    expect(await page.evaluate(`!${element(sheet)} && document.activeElement === ${element(run)}`)).toBe(true)
+    await openPhoneBell(page, 9)
+    expect(await page.evaluate(`${element(row)}.dataset.read`)).toBe("true")
+    await touch(page, dismiss)
+    expect(await page.evaluate(`!!${element(row)}`)).toBe(false)
+    expect(await page.evaluate(`${element(show)}.options[1].textContent`)).toBe("Unread · 9")
+    expect(await page.evaluate(`document.querySelectorAll('${sheet} [data-alert-source="waiting"][data-alert-session="ses_archived"][data-read="true"]').length`)).toBe(1)
+    expect(await page.evaluate(requestIDs(sheet))).toEqual(pending)
+    expect(await page.evaluate(requests)).toEqual(pending)
+    expect(await page.evaluate(reads)).toEqual([["notice.read", ["ntc_2"]]])
+    expect(await page.evaluate("location.href")).toBe(url)
+    expect(await page.evaluate(selected)).toEqual(original)
+    await noDecision(page)
+  } finally { await page.close() }
+}, caseLimit)
 
 describe("notification center and live toasts", () => {
   for (const [width, theme, coarse, scale] of [[1440, "dark", false, 1], [390, "dark", true, 1], [320, "light", true, 2]] as const) {
@@ -181,101 +480,256 @@ describe("notification center and live toasts", () => {
     }
   }, 15_000)
 
-  test("live status, clock, read, and reconnect updates preserve an open center and its settled rows", async () => {
-    for (const [width, height] of [[390, 844], [1440, 900]] as const) for (const theme of ["light", "dark"] as const) {
-      const page = await browser!.openPage()
-      try {
-        await page.setViewport(width, height)
-        await page.injectOnNewDocument(`(() => {
-          const now = Date.now.bind(Date); let offset = 0;
-          const interval = window.setInterval.bind(window); const minutes = [];
-          Date.now = () => now() + offset;
-          window.setInterval = (callback, delay, ...args) => {
-            if (delay === 60000 && typeof callback === 'function') minutes.push(() => callback(...args));
-            return interval(callback, delay, ...args);
-          };
-          window.advanceNoticeMinutes = (count) => { offset += count * 60000; minutes.forEach(tick => tick()); };
-          localStorage.clear();
-        })()`)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=${theme}`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate(`(window.remoteOperationReport?.().operations['session.status'] ?? 0) > 0 && document.querySelector('.yc-notification-center__trigger') !== null`); attempt += 1) await Bun.sleep(50)
-        await page.evaluate(`window.remoteStatus(['ses_fixture','ses_a','ses_b','ses_c'], []); window.remoteStatus(['ses_a','ses_b','ses_c'], []); window.advanceNoticeMinutes(2); window.remoteStatus(['ses_b','ses_c'], []); window.advanceNoticeMinutes(2); window.remoteStatus(['ses_c'], []); window.advanceNoticeMinutes(1); window.remoteStatus([], []); window.advanceNoticeMinutes(3)`)
-        expect(await page.evaluate(`Number(document.querySelector('.yc-notification-center__badge')?.textContent)`)).toBe(7)
-        await page.evaluate(`(() => {
-          window.addedNoticeRows = new Set(); window.removedNoticeRows = new Set();
-          new MutationObserver(records => records.forEach(record => {
-            for (const node of record.addedNodes) if (node instanceof Element) {
-              if (node.matches('.yc-notification')) window.addedNoticeRows.add(node);
-              node.querySelectorAll('.yc-notification').forEach(row => window.addedNoticeRows.add(row));
-            }
-            for (const node of record.removedNodes) if (node instanceof Element) {
-              if (node.matches('.yc-notification')) window.removedNoticeRows.add(node);
-              node.querySelectorAll('.yc-notification').forEach(row => window.removedNoticeRows.add(row));
-            }
-          })).observe(document.querySelector('.yc-notification-center'), { childList: true, subtree: true });
-          document.querySelector('.yc-notification-center__trigger').click();
-        })()`)
-        await page.evaluate(`Promise.allSettled([...document.querySelectorAll('.yc-notification-panel, .yc-notification')].flatMap(node => node.getAnimations()).map(animation => animation.finished))`)
-        await Bun.sleep(300)
-        const initial = await page.evaluate(`(() => {
-          window.noticePanel = document.querySelector('.yc-notification-panel');
-          window.noticeRows = [...document.querySelectorAll('.yc-notification')];
-          return { added: window.addedNoticeRows.size, removed: window.removedNoticeRows.size, ages: [...document.querySelectorAll('.yc-notification time')].map(node => node.textContent), label: document.querySelector('.yc-notification-panel__new')?.textContent ?? '', unread: document.querySelectorAll('.yc-notification__unread:not([aria-hidden="true"])').length };
-        })()`)
-        const sample = `(() => {
-          const panel = document.querySelector('.yc-notification-panel'), rows = [...document.querySelectorAll('.yc-notification')], rect = panel.getBoundingClientRect();
-          return { retained: window.noticeRows.every(node => rows.includes(node)), panelSame: panel === window.noticePanel,
-            activeRows: rows.filter(node => node.getAnimations().some(animation => animation.playState === 'running')).length,
-            age: rows.map(node => node.querySelector('time')?.textContent), badge: document.querySelector('.yc-notification-center__badge')?.textContent ?? '',
-            label: document.querySelector('.yc-notification-panel__new')?.textContent ?? '', rect: [rect.left, rect.top, rect.width, rect.height],
-            added: window.addedNoticeRows.size, removed: window.removedNoticeRows.size };
-        })()`
-        const before = await page.evaluate(sample, (value: unknown) => { const record = decodeRecord(value); return { ...record, rect: (decodeArray(decodeNumber))(record["rect"]), badge: (decodeString)(record["badge"]) } })
-        await page.evaluate(`window.remoteStatus([], [])`)
-        const status = await page.evaluate(sample, (value: unknown) => { const record = decodeRecord(value); return { ...record, retained: (decodeBoolean)(record["retained"]), panelSame: (decodeBoolean)(record["panelSame"]), activeRows: (decodeNumber)(record["activeRows"]), rect: (decodeArray(decodeNumber))(record["rect"]), added: (decodeNumber)(record["added"]), removed: (decodeNumber)(record["removed"]) } })
-        await page.evaluate(`window.advanceNoticeMinutes(1)`)
-        const tick = await page.evaluate(sample, (value: unknown) => { const record = decodeRecord(value); return { ...record, retained: (decodeBoolean)(record["retained"]), panelSame: (decodeBoolean)(record["panelSame"]), activeRows: (decodeNumber)(record["activeRows"]), age: (decodeArray(decodeString))(record["age"]), rect: (decodeArray(decodeNumber))(record["rect"]), added: (decodeNumber)(record["added"]), removed: (decodeNumber)(record["removed"]) } })
-        await page.evaluate(`window.remoteStatus(['ses_new'], []); window.remoteStatus([], [])`)
-        await page.evaluate(`Promise.allSettled([...document.querySelectorAll('.yc-notification')].flatMap(node => node.getAnimations()).map(animation => animation.finished))`)
-        const newNotice = await page.evaluate(sample, (value: unknown) => { const record = decodeRecord(value); return { ...record, retained: (decodeBoolean)(record["retained"]), panelSame: (decodeBoolean)(record["panelSame"]), activeRows: (decodeNumber)(record["activeRows"]), rect: (decodeArray(decodeNumber))(record["rect"]), badge: (decodeString)(record["badge"]), added: (decodeNumber)(record["added"]), removed: (decodeNumber)(record["removed"]) } })
-        const snapshotReads = await page.evaluate(`window.remoteOperationReport().operations['session.snapshot'] ?? 0`, decodeNumber)
-        await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(button => button.textContent?.includes('Simulate disconnect and reconnect')).click()`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent?.trim() === 'Connected' && document.querySelector('.status-strip') === null`); attempt += 1) await Bun.sleep(50)
-        const reconnect = await page.evaluate(sample, (value: unknown) => { const record = decodeRecord(value); return { ...record, retained: (decodeBoolean)(record["retained"]), panelSame: (decodeBoolean)(record["panelSame"]), activeRows: (decodeNumber)(record["activeRows"]), rect: (decodeArray(decodeNumber))(record["rect"]), added: (decodeNumber)(record["added"]), removed: (decodeNumber)(record["removed"]) } })
-        expect(initial).toEqual({ added: 7, removed: 0, ages: ["3m", "4m", "6m", "8m", "8m", "8m", "8m"], label: "7 new", unread: 7 })
-        for (const update of [status, tick, newNotice, reconnect]) {
-          expect(update.retained).toBe(true)
-          expect(update.panelSame).toBe(true)
-          expect(update.activeRows).toBe(0)
-        }
-        expect(status.rect).toEqual(before.rect)
-        expect(tick.rect).toEqual(before.rect)
-        expect(before.badge).toBe("7")
-        expect(newNotice.badge).toBe("8")
-        expect(reconnect.rect).toEqual(newNotice.rect)
-        expect(reconnect.added).toBe(8)
-        expect(reconnect.removed).toBe(0)
-        expect(await page.evaluate(`window.remoteOperationReport().operations['session.snapshot'] ?? 0`)).toBeGreaterThan(snapshotReads)
-        expect(tick.age).toEqual(["4m", "5m", "7m", "9m", "9m", "9m", "9m"])
-      } finally { await page.close() }
-    }
-  }, 60_000)
+  const connected = (phone: boolean) => phone
+    ? `${element(".phone__header")}?.ariaDescription === 'Connected'`
+    : `${element(".remote-connection-label")}?.textContent.trim() === 'Connected'`
+  const snapshots = `window.remoteOperationReport().operations['session.snapshot'] ?? 0`
+  const readySession = `window.remoteOperationReport().operations['session.status'] > 0 && window.providerAuthState().live?.status === 'live' && window.providerAuthState().noticeSync.status === 'ready'`
+  const recovery = "Reconnected. Session history reloaded read-only."
+  const announcement = '[role="status"][aria-label="Connection update"]'
 
-  test("attributes a browser relay reconnect in the connection status without a machine-disconnected notice", async () => {
-    if (!browser) throw new Error("Browser not started")
+  async function reconnect(page: Page, phone: boolean) {
+    const before = await page.evaluate(snapshots, decodeNumber)
+    const status = phone ? `${element(".phone__header")}.ariaDescription` : `${element(".remote-connection")}.ariaLabel`
+    expect(await page.evaluate(`${connected(phone)} && !document.querySelector('.status-strip')`)).toBe(true)
+    await page.evaluate(`window.connectionUpdate = ${element(announcement)}; window.connectionControl = ${element(phone ? ".phone__header" : ".remote-connection")}; void 0`)
+    expect(await page.evaluate(`document.querySelectorAll('${announcement}').length === 1 && window.connectionUpdate.textContent.trim() === '' && window.connectionUpdate.ariaLive === 'polite'`)).toBe(true)
+    expect(await page.evaluate(`(() => {
+      const drop = [...document.querySelectorAll('.fixture__controls button')].find(button => button.textContent.trim() === 'Simulate disconnect and reconnect')
+      drop.click()
+      return ${status}
+    })()`)).toBe("Connecting — Opening the relay connection. · Last browser relay drop (1006): synthetic disconnect")
+    await until(page, `${connected(phone)} && !document.querySelector('.status-strip') && (${snapshots}) > ${before} && ${readySession}`)
+    await idle(page)
+    expect(await page.evaluate(snapshots, decodeNumber)).toBeGreaterThan(before)
+    expect(await page.evaluate(selected)).toEqual(original)
+    expect(await page.evaluate(`window.providerAuthState().notifications.some(item => item.category === 'machine-offline')`)).toBe(false)
+    expect(await page.evaluate(`(() => {
+      const updates = document.querySelectorAll('${announcement}')
+      return { count: updates.length, retained: updates[0] === window.connectionUpdate,
+        copy: updates[0]?.textContent.trim(), connected: window.connectionControl.isConnected,
+        inline: Array.from(document.querySelectorAll('.notice-strip'), node => node.innerText).filter(copy => copy.includes('Reconnected.')) }
+    })()`)).toEqual({ count: 1, retained: true, copy: recovery, connected: true, inline: [] })
+    expect(await page.evaluate(`window.connectionControl.getAttribute('${phone ? "title" : "data-tooltip"}')`)).toBe(recovery)
+  }
+
+  const noticeClock = `(() => {
+    const now = Date.now.bind(Date); let offset = 0
+    const interval = window.setInterval.bind(window); const minutes = []
+    Date.now = () => now() + offset
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay === 60000 && typeof callback === 'function') minutes.push(() => callback(...args))
+      return interval(callback, delay, ...args)
+    }
+    window.advanceNoticeMinutes = count => { offset += count * 60000; minutes.forEach(tick => tick()) }
+    localStorage.clear()
+  })()`
+
+  for (const width of [320, 390]) for (const theme of ["light", "dark"]) {
+    test(`#70 keeps the time clear of both keyboard focus rings at ${width}px in ${theme}`, async () => {
+      const page = await browser.openPage()
+      try {
+        await page.setMobileViewport(width, 844)
+        await page.injectOnNewDocument(noticeClock)
+        await ready(page, `${origin}/remote.html?view=chat&sessionView=focus&theme=${theme}#screen/70`)
+        await until(page, readySession)
+        await page.evaluate(`window.remoteStatus(['ses_running'], []); window.remoteStatus([], []); window.advanceNoticeMinutes(4)`)
+        await idle(page)
+        const row = relay(inbox, "ses_running")
+        expect(await page.evaluate(`[innerWidth, document.documentElement.dataset.theme, ${element(`${row} time`)}?.innerText]`)).toEqual([width, theme, "4m"])
+        await page.evaluate(`${element(`${row} .yc-notification__dismiss`)}.focus()`)
+        const clearances: number[] = []
+        for (const action of ["open", "dismiss"]) {
+          const button = element(`${row} .yc-notification__${action}`)
+          await page.pressKey("Tab", "Tab", 9, undefined, action === "open" ? 8 : 0)
+          await idle(page)
+          const target = await point(page, button)
+          expect(Math.min(target.width, target.height)).toBeGreaterThanOrEqual(44)
+          expect(await page.evaluate(`document.activeElement === ${button} && ${button}.matches(':focus-visible')`)).toBe(true)
+          const shot = await page.screenshot()
+          const dir = process.env.YCODING_WEB_CAPTURE_DIR
+          if (dir) await Bun.write(`${dir}/notifications-ring-${width}-${theme}-${action}.png`, Buffer.from(shot, "base64"))
+          const pixels = await page.evaluate(`(async () => {
+            const image = new Image()
+            image.src = 'data:image/png;base64,${shot}'
+            await image.decode()
+            const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d')
+            const button = ${button}, time = ${element(`${row} time`)}, style = getComputedStyle(button)
+            const box = button.getBoundingClientRect(), age = time.getBoundingClientRect(), scale = image.width / innerWidth
+            const open = ${action === "open"}
+            const x = Math.floor((open ? box.right - 4 : age.left) * scale), y = Math.floor(age.top * scale)
+            canvas.width = Math.ceil((open ? age.right : box.left + 4) * scale) - x
+            canvas.height = Math.ceil(age.height * scale)
+            ctx.drawImage(image, -x, -y)
+            const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+            const columns = Array.from({ length: canvas.width }, (_, col) => Array.from({ length: canvas.height }, (_, line) => {
+              const start = (line * canvas.width + (open ? col : canvas.width - col - 1)) * 4
+              return data.slice(start, start + 3).join(',')
+            }))
+            const color = value => value.match(/\\d+/g).slice(0, 3).join(',')
+            const edge = columns.findLastIndex(column => column.includes(color(style.outlineColor)))
+            const ink = columns.findIndex(column => column.includes(color(getComputedStyle(time).color)))
+            const background = columns.at(-1)[0]
+            const gap = columns.slice(edge + 1).findIndex(column => column.some(pixel => pixel !== background))
+            return { ring: style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2 && edge >= 0,
+              time: ink >= 0 && time.checkVisibility({ visibilityProperty: true }), clearance: gap / scale }
+          })()`, decodeRecord)
+          expect(pixels).toMatchObject({ ring: true, time: true })
+          clearances.push(decodeNumber(pixels.clearance))
+        }
+        expect(await page.evaluate(reads)).toEqual([])
+        expect(Math.min(...clearances), `Open and dismiss clearance in CSS px: ${clearances.join(", ")}`).toBeGreaterThanOrEqual(2)
+      } finally { await page.close() }
+    }, caseLimit)
+  }
+
+  for (const parent of [inbox, sheet, bell]) for (const theme of ["light", "dark"]) {
+    const phone = parent !== bell
+    const ages = parent !== sheet
+    const row = parent === sheet ? ".pd-inbox" : ".yc-notification"
+    const count = parent === sheet ? `${element(show)}.options[1].textContent`
+      : parent === inbox ? `${element(`${inbox} .request__actions .visually-hidden`)}.textContent`
+      : `${element('.yc-notification-center__badge')}.textContent`
+    const label = (n: number) => parent === sheet ? `Unread · ${n}` : parent === inbox ? `${n} unread` : String(n)
+    test(`live status, clock, read, and reconnect updates preserve an open center and its settled rows: ${panelName(parent)} ${theme}`, async () => {
+      const page = await browser.openPage()
+      try {
+        if (phone) await page.setMobileViewport(390, 844)
+        if (!phone) await page.setViewport(1440, 900)
+        await page.injectOnNewDocument(noticeClock)
+        await ready(page, `${origin}/remote.html?view=chat&sessionView=focus&theme=${theme}${parent === inbox ? "#screen/70" : ""}`)
+        await until(page, readySession)
+        expect(await page.evaluate(`document.documentElement.dataset.theme`)).toBe(theme)
+        await page.evaluate(`(() => {
+          const added = window.addedNoticeRows = new Set(document.querySelectorAll('${parent} ${row}'))
+          const removed = window.removedNoticeRows = new Set()
+          const track = (nodes, collection) => nodes.forEach(node => {
+            if (!(node instanceof Element)) return
+            if (node.matches('${row}')) collection.add(node)
+            node.querySelectorAll('${row}').forEach(item => collection.add(item))
+          })
+          new MutationObserver(records => records.forEach(change => {
+            track(change.addedNodes, added)
+            track(change.removedNodes, removed)
+          })).observe(document.querySelector('${phone ? ".phone" : ".yc-notification-center"}'), { childList: true, subtree: true })
+          window.remoteStatus(['ses_fixture','ses_a','ses_b','ses_c'], [])
+          window.remoteStatus(['ses_a','ses_b','ses_c'], [])
+          window.advanceNoticeMinutes(2)
+          window.remoteStatus(['ses_b','ses_c'], [])
+          window.advanceNoticeMinutes(2)
+          window.remoteStatus(['ses_c'], [])
+          window.advanceNoticeMinutes(1)
+          window.remoteStatus([], [])
+          window.advanceNoticeMinutes(3)
+        })()`)
+        if (parent === sheet) await openPhoneBell(page, 7)
+        if (parent === bell) {
+          expect(await page.evaluate(count)).toBe("7")
+          await openCenter(page)
+          expect(await page.evaluate(`${element('.yc-notification-panel__new')}.textContent`)).toBe("7 new")
+        }
+        await idle(page)
+        const rows = `[...document.querySelectorAll('${parent} ${row}')]`
+        const scroller = parent === sheet ? `${sheet} .overlay__body` : parent === inbox ? ".phone__scroll" : `${bell} .yc-notification-panel__scroll`
+        await page.evaluate(`window.noticeRows = ${rows}; window.noticePanel = ${element(parent)}; window.noticeFocus = window.noticeRows[0].querySelector('button'); window.noticeFocus.focus({preventScroll:true})`)
+        await idle(page)
+        const state = async (size: number) => {
+          const outcome = await page.evaluate(`(() => {
+            const items = ${rows}, panel = ${element(parent)}
+            return {
+              retained: window.noticeRows.every(item => items.includes(item)), panelSame: panel === window.noticePanel,
+              focused: document.activeElement === window.noticeFocus,
+              activeRows: items.filter(node => node.getAnimations().some(animation => animation.playState === 'running')).length,
+              unread: panel.querySelectorAll('${ages ? '.yc-notification__unread:not([aria-hidden=true])' : '.pd-inbox[data-read=false]'}').length,
+              badge: ${count}, rows: items.length, added: window.addedNoticeRows.size, removed: window.removedNoticeRows.size,
+            }
+          })()`)
+          expect(outcome).toEqual({ retained: true, panelSame: true, focused: true, activeRows: 0, unread: size, badge: label(size),
+            rows: size, added: size, removed: 0 })
+          return page.evaluate(`(() => {
+            const r = window.noticePanel.getBoundingClientRect(), region = ${element(scroller)}
+            const focus = window.noticeFocus.getBoundingClientRect(), port = region.getBoundingClientRect()
+            return { panel: [r.left, r.top, r.width, r.height], scrollTop: region.scrollTop,
+              anchor: [focus.left - port.left, focus.top - port.top, focus.width, focus.height],
+              notices: Array.from(document.querySelectorAll('.phone__page > .notice-strip'), node => [node.innerText, node.offsetHeight]) }
+          })()`)
+        }
+        const age = `${rows}.map(item => item.querySelector('${ages ? 'time' : '.phone-row__text small'}').textContent)`
+        const before = await state(7)
+        const times = await page.evaluate(age, decodeArray(decodeString))
+        if (ages) expect(times).toEqual(["3m", "4m", "6m", "8m", "8m", "8m", "8m"])
+        if (!ages) expect(times.every(time => time.startsWith("Unread · ")) && new Set(times).size === 4).toBe(true)
+        await page.evaluate(`window.remoteStatus([], [])`)
+        expect(await state(7)).toEqual(before)
+        await page.evaluate(`window.advanceNoticeMinutes(1)`)
+        expect(await state(7)).toEqual(before)
+        expect(await page.evaluate(age)).toEqual(ages ? ["4m", "5m", "7m", "9m", "9m", "9m", "9m"] : times)
+        await page.evaluate(`window.remoteStatus(['ses_new'], []); window.remoteStatus([], [])`)
+        await idle(page)
+        const added = await state(8)
+        await reconnect(page, phone)
+        expect(await state(8)).toEqual(added)
+        await capture(page, `reconnect-${parent === sheet ? "sheet" : parent === inbox ? "inbox" : "bell"}-${theme}`)
+        expect(await page.evaluate(reads)).toEqual([])
+        await noDecision(page)
+      } finally { await page.close() }
+    }, caseLimit)
+  }
+
+  test("#70 keeps actionable read failures and Retry visible after a clean connection update", async () => {
     const page = await browser.openPage()
     try {
-      await page.setViewport(390, 844)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent?.trim() === 'Connected'`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate(`document.querySelector('.status-strip') === null`)).toBe(true)
-      await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(button => button.textContent?.includes('Simulate disconnect and reconnect'))?.click()`)
-      expect(await page.evaluate(`document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? ''`)).toBe("Connecting — Opening the relay connection. · Last browser relay drop (1006): synthetic disconnect")
-      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent?.trim() === 'Connected' && document.querySelector('.status-strip') === null`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('.yc-notification-center__trigger')?.click()`)
-      expect(await page.evaluate(`document.querySelectorAll('.yc-notification--machine-offline').length`)).toBe(0)
+      await page.setMobileViewport(390, 844)
+      await page.injectOnNewDocument(`localStorage.clear()`)
+      await ready(page, `${origin}/remote.html?view=chat&sessionView=focus&paletteAcceptance=1#screen/70`)
+      await until(page, readySession)
+      await reconnect(page, true)
+      const strip = '.phone__page > .notice-strip[role="status"]'
+      const retry = named("Try again", strip)
+      const ids = ["frm_fixture", "grq_fixture", "per_fixture"]
+      expect(await page.evaluate(requestIDs(inbox))).toEqual(ids)
+      await page.evaluate(`window.remoteAcceptance.read('session.list', 'failed'); window.remoteInvalidateSessions()`)
+      await until(page, `window.providerAuthState().carouselStatus === 'error'`)
+      await idle(page)
+      expect(await page.evaluate(`${element(`${strip} .notice-strip__body`)}.innerText`)).toBe("Running Sessions: Synthetic acceptance read failed")
+      expect(await page.evaluate(`[window.connectionUpdate.textContent, window.connectionControl.title, ${connected(true)}]`)).toEqual(["", "", true])
+      const before = await page.evaluate(`window.requestLog.filter(item => item.operation === 'session.list').length`, decodeNumber)
+      await page.evaluate(`window.remoteAcceptance.read('session.list', 'ready')`)
+      await touch(page, retry)
+      await until(page, `window.providerAuthState().carouselStatus === 'ready' && !${element(strip)}`)
+      expect(await page.evaluate(`window.requestLog.filter(item => item.operation === 'session.list').length`, decodeNumber)).toBeGreaterThan(before)
+      expect(await page.evaluate(selected)).toEqual(original)
+      expect(await page.evaluate(requestIDs(inbox))).toEqual(ids)
+      expect(await page.evaluate(reads)).toEqual([])
+      await noDecision(page)
     } finally { await page.close() }
-  }, 15_000)
+  }, caseLimit)
+
+  for (const phone of [true, false]) test(`attributes a browser relay reconnect in the connection status without a machine-disconnected notice: ${phone ? "phone" : "desktop"}`, async () => {
+    const page = await browser.openPage()
+    try {
+      if (phone) await page.setMobileViewport(390, 844)
+      if (!phone) await page.setViewport(1440, 900)
+      await page.injectOnNewDocument(`localStorage.clear()`)
+      await ready(page, `${origin}/remote.html?view=chat&sessionView=focus`)
+      await until(page, readySession)
+      await reconnect(page, phone)
+      expect(await page.evaluate(`(() => {
+        const node = window.connectionControl, box = node.getBoundingClientRect()
+        return !node.closest('[hidden],[inert],[aria-hidden=true]') && box.width > 0 && box.height > 0 &&
+          node.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) &&
+          !window.connectionUpdate.closest('[hidden],[inert],[aria-hidden=true],[aria-live=off]') && window.connectionUpdate.checkVisibility({ visibilityProperty: true })
+      })()`)).toBe(true)
+      if (phone) await openPhoneBell(page, 3)
+      if (!phone) await openCenter(page)
+      const root = phone ? sheet : bell
+      expect(await page.evaluate(requestIDs(root))).toEqual(["frm_fixture", "grq_fixture", "per_fixture"])
+      expect(await page.evaluate(`${element(root)}.innerText`)).not.toContain("Machine offline")
+      expect(await page.evaluate(`document.querySelectorAll('.yc-notification--machine-offline').length`)).toBe(0)
+      expect(await page.evaluate(reads)).toEqual([])
+      await noDecision(page)
+    } finally { await page.close() }
+  }, caseLimit)
 
   test("renders a bounded panel in light and dark desktop and phone layouts with keyboard and item actions", async () => {
     for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const) {
@@ -295,7 +749,7 @@ describe("notification center and live toasts", () => {
         expect(result.motion).not.toBe("none")
         expect(result.bodyWidth).toBeGreaterThan(140)
         await page.evaluate(`Promise.all([...document.querySelectorAll('.yc-notification-panel, .yc-notification')].flatMap(node => node.getAnimations()).map(animation => animation.finished))`)
-        await Bun.write(new URL(`../../../.cache/tmp/notifications-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+        await capture(page, `${width}-${theme}`)
         await page.evaluate(`document.querySelector('.yc-notification__dismiss').focus(); document.querySelector('.yc-notification__dismiss').click()`)
         expect(await page.evaluate(`document.querySelectorAll('.yc-notification').length`)).toBe(1)
         await page.evaluate(`document.querySelector('.yc-notification__open').click()`)
@@ -449,7 +903,7 @@ describe("notification center and live toasts", () => {
       await page.evaluate(`document.querySelector('.yc-toast__open').focus()`)
       expect(await page.evaluate(`document.querySelector('.yc-toast').classList.contains('yc-toast--paused')`)).toBe(true)
       await Bun.sleep(260)
-      await Bun.write(new URL("../../../.cache/tmp/notifications-toast-390-dark.png", import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      await capture(page, "toast-390-dark")
       await page.evaluate(`document.querySelector('.yc-toast__open').click()`)
       await Bun.sleep(260)
       expect(await page.evaluate(`document.querySelectorAll('.yc-toast').length`)).toBe(0)
@@ -481,40 +935,59 @@ describe("notification center and live toasts", () => {
     } finally { await page.close() }
   })
 
-  test("re-registers this device's push subscription with the relay when the workspace loads", async () => {
-    if (!browser) throw new Error("Browser not started")
-    const page = await browser.openPage()
-    try {
-      await page.injectOnNewDocument(`(() => {
-        window.__pushCalls = [];
-        Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'granted' });
-        const key = new Uint8Array(65); key[0] = 4;
-        const subscription = { endpoint: 'https://fcm.googleapis.com/send/existing', options: { applicationServerKey: key.buffer },
-          getKey: (name) => new Uint8Array(name === 'p256dh' ? 65 : 16).buffer, unsubscribe: async () => true };
-        const registration = { pushManager: { getSubscription: async () => subscription, subscribe: async () => subscription } };
-        Object.defineProperty(ServiceWorkerContainer.prototype, 'ready', { configurable: true, get: () => Promise.resolve(registration) });
-        const network = window.fetch.bind(window);
-        window.fetch = async (input, init) => {
-          const url = new URL(typeof input === 'string' ? input : input.url, location.href);
-          if (url.pathname === '/api/push/key') return Response.json({ publicKey: 'BA' + 'A'.repeat(85) });
-          if (url.pathname === '/api/push/subscriptions') {
-            window.__pushCalls.push({ method: init && init.method, body: init && init.body ? JSON.parse(init.body) : undefined });
-            return Response.json({ subscribed: true });
+  for (const mode of ["center", "desktop", "phone"]) {
+    test(`re-registers this device's push subscription with the relay when the workspace loads: ${mode}`, async () => {
+      const page = await browser.openPage()
+      try {
+        await page.injectOnNewDocument(`(() => {
+          localStorage.clear()
+          window.pushRequests = []
+          window.subscriptions = []
+          window.permissionRequests = 0
+          Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'granted' })
+          Notification.requestPermission = async () => { window.permissionRequests++; return Notification.permission }
+          const key = new Uint8Array(65); key[0] = 4
+          const subscription = { endpoint: 'https://fcm.googleapis.com/send/existing', options: { applicationServerKey: key.buffer },
+            getKey: name => new Uint8Array(name === 'p256dh' ? 65 : 16).buffer, unsubscribe: async () => { window.subscriptions.push('unsubscribe'); return true } }
+          const registration = { pushManager: {
+            getSubscription: async () => { window.subscriptions.push('get'); return subscription },
+            subscribe: async () => { window.subscriptions.push('subscribe'); return subscription },
+          } }
+          Object.defineProperty(ServiceWorkerContainer.prototype, 'ready', { configurable: true, get: () => Promise.resolve(registration) })
+          const network = window.fetch.bind(window)
+          window.fetch = async (input, init) => {
+            const url = new URL(typeof input === 'string' ? input : input.url, location.href)
+            if (!url.pathname.startsWith('/api/push/')) return network(input, init)
+            window.pushRequests.push([init.method, url.pathname + url.search, init.credentials, new Headers(init.headers).get('content-type'), init.body ? JSON.parse(init.body) : null])
+            if (url.pathname === '/api/push/key' && init.method === 'GET') return Response.json({ publicKey: 'BA' + 'A'.repeat(85) })
+            if (url.pathname === '/api/push/subscriptions' && init.method === 'POST') return Response.json({ subscribed: true })
+            throw new Error('Unexpected push request')
           }
-          return network(input, init);
-        };
-      })()`)
-      await page.setViewport(1440, 844)
-      await page.navigate(`http://127.0.0.1:${port}/verify/notifications-fixture.html?theme=dark`)
-      for (let attempt = 0; attempt < 60 && await page.evaluate(`window.__pushCalls.length`) === 0; attempt += 1) await Bun.sleep(50)
-      const calls = await page.evaluate(`window.__pushCalls`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, method: (decodeString)(record["method"]), body: ((value: unknown) => { const record = decodeRecord(value); return { ...record, endpoint: (decodeString)(record["endpoint"]) } })(record["body"]) } }))
-      expect(calls).toHaveLength(1)
-      expect(calls[0]).toMatchObject({ method: "POST", body: { endpoint: "https://fcm.googleapis.com/send/existing" } })
-    } finally { await page.close() }
-  })
+        })()`)
+        if (mode === "phone") await page.setMobileViewport(390, 844)
+        if (mode !== "phone") await page.setViewport(1440, 844)
+        if (mode === "center") await page.navigate(`${origin}/notifications-fixture.html?theme=dark`)
+        if (mode !== "center") {
+          await ready(page, `${origin}/remote.html?view=chat&theme=dark&sessionView=focus`)
+          await until(page, readySession)
+        }
+        await until(page, `window.pushRequests.some(request => request[0] === 'POST')`)
+        if (mode === "phone") await openPhoneBell(page, 3)
+        if (mode !== "phone") await openCenter(page)
+        expect(await page.evaluate(`window.pushRequests`)).toEqual([
+          ["GET", "/api/push/key", "same-origin", null, null],
+          ["POST", "/api/push/subscriptions", "same-origin", "application/json", {
+            endpoint: "https://fcm.googleapis.com/send/existing", keys: { p256dh: "A".repeat(87), auth: "A".repeat(22) },
+            categories: { "agent-completed": true, "approval-requested": true, "machine-offline": true, "quota-pace": true },
+          }],
+        ])
+        expect(await page.evaluate(`window.subscriptions`)).toEqual(["get"])
+        expect(await page.evaluate(`window.permissionRequests`)).toBe(0)
+      } finally { await page.close() }
+    }, caseLimit)
+  }
 
   test("offers System alerts in the panel while permission is undecided, requests it on click, then confirms and stops offering", async () => {
-    if (!browser) throw new Error("Browser not started")
     for (const [width, theme] of [[390, "light"], [1440, "dark"]] as const) {
       const page = await browser.openPage()
       try {
@@ -559,7 +1032,6 @@ describe("notification center and live toasts", () => {
   }, 15_000)
 
   test("a blocked panel recovers on return without a second permission prompt or registration", async () => {
-    if (!browser) throw new Error("Browser not started")
     const page = await browser.openPage()
     try {
       await page.injectOnNewDocument(`(() => {

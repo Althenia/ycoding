@@ -1,8 +1,9 @@
 export type Anchor = { readonly x: number; readonly y: number }
 export type Viewport = { readonly width: number; readonly height: number }
+export type IdlePillBounds = Viewport & { readonly top: number; readonly bottom: number; readonly left?: number; readonly right?: number }
 type PillStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
 
-export const pillGeometry = { compact: { width: 302, height: 46 }, open: { width: 444, height: 110 }, inset: 16, gutter: 32, edge: 12, top: 7, bottom: 9, step: 16 } as const
+export const pillGeometry = { compact: { width: 302, height: 46 }, open: { width: 444, height: 110 }, inset: 16, gutter: 32, edge: 12, dockGap: 8, top: 7, bottom: 9, step: 16 } as const
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
 
@@ -11,13 +12,16 @@ export const pillSize = (open: boolean, viewport: Viewport) => ({
   height: open ? pillGeometry.open.height : pillGeometry.compact.height,
 })
 
-export function placePill(anchor: Anchor | undefined, viewport: Viewport, open: boolean) {
-  const size = pillSize(open, viewport)
+export function placePill(anchor: Anchor | undefined, viewport: Viewport, open: boolean, idle?: IdlePillBounds) {
+  const size = idle ?? pillSize(open, viewport)
   const x = anchor ? anchor.x * viewport.width : viewport.width / 2
-  const y = anchor ? anchor.y * viewport.height : Math.min(pillGeometry.inset, viewport.height * 0.04)
+  const home = idle ? viewport.width > 815 ? 48 : 81 : Math.min(pillGeometry.inset, viewport.height * 0.04)
+  const y = anchor ? anchor.y * viewport.height : home
+  const minLeft = (idle?.left !== undefined ? idle.left + pillGeometry.dockGap : pillGeometry.edge) + size.width / 2
+  const maxLeft = Math.max(size.width / 2, (idle?.right !== undefined ? idle.right - pillGeometry.dockGap : viewport.width - pillGeometry.edge) - size.width / 2)
   return {
-    left: clamp(x, size.width / 2 + pillGeometry.edge, viewport.width - size.width / 2 - pillGeometry.edge),
-    top: clamp(y, pillGeometry.top, viewport.height - size.height - pillGeometry.bottom),
+    left: clamp(x, Math.min(minLeft, maxLeft), maxLeft),
+    top: clamp(y, idle?.top ?? pillGeometry.top, (idle?.bottom ?? viewport.height - pillGeometry.bottom) - size.height),
   }
 }
 
@@ -25,15 +29,15 @@ export function anchorAt(left: number, top: number, viewport: Viewport): Anchor 
   return { x: clamp(left / viewport.width, 0, 1), y: clamp(top / viewport.height, 0, 1) }
 }
 
-export function nudgePill(anchor: Anchor | undefined, key: string, viewport: Viewport, open: boolean): Anchor | undefined {
+export function nudgePill(anchor: Anchor | undefined, key: string, viewport: Viewport, open: boolean, idle?: IdlePillBounds): Anchor | undefined {
   if (key === "Home") return undefined
   const offset: Record<string, readonly [number, number]> = {
     ArrowLeft: [-pillGeometry.step, 0], ArrowRight: [pillGeometry.step, 0], ArrowUp: [0, -pillGeometry.step], ArrowDown: [0, pillGeometry.step],
   }
   const move = offset[key]
   if (!move) return anchor
-  const at = placePill(anchor, viewport, open)
-  const next = placePill(anchorAt(at.left + move[0], at.top + move[1], viewport), viewport, open)
+  const at = placePill(anchor, viewport, open, idle)
+  const next = placePill(anchorAt(at.left + move[0], at.top + move[1], viewport), viewport, open, idle)
   return anchorAt(next.left, next.top, viewport)
 }
 

@@ -138,8 +138,6 @@ impl Globals {
         )
         .map_err(|_| unavailable("provider context"))?;
         let preparation = auth::Preparation {
-            antigravity: auth::antigravity::client(&production.configuration.env)
-                .map_err(|_| unavailable("Antigravity identity"))?,
             providers: Some(providers.clone()),
             ..Default::default()
         };
@@ -657,6 +655,7 @@ fn interaction_application(
                     | std::io::ErrorKind::PermissionDenied
             ) =>
         {
+            tracing::info!(reason = ?error.kind(), "Interaction helper not accessible");
             return Ok(None);
         }
         Err(_) => return Err(unavailable("Interaction helper discovery")),
@@ -668,7 +667,11 @@ fn interaction_application(
     };
     #[cfg(not(unix))]
     let executable = false;
-    Ok((metadata.is_file() && executable).then_some(application))
+    if !metadata.is_file() || !executable {
+        tracing::info!("Interaction helper is not executable");
+        return Ok(None);
+    }
+    Ok(Some(application))
 }
 fn interaction(
     client: &Client,
@@ -696,7 +699,6 @@ fn interaction(
     let sessions = usable.clone();
     let feed = events.clone();
     let pointer_speed = live_control.pointer_speed.as_str();
-    let login_agent = live_control.login_agent;
     let active = Arc::new(std::sync::OnceLock::<std::sync::Weak<Authority>>::new());
     let emit = Arc::new(move |raw: &str, generation: &str, action: Option<&str>| {
         let Ok(id) = session::Id::new(raw) else {
@@ -795,15 +797,6 @@ fn interaction(
         frontend,
     )?
     .map(|application| {
-        if login_agent {
-            let agent = application.clone();
-            ycoding_core::exec::spawn_blocking(move || {
-                if interaction::macos::login_agent(&agent, true).is_err() {
-                    tracing::warn!("Interaction shortcut login agent could not be registered");
-                }
-            })
-            .detach();
-        }
         interaction::macos::Adapter::installed(application, interaction::macos::SIGNING_SHA1)
             .inspect(|adapter| {
                 adapter.on_pill_action(Arc::new(move |session, generation, action| {

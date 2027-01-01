@@ -3,6 +3,15 @@ import { useRemote } from "../context"
 import type { MessageAttachment } from "../projection"
 import { Icon } from "../../ui/icon"
 
+export function downloadAttachment(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement("a")
+  link.href = url
+  link.download = name
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1_000)
+}
+
 export function AttachmentDownload(props: { readonly file: MessageAttachment }) {
   const remote = useRemote()
   const [pending, setPending] = createSignal(false)
@@ -22,12 +31,7 @@ export function AttachmentDownload(props: { readonly file: MessageAttachment }) 
     try {
       const blob = await remote.store.loadAttachmentFile({ ...file, deviceID: activeDeviceID, sessionID: activeSessionID }, attempt.signal)
       if (attempt.signal.aborted || remote.state().activeSessionID !== activeSessionID || remote.state().activeDeviceID !== activeDeviceID) return
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement("a")
-      link.href = url
-      link.download = file.name
-      link.click()
-      setTimeout(() => URL.revokeObjectURL(url), 1_000)
+      downloadAttachment(blob, file.name)
     } catch {
       if (!attempt.signal.aborted && remote.state().activeSessionID === activeSessionID && remote.state().activeDeviceID === activeDeviceID)
         setError("Could not download this attachment. Try again.")

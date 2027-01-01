@@ -1,12 +1,11 @@
 import { CONVERSATION_FIND_EVENT } from "./conversation-find"
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createContext, createEffect, createMemo, createSignal, onCleanup, onMount, useContext, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Icon, type IconName } from "../../ui/icon"
 import { visualViewportFrame, watchVisualViewport } from "../../ui/visual-viewport"
 import { Modal } from "../../ui/modal"
 import { useTheme } from "../../theme/theme-store"
 import { availableCommands, catalogKey, type CatalogTarget, type ModelOption } from "../catalog"
-import type { ModelRefView } from "../projection"
 import { useRemote } from "../context"
 import type { AtelierView } from "./atelier-view"
 import { workspaceLabels } from "../view-model"
@@ -20,7 +19,7 @@ import {
   type PaletteGroup,
   type PaletteModelBinding,
 } from "./command-palette-model"
-import { modelSelectionKey, orderedModelOptions, pickModelOption } from "./composer-logic"
+import { filterModelOptions, modelSelectionKey, orderedModelOptions, pickModelOption, profileForModel, type ModelPickerOption } from "./composer-logic"
 import type { AutonomyMode } from "../autonomy"
 import type { NotificationInbox } from "./notifications"
 import { connectionStatusView, type RemoteView } from "./shell-model"
@@ -44,6 +43,7 @@ export type PaletteHandlers = {
   readonly go: (view: "new" | "sessions" | "session" | "projects" | "usage" | "settings") => void
   readonly openSession: (sessionID: string) => void
   readonly openTeam: () => void
+  readonly find?: () => void
   readonly atelierView: (view: AtelierView) => void
   readonly draft: (text: string) => void
   readonly approvalMode: (mode: AutonomyMode, sessionID: string) => void
@@ -59,7 +59,7 @@ export type PaletteHandlers = {
  * need text (a goal, a configured command's arguments) fill the composer draft and focus
  * it instead of asking for the text inside the palette.
  */
-export function CommandPalette(props: {
+type PaletteProps = {
   readonly inbox: NotificationInbox
   readonly view: RemoteView
   readonly canCreateSession: boolean
@@ -71,7 +71,30 @@ export function CommandPalette(props: {
   readonly modelBinding?: PaletteModelBinding
   readonly handlers: PaletteHandlers
   readonly pageHost?: HTMLElement
-}): JSX.Element {
+}
+
+const PaletteRegistration = createContext<(binding: PaletteProps) => void>()
+
+export function WorkspacePalette(props: { readonly children: JSX.Element }) {
+  const [binding, setBinding] = createSignal<PaletteProps>()
+  const register = (active: PaletteProps) => {
+    setBinding(active)
+    onCleanup(() => setBinding(current => current === active ? undefined : current))
+  }
+  return <PaletteRegistration.Provider value={register}>
+    {props.children}
+    <Show when={binding()}>{current => <Palette {...current()} />}</Show>
+  </PaletteRegistration.Provider>
+}
+
+export function CommandPalette(props: PaletteProps) {
+  const register = useContext(PaletteRegistration)
+  if (!register) throw new Error("Command palette requires a workspace")
+  register(props)
+  return null
+}
+
+function Palette(props: PaletteProps): JSX.Element {
   const remote = useRemote()
   const theme = useTheme()
   const [open, setOpen] = createSignal(false)
@@ -80,8 +103,12 @@ export function CommandPalette(props: {
   const [modelView, setModelView] = createSignal(false)
   const [modelScope, setModelScope] = createSignal<string>()
   const [catalogView, setCatalogView] = createSignal(false)
-  const fallbackOpener = () => [...document.querySelectorAll<HTMLElement>(".app-header__palette")].find((node) => !node.closest("[inert]") && node.getClientRects().length > 0) ?? document.querySelector<HTMLElement>(".app-header__palette") ?? document.body
   let opener: HTMLElement | undefined
+  const fallbackOpener = () => {
+    const field = opener instanceof HTMLTextAreaElement && document.querySelector<HTMLTextAreaElement>(".phone-compose .composer__input, .composer-resident:not([inert]) .composer__input")
+    if (field && !field.closest("[inert]") && field.getClientRects().length) return field
+    return [...document.querySelectorAll<HTMLElement>(".app-header__palette, .phone__heading, .phone__scroll")].find(node => !node.closest("[inert]") && node.getClientRects().length > 0) ?? document.body
+  }
   const liveOpener = () => opener && opener.isConnected && !opener.closest("[inert]") ? opener : fallbackOpener()
   let requestClose: (() => void) | undefined
   let returningToIndex = false
@@ -182,7 +209,7 @@ export function CommandPalette(props: {
 
   const ownsShortcut = () => document.querySelector("dialog[open]") === null
   const keydown = (event: KeyboardEvent) => {
-    if (event.defaultPrevented || event.isComposing) return
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return
     const key = event.key.toLowerCase()
     const plain = !event.altKey && !event.shiftKey
     const opens = (key === "k" && (event.metaKey || event.ctrlKey) && plain) ||
@@ -226,13 +253,16 @@ export function CommandPalette(props: {
   })
 
   const run = (action: PaletteAction) => {
-    if (props.pageHost === undefined && (!open() || openedScope !== actionScope()) || !actions().includes(action)) return
+    if ((open() ? openedScope !== actionScope() : !props.pageHost) || !actions().includes(action)) return
     const intent = action.intent
     if (intent.type === "model" && !open()) openPalette()
     if (intent.type !== "model") requestClose?.()
     switch (intent.type) {
       case "compact": void remote.store.compactSession(); return
-      case "find": requestAnimationFrame(() => window.dispatchEvent(new Event(CONVERSATION_FIND_EVENT))); return
+      case "find":
+        if (props.handlers.find) return props.handlers.find()
+        requestAnimationFrame(() => window.dispatchEvent(new Event(CONVERSATION_FIND_EVENT)))
+        return
       case "interrupt": void remote.store.interrupt(); return
       case "stopGoal": void remote.store.stopGoal(); return
       case "approvalMode": {
@@ -304,7 +334,7 @@ export function CommandPalette(props: {
               }
             }}
           >
-            <Show when={modelView()} fallback={<PaletteBody view={props.view} actions={actions()} catalog={catalogView()} onBack={() => { returningToIndex = true; requestClose?.() }} onClose={() => { returningToIndex = false; requestClose?.() }} onRun={run} />}>
+            <Show when={modelView()} fallback={<PaletteBody overlayPage={!!props.pageHost} view={props.view} actions={actions()} catalog={catalogView()} onBack={() => { returningToIndex = true; requestClose?.() }} onClose={() => { returningToIndex = false; requestClose?.() }} onRun={run} />}>
               <PaletteModels models={target() ? remote.state().catalogs[catalogKey(target()!)]?.models ?? [] : []} binding={modelScope() === modelSelectionKey(target(), remote.state().activeDeviceID, remote.state().generation) ? props.modelBinding : undefined} scopeKey={modelScope()} onBack={() => setModelView(false)} />
             </Show>
           </Modal>
@@ -319,11 +349,12 @@ function PaletteModels(props: { readonly models: readonly ModelOption[]; readonl
   const [query, setQuery] = createSignal("")
   const [active, setActive] = createSignal(0)
   const binding = () => props.binding?.key === props.scopeKey ? props.binding : undefined
-  const models = createMemo(() => orderedModelOptions(props.models, binding()?.recent() ?? [], binding()?.selected()).filter((item) => `${item.name} ${item.id} ${item.providerName ?? item.providerID}`.toLowerCase().includes(query().trim().toLowerCase())))
-  const recentCount = () => models().filter((item) => item.recentSelection !== undefined).length
+  const ordered = createMemo(() => orderedModelOptions(props.models, binding()?.recent() ?? [], binding()?.selected()))
+  const models = createMemo(() => filterModelOptions(ordered(), binding()?.selected(), query()))
+  const recentCount = createMemo(() => models().filter((item) => item.recentSelection !== undefined).length)
   let input: HTMLInputElement | undefined
   onMount(() => input?.focus())
-  const choose = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => {
+  const choose = (item: ModelPickerOption) => {
     const owner = binding()
     if (!owner) return
     const chosen = pickModelOption(props.models, item, owner.selected(), owner.rememberedVariant)
@@ -339,7 +370,16 @@ function PaletteModels(props: { readonly models: readonly ModelOption[]; readonl
       if (next !== undefined) { event.preventDefault(); setActive(Math.max(0, next)); document.getElementById(`palette-model-${next}`)?.scrollIntoView({ block: "nearest" }); return }
       if (event.key === "Enter" && models()[active()]) { event.preventDefault(); choose(models()[active()]!) }
     }} /></label>
-    <div id="command-palette-models" class="command-palette__list" role="listbox" aria-label="Models"><For each={models()} fallback={<p class="command-palette__empty">No matching models.</p>}>{(item, index) => <><Show when={index() === 0 || index() === recentCount() || index() > recentCount() && models()[index() - 1]?.providerID !== item.providerID}><div class="command-palette__heading">{item.recentSelection ? "Recent" : item.providerName ?? item.providerID}</div></Show><button id={`palette-model-${index()}`} type="button" role="option" aria-selected={index() === active()} class="command-palette__option command-palette__model" data-active={index() === active() ? "" : undefined} disabled={!binding()} onPointerMove={() => setActive(index())} onClick={() => choose(item)}><span class="command-palette__title">{item.name}</span><span class="command-palette__description">{item.recentSelection ? `${item.providerName ?? item.providerID} · ` : ""}{item.speed?.base ?? item.id}{item.recentSelection?.profile ? ` · Profile ${item.recentSelection.profile}` : ""}</span></button></>}</For></div>
+    <div id="command-palette-models" class="command-palette__list" role="listbox" aria-label="Models"><For each={models()} fallback={<p class="command-palette__empty">No matching models.</p>}>{(item, index) => {
+      const profile = () => profileForModel(props.models, binding()?.selected(), item)
+      return <>
+        <Show when={index() === 0 || index() === recentCount() || index() > recentCount() && models()[index() - 1]?.providerID !== item.providerID}><div class="command-palette__heading">{item.recentSelection ? "Recent" : item.providerName ?? item.providerID}</div></Show>
+        <button id={`palette-model-${index()}`} type="button" role="option" aria-selected={index() === active()} class="command-palette__option command-palette__model" data-active={index() === active() ? "" : undefined} disabled={!binding()} onPointerMove={() => setActive(index())} onClick={() => choose(item)}>
+          <span class="command-palette__title">{item.name}</span>
+          <span class="command-palette__description">{item.recentSelection ? `${item.providerName ?? item.providerID} · ` : ""}{item.speed?.base ?? item.id}{profile() ? ` · Profile ${profile()}` : ""}</span>
+        </button>
+      </>
+    }}</For></div>
   </div>
 }
 
@@ -348,6 +388,7 @@ function PaletteBody(props: {
   readonly actions: readonly PaletteAction[]
   readonly catalog: boolean
   readonly page?: boolean
+  readonly overlayPage?: boolean
   readonly onBack: () => void
   readonly onClose: () => void
   readonly onRun: (action: PaletteAction) => void
@@ -359,7 +400,8 @@ function PaletteBody(props: {
   const results = createMemo(() => filterPaletteActions(props.actions, query()))
   const sections = createMemo(() => paletteSections(results(), props.view, ranked()))
   const flat = createMemo(() => sections().flatMap((section) => section.actions))
-  const optionId = (action: PaletteAction) => `command-palette-option-${action.id}`
+  const prefix = () => props.overlayPage ? "command-palette-dialog" : "command-palette"
+  const optionId = (action: PaletteAction) => `${prefix()}-option-${action.id}`
   const activeAction = () => flat().find((action) => action.id === activeID())
   const activePosition = () => Math.max(flat().findIndex((action) => action.id === activeID()), 0)
   let previousActions = props.actions
@@ -425,19 +467,19 @@ function PaletteBody(props: {
           </button>
         </div>
       </Show>
-      <label class="command-palette__search" for="command-palette-input">
+      <label class="command-palette__search" for={`${prefix()}-input`}>
         <span class="visually-hidden">Search actions</span>
         <Icon name="search" size={16} />
         <input
           ref={input}
-          id="command-palette-input"
+          id={`${prefix()}-input`}
           class="command-palette__input"
           type="text"
           role="combobox"
           aria-expanded="true"
           aria-haspopup="listbox"
           aria-autocomplete="list"
-          aria-controls="command-palette-list"
+          aria-controls={`${prefix()}-list`}
           aria-activedescendant={activeAction() ? optionId(activeAction()!) : undefined}
           placeholder="Search actions or type a /command"
           autocomplete="off"
@@ -466,7 +508,7 @@ function PaletteBody(props: {
           </button>
         </Show>
       </label>
-      <Show when={!ranked() && sections().length > 1}>
+      <Show when={!props.page && !ranked() && sections().length > 1}>
         <nav class="command-palette__categories" aria-label="Action groups">
           <For each={sections()}>{(section) => <button type="button" aria-pressed={activeAction()?.group === section.group} onClick={() => {
             move(flat().findIndex((item) => item.id === section.actions[0]?.id))
@@ -476,18 +518,18 @@ function PaletteBody(props: {
       </Show>
       </div>
       <p class="visually-hidden" role="status">{flat().length === 0 ? "No matching action" : `${flat().length} ${flat().length === 1 ? "action" : "actions"}`}</p>
-      <div ref={list} id="command-palette-list" class="command-palette__list" role="listbox" aria-label="Actions" tabindex="-1" onScroll={rememberScrollAnchor}>
+      <div ref={list} id={`${prefix()}-list`} class="command-palette__list" role="listbox" aria-label="Actions" tabindex="-1" onScroll={rememberScrollAnchor}>
         <Show when={flat().length > 0} fallback={<p class="command-palette__empty">{props.actions.length === 0 ? "No actions are available." : "No matching action."}</p>}>
           <For each={sections().map((section) => section.group ?? "Results")}>{(group) => {
             const section = () => sections().find((item) => (item.group ?? "Results") === group)
             return (
-            <div class="command-palette__group" role="group" aria-labelledby={group === "Results" ? undefined : `command-palette-group-${group}`} aria-label={group === "Results" ? "Results" : undefined}>
-              <Show when={group !== "Results"}><div id={`command-palette-group-${group}`} class="command-palette__heading">{group}</div></Show>
+            <div class="command-palette__group" role="group" aria-labelledby={group === "Results" ? undefined : `${prefix()}-group-${group}`} aria-label={group === "Results" ? "Results" : undefined}>
+              <Show when={group !== "Results"}><div id={`${prefix()}-group-${group}`} class="command-palette__heading">{group}</div></Show>
               <For each={section()?.actions.map((action) => action.id) ?? []}>{(id) => {
                 const action = () => flat().find((item) => item.id === id)
                 return (
                 <div
-                  id={`command-palette-option-${id}`}
+                  id={`${prefix()}-option-${id}`}
                   role="option"
                   aria-selected={activeID() === id}
                   class="command-palette__option"

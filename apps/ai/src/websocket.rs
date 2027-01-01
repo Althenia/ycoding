@@ -548,7 +548,7 @@ async fn open_socket(prepared: &Prepared) -> Result<Socket, Error> {
     for (name, value) in &prepared.headers {
         request.headers_mut().insert(name.clone(), value.clone());
     }
-    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let connect = compio::runtime::spawn(async move {
         compio_ws::connect_async(request)
             .await

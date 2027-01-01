@@ -334,7 +334,7 @@ describe("management pages model", () => {
   })
 })
 
-test("the selected Session's interaction is watched while the conversation or Browser targets is open, and not otherwise", () => {
+test("the selected Session's interaction is watched while the conversation, Manual takeover or Browser targets is open, and not otherwise", () => {
   const watched = (conversationShown: boolean, settingsPageID: number | undefined, sessionSelected = true) =>
     interactionWatched({ conversationShown, settingsPageID, sessionSelected })
   expect(watched(true, undefined)).toBe(true)
@@ -342,6 +342,9 @@ test("the selected Session's interaction is watched while the conversation or Br
   expect(watched(false, 107)).toBe(false)
   expect(watched(false, undefined)).toBe(false)
   expect(watched(false, 108, false)).toBe(false)
+  const takeover = { conversationShown: false, settingsPageID: undefined, takeoverShown: true }
+  expect(interactionWatched({ ...takeover, sessionSelected: true })).toBe(true)
+  expect(interactionWatched({ ...takeover, sessionSelected: false })).toBe(false)
 })
 
 describe("browser target state", () => {

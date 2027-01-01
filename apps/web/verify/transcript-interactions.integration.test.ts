@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString, type Page } from "./cdp"
+import { editor, element, idle, named, screen, tap, typeText } from "./phone-connected-actions"
 
 const port = 4877
 const browserPath = process.env.YCODING_WEB_CHROME
@@ -78,9 +79,22 @@ const richRows = [userRow("msg_ask", "Show me the table", 1), assistantRow("prob
 const richReady = `document.querySelector('[data-message-id="probe_reply_4"] .transcript-md table') !== null`
 
 const mapRows = [1, 2, 3].flatMap((turn) => [userRow(`msg_map_${turn}`, `map prompt ${turn}`, turn * 10), assistantRow(`probe_map_reply_${turn}`, [textPart(Array.from({ length: 40 }, (_, line) => `reply ${turn} line ${line}`).join("\n\n"))], turn * 10 + 2)])
-const scrollTop = `document.querySelector('.workspace__scroll').scrollTop`
 const shown = (selector: string) => `(() => { const node = document.querySelector(${JSON.stringify(selector)}); if (!node) return false; const box = node.getBoundingClientRect(); return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility === 'visible' })()`
 const returnButton = '.transcript-navigation__controls--visible [aria-label="Return to previous position"]'
+const messageMenu = (id: string) => `[data-message-id="${id}"] [data-message-menu]`
+const actions = 'dialog[open][aria-label="Message actions"]'
+
+async function openPhoneActions(page: Page, id: string, text: string) {
+  await tap(page, element(messageMenu(id)))
+  await wait(page, `${element(actions + " .phone-excerpt")}?.innerText === ${JSON.stringify(text)}`)
+  await idle(page)
+  expect(await page.evaluate(`${named("Copy message", actions)}?.disabled`)).toBe(false)
+}
+
+async function closePhoneActions(page: Page, id: string) {
+  await page.pressEscape()
+  await wait(page, `!${element(actions)} && document.activeElement === ${element(messageMenu(id))}`)
+}
 
 describe("windowed history navigation", () => {
   const top = '.transcript-navigation__controls button[aria-label="Jump to top"]'
@@ -163,26 +177,54 @@ describe("a turn opened from the Prompt map page", () => {
     test(`at ${width}px the reader can return to where they were${width < 1024 ? ", copy the prompt and fork at it" : ""}`, async () => {
       const page = await browser!.openPage()
       try {
+        const phone = width < 768
+        if (phone) await page.setCoarsePointer(true)
         await open(page, width, height)
         await inject(page, mapRows, `document.querySelector('[data-message-id="probe_map_reply_3"]') !== null`)
-        await wait(page, `(() => { const root = document.querySelector('.workspace__scroll'); return root.scrollHeight - root.clientHeight - root.scrollTop <= 2 })()`)
+        const reader = element(phone ? ".phone__scroll" : ".workspace__scroll")
+        const scrollTop = `${reader}.scrollTop`
+        await wait(page, `(() => { const root = ${reader}; return root.scrollHeight - root.clientHeight - root.scrollTop <= 2 })()`)
         const before = decodeNumber(await page.evaluate(scrollTop))
-        await page.evaluate(`location.hash = '#screen/78'`)
-        await wait(page, `document.querySelectorAll('.session-tool-page__rows button').length >= 3`)
-        await page.evaluate(`[...document.querySelectorAll('.session-tool-page__rows button')].find((row) => row.textContent.includes('map prompt 1')).click()`)
-        await wait(page, `(() => { const row = document.querySelector('[data-message-id="msg_map_1"]'); if (!row) return false; const root = document.querySelector('.workspace__scroll').getBoundingClientRect(), box = row.getBoundingClientRect(); return box.bottom > root.top && box.top < root.bottom })()`)
-        await wait(page, shown(returnButton))
+        expect(before).toBeGreaterThan(40)
+        if (phone) {
+          await tap(page, named("Run details", ".phone__header"))
+          await wait(page, named("Find in conversation", "dialog[open]"))
+          await idle(page)
+          await tap(page, named("Find in conversation", "dialog[open]"))
+          await wait(page, `${screen} === 'find'`)
+          await idle(page)
+          await tap(page, element('input[aria-label="Find in conversation"]'))
+          await typeText(page, "map prompt")
+          await wait(page, `document.querySelectorAll('.pd-rows button.phone-row').length === 3`)
+          await tap(page, named("map prompt 1", ".pd-rows"))
+        } else {
+          await page.evaluate(`location.hash = '#screen/78'`)
+          await wait(page, `document.querySelectorAll('.session-tool-page__rows button').length >= 3`)
+          await page.evaluate(`[...document.querySelectorAll('.session-tool-page__rows button')].find((row) => row.textContent.includes('map prompt 1')).click()`)
+        }
+        await wait(page, `(() => { const row = document.querySelector('[data-message-id="msg_map_1"]'); if (!row) return false; const root = ${reader}.getBoundingClientRect(), box = row.getBoundingClientRect(); return box.bottom > root.top && box.top < root.bottom })()`)
+        const back = phone ? '.phone__header [aria-label="Back"]' : returnButton
+        await wait(page, shown(back))
         await frames(page, 30)
-        if (width < 1024) {
+        if (phone) {
+          expect(await page.evaluate(`document.activeElement === ${element(messageMenu("msg_map_1"))}`)).toBe(true)
+          await openPhoneActions(page, "msg_map_1", "map prompt 1")
+          expect(await page.evaluate(shown(`${actions} [aria-label="Fork here"]`))).toBe(true)
+          expect(await page.evaluate(`${named("Fork here", actions)}.disabled`)).toBe(false)
+          await closePhoneActions(page, "msg_map_1")
+          await tap(page, element(back))
+          await wait(page, `${screen} === 'find' && document.querySelector('input[aria-label="Find in conversation"]')?.value === 'map prompt'`)
+          await idle(page)
+        } else if (width < 1024) {
           await wait(page, shown('.transcript-navigation__rail [aria-label="Copy prompt"]'))
           expect(await page.evaluate(shown('.transcript-navigation__rail [aria-label="Fork at prompt"]'))).toBe(true)
           expect(await page.evaluate(`document.querySelector('.transcript-navigation__rail [aria-label="Fork at prompt"]').disabled`)).toBe(false)
           expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Go to prompt: map prompt 1")
         }
-        await click(page, returnButton)
-        await wait(page, `Math.abs(${scrollTop} - ${before}) < 40`)
+        await click(page, back)
+        await wait(page, `document.querySelector('[data-message-id="probe_map_reply_3"]') && Math.abs(${scrollTop} - ${before}) < 40`)
         await frames(page, 6)
-        expect(await page.evaluate(shown(returnButton))).toBe(false)
+        expect(await page.evaluate(shown(phone ? '[aria-label="Jump to latest"]' : returnButton))).toBe(false)
         expect(Math.abs(decodeNumber(await page.evaluate(scrollTop)) - before)).toBeLessThan(40)
       } finally {
         await page.close()
@@ -476,25 +518,50 @@ describe("message actions", () => {
   for (const width of [1440, 390]) for (const theme of ["dark", "light"]) test(`Edit changes only the selected pending message and preserves the composer draft at ${width} ${theme}`, async () => {
     const page = await browser!.openPage()
     try {
+      const phone = width === 390
+      if (phone) await page.setCoarsePointer(true)
       await open(page, width, width === 390 ? 844 : 900)
       await page.evaluate(`document.documentElement.dataset.theme = '${theme}'`)
       await queue(page)
-      await wait(page, `document.querySelector('.composer-resident .composer__input') !== null`)
+      const draft = phone ? editor : ".composer-resident .composer__input"
+      await wait(page, `${element(draft)} !== null`)
       await frames(page)
       const output = process.env.YCODING_WEB_CAPTURE_DIR
       const stem = `${output}/delivery-${width}-${theme}`
       if (output) await Bun.write(`${stem}-queued.png`, Buffer.from(await page.screenshot(), "base64"))
-      expect(await page.evaluate(`Array.from(document.querySelectorAll('.transcript-message--user'), row => [row.ariaLabel, row.innerText.includes('YOU'), !!row.querySelector('.transcript-message__copy')])`)).toEqual([["You",false,true],["You",false,true]])
-      await click(page, `.composer-resident .composer__input`)
+      if (phone) {
+        expect(await page.evaluate(`Array.from(document.querySelectorAll('.phone-message[data-kind="user"]'), row => [row.closest('[aria-label="You"]')?.ariaLabel ?? row.querySelector('[aria-label="You"]')?.ariaLabel, row.innerText.includes('YOU'), !!row.querySelector('[data-message-menu]')])`)).toEqual([["You",false,true],["You",false,true]])
+        for (const [id, text] of [["msg_sent", "Dispatched prompt"], ["msg_queued", queuedText]] as const) {
+          await openPhoneActions(page, id, text)
+          await closePhoneActions(page, id)
+        }
+      } else {
+        expect(await page.evaluate(`Array.from(document.querySelectorAll('.transcript-message--user'), row => [row.ariaLabel, row.innerText.includes('YOU'), !!row.querySelector('.transcript-message__copy')])`)).toEqual([["You",false,true],["You",false,true]])
+      }
+      await click(page, draft)
       for (const character of "draft") await page.pressKey(character, "Key", character.charCodeAt(0), character)
-      await click(page, edit("msg_queued"))
-      await wait(page, `document.activeElement?.matches('.pending-tray__editor') && document.activeElement.value === ${JSON.stringify(queuedText)}`)
+      const pending = '[data-pending-id="msg_queued"]'
+      if (phone) {
+        await idle(page)
+        await tap(page, named("Review queued prompt", '[data-message-id="msg_queued"]'))
+        await wait(page, `${named("Edit pending message", pending)}?.disabled === false`)
+        await idle(page)
+        await tap(page, named("Edit pending message", pending))
+      } else await click(page, edit("msg_queued"))
+      const field = phone ? `${pending} textarea[aria-label="Pending message"]` : '.pending-tray__editor'
+      await wait(page, `document.activeElement?.matches('${field}') && document.activeElement.value === ${JSON.stringify(queuedText)}`)
       expect(await operations(page)).toEqual([])
       await page.evaluate(`document.activeElement.value = 'Changed text'; document.activeElement.dispatchEvent(new Event('input', { bubbles: true }))`)
-      await click(page, '[aria-label="Save queued message"]')
-      await wait(page, `!document.querySelector('.pending-tray__editor') && document.querySelector('[data-message-id="msg_queued"]')?.innerText.includes('Changed text')`)
+      if (phone) {
+        await tap(page, named("Save edit", pending))
+        await wait(page, `!${element(field)} && ${element(pending + " .pd-prose")}?.innerText === 'Changed text'`)
+        await tap(page, named("Back", ".phone__header"))
+        await idle(page)
+      } else await click(page, '[aria-label="Save queued message"]')
+      await wait(page, `!${element(field)} && document.querySelector('[data-message-id="msg_queued"]')?.innerText.includes('Changed text')`)
       expect(await page.evaluate(`window.remotePendingOperations`)).toEqual([{ operation: "session.pending.edit", sessionID: "ses_fixture", input: { messageID: "msg_queued", expectedRevision: 0, text: "Changed text" } }])
-      expect(await page.evaluate(`document.querySelector('.composer-resident .composer__input').value`)).toBe("draft")
+      expect(await page.evaluate(`${element(draft)}.value`)).toBe("draft")
+      expect(await page.evaluate(`document.querySelector('[data-message-id="msg_sent"]').innerText`)).toContain("Dispatched prompt")
       await frames(page)
       if (output) await Bun.write(`${stem}-edited.png`, Buffer.from(await page.screenshot(), "base64"))
     } finally { await page.close() }

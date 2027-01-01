@@ -98,7 +98,7 @@ test("the Apple Silicon runtime producer installs checksum-verified native Rust 
   expect(build.steps.filter((step) => step.uses === "./.github/actions/setup-rust").map((step) => step.name)).toEqual(["Setup Rust"])
 })
 
-test("the Apple Silicon producer compiles directly without unsigned executable caching and isolates Antigravity and signing secrets", () => {
+test("the Apple Silicon producer compiles directly without unsigned executable caching and isolates signing secrets", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
   const workflow = readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8")
   const build = workflow.split("\n  build-desktop-runtime:\n")[1]?.split("\n  finalize-release:\n")[0] ?? ""
@@ -116,10 +116,7 @@ test("the Apple Silicon producer compiles directly without unsigned executable c
   const order = ["Compile Apple Silicon release runtime", "Compile native release launchers", "Verify unsigned Apple Silicon executables"].map((name) => producer.indexOf(`- name: ${name}\n`))
   expect(order.every((index) => index >= 0)).toBe(true)
   expect(order).toEqual([...order].sort((a, b) => a - b))
-  const runtime = step("Compile Apple Silicon release runtime")
-  for (const name of ["CLIENT_ID", "CLIENT_SECRET", "USER_AGENT", "X_GOOG_API_CLIENT"])
-    expect(runtime).toContain(`YCODING_ANTIGRAVITY_${name}: \${{ secrets.YCODING_ANTIGRAVITY_${name} }}`)
-  expect(producer.replace(runtime, "").replace(/secrets\.SCCACHE_R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)/g, "")).not.toMatch(/YCODING_ANTIGRAVITY_|secrets\./)
+  expect(producer.replace(/secrets\.SCCACHE_R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)/g, "")).not.toMatch(/YCODING_ANTIGRAVITY_|secrets\./)
   expect(build).not.toMatch(/YCODING_MUSE_(?:CLIENT_ID|CLIENT_SECRET)/)
   for (const name of ["YCODING_MACOS_SIGNING_P12", "YCODING_MACOS_SIGNING_PASSWORD"]) {
     expect([...build.matchAll(new RegExp(`secrets\\.${name}`, "g"))]).toHaveLength(1)

@@ -90,7 +90,7 @@ fn every_native_family_identity_is_accepted_at_provider_and_model_level_with_bot
 }
 
 #[compio::test]
-async fn google_api_key_and_antigravity_plan_are_separate_provider_integrations() {
+async fn google_api_key_remains_available_without_antigravity_oauth() {
     use ycoding_core::ycoding_schema::{credential, integration, provider};
 
     let source = parse_json(include_str!(
@@ -99,12 +99,7 @@ async fn google_api_key_and_antigravity_plan_are_separate_provider_integrations(
     .unwrap();
     let mut catalog = catalog::Catalog::new(catalog::models_dev::normalize(&source).unwrap());
     let antigravity = provider::Id("antigravity".into());
-    assert_eq!(
-        catalog.antigravity_route(),
-        ycoding_core::tools::builtin::antigravity::Route::Acp
-    );
     assert!(!catalog.provider_runnable(&antigravity));
-    catalog.set_antigravity_route(ycoding_core::tools::builtin::antigravity::Route::OAuth);
     let google = provider::Id("google".into());
     assert!(catalog.integrations().iter().any(|mapping| {
         mapping.provider_id == google && mapping.integration_id.as_lossless() == &google.0
@@ -130,54 +125,17 @@ async fn google_api_key_and_antigravity_plan_are_separate_provider_integrations(
         draft.methods(&google.0).first(),
         Some(integration::Method::Key(_))
     ));
-    assert!(draft.methods(&"antigravity".into()).iter().any(|method| matches!(
-        method,
-        integration::Method::OAuth(method) if method.id.as_lossless().as_str() == Some("google")
-    )));
+    assert!(draft.methods(&antigravity.0).is_empty());
     assert!(
-        !draft
-            .methods(&"antigravity".into())
+        !catalog
+            .integrations()
             .iter()
-            .any(|method| matches!(
-                method,
-                integration::Method::Key(_) | integration::Method::Env(_)
-            ))
+            .any(|item| item.provider_id == antigravity)
     );
-    assert!(catalog.provider_runnable(&antigravity));
-    let plan = model::with_variant(
+    assert!(
         catalog
             .get(&antigravity, &"gemini-4-neon".into(), None, &[])
-            .unwrap(),
-        Some(&"high".into()),
-    )
-    .unwrap();
-    let oauth = credential::Value::OAuth(credential::OAuth {
-        method_id: ycoding_core::ycoding_schema::integration_id::IntegrationMethodId::new("google")
-            .unwrap(),
-        refresh: "fixture-refresh".into(),
-        access: "fixture-plan-access".into(),
-        expires: ycoding_core::ycoding_schema::schema::NonNegativeInt::new(9_007_199_254_740_991)
-            .unwrap(),
-        metadata: None,
-    });
-    let providers = model::ProviderContext::new(environment, "fixture").unwrap();
-    let direct = providers.model(&plan, Some(&oauth)).await.unwrap();
-    assert_eq!(direct.route.id, "antigravity-interactions");
-    assert_eq!(
-        direct.route.endpoint.path,
-        "/interactions:createPerUserQuota"
-    );
-    assert!(
-        providers
-            .model(
-                &plan,
-                Some(&credential::Value::Key(credential::Key {
-                    key: "fixture-key".into(),
-                    metadata: None
-                }))
-            )
-            .await
-            .is_err()
+            .is_none()
     );
     let model = catalog
         .get(&google, &"gemini-2.5-flash".into(), None, &[])

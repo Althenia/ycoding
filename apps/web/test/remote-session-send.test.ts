@@ -81,7 +81,7 @@ describe("remote Session nonblocking sends", () => {
     try {
       expect(await context.store.forkSession("ses_a", "invalid")).toMatchObject({ status: "failed" })
       expect(context.relay.requests.some(request => request.operation === "session.fork")).toBe(false)
-      expect(await context.store.forkSession("ses_a", "msg_123")).toEqual({ status: "ok", message: "Forked to Review copy." })
+      expect(await context.store.forkSession("ses_a", "msg_123")).toEqual({ status: "ok", sessionID: "ses_branch", message: "Forked to Review copy." })
       expect(context.relay.requests.filter(request => request.operation === "session.fork")).toMatchObject([
         { sessionID: "ses_a", input: { messageID: "msg_123" } },
       ])
@@ -907,7 +907,7 @@ describe("remote Session nonblocking sends", () => {
 
   test("retains queued prompts across machine offline outage and automatically sends them when online again", async () => {
     let agentOnline = true
-    const context = await harness((request) => {
+    const context = await harness(() => {
       if (!agentOnline) return { ok: false, code: "agent_unavailable", message: "No local agent is connected" }
       return "default"
     })

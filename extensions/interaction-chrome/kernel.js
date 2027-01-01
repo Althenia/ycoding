@@ -1,4 +1,7 @@
 import { ChromeFault, pageURL } from "./controller.js"
+import { flowPage, flowURL, validFlowRequest } from "./flow.js"
+import { clearFlowPage } from "./flow-page.js"
+import { checkFlowDownload, hasDownloadsPermission, startFlowDownload, stopFlowDownload } from "./flow-download.js"
 import { MARK, pageOperation, previewFrame, safeTree, withinPreviewSize } from "./page.js"
 import { redactionPatterns } from "./redact.js"
 import { discardWorlds, runScript as executeScript } from "./script.js"
@@ -212,6 +215,9 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
     if (attached.get(target.tabId) === target) attached.delete(target.tabId)
     clearInterval(target.markerTimer)
     target.loading?.reject(new ChromeFault("stopped"))
+    target.flowTransition?.reject(new ChromeFault("stopped"))
+    target.endFlow?.()
+    const cancelDownload = stopFlowDownload(target, api.downloads)
     const running = target.running
     running?.stop()
     target.closing = (async () => {
@@ -219,6 +225,7 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
         await api.debugger.sendCommand(session(target.tabId), "Runtime.terminateExecution").catch(() => {})
       if (target.runLease !== undefined) discardWorlds(worlds, target.runLease)
       const settled = await Promise.allSettled([
+        cancelDownload,
         api.action.setBadgeText({ tabId: target.tabId, text: "" }),
         api.action.setIcon({ tabId: target.tabId, path: idleIcon }),
         target.context && !target.nativeDetached ? run(target, () => {}, { operation: "clear" }) : undefined,
@@ -245,6 +252,147 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
     if (tab.id !== target.tabId || tab.windowId !== target.windowId || tab.groupId !== target.group || tab.pinned || tab.discarded || tab.incognito ||
       target.closing || target.documentChanged || target.nativeDetached) throw new ChromeFault("target_lost")
     return target.held ?? (target.control || tab.active === false ? undefined : "user_takeover")
+  }
+
+  function clearFlow(target) {
+    target.endFlow?.()
+    target.flowTransition?.reject(new ChromeFault("stopped"))
+    void stopFlowDownload(target, api.downloads)
+    if (!target.flowWorld || target.closing || target.documentChanged || target.nativeDetached || attached.get(target.tabId) !== target) return
+    void command(target, () => {}, "Runtime.callFunctionOn", {
+      executionContextId: target.context, functionDeclaration: clearFlowPage.toString(), returnByValue: true,
+    }).catch(() => {})
+  }
+
+  async function flowDispatch(target, fence) {
+    const url = flowURL(target.url)
+    if (!target.owned || target.control || !target.debuggerAttached || attached.get(target.tabId) !== target ||
+      !url || url.origin !== target.origin || url.pathname !== target.pathname) throw new ChromeFault("policy")
+    const tabs = await step(fence, () => api.tabs.query({}))
+    if (!tabs.some((tab) => tab.id === target.tabId) || tabs.some((tab) => tab.id === target.tabId ?
+      tab.openerTabId !== undefined || tab.url !== target.url || tab.pendingUrl : tab.openerTabId === target.tabId)) throw new ChromeFault("policy")
+    const frame = await mainFrame(target, fence)
+    if (!matchesDocument(frame, target) || frame.url !== target.url || frame.urlFragment) throw new ChromeFault("target_lost")
+    const reason = target.dialogOpen ? "dialog" : await dispatchPause(target, fence)
+    if (reason) {
+      target.onPause?.(reason)
+      throw new ChromeFault("paused")
+    }
+    fence()
+  }
+
+  async function flowCommand(target, flow, fence, deadline, phase, projectPath) {
+    await flowDispatch(target, fence)
+    target.flowWorld = true
+    const reply = await command(target, fence, "Runtime.callFunctionOn", {
+      executionContextId: target.context, functionDeclaration: flowPage.toString(), awaitPromise: true, returnByValue: true,
+      userGesture: false, arguments: [{ value: { operation: "flow", flow, origin: target.origin, pathname: target.pathname,
+        deadline, phase, projectPath, created: target.flowCreated, account: target.flowAccount } }],
+    })
+    if (reply.exceptionDetails || !reply.result?.value) throw new ChromeFault("unavailable")
+    return reply.result.value
+  }
+
+  function projectURL(target, transition, raw) {
+    const url = flowURL(raw)
+    if (!url || url.origin !== target.origin || !url.pathname.startsWith("/fx/tools/flow/project/") ||
+      transition.expected && transition.expected !== url.pathname || transition.url && transition.url.href !== url.href) return undefined
+    return url
+  }
+
+  async function openProject(target, flow, fence, deadline, request) {
+    if (target.flowOpening || target.pathname !== "/fx/tools/flow" || target.origin !== "https://labs.google" ||
+      typeof request.account !== "string" || !/^[0-9a-f]{64}$/.test(request.account) || flow.account && flow.account !== request.account ||
+      (flow.project ? typeof request.pathname !== "string" || !projectURL(target, {}, target.origin + request.pathname) : request.pathname !== undefined))
+      throw new ChromeFault("policy")
+    target.flowOpening = true
+    target.flowAccount = request.account
+    const changed = Promise.withResolvers()
+    void changed.promise.catch(() => {})
+    const transition = { expected: request.pathname, fence, resolve: changed.resolve, reject: changed.reject }
+    target.flowTransition = transition
+    target.navigating = true
+    const timer = setTimeout(() => changed.reject(new ChromeFault("target_lost")), Math.min(5500, Math.max(1, deadline - Date.now() - 500)))
+    try {
+      await command(target, fence, "Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }] })
+      const opening = await flowCommand(target, flow, fence, deadline, "open", request.pathname).catch((error) => {
+        if (!transition.requested) throw error
+        return { state: "preparing" }
+      })
+      if (opening.state !== "preparing") return opening
+      await step(fence, () => changed.promise)
+      const frame = await mainFrame(target, fence)
+      const url = transition.url
+      const tab = await step(fence, () => api.tabs.get(target.tabId))
+      if (!url || frame?.id !== target.frame || frame?.securityOrigin !== target.origin || frame.url !== url.href || frame.urlFragment ||
+        frame.unreachableUrl || tab.url !== url.href || tab.pendingUrl || !frame.loaderId ||
+        (transition.requested ? frame.loaderId !== transition.loader : frame.loaderId !== target.document)) throw new ChromeFault("target_lost")
+      target.url = url.href
+      target.pathname = url.pathname
+      target.flowCreated = !flow.project
+      if (transition.requested) {
+        target.flowWorld = false
+        await settleDocument(target, fence)
+      }
+      if (!await verify(target, fence)) throw new ChromeFault("target_lost")
+      return { state: "preparing", pathname: target.pathname }
+    } finally {
+      clearTimeout(timer)
+      target.flowTransition = undefined
+      target.navigating = false
+      if (!target.nativeDetached && !target.closing) await command(target, () => {}, "Fetch.disable")
+    }
+  }
+
+  function projectEvent(target, transition, method, params) {
+    const lost = () => transition.reject(new ChromeFault("target_lost"))
+    if (method === "Fetch.requestPaused") {
+      const url = projectURL(target, transition, params.request?.url)
+      const requestId = params.requestId
+      if (!url || transition.requested || params.frameId !== target.frame || params.redirectedRequestId !== undefined || params.request.method !== "GET") {
+        void command(target, () => {}, "Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }).catch(() => {})
+        lost()
+        return
+      }
+      transition.url = url
+      transition.requested = true
+      void command(target, transition.fence, "Fetch.continueRequest", { requestId }).catch(lost)
+    }
+    if (method === "Page.navigatedWithinDocument" || method === "Page.frameNavigated") {
+      const frame = method === "Page.frameNavigated" ? params.frame : undefined
+      const url = projectURL(target, transition, frame?.url ?? params.url)
+      if ((frame?.id ?? params.frameId) !== target.frame || !url || !!frame !== !!transition.requested ||
+        frame && (frame.securityOrigin !== target.origin || !frame.loaderId || frame.unreachableUrl)) {
+        lost()
+        return
+      }
+      transition.url = url
+      if (frame) transition.loader = frame.loaderId
+      else transition.resolve()
+    }
+    if (method === "Page.lifecycleEvent" && params.name === "DOMContentLoaded" && transition.loader &&
+      params.loaderId === transition.loader && params.frameId === target.frame) transition.resolve()
+  }
+
+  async function flowStep(target, flow, fence, deadline) {
+    const value = await flowCommand(target, flow, fence, deadline)
+    const result = flow.kind === "prepare" && value.state === "opening" ? await openProject(target, flow, fence, deadline, value) :
+      flow.kind === "uploadEnd" && value.state === "sealed" ? await flowCommand(target, flow, fence, deadline, "drop") : value
+    if (result.state === "paused") return result
+    if (!await verify(target, fence)) throw new ChromeFault("target_lost")
+    await flowDispatch(target, fence)
+    if (flow.kind === "download" && result.state === "original") {
+      if (!await hasDownloadsPermission(api)) return { state: "failed", code: "download" }
+      return startFlowDownload(target, api.downloads, flow, result.href, fence)
+    }
+    if (flow.kind === "downloadStatus" && result.state === "checking") {
+      if (!await hasDownloadsPermission(api)) {
+        await stopFlowDownload(target, api.downloads)
+        return { state: "failed", code: "download" }
+      }
+      return checkFlowDownload(target, api.downloads, flow, fence)
+    }
+    return result
   }
 
   async function navigate(target, url, fence, dispatched = () => {}) {
@@ -360,13 +508,38 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       }, 2500)
     },
     verify,
-    async observe(target, fence, check) {
+    async observe(target, fence, check, flowJobID) {
       if (!matchesDocument(await mainFrame(target, fence), target) || target.documentChanged || target.nativeDetached)
         throw new ChromeFault("target_lost")
+      if (flowJobID) {
+        if (target.flowJobID && target.flowJobID !== flowJobID) throw new ChromeFault("ownership")
+        target.flowJobID = flowJobID
+        await flowDispatch(target, fence)
+        return { elements: [], pathname: target.pathname }
+      }
       const result = await run(target, fence, check ? { operation: "observe", check } : { operation: "observe" })
       if (!Array.isArray(result.elements)) throw new ChromeFault(result.refusal ?? "target_lost")
       if (!await verify(target, fence)) throw new ChromeFault("target_lost")
       return { elements: result.elements, pathname: target.pathname, postcondition: result.postcondition, ...(result.check ? { check: result.check } : {}) }
+    },
+    clearFlow,
+    async flow(target, flow, fence, deadline = Date.now() + 8000) {
+      if (!validFlowRequest(flow) || !target.flowJobID || target.flowJobID !== flow.jobID) throw new ChromeFault("ownership")
+      const done = Promise.withResolvers()
+      const timer = setTimeout(() => done.reject(new ChromeFault("stopped")), Math.max(1, Math.min(8000, deadline - Date.now())))
+      const end = () => done.reject(new ChromeFault("stopped"))
+      target.endFlow = end
+      const active = () => {
+        fence()
+        if (target.endFlow !== end || target.closing || target.documentChanged || target.nativeDetached || Date.now() >= deadline)
+          throw new ChromeFault("stopped")
+      }
+      try {
+        return await Promise.race([done.promise, flowStep(target, flow, active, deadline)])
+      } finally {
+        clearTimeout(timer)
+        target.endFlow = undefined
+      }
     },
     async perform(target, action, fence, dispatched) {
       const url = action.type === "navigate" ? pageURL(action.url) : undefined
@@ -547,6 +720,10 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
           target.interceptReleased = true
           void command(target, () => {}, "Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {})
         }
+      }
+      if (target?.flowTransition) {
+        projectEvent(target, target.flowTransition, method, params)
+        return
       }
       const loading = target?.loading
       if (!loading) return

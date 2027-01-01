@@ -16,11 +16,11 @@ export function createOfficeSettings(storage: StorageLike | null | undefined = b
   const [generation, setGeneration] = createSignal(0)
   const store = (next: OfficePreferences) => {
     setPreferences(next)
-    writeStored(storage, OFFICE_PREFERENCES_KEY, JSON.stringify(next))
+    return writeStored(storage, OFFICE_PREFERENCES_KEY, JSON.stringify(next))
   }
   const present = (next: WorkspacePresentation) => {
     setPresentation(next)
-    writeStored(storage, WORKSPACE_PRESENTATION_KEY, next)
+    return writeStored(storage, WORKSPACE_PRESENTATION_KEY, next)
   }
   return {
     preferences,
@@ -29,9 +29,10 @@ export function createOfficeSettings(storage: StorageLike | null | undefined = b
     present,
     update: (patch: Partial<Omit<OfficePreferences, "version">>) => store({ ...preferences(), ...patch }),
     reset: () => {
-      store(defaultOfficePreferences)
-      present("conversation")
+      const saved = store(defaultOfficePreferences)
+      const restored = present("conversation")
       setGeneration((value) => value + 1)
+      return saved && restored
     },
   }
 }

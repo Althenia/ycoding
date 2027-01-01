@@ -167,6 +167,15 @@ test("buildTeamTree nests subagents and owned shells under lead and preserves li
   expect(winOnly.nodes[1]?.shells.map((s) => s.id)).toEqual(["sh_win"])
 })
 
+test("a paused child is active in the inventory, neither running nor stopped", () => {
+  const paused = [{ ...tasks[0]!, state: "paused" as const }]
+  const archive = createEmptyArchiveState()
+  expect(filterSubagents(paused, defaultOpsFilters, archive)).toEqual(paused)
+  expect(filterSubagents(paused, { ...defaultOpsFilters, state: "stopped" }, archive)).toEqual([])
+  expect(filterSubagents(paused, { ...defaultOpsFilters, state: "running" }, archive)).toEqual([])
+  expect(opsActivityCounts(paused, [], defaultOpsFilters, archive).activeTasks).toBe(1)
+})
+
 test("filterSubagents and filterShells combine project, machine, and state filters and keep completed work reachable", () => {
   const allStopped = filterSubagents(tasks, { ...defaultOpsFilters, state: "stopped" }, createEmptyArchiveState())
   expect(allStopped.map((t) => t.sessionID)).toEqual(["ses_win"])

@@ -2,6 +2,7 @@ import { batch, createContext, createSignal, onCleanup } from "solid-js"
 import { evidencePrompt, type Component } from "@ycoding-ai/remote/atelier"
 import { appUpdate } from "../../pwa/update"
 import type { RemoteStoreState } from "../store"
+import type { ComposerAttachment } from "./composer-attachment"
 import type { AtelierViewStore } from "./atelier-view"
 import { evidenceAnchor, evidenceAt, evidenceHistory, evidenceIsCurrent, evidenceReference, priorSuccess, resultComponent, type EvidenceItem, type EvidencePick } from "./evidence-model"
 import type { Line } from "./evidence-source"
@@ -18,8 +19,13 @@ const empty: Desk = { attached: [] }
 
 type EvidenceState = Pick<RemoteStoreState, "view" | "activeDeviceID" | "activeSessionID" | "drafts">
 
-export function createEvidenceContext(atelier: AtelierViewStore, state: () => EvidenceState, nodes: () => readonly TimelineNode[]) {
+export function createEvidenceContext(atelier: AtelierViewStore, state: () => EvidenceState, nodes: () => readonly TimelineNode[], active = () => true) {
   const [desks, setDesks] = createSignal(new Map<string, Desk>())
+  const [videoDraft, setVideoDraft] = createSignal<{ readonly add: (scope: string, text: string) => void }>()
+  const [imageDraft, setImageDraft] = createSignal<{
+    readonly attached: (uri: string) => boolean
+    readonly add: (image: ComposerAttachment) => void
+  }>()
   const key = () => JSON.stringify([state().activeDeviceID, state().activeSessionID])
   const desk = () => desks().get(key()) ?? empty
   const update = (patch: Partial<Desk>, scope = key()) => setDesks(current => new Map(current).set(scope, { ...(current.get(scope) ?? empty), ...patch }))
@@ -66,7 +72,7 @@ export function createEvidenceContext(atelier: AtelierViewStore, state: () => Ev
     const same = prior?.item.node.id === item.node.id && prior.item.node.messageID === item.node.messageID && current(prior.item) && current(item)
     const origin = sheet ? { sheet, attempt: item.node.id } : same ? prior?.origin : undefined
     batch(() => {
-      const retain = same && !sheet && !item.pick && !attached().includes(item)
+      const retain = same && !sheet && (!item.pick && !attached().includes(item) || item === marked(prior.item))
       update({ selection: { item: retain ? prior.item : item, origin, other: retain ? prior.other : undefined }, open: true, located: atelier.view() === "timeline" ? desk().located : undefined, marks: retain ? desk().marks : undefined, followed: false })
       setNotice(undefined)
       if (sheet || atelier.view() === "board") focus(item)
@@ -109,7 +115,7 @@ export function createEvidenceContext(atelier: AtelierViewStore, state: () => Ev
         return
       }
       seenBoard = true
-      const sheet = document.querySelector<HTMLElement>(`.board-sheet[data-sheet-id="${CSS.escape(origin.sheet)}"]`)
+      const sheet = document.querySelector<HTMLElement>(`:is(.board-sheet, .phone-board > div)[data-sheet-id="${CSS.escape(origin.sheet)}"]`)
       if (!sheet && typeof requestAnimationFrame === "function" && frames++ < 30) {
         requestAnimationFrame(restore)
         return
@@ -191,7 +197,7 @@ export function createEvidenceContext(atelier: AtelierViewStore, state: () => Ev
     if (phone) update({ open: false, located: atelier.viewEpoch() })
   })
   return { open, openComponent, inspect, compare, close, clear, back, mark, marked, attach, remove, attached, submit, follow, followed, revisit, preparing, current, visible, inspecting, selected, events, previous, notice,
-    locate, focus, timeline: () => atelier.view() === "timeline" }
+    locate, focus, imageDraft, setImageDraft, videoDraft, setVideoDraft, active, timeline: () => atelier.view() === "timeline" }
 }
 
 export type EvidenceContextValue = ReturnType<typeof createEvidenceContext>

@@ -1,3 +1,5 @@
+#[path = "support/fresh_process.rs"]
+mod fresh_process;
 mod support;
 
 use compio::{
@@ -231,6 +233,88 @@ async fn catalog_queries_read_only_profiles_for_the_resolved_providers() {
                 .unwrap_or(0),
             "catalog decoded a credential outside its integration range"
         );
+    })
+    .await;
+}
+
+#[compio::test]
+async fn model_list_preserves_only_discovered_grok_models_and_profile_variants() {
+    if fresh_process::run_in_fresh_process(
+        "model_list_preserves_only_discovered_grok_models_and_profile_variants",
+    ) {
+        return;
+    }
+    bounded(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (send, requests) = async_channel::unbounded();
+        let router = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            send.try_send((request.method().clone(), request.uri().clone(), request.headers().clone())).unwrap();
+            async move {
+                let body = match request.uri().path() {
+                    "/v1/models" => r#"{"data":[{"id":"grok-4.7"},{"id":"grok-image"},{"id":"unknown"}]}"#,
+                    "/v1/language-models" => r#"{"models":[{"id":"grok-4.7-0709","aliases":["grok-4.7"],"input_modalities":["text"],"output_modalities":["text"]},{"id":"grok-image","output_modalities":["image"]}]}"#,
+                    _ => panic!("unexpected model request"),
+                };
+                ([("content-type", "application/json")], body)
+            }
+        });
+        let mut remote = ycoding_core::exec::spawn_local(async move {
+            cyper_axum::serve(listener, router).await.unwrap()
+        });
+        let credentials = &world().core.credentials;
+        credentials
+            .create(
+                "cred_grok".into(),
+                "grok".into(),
+                Some("Personal".into()),
+                Secret::new(parse_json(r#"{"type":"oauth","methodID":"subscription","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000}"#).unwrap()).unwrap(),
+                1,
+            )
+            .await
+            .unwrap();
+        let mut accounts = ycoding_core::resources::catalog::AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
+        accounts.endpoints.insert("grok".into(), endpoint);
+        let mut catalog = Catalog::new(Vec::new());
+        accounts.reconcile(&mut catalog, credentials, 1, true).await.unwrap();
+        remote.abort();
+        assert!(remote.await.unwrap_err().is_cancelled());
+        for path in ["/v1/models", "/v1/language-models"] {
+            let (method, uri, headers) = requests.try_recv().unwrap();
+            assert_eq!(method, http::Method::GET);
+            assert_eq!(uri, path);
+            assert_eq!(headers["authorization"], "Bearer synthetic-access");
+            assert_eq!(headers["accept"], "application/json");
+        }
+        assert!(requests.is_empty());
+        let mut denied = catalog.clone();
+        denied.event_source = Default::default();
+        denied.set_denied(provider::Id("grok".into()), true);
+        let config = settings(fixture(catalog, task(Ok(()))), Some(fixture(denied, task(Ok(())))));
+        let server = start(config, standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        for location in ["/project", "/project/team", "/project"] {
+            let models: v5::ModelListResult = ask(
+                &mut client,
+                "model.list",
+                location_scope(location),
+                v5::ModelListRequest { additions: None, query: query(location, None) },
+            ).await;
+            let mut listed = models.data.items.iter().filter(|model| units(&model.provider_id) == "grok");
+            if location == "/project" {
+                let model = listed.next().expect("missing connected Grok model");
+                assert_eq!(units(&model.id), "grok-4.7");
+                let efforts = ["low", "medium", "high", "xhigh"];
+                assert_eq!(model.variants.items.iter().map(|variant| units(&variant.id)).collect::<Vec<_>>(), efforts);
+                let profiles = &model.profiles.as_ref().unwrap().items;
+                assert_eq!(profiles.len(), 1);
+                assert_eq!(units(&profiles[0].name), "Personal");
+                assert_eq!(profiles[0].variants.as_ref().unwrap().items.iter().map(units).collect::<Vec<_>>(), efforts);
+            }
+            assert!(listed.next().is_none());
+        }
+        drop(client);
+        server.shutdown().await.unwrap();
     })
     .await;
 }
@@ -649,7 +733,7 @@ async fn integrations_include_unconnected_but_exclude_disabled_and_denied_and_re
         let server = start(settings(fixture(catalog, refresh), None), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let mappings: v5::ProviderIntegrationsResult = ask(&mut client, "provider.integrations", location_scope("/project"), v5::ProviderIntegrationsRequest { query: query("/project", None) }).await;
-        assert_eq!(mappings.data.items.iter().map(|mapping| units(&mapping.provider_id)).collect::<Vec<_>>(), ["openai", "anthropic", "antigravity", "openrouter", "fixture", "unconnected"]);
+        assert_eq!(mappings.data.items.iter().map(|mapping| units(&mapping.provider_id)).collect::<Vec<_>>(), ["openai", "anthropic", "openrouter", "grok", "fixture", "unconnected"]);
         let _: v5::ProviderRefreshResult = ask(&mut client, "provider.refresh", location_scope("/project"), v5::ProviderRefreshRequest { query: query("/project", None) }).await;
         assert_eq!(refreshed.load(Ordering::SeqCst), 1);
         drop(client); server.shutdown().await.unwrap();

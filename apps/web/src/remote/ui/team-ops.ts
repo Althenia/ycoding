@@ -217,6 +217,7 @@ export function filterSubagents(
     if (task.projectID !== undefined && archive.archivedProjectIDs.has(task.projectID)) return false
     if (!matchesProject(task.projectID, filters.projectID)) return false
     if (!matchesMachine(task.machineID, filters.machineID)) return false
+    if (task.state === "paused") return filters.state === "all"
     return matchesState(isTaskRunning(task), filters.state)
   })
 }

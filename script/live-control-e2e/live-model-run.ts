@@ -1,3 +1,4 @@
+import { requireIsolatedMac } from "./isolation"
 import { mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { parseArgs } from "node:util"
@@ -136,4 +137,7 @@ async function main() {
   process.exit(verdict(target, ledger, result.outcome).pass ? 0 : 1)
 }
 
-if (import.meta.main) await main()
+if (import.meta.main) {
+  requireIsolatedMac()
+  await main()
+}

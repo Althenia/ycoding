@@ -1,8 +1,13 @@
 import { expect, test } from "bun:test"
 import { pillClearance, pillObstacles } from "./transcript-rail"
 
+test("subscription videos: the jump control stays clear of playback, activity and its attribution", () => {
+  for (const selector of [".video-result", ".video-result__status", ".transcript-message:has(.video-results) > .transcript-message__head"])
+    expect(pillObstacles.split(", ")).toContain(selector)
+})
+
 test("the jump control steps above every control it would cover, not only request actions", async () => {
-  for (const control of ["button", "a[href]", "input", "select", "textarea", "summary", ".request__actions", ".transcript-message__receipt"])
+  for (const control of ["button", "a[href]", "input", "select", "textarea", "summary", ".request__actions", ".transcript-message__receipt", ".image-result", ".image-result__status", ".transcript-message:has(.image-results) > .transcript-message__head"])
     expect(pillObstacles.split(", ")).toContain(control)
   expect(await Bun.file(new URL("./transcript-nav.tsx", import.meta.url)).text()).toContain("querySelectorAll<HTMLElement>(pillObstacles)")
 })

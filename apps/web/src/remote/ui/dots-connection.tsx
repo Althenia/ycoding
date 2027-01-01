@@ -6,7 +6,7 @@ import { dotsClient } from "../dots"
 import { describeOutcome } from "../outcome"
 import { remoteKeys } from "../queries"
 import { createRemoteQuery } from "../query"
-import { attachConfirmationValid, detachConfirmationValid, dotsConnectionView } from "../view-model"
+import { attachTargetValid, detachTargetValid, dotsConnectionView } from "../view-model"
 import type { RemoteDotsComputerTarget } from "@ycoding-ai/remote"
 import "./dots-connection.css"
 
@@ -39,8 +39,8 @@ export function DotsConnection(props: { readonly returnFocus: HTMLElement; reado
   createEffect(() => {
     const result = query()
     const current = { status: result.data, online: scope() !== undefined, error: result.isError ? result.error.message : undefined }
-    if (confirmingAttach() && !attachConfirmationValid({ ...current, target: attachTarget })) setConfirmingAttach(false)
-    if (confirmingDetach() && !detachConfirmationValid({ ...current, target: detachTarget })) setConfirmingDetach(false)
+    if (confirmingAttach() && !attachTargetValid({ ...current, target: attachTarget })) setConfirmingAttach(false)
+    if (confirmingDetach() && !detachTargetValid({ ...current, target: detachTarget })) setConfirmingDetach(false)
   })
   createEffect(() => {
     if (mutation()?.key !== JSON.stringify(key())) setMutation(undefined)
@@ -86,12 +86,16 @@ export function DotsConnection(props: { readonly returnFocus: HTMLElement; reado
     run((client) => client.set(!status.access.enabled, status.access.revision), "Dots access")
   }
   const attach = () => {
+    const result = query()
+    if (!confirmingAttach() || !view().canAttach || !attachTargetValid({ status: result.data, online: scope() !== undefined, error: result.isError ? result.error.message : undefined, target: attachTarget })) return
     setConfirmingAttach(false)
-    if (view().canAttach) run((client) => client.attach(attachTarget), "Dots computer")
+    run((client) => client.attach(attachTarget), "Dots computer")
   }
   const detach = () => {
+    const result = query()
+    if (!confirmingDetach() || !view().canDetach || !detachTargetValid({ status: result.data, online: scope() !== undefined, error: result.isError ? result.error.message : undefined, target: detachTarget })) return
     setConfirmingDetach(false)
-    if (view().canDetach) run((client) => client.detach(detachTarget), "Dots computer")
+    run((client) => client.detach(detachTarget), "Dots computer")
   }
   return <Portal><Modal label="Dots connection" class="overlay--dialog overlay--dots" returnFocus={props.returnFocus} onDismiss={() => setVisible(false)} onClose={props.onClose}>
     <div class="stack dots-connection" aria-busy={view().refreshing || mutation()?.pending === true}>
@@ -118,7 +122,7 @@ export function DotsConnection(props: { readonly returnFocus: HTMLElement; reado
       <Show when={view().executor?.label === "Not attached"}>
         <Show when={confirmingAttach()} fallback={<div><button type="button" class="button button--secondary" disabled={!view().canAttach} onClick={() => { attachTarget = query().data?.computer?.target; setConfirmingAttach(true) }}>{view().attachAction}</button></div>}>
           <div class="stack" role="group" aria-label="Confirm computer change">
-            <p class="field__hint">{view().attachConfirmation}</p>
+            <p class="field__hint">{view().attachScope} Continue?</p>
             <div class="dots-connection__actions">
               <button type="button" class="button button--primary" disabled={!view().canAttach} onClick={attach}>Use this computer</button>
               <button type="button" class="button button--secondary" onClick={() => setConfirmingAttach(false)}>Cancel</button>
@@ -129,7 +133,7 @@ export function DotsConnection(props: { readonly returnFocus: HTMLElement; reado
       <Show when={view().executor?.label === "Attached"}>
         <Show when={confirmingDetach()} fallback={<div><button type="button" class="button button--secondary" disabled={!view().canDetach} onClick={() => { detachTarget = query().data?.computer?.target; setConfirmingDetach(true) }}>{view().detachAction}</button></div>}>
           <div class="stack" role="group" aria-label="Confirm computer detachment">
-            <p class="field__hint">{view().detachConfirmation}</p>
+            <p class="field__hint">{view().detachScope} Continue?</p>
             <div class="dots-connection__actions">
               <button type="button" class="button button--primary" disabled={!view().canDetach} onClick={detach}>Detach this computer</button>
               <button type="button" class="button button--secondary" onClick={() => setConfirmingDetach(false)}>Cancel</button>

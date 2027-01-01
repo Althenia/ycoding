@@ -41,12 +41,27 @@ const until = async (page: Page, expression: string, label: string, attempts = 3
   throw new Error(`Timed out waiting for ${label}`)
 }
 
-const openMeeting = async (screen: number, width: number, height: number) => {
+const meetingScreens = { 23: "home", 24: "live", 25: "paused", 26: "ask", 27: "recap", 42: "sources", 113: "translation", 114: "empty" }
+type MeetingScreen = keyof typeof meetingScreens
+const meetingScroll = `document.querySelector('.meeting-page-host').closest('.workspace__scroll, .phone__scroll')`
+
+const numberedMeeting = async (page: Page, screen: MeetingScreen, width: number) => {
+  const shell = width < 768 ? ".phone .phone__scroll .phone__page[aria-busy=false]" : ".app--meetings .workspace__scroll"
+  const target = `${shell} .meeting-page-host[data-meeting-screen=${meetingScreens[screen]}] .meeting-surface[data-screen=${meetingScreens[screen]}]`
+  await until(page, `document.querySelector('${target}')?.checkVisibility()`, `meeting screen #${screen} at ${width}px`, 800)
+  expect(await page.evaluate(`[
+    location.hash, document.querySelectorAll('.meeting-page-host').length,
+    !!document.querySelector('${target}').closest('[inert]'), !!document.querySelector('${width < 768 ? ".app, .composer-resident" : ".phone"}')
+  ]`)).toEqual([`#screen/${screen}`, 1, false, false])
+  await page.evaluate(`document.fonts.ready.then(() => true)`)
+}
+
+const openMeeting = async (screen: MeetingScreen, width: number, height: number, record?: "silent") => {
   const page = await browser.openPage()
   await page.setViewport(width, height)
-  await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded#screen/${screen}`)
-  await until(page, `document.querySelector(".app--meetings .meeting-page-host") !== null`, `meeting screen #${screen}`, 800)
-  await page.evaluate(`document.fonts.ready.then(() => true)`)
+  await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded${record ? "&meetingRecord=silent" : ""}#screen/${screen}`)
+  await numberedMeeting(page, screen, width)
+  if (record) await until(page, `window.requestLog.some(row => row.operation === 'meeting.intelligence' && row.input.meeting_id === 'meeting_fixture') && document.querySelector('.meeting-empty-band')?.innerText.includes('No speech detected')`, "confirmed silent meeting")
   return page
 }
 
@@ -65,9 +80,9 @@ const decodeMeetingState = (value: unknown) => {
 
 const meetingState = (page: Page) => page.evaluate(`(() => {
   const host = document.querySelector(".meeting-page-host")
-  const composer = document.querySelector(".composer-resident")
+  const composer = document.querySelector(".composer-resident, .phone-compose")
   const led = document.querySelector(".meeting-led")
-  const scroll = document.querySelector(".workspace__scroll")
+  const scroll = ${meetingScroll}
   return {
     hostMaxInlineSize: getComputedStyle(host).maxInlineSize,
     composerDisplay: composer ? getComputedStyle(composer).display : "none",
@@ -75,7 +90,7 @@ const meetingState = (page: Page) => page.evaluate(`(() => {
     ledAnimationName: led ? getComputedStyle(led).animationName : "none",
     text: (host?.textContent ?? "").replace(/\\s+/g, " ").trim(),
     winOverflowX: document.documentElement.scrollWidth - window.innerWidth,
-    scrollOverflowX: scroll ? scroll.scrollWidth - scroll.clientWidth : 0,
+    scrollOverflowX: scroll.scrollWidth - scroll.clientWidth,
   }
 })()`, decodeMeetingState)
 
@@ -94,7 +109,7 @@ test("Idle transcript has no recording signal and fits wide, tablet and phone wi
       expect(await page.evaluate(`(() => {
         const grid = document.querySelector(".meeting-live-grid")
         const send = document.querySelector('.meeting-ask button[type="submit"]')
-        return [getComputedStyle(document.querySelector(".workspace__scroll")).padding,
+        return [getComputedStyle(${meetingScroll}).padding,
           grid.offsetHeight, getComputedStyle(grid).gridTemplateColumns.split(" ").length,
           send.offsetHeight === send.offsetWidth && parseFloat(getComputedStyle(send).borderRadius) >= send.offsetWidth / 2]
       })()`)).toEqual(["0px", width > 815 ? height - 313 : expect.any(Number), width > 815 ? 2 : 1, true])
@@ -343,9 +358,35 @@ test("An invalid link starts nothing; correcting it starts and joins once, then 
   }
 }, 45_000)
 
+for (const screen of [27, 114] as const) {
+  test(`#${screen} without a reported meeting offers recovery without inferring recording, silence or finalization`, async () => {
+    const page = await openMeeting(screen, 1363, 936)
+    try {
+      await until(page, `window.requestLog.some(row => row.operation === 'meeting.snapshot')`, "read the current meeting")
+      for (const width of [1363, 950, 816, 815, 768, 767, 375]) {
+        await page.setViewport(width, 816)
+        await numberedMeeting(page, screen, width)
+        const state = await meetingState(page)
+        expect(state.text).toContain("No meeting selected")
+        expect(state.text).not.toMatch(/MEETING ENDED|MEETING IN PROGRESS|No speech|No transcript was created|00:00|Export|Copy summary/)
+        expect(state.text).toContain("New meeting")
+        expect(state.text).toContain("Audio sources")
+        expect(state.winOverflowX).toBe(0)
+        expect(state.scrollOverflowX).toBe(0)
+        expect(await page.evaluate(`document.querySelectorAll('.meeting-page-host [aria-label="Rename meeting"], .meeting-led:not(.meeting-led--idle), .meeting-meter--moving').length`)).toBe(0)
+      }
+      await page.evaluate(`document.querySelector('.meeting-empty-actions button:first-child').focus()`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await until(page, `!!document.querySelector('.meeting-record-cta')`, "new meeting setup")
+      expect(await page.evaluate(`requestLog.filter(row => row.operation === 'meeting.intelligence')`)).toEqual([])
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+    } finally { await page.close() }
+  }, 45_000)
+}
+
 test("Meetings recap (#27) and translation (#113) render truthful states at wide, tablet and phone widths", async () => {
   for (const [width, height] of [[1363, 936], [950, 816], [375, 812]] as const) {
-    const recap = await openMeeting(27, width, height)
+    const recap = await openMeeting(27, width, height, "silent")
     try {
       const state = await meetingState(recap)
 
@@ -418,12 +459,13 @@ test("#23 ribbon follows motion changes and its controls fit the phone", async (
   }
 }, 30_000)
 
-for (const screen of [25, 26, 114]) {
+for (const screen of [25, 26, 114] as const) {
   test(`#${screen} navigation keeps controls available without joining or recording`, async () => {
-    const page = await openMeeting(screen, 1363, 936)
+    const page = await openMeeting(screen, 1363, 936, screen === 114 ? "silent" : undefined)
     try {
-      for (const [width, height] of [[1363, 936], [950, 816], [816, 816], [815, 816], [375, 812]] as const) {
+      for (const [width, height] of [[1363, 936], [950, 816], [816, 816], [815, 816], [768, 816], [767, 816], [375, 812]] as const) {
         await page.setViewport(width, height)
+        await numberedMeeting(page, screen, width)
         expect(await page.evaluate(`document.querySelector('.meeting-page-host').scrollWidth <= document.querySelector('.meeting-page-host').clientWidth`)).toBe(true)
         expect(await page.evaluate(`document.querySelectorAll('.meeting-led:not(.meeting-led--idle), .meeting-meter--moving').length`)).toBe(0)
         if (screen === 25) expect(await page.evaluate(`document.querySelector('.meeting-page-host').innerText`)).toContain("Start a meeting to pause")
@@ -448,6 +490,7 @@ const engineeringPage = async (page: Page, flags = "", width = 1363) => {
   else await page.setViewport(width, 936)
   await page.setReducedMotion(true)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded&engineering=1&theme=${width < 768 ? "light" : "dark"}&${flags}#screen/23`)
+  await numberedMeeting(page, 23, width)
   await until(page, `!!document.querySelector('.meeting-recent') && !!window.engineeringFixture`, "project history", 800)
 }
 const button = (text: string) => `Array.from(document.querySelectorAll('.engineering button, .engineering-import button, .meeting-bar button, .meeting-recent button')).find(b => b.innerText.trim() === ${JSON.stringify(text)})`
@@ -583,11 +626,34 @@ const tap = async (page: Page, expression: string) => {
   await page.touch("touchStart", decodeNumber(point.x), decodeNumber(point.y))
   await page.touch("touchEnd")
 }
-const mediaReview = async (page: Page, width: number) => {
-  await engineeringPage(page, width < 768 ? "meetingMedia&macWave" : "meetingMedia", width)
+
+test("#24 the read-only question has a 44px phone target and a blank tap sends nothing", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setMobileViewport(375, 812)
+    await page.setReducedMotion(true)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded#screen/24`)
+    await numberedMeeting(page, 24, 375)
+    const send = `document.querySelector('.meeting-ask button[type=submit][aria-label="Send read-only question"]')`
+    expect(await page.evaluate(`[matchMedia('(pointer:coarse)').matches, document.querySelector('.meeting-ask input').value, ${send}.disabled]`)).toEqual([true, "", false])
+    await page.evaluate(`window.questionSubmits = 0; ${send}.form.addEventListener('submit', event => { if (event.isTrusted && event.submitter === ${send}) questionSubmits++ })`)
+    await tap(page, send)
+    await until(page, `window.questionSubmits === 1`, "one read-only form submission")
+    await settledReader(page)
+    expect(await page.evaluate(`(() => {
+      const button = ${send}, box = button.getBoundingClientRect()
+      return [[-21,0],[21,0],[0,-21],[0,21]].every(([dx,dy]) => button.contains(document.elementFromPoint(box.left + box.width/2 + dx, box.top + box.height/2 + dy)))
+    })()`)).toBe(true)
+    expect(await page.evaluate(`[location.hash, window.questionSubmits, !!document.querySelector('.meeting-answer'), window.remoteMutationReport()]`)).toEqual(["#screen/24", 1, false, []])
+  } finally { await page.close() }
+}, 30000)
+
+const mediaReview = async (page: Page, width: number, flags = "") => {
+  await engineeringPage(page, ["meetingMedia", width < 768 && "macWave", flags].filter(Boolean).join("&"), width)
   await openEngineering(page)
   await pick(page, 0)
-  await until(page, `!!${button("Get clip")} && !!${button("Get frame")} && !!${button("All moments")}`, "media choices")
+  await until(page, `!!document.querySelector('.engineering[aria-busy=false] .engineering-finding[aria-pressed=true]') && !!${button("Get clip")} && !!${button("Get frame")} && !!${button("All moments")}`, "media choices for selected finding")
+  await settledReader(page)
   await page.evaluate(`(() => {
     const counts = window.mediaCounts = {created:0, released:0, played:0}
     const create = URL.createObjectURL, release = URL.revokeObjectURL
@@ -598,6 +664,30 @@ const mediaReview = async (page: Page, width: number) => {
   expect(await page.evaluate(revisions)).toEqual([])
   expect(await page.evaluate(`Array.from(document.querySelectorAll('article.engineering-source')).map(row => Array.from(row.querySelectorAll('button')).map(button => button.innerText.trim()))`)).toEqual([["Correct", "Get clip"], ["Correct", "Get frame"], ["Correct"]])
 }
+
+test("Meeting preview: switching computers on the phone releases the frame and never sends private evidence to the new workspace", async () => {
+  const page = await browser.openPage()
+  try {
+    await mediaReview(page, 375, "machines=distinct")
+    await fill(page, ".engineering-question input", "Private Studio question")
+    await tap(page, button("Get frame"))
+    await until(page, `${mediaRegion}?.querySelector('img')?.naturalWidth === 640`, "verified frame on Studio Mac")
+    const scope = `[providerAuthState().activeDeviceID, providerAuthState().selectedWorkspaceID]`
+    expect(await page.evaluate(scope)).toEqual(["dev_studio", "workspace_fixture"])
+    expect(await page.evaluate(`document.querySelector('.engineering-question input').value`)).toBe("Private Studio question")
+    expect(await page.evaluate(mediaCounts)).toEqual({ created: 1, released: 0, played: 0 })
+    await page.evaluate(`window.remoteConnect('dev_laptop')`)
+    await until(page, `providerAuthState().activeDeviceID === 'dev_laptop' && providerAuthState().transport.kind === 'open' && providerAuthState().selectedWorkspaceID === 'workspace_laptop'`, "different computer and workspace")
+    await settledReader(page)
+    expect(await page.evaluate(`!!document.querySelector('.engineering, .engineering-preview, [aria-label="Linked meeting"]')`)).toBe(false)
+    expect(await page.evaluate(`document.body.innerText`)).not.toMatch(/data_date|Private Studio question/)
+    expect(await page.evaluate(`JSON.stringify([localStorage, sessionStorage, window.requestLog]).includes('Private Studio question')`)).toBe(false)
+    expect(await page.evaluate(mediaCounts)).toEqual({ created: 1, released: 1, played: 0 })
+    expect(await page.evaluate(`window.remoteDeviceRequests.filter(r => r.operation === 'meeting.revise').map(r => r.deviceID)`)).toEqual(["dev_studio"])
+    expect(await page.evaluate(`window.remoteDeviceRequests.filter(r => r.deviceID === 'dev_laptop' && ['meeting.intelligence','meeting.review'].includes(r.operation))`)).toEqual([])
+    expect(await page.evaluate(revisions)).toEqual(["frame"])
+  } finally { await page.close() }
+}, 30000)
 
 for (const width of [1363, 375]) test(`Meeting preview: one verified item, explicit playback, focus return and no persistent media at ${width}px`, async () => {
   const page = await browser.openPage()
@@ -810,7 +900,7 @@ test("Meeting audience: touch and keyboard choose a visible private participant,
     await until(page, `${picker}.matches(':open')`, "picker opened")
     expect(await page.evaluate(`Array.from(${picker}.options).filter(o=>!o.disabled).map(o=>o.value)`)).toEqual(["private"])
     await page.pressEscape()
-    await until(page, `!${picker}.matches(':open')`, "dismissed without selection")
+    await until(page, `${picker}?.matches(':open') === false`, "dismissed without selection, still on Meeting home")
     expect(await page.evaluate(`[document.activeElement===${picker},${picker}.value,document.querySelector('.meeting-record-cta').disabled,${meetingMutations}]`)).toEqual([true, "when-addressed", true, []])
     await page.pressKey("Enter", "Enter", 13, "\r")
     await until(page, `${picker}.matches(':open')`, "keyboard picker opened")
@@ -992,9 +1082,17 @@ for (const width of [375, 1363]) test(`Engineering review: previous work opens s
       await page.evaluate(`${button("Open previous work")}.focus()`)
       await page.pressKey("Enter", "Enter", 13, "\r")
     }
-    await until(page, `providerAuthState().view?.id==='ses_linked' && !!document.querySelector('.composer-resident textarea')`, "original work Session")
-    await press(page, "Back to meeting")
+    const editor = width < 768 ? '.phone[data-phone-screen="focus"] .phone-compose textarea[aria-label="Message YCoding"]' : '.composer-resident textarea'
+    await until(page, `providerAuthState().view?.id==='ses_linked' && !!document.querySelector('${editor}')?.getClientRects().length`, "original work Session")
+    expect(await page.evaluate(`[new URLSearchParams(location.search).get('session_id'), providerAuthState().activeSessionID, !!document.querySelector('.meeting-page-host')]`)).toEqual(["ses_linked", "ses_linked", false])
+    if (width < 768) {
+      const back = `[...document.querySelectorAll('.phone button')].find(b => (b.ariaLabel || b.innerText.trim()) === 'Back to meeting')`
+      await until(page, `${back}?.disabled === false`, "phone return from linked work")
+      await tap(page, back)
+    } else await press(page, "Back to meeting")
     await until(page, `!!${button("Open previous work")}`, "previous work after returning")
+    expect(await page.evaluate(`document.querySelector('.meeting-page-host[data-meeting-screen=recap] .engineering-finding[aria-pressed=true]')?.innerText`)).toContain("Validate time zones")
+    expect(await page.evaluate(`[...document.querySelectorAll('article.engineering-source p:first-of-type')].map(p=>p.innerText)`)).toEqual(["เพิ่ม tests for invalid timezone"])
     expect(await page.evaluate(`document.querySelector('.engineering-question input').value`)).toBe("Keep the new scope")
     expect(await page.evaluate(revisions)).toEqual(["confirm", "draft"])
     await page.evaluate(`engineeringFixture.unknown('draft')`)
@@ -1062,6 +1160,8 @@ test("Engineering recovery: explicit refresh, one reviewed draft, linked Session
     expect(await page.evaluate(`document.querySelector('.engineering').innerText`)).toMatch(/Shell exit 1[\s\S]*src\/api.ts/)
     for (const width of [1363, 375, 320]) {
       if (width < 768) await page.setMobileViewport(width, 812)
+      const shell = width < 768 ? ".phone[data-phone-screen=recap]" : ".app--meetings"
+      await until(page, `!!document.querySelector('${shell} [data-meeting-screen=recap] .engineering[aria-busy=false] .engineering-finding[aria-pressed=true]')`, `reviewed finding retained at ${width}px`)
       await settledReader(page)
       const changes = `document.querySelector('[role="region"][aria-label="Linked work changes"] pre')`
       expect(await page.evaluate(`${changes}?.textContent`)).toBe(`src/api.ts\n@@ -4 +4 @@\n-  data_date: string\n+  data_date?: string\n+  const note = "<button>Do not run</button>"\n+  // ${"timezone_".repeat(12)}`)
@@ -1091,21 +1191,56 @@ for (const width of [1363, 375]) test(`Engineering reader: restore paged moment,
     await fill(page, "article textarea", "private correction")
     await page.evaluate(`const field=document.querySelector('article textarea'); field.focus(); field.setSelectionRange(3,7); field.scrollIntoView({block:'center'})`)
     await settledReader(page)
-    const position = `(() => {const row=${anchor}, field=row?.querySelector('textarea'); return [Math.round(row?.getBoundingClientRect().top ?? -1),field?.value,field?.selectionStart,field?.selectionEnd,document.activeElement===field]})()`
+    const position = `(() => {
+      const row = ${anchor}, field = row.querySelector('textarea'), box = field.getBoundingClientRect()
+      const top = row.getBoundingClientRect().top, pane = row.closest('section').getBoundingClientRect()
+      const outer = ${meetingScroll}.getBoundingClientRect()
+      return { moment: JSON.parse(row.dataset.moment), top: Math.round(top),
+        inPage: Math.round(top - outer.top), inPane: Math.round(top - pane.top),
+        selection: [field.value, field.selectionStart, field.selectionEnd, document.activeElement === field],
+        visible: box.top >= Math.max(outer.top, pane.top) && box.bottom <= Math.min(outer.bottom, pane.bottom) &&
+          document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === field }
+    })()`
     const before = await page.evaluate(position)
-    expect(before).toEqual([expect.any(Number), "private correction", 3, 7, true])
-    const reads = `window.requestLog.filter(row => row.operation === 'meeting.review').length`
-    await page.evaluate(`window.readsBefore = ${reads}; remoteDisconnect()`)
-    await until(page, `${reads} > window.readsBefore && !!${anchor}?.querySelector('textarea') && ${button("Refresh")}?.disabled === false`, "restored paged correction")
+    expect(before).toEqual({ moment: ["line-42", "source-A", "ev_42", "4", "1"], top: expect.any(Number), inPage: expect.any(Number), inPane: expect.any(Number), selection: ["private correction", 3, 7, true], visible: true })
+    const reads = `window.requestLog.filter(row => row.operation === 'meeting.review' && row.input?.meeting_id === 'meeting_fixture').map(row => row.input.cursor ?? 'initial')`
+    expect(await page.evaluate(reads)).toEqual(["initial", "more"])
+    await page.evaluate(`remoteDisconnect()`)
+    await until(page, `${reads}.length >= 4 && !!${anchor}?.querySelector('textarea') && ${button("Refresh")}?.disabled === false`, "restored paged correction")
     await settledReader(page)
+    expect(await page.evaluate(reads)).toEqual(["initial", "more", "initial", "more"])
     expect(await page.evaluate(position)).toEqual(before)
     await page.evaluate(`document.querySelector('button[aria-label="Back to meetings"]').click()`)
     await openEngineering(page)
     await until(page, `!!${anchor}?.querySelector('textarea')`, "reopened correction")
     await settledReader(page)
+    expect(await page.evaluate(reads)).toEqual(["initial", "more", "initial", "more", "initial", "more"])
     expect(await page.evaluate(position)).toEqual(before)
     expect(await page.evaluate(`JSON.stringify([localStorage,sessionStorage]).includes('private correction')`)).toBe(false)
     expect(await page.evaluate(revisions)).toEqual([])
+  } finally { await page.close() }
+}, 30000)
+
+for (const session of ["ses_child", "ses_archived"]) test(`Engineering authority: the phone cannot borrow a root Session for import or media from ${session}`, async () => {
+  const page = await browser.openPage()
+  try {
+    await engineeringPage(page, `meetingMedia&session_id=${session}`, 375)
+    await until(page, `providerAuthState().view?.id === '${session}'`, "non-authorizing Session selected")
+    const selected = `providerAuthState().selectedSessionInfo`
+    expect(await page.evaluate(`[${selected}.id, ${selected}.parentID ?? null, ${selected}.archived]`)).toEqual([session, session === "ses_child" ? "ses_fixture" : null, session === "ses_archived"])
+    await press(page, "Import recording")
+    await fill(page, ".engineering-import input", "yminutes://fixture/meeting/package")
+    expect(await page.evaluate(`document.querySelector('.engineering-import .field__hint').innerText`)).toContain("Open a Session in this project")
+    expect(await page.evaluate(`${button("Open package")}.disabled`)).toBe(true)
+    await page.evaluate(`document.querySelector('.engineering-import form').requestSubmit()`)
+    await openEngineering(page)
+    await pick(page, 0)
+    await until(page, `!!${button("All moments")} && !!${button("Get frame")}`, "saved text and media controls")
+    expect(await page.evaluate(`document.querySelector('.engineering-pair').innerText`)).toContain("ไม่บังคับ data_date")
+    expect(await page.evaluate(`[${button("Get clip")}.disabled, ${button("Get frame")}.disabled]`)).toEqual([true, true])
+    await page.evaluate(`${button("Get clip")}.click(); ${button("Get frame")}.click()`)
+    await settledReader(page)
+    expect(await page.evaluate(`[providerAuthState().activeSessionID, !!${mediaRegion}, ${meetingMutations}]`)).toEqual([session, false, []])
   } finally { await page.close() }
 }, 30000)
 
@@ -1113,13 +1248,17 @@ test("Engineering import: require a file provider, open the returned ID beyond p
   const page = await browser.openPage()
   try {
     await engineeringPage(page, "olderImport", 375)
+    expect(await page.evaluate(`document.querySelector('.engineering-import .meeting-meta').innerText`)).toMatch(/^ycoding · Studio Mac$/i)
     await press(page, "Import recording")
     expect(await page.evaluate(`document.querySelector('.engineering-import').innerText`)).toContain("Start passive capture on the runtime computer in Desktop or the terminal.")
     await fill(page, ".engineering-import input", "recordings/review.mp4")
     expect(await page.evaluate(`document.querySelector('.engineering-import button[type=submit]').disabled`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.engineering-import .field__hint').innerText`)).toBe("Choose a provider for this recording.")
+    expect(await page.evaluate(meetingMutations)).toEqual([])
     await fill(page, ".engineering-import select", "google")
     await press(page, "Import with YMinutes")
     await until(page, `document.querySelector('.meeting-head h1')?.innerText.includes('เขตเวลา') && document.querySelectorAll('.engineering-finding').length === 2`, "direct review")
+    expect(await page.evaluate(`${meetingMutations}[0].input`)).toEqual({ action: "import", session_id: "ses_fixture", path: "recordings/review.mp4", provider: "google", request_id: expect.any(String) })
     expect(await page.evaluate(revisions)).toEqual(["import"])
   } finally { await page.close() }
 }, 25000)
@@ -1162,6 +1301,7 @@ for (const theme of ["light", "dark"] as const) for (const width of [1363, 375])
       await page.setViewport(width, width > 768 ? 936 : 812)
       await page.setReducedMotion(true)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded&engineering=1&theme=${theme}#screen/23`)
+      await numberedMeeting(page, 23, width)
       await until(page, `document.querySelector('.meeting-recent__row')?.innerText.includes('YMinutes')`, "project recording")
       await capture("home")
       await click("Import recording")
@@ -1169,6 +1309,7 @@ for (const theme of ["light", "dark"] as const) for (const width of [1363, 375])
       await until(page, `document.querySelector('.engineering-import button[type="submit"]:enabled') !== null`, "enabled package import")
       await click("Open package")
       await until(page, `document.querySelectorAll('.engineering-finding').length === 2`, "private findings")
+      expect(await page.evaluate(`${meetingMutations}[0].input`)).toEqual({ action: "import", session_id: "ses_fixture", package: "yminutes://fixture/meeting/package", request_id: expect.any(String) })
       await page.evaluate(`document.querySelector('.engineering').scrollIntoView({block:'start'}); document.querySelector('.engineering-finding').click()`)
       await until(page, `document.querySelectorAll('.engineering-source article, article.engineering-source').length === 3`, "only cited evidence")
       expect(await page.evaluate(`document.querySelector('.engineering-pair').innerText`)).toContain("ไม่บังคับ data_date")

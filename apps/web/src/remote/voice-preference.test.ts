@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { voiceCatalog } from "@ycoding-ai/remote"
-import { clampVoicePreferences, createVoiceDisclosureGate, defaultVoicePreferences, readVoicePreferences, saveVoicePreferences, sampleLine, stepSpeed, voiceCheckingIssue, voiceChatPlan, voiceGate, voiceRoute, voiceSelection, voiceSummaries, voiceUnreadable, voiceUnreadableIssue, type VoiceReadiness } from "./voice-preference"
+import { availableVoiceSources, clampVoicePreferences, createVoiceDisclosureGate, defaultVoicePreferences, readVoicePreferences, saveVoicePreferences, sampleLine, stepSpeed, voiceCheckingIssue, voiceChatPlan, voiceGate, voiceRoute, voiceSelection, voiceSummaries, voiceUnreadable, voiceUnreadableIssue, type VoiceReadiness } from "./voice-preference"
 
 const memory = (entries: Record<string, string> = {}) => ({
   values: new Map(Object.entries(entries)),
@@ -38,6 +38,14 @@ test("invalid stored fields fall back one at a time without discarding valid cho
   expect(read.speed).toBe(100)
   expect(read.locale).toBe("en")
   expect(read.voices).toEqual({ geminiLive: "Kore", openaiRealtime: "cedar", device: "" })
+})
+
+test("a malformed stored voice list does not discard the saved provider or its account", () => {
+  const saved = { version: 2, provider: "openaiRealtime", routeToken: "a".repeat(64), locale: "th" }
+  for (const voices of [null, "cedar", ["cedar"], 3]) {
+    const storage = memory({ "ycoding.voice.v2:runtime": JSON.stringify({ ...saved, voices }) })
+    expect(readVoicePreferences(storage, "runtime")).toMatchObject({ ...saved, source: "openaiRealtime", voices: defaultVoicePreferences.voices })
+  }
 })
 
 test("speaking speed moves in 0.05× steps and stays within 0.75×–1.30×", () => {
@@ -142,6 +150,49 @@ test("clampVoicePreferences restricts cloud selections to the server-configured 
   expect(clampVoicePreferences(deviceDraft, googleReadiness)).toMatchObject({ source: "device", chat: "geminiLive", provider: "geminiLive" })
   const alreadyAligned = { ...defaultVoicePreferences, source: "device" as const, chat: "device" as const, provider: "geminiLive" as const }
   expect(clampVoicePreferences(alreadyAligned, googleReadiness)).toBe(alreadyAligned)
+})
+
+test("an empty voice directory keeps the browser default but offers no cloud service", () => {
+  const storage = memory()
+  const draft = readVoicePreferences(storage)
+  const empty = { ...readyOpenai, ready: false, configured: false, voiceRoutes: { choices: [] } }
+  expect(clampVoicePreferences(draft, readyOpenai).source).toBe("openaiRealtime")
+  expect(availableVoiceSources(empty).map(choice => choice.id)).toEqual(["device"])
+  expect(clampVoicePreferences(draft, empty)).toBe(draft)
+  expect(draft.source).toBe("geminiLive")
+  expect(voiceChatPlan(draft, undefined, empty).kind).toBe("disabled")
+  expect(storage.values.size).toBe(0)
+})
+
+test("a voice directory never substitutes another provider for a saved source or a separate chat choice", () => {
+  const saved = readVoicePreferences(memory({ "ycoding.voice.provider": "openaiRealtime" }))
+  const google = { provider: "google", model: "Live", label: "Studio", token: "a".repeat(64), selected: true } as const
+  const directory = { ...readyGoogle, voiceRoutes: { choices: [google] } }
+  for (const draft of [saved, { ...saved, source: "device" as const }]) {
+    const result = clampVoicePreferences(draft, directory)
+    expect(result).toBe(draft)
+    expect(voiceChatPlan(result, undefined, directory).kind).toBe("disabled")
+  }
+  expect(clampVoicePreferences(saved, { ...directory, voiceRoutes: { choices: [] } })).toBe(saved)
+  expect(clampVoicePreferences(saved, readyGoogle).source).toBe("geminiLive")
+})
+
+test("a voice directory binds only a unique selected account of the chosen source and never replaces a stale token", () => {
+  const account = { provider: "google", model: "Live", label: "Studio", token: "a".repeat(64), selected: true } as const
+  const other = { ...account, token: "b".repeat(64) }
+  const current = { ...readyGoogle, voiceRoutes: { choices: [account] } }
+  const draft = clampVoicePreferences(defaultVoicePreferences, current)
+  expect(draft).toEqual({ ...defaultVoicePreferences, routeToken: account.token })
+  expect(clampVoicePreferences(draft, current)).toBe(draft)
+  const replaced = { ...readyGoogle, voiceRoutes: { choices: [other] } }
+  expect(clampVoicePreferences(draft, replaced)).toBe(draft)
+  expect(voiceChatPlan(draft, undefined, replaced).kind).toBe("disabled")
+  expect(voiceChatPlan(draft, undefined, current)).toMatchObject({ kind: "cloud", routeToken: account.token })
+  for (const choices of [[{ ...account, selected: false }], [account, other]]) {
+    const ambiguous = { ...readyGoogle, voiceRoutes: { choices } }
+    expect(clampVoicePreferences(defaultVoicePreferences, ambiguous)).toBe(defaultVoicePreferences)
+    expect(voiceChatPlan(defaultVoicePreferences, undefined, ambiguous).kind).toBe("disabled")
+  }
 })
 
 test("saved voice routes use the exact advertised account for chat and reject a stale reference without legacy fallback", () => {

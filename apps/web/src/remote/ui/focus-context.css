@@ -105,12 +105,19 @@
   outline-offset: 2px;
 }
 
+.focus-context :is(.focus-disclosure, .focus-context__turn-back) {
+  min-block-size: var(--yc-control-h-dense);
+}
+
+.focus-context :is(.focus-disclosure, .focus-context__turn-back, .focus-context__breakdown-row) {
+  scroll-margin-block-start: calc(2 * var(--yc-control-h-dense) + var(--yc-space-1));
+}
+
 .focus-context .focus-disclosure {
   display: flex;
   justify-content: space-between;
   align-items: center;
   inline-size: 100%;
-  min-block-size: var(--yc-space-7);
   color: var(--yc-ink);
   font-size: var(--yc-size-xs);
   font-weight: var(--yc-weight-medium);
@@ -249,7 +256,6 @@
 
 .focus-context .focus-context__turn-back {
   flex: none;
-  min-block-size: var(--yc-space-7);
   padding-inline: var(--yc-space-2);
   border: var(--yc-border-width) solid var(--yc-line-divider);
   border-radius: var(--yc-radius-detail);
@@ -597,7 +603,7 @@
   color: var(--yc-ink);
   font-size: var(--yc-size-xs);
   text-align: start;
-  scroll-margin-block: var(--yc-space-4);
+  scroll-margin-block-end: var(--yc-space-4);
 }
 
 .focus-context__breakdown-row:hover {
@@ -732,7 +738,8 @@
 }
 
 @media (max-width: 767px), (pointer: coarse) {
-  .focus-context :where(button, a) {
+  .focus-context :where(button, a),
+  .focus-context .focus-context__breakdown-row {
     min-block-size: var(--yc-hit-min);
   }
 }

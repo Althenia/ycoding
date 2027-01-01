@@ -19,7 +19,7 @@ import {
   type RecoveryInput,
 } from "./component-states-model"
 import { SCREEN_GROUPS } from "./screen-index-model"
-import { suiteEntryIcon } from "./screen-index"
+import { revealSuiteRailEntry, suiteEntryIcon } from "./screen-index"
 import "./component-states.css"
 
 export type ComponentStatePanelProps = {
@@ -109,22 +109,76 @@ export function createDensityPreferenceActions(adapter: {
   }
 }
 
-const exampleRecoveryStates = ["Loading", "Empty", "Offline", "Stale", "Error", "Ready"] as const
-const exampleRecoveryText: Readonly<Record<(typeof exampleRecoveryStates)[number], string>> = {
-  Loading: "Reading the latest snapshot.",
-  Empty: "Nothing to show yet.",
-  Offline: "The machine is offline. Last loaded values stay visible.",
-  Stale: "Showing older values until the machine answers.",
-  Error: "The read failed. Retry to ask again.",
-  Ready: "Up to date.",
-}
-const exampleComposerStates = ["Empty", "Attached", "Steer", "Failed", "Sent"] as const
-const exampleComposerText: Readonly<Record<(typeof exampleComposerStates)[number], string>> = {
-  Empty: "Ready to send",
-  Attached: "One file attached: notes.md",
-  Steer: "Steering active work",
-  Failed: "Delivery failed. The draft is kept.",
-  Sent: "Sent",
+export function MotionSpecimen(props: Pick<ComponentStatePanelProps, "onOpenAppearance" | "onOpenVoiceSettings"> & {
+  readonly phone?: boolean
+  readonly contextUsed?: number
+  readonly contextLimit?: number
+}) {
+  const [prefersReduced, setPrefersReduced] = createSignal(typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+  const motion = createMemo(() => describeMotionState({
+    prefersReducedMotion: prefersReduced(),
+    datasetMotion: typeof document === "undefined" ? undefined : document.documentElement.dataset.motion,
+    contextUsed: props.contextUsed,
+    contextLimit: props.contextLimit,
+  }))
+  onMount(() => {
+    const query = window.matchMedia("(prefers-reduced-motion: reduce)")
+    const sync = () => setPrefersReduced(query.matches)
+    query.addEventListener("change", sync)
+    onCleanup(() => query.removeEventListener("change", sync))
+  })
+  return <div class="component-state__stack">
+    <div class="component-state__swatches" aria-label="Status color tokens">
+      <For each={STATUS_COLOR_TOKENS}>
+        {(item) => (
+          <div class="component-state__swatch" data-tone={item.label}>
+            <span class="component-state__swatch-bar" aria-hidden="true" />
+            <span class="component-state__swatch-label">{item.label}</span>
+          </div>
+        )}
+      </For>
+    </div>
+    <div class="component-state__surface">
+      <span class="component-state__kicker">{props.phone ? "Monospace" : "JETBRAINS MONO"} · {motion().motionLabel}</span>
+      <div class="component-state__specimen-sans">{props.phone ? "System · Heading" : "Geist · Heading"}</div>
+      <p class="component-state__status">Text stays clear as the workspace updates.</p>
+      <div class="component-state__meter">
+        <div
+          class="component-state__wave"
+          role="img"
+          aria-label="Motion illustration (no live audio)"
+          data-motion={motion().reduced ? "off" : "on"}
+          data-source="illustration"
+          data-audio="none"
+        >
+          <For each={COMPONENT_WAVE_BARS}>
+            {(height, index) => (
+              <i style={{ "--bar-h": `${height}%`, "--bar-i": String(index()) }} />
+            )}
+          </For>
+        </div>
+        <Show when={motion().progressPercent !== undefined}>
+          <div class="component-state__progress" role="progressbar" aria-label="Live context usage" aria-valuemin={0} aria-valuemax={100} aria-valuenow={motion().progressPercent}>
+            <span class="component-state__progress-fill" style={{ "inline-size": `${motion().progressPercent}%` }} />
+          </div>
+        </Show>
+        <div class="component-state__meter-meta">
+          <span class="component-state__specimen-mono">Context: {motion().progressLabel}</span>
+          <span class="component-state__specimen-mono">Motion illustration · {motion().motionLabel} · No audio</span>
+        </div>
+      </div>
+    </div>
+    <div class="component-state__row">
+      <button type="button" class="button button--secondary" onClick={props.onOpenAppearance}>
+        Motion preferences
+      </button>
+      <details class="component-state__more"><summary>More</summary>
+      <button type="button" class="button button--ghost" onClick={props.onOpenVoiceSettings}>
+        Voice &amp; audio
+      </button>
+      </details>
+    </div>
+  </div>
 }
 
 export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Element {
@@ -133,12 +187,12 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
   const [overlay, setOverlay] = createSignal<{ readonly kind: "dialog" | "sheet"; readonly id: number }>()
   const [densityFeedback, setDensityFeedback] = createSignal<DensityFeedback>()
   let overlaySeq = 0
-  const [exampleProgress, setExampleProgress] = createSignal<number>()
-  const [exampleRecovery, setExampleRecovery] = createSignal<(typeof exampleRecoveryStates)[number]>("Loading")
-  const [exampleComposer, setExampleComposer] = createSignal<(typeof exampleComposerStates)[number]>("Empty")
   const [notice, setNotice] = createSignal<string>()
-  const [autoSave, setAutoSave] = createSignal(true)
-  const [volume, setVolume] = createSignal(50)
+  const saveDisplay = (change: Partial<WorkspaceDisplay>) => {
+    const saved = updateWorkspaceDisplay(change)
+    setNotice(saved ? undefined : "This browser couldn’t save the display setting. Check site storage and try again.")
+    return saved
+  }
   const densityActions = createDensityPreferenceActions({
     read: () => workspaceDisplay().density,
     update: (density) => updateWorkspaceDisplay({ density }),
@@ -147,12 +201,21 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
   const accentOptions = accentKeys.map((name) => ({ value: name, label: name }))
   const sizeIndex = createMemo(() => Math.max(0, COMPONENT_TEXT_SIZES.indexOf(workspaceDisplay().size)))
   const canUndoDensity = createMemo(() => canUndoDensityFeedback(densityFeedback(), workspaceDisplay().density))
-  const [prefersReduced, setPrefersReduced] = createSignal(
-    typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches,
-  )
   let overlayReturn: HTMLElement | undefined
   let closeOverlayModal: (() => void) | undefined
   let panelRef: HTMLElement | undefined
+  let rail: HTMLElement | undefined
+
+  const revealPage = () => {
+    if (rail?.clientHeight) revealSuiteRailEntry(rail, rail.querySelector<HTMLElement>('[aria-current="page"]'))
+  }
+  createEffect(on([() => props.screen, navQuery], revealPage))
+  onMount(() => {
+    if (!rail) return
+    const resize = new ResizeObserver(revealPage)
+    resize.observe(rail)
+    onCleanup(() => resize.disconnect())
+  })
 
   const info = createMemo(() => componentStateByNumber(props.screen))
   const filteredGroups = createMemo(() => {
@@ -179,12 +242,6 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
     connected: props.recovery.transportKind === "open" && props.recovery.connectionKind === "connected",
     heldSend: props.heldSend,
   }))
-  const motion = createMemo(() => describeMotionState({
-    prefersReducedMotion: prefersReduced(),
-    datasetMotion: typeof document === "undefined" ? undefined : document.documentElement.dataset.motion,
-    contextUsed: props.recovery.contextUsed,
-    contextLimit: props.recovery.contextLimit,
-  }))
 
   createEffect(on(() => props.screen, (next) => {
     setJumpValue(String(next))
@@ -204,13 +261,6 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
     setOverlay(undefined)
   }, { defer: true }))
 
-  onMount(() => {
-    const query = window.matchMedia("(prefers-reduced-motion: reduce)")
-    const sync = () => setPrefersReduced(query.matches)
-    query.addEventListener("change", sync)
-    onCleanup(() => query.removeEventListener("change", sync))
-  })
-
   const openOverlay = (kind: "dialog" | "sheet", trigger: HTMLButtonElement) => {
     overlayReturn = trigger
     overlaySeq += 1
@@ -218,7 +268,7 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
   }
 
   const handlePanelKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || overlay() !== undefined) return
+    if (event.defaultPrevented || event.isComposing || event.key !== "Escape" || overlay() !== undefined) return
     if (document.querySelector("dialog[open]") !== null) return
     event.preventDefault()
     event.stopPropagation()
@@ -253,7 +303,7 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
             onInput={(event) => setNavQuery(event.currentTarget.value)}
           />
         </div>
-        <nav class="component-state__rail-nav" aria-label="Page directory">
+        <nav ref={rail} class="component-state__rail-nav" aria-label="Page directory">
           <For each={filteredGroups()}>
             {(group) => (
               <div class="component-state__rail-group">
@@ -306,20 +356,6 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
         <Show when={props.screen === 135} fallback={<div class="component-state__surface">
       <Switch>
         <Match when={props.screen === 130}>
-          <h2 class="component-state__subhead">Actions</h2>
-          <div class="component-state__row">
-            <button type="button" class="button button--primary" onClick={() => setNotice("Continued.")}>Continue</button>
-            <button type="button" class="button button--secondary" onClick={() => setNotice("Cancelled.")}>Cancel</button>
-            <button type="button" class="button button--danger" onClick={() => setNotice("Nothing was deleted.")}>Delete</button>
-            <button type="button" class="button button--secondary" disabled>Disabled</button>
-          </div>
-          <div class="component-state__row">
-            <button type="button" class="button button--secondary" onClick={(event) => openOverlay("dialog", event.currentTarget)}>Open dialog</button>
-            <button type="button" class="button button--secondary" onClick={props.onOpenVoiceSettings}><Icon name="audio-lines" size={16} />Play cue</button>
-            <button type="button" class="button button--secondary" onClick={() => { setNotice("Work started."); props.onFocusComposer() }}>Start work</button>
-          </div>
-          <p class="component-state__status" role="status">{notice() ?? "Select an action to see feedback."}</p>
-          <details class="component-state__more"><summary>More</summary>
           <div class="component-state__row">
             <button type="button" class="button button--primary" onClick={props.onOpenScreenIndex}>
               Screen index
@@ -345,7 +381,7 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
               Density: {workspaceDisplay().density}
             </button>
             <Show when={props.running}>
-              <button type="button" class="button button--secondary" aria-busy="true" onClick={props.onFocusComposer}>
+              <button type="button" class="button button--secondary" aria-busy="true" onClick={() => props.onSelectScreen(134)}>
                 Working…
               </button>
             </Show>
@@ -394,50 +430,17 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
             }}
           </Show>
           <p class="component-state__status" role="status">
-            Session: {props.running ? "running" : "idle"} · Connection: {props.recovery.connectionKind} · Review storage: {props.reviewSaveError ? "save failed" : "ok"}
+            Session: {props.sessionID ? props.running ? "running" : "idle" : "none selected"} · Connection: {props.recovery.connectionKind}
+            <Show when={props.reviewSaveError}> · Review marks could not be saved</Show>
           </p>
-          </details>
         </Match>
 
         <Match when={props.screen === 131}>
           <div class="component-state__grid">
             <label class="component-state__field">
-              <span>Workspace</span>
-              <input class="input" type="text" placeholder="Project name" />
-            </label>
-            <label class="component-state__field">
-              <span>Contact</span>
-              <input class="input" type="email" placeholder="person@example.com" />
-            </label>
-            <label class="component-state__field">
               <span>Machine</span>
-              <input class="input" type="text" disabled value={props.machineName} placeholder="Managed by this workspace" />
+              <input class="input" type="text" disabled value={props.machineName} placeholder="No connected machine" />
             </label>
-            <div class="component-state__switch-row">
-              <span>Save changes automatically</span>
-              <SwitchControl label="Auto-save drafts" checked={autoSave()} onToggle={() => setAutoSave(!autoSave())} />
-            </div>
-          </div>
-          <div class="component-state__seg" role="group" aria-label="Workspace view tabs">
-            <For each={["board", "focus", "timeline"] as const}>
-              {(view) => (
-                <button
-                  type="button"
-                  class="component-state__seg-btn"
-                  aria-pressed={props.atelierView === view}
-                  onClick={() => props.onSetAtelierView(view)}
-                >
-                  {view.charAt(0).toUpperCase() + view.slice(1)}
-                </button>
-              )}
-            </For>
-          </div>
-          <div class="component-state__field">
-            <label for="component-state-volume">Volume · {volume()}%</label>
-            <input id="component-state-volume" class="component-state__range" type="range" min="0" max="100" step="1" value={volume()} onInput={(event) => setVolume(Number(event.currentTarget.value))} />
-          </div>
-          <details class="component-state__more"><summary>More</summary>
-          <div class="component-state__grid">
             <form class="component-state__field" onSubmit={submitJump}>
               <label for="component-state-jump">Jump to screen (1–135)</label>
               <div class="component-state__row">
@@ -466,21 +469,13 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
                   { value: "Compact", label: "Compact" },
                 ]}
                 onChange={(value) => {
-                  if (value === "Comfortable" || value === "Compact") updateWorkspaceDisplay({ density: value })
+                  if (value === "Comfortable" || value === "Compact") saveDisplay({ density: value })
                 }}
               />
             </div>
             <div class="component-state__switch-row">
               <span>Side panel at launch</span>
-              <button
-                type="button"
-                class="button button--secondary"
-                role="switch"
-                aria-checked={workspaceDisplay().startup}
-                onClick={() => updateWorkspaceDisplay({ startup: !workspaceDisplay().startup })}
-              >
-                {workspaceDisplay().startup ? "On" : "Off"}
-              </button>
+              <SwitchControl label="Side panel at launch" checked={workspaceDisplay().startup} onToggle={() => saveDisplay({ startup: !workspaceDisplay().startup })} />
             </div>
             <div class="component-state__field">
               <label for="component-state-text-size">Text size ({workspaceDisplay().size})</label>
@@ -496,7 +491,7 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
                 aria-valuetext={workspaceDisplay().size}
                 onInput={(event) => {
                   const next = textSizeFromRangeIndex(Number(event.currentTarget.value))
-                  if (next) updateWorkspaceDisplay({ size: next })
+                  if (next && !saveDisplay({ size: next })) event.currentTarget.value = String(sizeIndex())
                 }}
               />
             </div>
@@ -510,12 +505,26 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
                 options={accentOptions}
                 onChange={(value) => {
                   const next = accentKeys.find((name) => name === value)
-                  if (next) updateWorkspaceDisplay({ accent: next })
+                  if (next) saveDisplay({ accent: next })
                 }}
               />
             </div>
           </div>
-          </details>
+          <div class="component-state__seg" role="group" aria-label="Workspace view tabs">
+            <For each={["board", "focus", "timeline"] as const}>
+              {(view) => (
+                <button
+                  type="button"
+                  class="component-state__seg-btn"
+                  aria-pressed={props.atelierView === view}
+                  onClick={() => props.onSetAtelierView(view)}
+                >
+                  {view.charAt(0).toUpperCase() + view.slice(1)}
+                </button>
+              )}
+            </For>
+          </div>
+          <Show when={notice()}><p class="component-state__feedback" data-tone="danger" role="alert">{notice()}</p></Show>
         </Match>
 
         <Match when={props.screen === 132}>
@@ -555,19 +564,6 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
               Open Usage
             </button>
           </div>
-          <section class="component-state__examples" aria-label="Example recovery state">
-            <h2 class="component-state__subhead">Examples</h2>
-            <p class="component-state__status">Sample states. They do not describe this connection.</p>
-            <div class="component-state__row" role="group" aria-label="Example recovery state tabs">
-              <For each={exampleRecoveryStates}>{(name) => (
-                <button type="button" class="button button--secondary button--small" aria-pressed={exampleRecovery() === name} onClick={() => setExampleRecovery(name)}>{name}</button>
-              )}</For>
-            </div>
-            <Show when={exampleRecovery() === "Loading"} fallback={<p class="component-state__status"><strong>{exampleRecovery()}:</strong> {exampleRecoveryText[exampleRecovery()]}</p>}>
-              <LoadingPlaceholder kind="session" label="Example loading state" />
-            </Show>
-            <button type="button" class="button button--primary button--small" onClick={() => setExampleRecovery("Loading")}>Retry</button>
-          </section>
         </Match>
 
         <Match when={props.screen === 133}>
@@ -672,75 +668,13 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
             )}
           </Show>
           <button type="button" class="button button--secondary" onClick={props.onClose}>Open workspace</button>
-          <section class="component-state__examples" aria-label="Example composer state">
-            <h2 class="component-state__subhead">Examples</h2>
-            <p class="component-state__status">Sample states. Nothing here is sent.</p>
-            <div class="component-state__row" role="group" aria-label="Example composer state tabs">
-              <For each={exampleComposerStates}>{(name) => (
-                <button type="button" class="button button--secondary button--small" aria-pressed={exampleComposer() === name} onClick={() => setExampleComposer(name)}>{name}</button>
-              )}</For>
-            </div>
-            <textarea class="textarea" aria-label="Example message" readOnly placeholder="Message YCoding…" value={exampleComposer() === "Empty" || exampleComposer() === "Sent" ? "" : "Check the release build"} />
-            <p class="component-state__status">{exampleComposerText[exampleComposer()]}</p>
-          </section>
         </Match>
 
         <Match when={props.screen === 135}>{null}</Match>
       </Switch>
         </div>}>
-          <div class="component-state__stack">
-            <div class="component-state__swatches" aria-label="Status color tokens">
-              <For each={STATUS_COLOR_TOKENS}>
-                {(item) => (
-                  <div class="component-state__swatch" data-tone={item.label}>
-                    <span class="component-state__swatch-bar" aria-hidden="true" />
-                    <span class="component-state__swatch-label">{item.label}</span>
-                  </div>
-                )}
-              </For>
-            </div>
-            <div class="component-state__surface">
-              <span class="component-state__kicker">JETBRAINS MONO · {motion().motionLabel}</span>
-              <div class="component-state__specimen-sans">Geist · Heading</div>
-              <p class="component-state__status">Text stays clear as the workspace updates.</p>
-              <div class="component-state__meter">
-                <div class="component-state__row" role="group" aria-label="Example progress">
-                  <For each={[31, 85]}>{(value) => <button type="button" class="button button--secondary button--small" aria-pressed={exampleProgress() === value} onClick={() => setExampleProgress(exampleProgress() === value ? undefined : value)}>{value}%</button>}</For>
-                </div>
-                <div
-                  class="component-state__wave"
-                  role="img"
-                  aria-label="Motion illustration (no live audio)"
-                  data-motion={motion().reduced ? "off" : "on"}
-                  data-source="illustration"
-                  data-audio="none"
-                >
-                  <For each={COMPONENT_WAVE_BARS}>
-                    {(height, index) => (
-                      <i style={{ "--bar-h": `${height}%`, "--bar-i": String(index()) }} />
-                    )}
-                  </For>
-                </div>
-                <div class="component-state__progress" role="progressbar" aria-label={exampleProgress() === undefined ? "Live context usage" : "Example progress"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={exampleProgress() ?? motion().progressPercent}>
-                  <span class="component-state__progress-fill" style={{ "inline-size": `${exampleProgress() ?? motion().progressPercent ?? 0}%` }} />
-                </div>
-                <div class="component-state__meter-meta">
-                  <span class="component-state__specimen-mono">Context: {motion().progressLabel}</span>
-                  <span class="component-state__specimen-mono">Motion illustration · {motion().motionLabel} · No audio</span>
-                </div>
-              </div>
-            </div>
-            <div class="component-state__row">
-              <button type="button" class="button button--secondary" onClick={props.onOpenAppearance}>
-                Motion preferences
-              </button>
-              <details class="component-state__more"><summary>More</summary>
-              <button type="button" class="button button--ghost" onClick={props.onOpenVoiceSettings}>
-                Voice &amp; audio
-              </button>
-              </details>
-            </div>
-          </div>
+          <MotionSpecimen contextUsed={props.recovery.contextUsed} contextLimit={props.recovery.contextLimit}
+            onOpenAppearance={props.onOpenAppearance} onOpenVoiceSettings={props.onOpenVoiceSettings}/>
         </Show>
       </div>
       </div>

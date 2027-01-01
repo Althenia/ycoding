@@ -260,7 +260,8 @@ pub(crate) struct Summary {
     reused: usize,
     elapsed: Option<(u64, u64)>,
     issue: Option<(&'static str, String)>,
-    read: bool,
+    has_read: bool,
+    has_search: bool,
     pub(crate) nested: Option<usize>,
 }
 
@@ -273,9 +274,11 @@ impl Summary {
         };
         if self.count == 0 {
             self.nested = call.nested;
-            self.read = !call.search();
+        }
+        if call.search() {
+            self.has_search = true;
         } else {
-            self.read &= !call.search();
+            self.has_read = true;
         }
         self.count += 1;
         self.running += usize::from(call.state == State::Running);
@@ -302,13 +305,16 @@ impl Summary {
             );
         }
         let only_stopped = self.running == 0 && self.stopped == self.count && self.count > 0;
+        let mixed = self.has_read && self.has_search;
         let label = if only_stopped {
-            if self.read {
+            if self.has_read {
                 "History lookup"
             } else {
                 "History search"
             }
-        } else if self.read {
+        } else if mixed {
+            "Session history"
+        } else if self.has_read {
             if self.running > 0 {
                 "Reading session history"
             } else {

@@ -81,6 +81,13 @@ The [runtime connector test](../runtime/README.md) can run the transcript eviden
 
 `src/remote/ui/artifact-preview.tsx` owns Session previews above virtual rows. Keep report code in the opaque `artifact-report.tsx` frame, never in the application document. `src/pwa/artifact-stream.ts` passes private ranges between the active page and service worker without storing bytes. Run `bun test src/remote/artifact.test.ts src/pwa/offline.test.ts src/service-worker.push.test.ts` and the transcript browser check above for this path.
 
+## Subscription media
+
+`src/remote/presentation/media-results.ts` identifies local tool results, including nested calls. `src/remote/ui/image-results.tsx` and `video-results.tsx` present them. Before reading content, `src/remote/store.ts` checks the resolved kind and actions for status, poster and original. `src/remote/video-artifact.ts` pins each range to the resolved revision. Job actions prepare drafts; opening history must not contact a provider.
+
+Run `bun test ./src/remote/video-artifact.test.ts ./src/remote/store.test.ts` and the `subscription images:` and `subscription videos:` cases in `verify/accepted-ui-static.integration.test.ts` with the verification build.
+
+
 ## Managed image reuse
 
 Bound resolved managed-image reuse to 32 sources and 8 MiB of data-URL text, evicting least-recently used sources without invalidating mounted previews or lightboxes. Coalesce pending reads independently of that resolved budget; never abort a pending read for cache eviction. Preserve MIME validation, explicit retry, and selection/connection teardown. Evicted sources may be fetched again.

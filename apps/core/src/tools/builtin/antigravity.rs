@@ -18,26 +18,6 @@ pub(crate) mod acp;
 pub const PROVIDER_ID: &str = "antigravity";
 pub const PACKAGE: &str = "antigravity-acp";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Route {
-    #[default]
-    Acp,
-    OAuth,
-}
-
-impl Route {
-    pub fn uses_cli(self) -> bool {
-        self == Self::Acp
-    }
-
-    pub fn package(self) -> Option<&'static str> {
-        match self {
-            Self::Acp => Some(PACKAGE),
-            Self::OAuth => None,
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) enum Run {
     #[default]
@@ -352,14 +332,9 @@ impl AmbientModelCatalog {
     }
 }
 
-pub fn selected_for(selection: &model::Ref, route: Route) -> bool {
-    route.uses_cli()
-        && matches!(selection.provider_id.0.as_str(), Some(PROVIDER_ID | "agy"))
+pub fn selected(selection: &model::Ref) -> bool {
+    matches!(selection.provider_id.0.as_str(), Some(PROVIDER_ID | "agy"))
         && selection.id.as_str() != Some("headless")
-}
-
-pub(crate) fn selected(selection: &model::Ref) -> bool {
-    selected_for(selection, Route::Acp)
 }
 
 pub(crate) fn antigravity_allowed(
@@ -722,40 +697,34 @@ impl CatalogSource {
     }
 }
 
+pub(crate) fn provider_info() -> provider::Info {
+    provider::Info {
+        id: provider::Id(PROVIDER_ID.into()),
+        name: "Antigravity".into(),
+        package: PACKAGE.into(),
+        integration_id: None,
+        disabled: None,
+        overlays: provider::Overlays {
+            settings: None,
+            headers: None,
+            body: None,
+        },
+    }
+}
+
 impl LinkedCatalog {
     pub fn provider(&self) -> provider::Info {
-        self.provider_for(Route::Acp)
-    }
-
-    pub fn provider_for(&self, route: Route) -> provider::Info {
-        provider::Info {
-            id: provider::Id(PROVIDER_ID.into()),
-            name: "Antigravity".into(),
-            package: route.package().unwrap_or(PACKAGE).into(),
-            integration_id: None,
-            disabled: None,
-            overlays: provider::Overlays {
-                settings: None,
-                headers: None,
-                body: None,
-            },
-        }
-    }
-
-    pub fn models(&self) -> Result<Vec<model::Info>, Error> {
-        self.models_for(Route::Acp)
+        provider_info()
     }
 
     pub fn models_for_catalog(
         &self,
         catalog: &crate::resources::catalog::Catalog,
     ) -> Result<Vec<model::Info>, Error> {
-        if !catalog.antigravity_route().uses_cli()
-            || !catalog.provider_permitted(&provider::Id(PROVIDER_ID.into()))
-        {
+        if !catalog.provider_permitted(&provider::Id(PROVIDER_ID.into())) {
             return Ok(Vec::new());
         }
-        let mut models = self.models_for(catalog.antigravity_route())?;
+        let mut models = self.models()?;
         models.retain(|model| configured_model_allowed(catalog, &model.id));
         for model in &mut models {
             catalog.cap_model_context_window(model);
@@ -763,8 +732,7 @@ impl LinkedCatalog {
         Ok(models)
     }
 
-    pub fn models_for(&self, route: Route) -> Result<Vec<model::Info>, Error> {
-        let package = route.package().unwrap_or(PACKAGE);
+    pub fn models(&self) -> Result<Vec<model::Info>, Error> {
         let mut models = BTreeMap::new();
         for choice in self.catalog.choices() {
             if choice.id == "headless" {
@@ -779,7 +747,7 @@ impl LinkedCatalog {
                     )
                     .map_err(|_| Error::InvalidCatalog)?;
                     model.name = choice.name.into();
-                    model.package = Some(package.into());
+                    model.package = Some(PACKAGE.into());
                     model.enabled = false;
                     if let Some(&capacity) = self.capacities.get(choice.id)
                         && let Ok(context) = ycoding_schema::schema::Int::new(capacity)
@@ -1189,27 +1157,15 @@ mod tests {
     }
 
     #[test]
-    fn route_selection_switches_between_acp_and_oauth() {
-        assert_eq!(Route::default(), Route::Acp);
-        assert!(Route::Acp.uses_cli());
-        assert!(!Route::OAuth.uses_cli());
-        assert_eq!(Route::Acp.package(), Some(PACKAGE));
-        assert_eq!(Route::OAuth.package(), None);
-
+    fn acp_selection_excludes_headless() {
         let model = model_ref("gemini-4-neon", Some("high"));
-        assert!(selected_for(&model, Route::Acp));
-        assert!(!selected_for(&model, Route::OAuth));
         assert!(selected(&model));
 
         let headless = model_ref("headless", None);
-        assert!(!selected_for(&headless, Route::Acp));
-        assert!(!selected_for(&headless, Route::OAuth));
         assert!(!selected(&headless));
 
         let mut legacy = model_ref("gemini-4-neon", Some("high"));
         legacy.provider_id = provider::Id("agy".into());
-        assert!(selected_for(&legacy, Route::Acp));
-        assert!(!selected_for(&legacy, Route::OAuth));
         assert!(selected(&legacy));
     }
 

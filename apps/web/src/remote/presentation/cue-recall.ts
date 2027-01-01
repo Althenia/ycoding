@@ -11,6 +11,8 @@ export type RecallCue = {
   readonly subject?: string
 }
 
+const routes = ["exact", "skipped", "unavailable", "pending", "missing", "failed", "evicted", "below_threshold", "measured", "semantic", "fused", "excluded"] as const
+
 export type RecallItem = {
   readonly kind: RecallKind
   readonly id: string
@@ -21,6 +23,14 @@ export type RecallItem = {
     readonly semantic?: number
     readonly rrf?: number
     readonly rank?: number
+    readonly bm25Rank?: number
+    readonly semanticRank?: number
+    readonly exactRank?: number
+    readonly startByte?: number
+    readonly endByte?: number
+    readonly chunk?: string
+    readonly digest?: string
+    readonly decision?: (typeof routes)[number]
   }
   readonly reason: string
   readonly rejection?: string
@@ -105,14 +115,37 @@ const text = (value: unknown) => (typeof value === "string" && value.length > 0 
 const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined)
 const finite = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
 
+const integer = (value: unknown, minimum: number): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= minimum
+
+const hexDigest = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value)
+
 function readScores(value: unknown): RecallItem["scores"] {
   const scores = record(value)
   if (!scores) return undefined
+  const bm25 = finite(scores.bm25)
+  const semantic = finite(scores.semantic)
+  const rrf = finite(scores.rrf)
+  const bm25Rank = bm25 !== undefined && integer(scores.bm25Rank, 1) ? scores.bm25Rank : undefined
+  const semanticRank = semantic !== undefined && integer(scores.semanticRank, 1) ? scores.semanticRank : undefined
+  const decision = routes.find(route => route === scores.decision &&
+    (route !== "semantic" || semanticRank !== undefined) &&
+    (route !== "fused" || rrf !== undefined && semanticRank !== undefined && bm25Rank !== undefined))
+  const chunk = hexDigest(scores.chunk) ? scores.chunk : undefined
+  const passage = chunk && hexDigest(scores.digest) && integer(scores.startByte, 0) && integer(scores.endByte, 1) && scores.startByte < scores.endByte
+    ? { startByte: scores.startByte, endByte: scores.endByte, digest: scores.digest }
+    : undefined
   const read = {
-    ...(finite(scores.bm25) === undefined ? {} : { bm25: finite(scores.bm25)! }),
-    ...(finite(scores.semantic) === undefined ? {} : { semantic: finite(scores.semantic)! }),
-    ...(finite(scores.rrf) === undefined ? {} : { rrf: finite(scores.rrf)! }),
-    ...(count(scores.rank) === undefined ? {} : { rank: count(scores.rank)! }),
+    ...(bm25 !== undefined && { bm25 }),
+    ...(semantic !== undefined && { semantic }),
+    ...(rrf !== undefined && { rrf }),
+    ...(integer(scores.rank, 0) && { rank: scores.rank }),
+    ...(bm25Rank !== undefined && { bm25Rank }),
+    ...(semanticRank !== undefined && { semanticRank }),
+    ...(integer(scores.exactRank, 1) && { exactRank: scores.exactRank }),
+    ...(chunk && { chunk }),
+    ...(decision && { decision }),
+    ...passage,
   }
   return Object.keys(read).length === 0 ? undefined : read
 }
@@ -334,7 +367,16 @@ function relevance(item: RecallItem) {
     scores.rrf === undefined ? undefined : `rrf ${scores.rrf}`,
     scores.rank === undefined ? undefined : `rank ${scores.rank + 1}`,
   ].filter(Boolean)
-  return parts.join(" · ")
+  return parts.join(" · ") || undefined
+}
+
+function sourceRanks(scores: RecallItem["scores"]) {
+  if (!scores) return undefined
+  return [
+    scores.bm25Rank === undefined ? undefined : `BM25 ${scores.bm25Rank}`,
+    scores.semanticRank === undefined ? undefined : `semantic ${scores.semanticRank}`,
+    scores.exactRank === undefined ? undefined : `exact ${scores.exactRank}`,
+  ].filter(Boolean).join(" · ") || undefined
 }
 
 function itemDetail(item: RecallItem, withheld: boolean): RecallItemDetail {
@@ -344,9 +386,15 @@ function itemDetail(item: RecallItem, withheld: boolean): RecallItemDetail {
   const rows: [string, string | undefined][] = [
     ["outcome", withheld ? outcome : undefined],
     ["method", item.method],
+    ["route", item.scores?.decision?.replaceAll("_", " ")],
     ["relevance", relevance(item)],
+    ["source ranks", sourceRanks(item.scores)],
     ["reason", item.reason ? reasonName(item.reason) : undefined],
     ["source", `${item.source.id} @ ${item.source.revision}`],
+    ["chunk", item.scores?.chunk],
+    ["digest", item.scores?.digest],
+    ["UTF-8 bytes", item.scores?.startByte !== undefined && item.scores.endByte !== undefined
+      ? `[${item.scores.startByte}, ${item.scores.endByte})` : undefined],
     ["type", item.okf?.type],
     ["trust", item.okf?.trust],
     ["freshness", item.okf?.freshness],

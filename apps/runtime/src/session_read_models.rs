@@ -65,19 +65,27 @@ pub async fn usage(
     let selection = selection(request.query.as_ref().and_then(|query| query.scope))?;
     let sessions = core.sessions.clone();
     let read_id = id.clone();
-    let summary = ycoding_core::exec::spawn_read_blocking(move || {
-        ycoding_core::session::usage_read::prepared_or_request(
-            &sessions,
-            Some(&read_id),
-            selection,
-            None,
-            || sessions.usage(&read_id, selection),
-        )
-    })
-    .await
-    .map_err(|_| Failure::Unavailable("Usage read worker unavailable".into()))?
-    .map_err(|error| failure(error, &id))?
-    .map_err(Failure::Unavailable)?;
+    let err_id = id.clone();
+    let summary = crate::usage::wait_ready(
+        core.usage_published.as_ref(),
+        core.usage_analytics_starting.as_deref(),
+        invocation.cancelled.clone(),
+        move || {
+            let sessions = sessions.clone();
+            let read_id = read_id.clone();
+            move || {
+                ycoding_core::session::usage_read::prepared_or_request(
+                    &sessions,
+                    Some(&read_id),
+                    selection,
+                    None,
+                    || sessions.usage(&read_id, selection),
+                )
+            }
+        },
+        |error| failure(error, &err_id),
+    )
+    .await?;
     Ok(v5::SessionUsageResult {
         data: convert::provider_summary(&summary).map_err(|_| unrepresentable())?,
     })
@@ -93,19 +101,28 @@ pub async fn usage_report(
     let selection = selection(request.query.scope)?;
     let sessions = core.sessions.clone();
     let read_id = id.clone();
-    let report = ycoding_core::exec::spawn_read_blocking(move || {
-        ycoding_core::session::usage_read::prepared_or_request(
-            &sessions,
-            Some(&read_id),
-            selection,
-            Some(&input),
-            || sessions.usage_report(&read_id, selection, &input),
-        )
-    })
-    .await
-    .map_err(|_| Failure::Unavailable("Usage read worker unavailable".into()))?
-    .map_err(|error| failure(error, &id))?
-    .map_err(Failure::Unavailable)?;
+    let err_id = id.clone();
+    let report = crate::usage::wait_ready(
+        core.usage_published.as_ref(),
+        core.usage_analytics_starting.as_deref(),
+        invocation.cancelled.clone(),
+        move || {
+            let sessions = sessions.clone();
+            let read_id = read_id.clone();
+            let input = input.clone();
+            move || {
+                ycoding_core::session::usage_read::prepared_or_request(
+                    &sessions,
+                    Some(&read_id),
+                    selection,
+                    Some(&input),
+                    || sessions.usage_report(&read_id, selection, &input),
+                )
+            }
+        },
+        |error| failure(error, &err_id),
+    )
+    .await?;
     Ok(v5::SessionUsageReportResult {
         data: wire_report(&report, invocation.additions(request.additions))?,
     })

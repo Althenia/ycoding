@@ -182,7 +182,7 @@ test("Mac takeover has one explicit recovery pair and revocation leaves only Sto
 })
 
 test("without a control grant the idle pill asks YCoding in this Session and offers no control action", () => {
-  const html = renderToString(() => <IdleControlPill onSend={async () => true} onClose={() => {}} />)
+  const html = renderToString(() => <IdleControlPill onSend={async () => true} receipt={() => "sent"} onClose={() => {}} />)
   expect(html).toContain('placeholder="Ask YCoding…"')
   expect(button(html, "Send to this Session")).toContain("disabled")
   expect(html).toContain('aria-label="Draw on this page"')
@@ -192,7 +192,7 @@ test("without a control grant the idle pill asks YCoding in this Session and off
 })
 
 test("the idle pill names missing Mac access and offers Settings", () => {
-  const html = renderToString(() => <IdleControlPill onSend={async () => true} onClose={() => {}} missingCapabilities={["screenRecording"]} onOpenSettings={() => {}} />)
+  const html = renderToString(() => <IdleControlPill onSend={async () => true} receipt={() => "sent"} onClose={() => {}} missingCapabilities={["screenRecording"]} onOpenSettings={() => {}} />)
   expect(html).toContain("Mac access is off: Screen Recording")
   expect(html).toContain("Open Settings")
 })

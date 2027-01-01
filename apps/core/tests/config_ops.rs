@@ -319,6 +319,24 @@ fn validation_collisions_and_denied_scopes_never_modify_files() {
 }
 
 #[test]
+fn legacy_antigravity_route_loads_without_allowing_custom_endpoint_writes() {
+    let fixture = Fixture::new();
+    let text = r#"{"providers":{"antigravity":{"route":"oauth"},"anthropic":{"route":"acp"}}}"#;
+    let path = fixture.write("project/ycoding.json", text);
+    let config = fixture.config();
+    assert!(config.diagnostics.is_empty());
+    ycoding_core::extension::Configuration::reject_obsolete(&config).unwrap();
+    let catalog = Catalog::from_config(vec![], &config).unwrap();
+    assert!(!catalog.provider_runnable(&provider::Id("antigravity".into())));
+    assert!(catalog.uses_anthropic_acp());
+    assert_eq!(
+        config.write_provider(Scope::Project, &provider("antigravity")),
+        Err(WriteError::InvalidConfig)
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), text);
+}
+
+#[test]
 fn endpoint_and_model_boundaries_reject_invalid_input() {
     let fixture = Fixture::new();
     let config = fixture.config();

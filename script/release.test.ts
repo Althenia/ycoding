@@ -983,7 +983,7 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
   expect(darwinStep("Verify archived Desktop signatures")).toContain('cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"')
 })
 
-test("Apple Silicon runtime compilation always embeds current identity and uploads only real Cargo timings", () => {
+test("Apple Silicon runtime compilation always runs and uploads only real Cargo timings", () => {
   const compile = jobStep(darwinJob, "Compile Apple Silicon release runtime")
   expect(compile.id).toBe("compile-runtime")
   expect(compile.if).toBeUndefined()
@@ -1310,21 +1310,14 @@ test("every external action in the test workflow is pinned to a full commit", ()
   for (const action of uses) expect(action.startsWith("./") || /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/.test(action), action).toBe(true)
 })
 
-test("release supplies Antigravity identity only to the runtime build", () => {
+test("release builds the runtime without retired provider credentials", () => {
   expect(JSON.stringify(parsedWorkflow.jobs["verify-source"]!.steps)).not.toMatch(/antigravity|muse/i)
   const compile = darwinStep("Compile Apple Silicon release runtime")
-  for (const name of [
-    "CLIENT_ID",
-    "CLIENT_SECRET",
-    "USER_AGENT",
-    "X_GOOG_API_CLIENT",
-  ]) expect(compile).toContain(`YCODING_ANTIGRAVITY_${name}: \${{ secrets.YCODING_ANTIGRAVITY_${name} }}`)
+  expect(compile).not.toContain("secrets.")
   expect(compile).not.toMatch(/^\s*if:/m)
-  expect(compile).toContain("Missing or invalid Antigravity identity:")
   expect(compile).not.toContain('rm -f "$RUNNER_TEMP/launchers/')
   expect(darwinBuild).not.toContain("Save prepared Apple Silicon executables")
-  expect(workflowJob(workflow, "verify-source")).not.toContain("YCODING_ANTIGRAVITY_")
-  expect(workflow).not.toMatch(/YCODING_MUSE_/)
+  expect(workflow).not.toMatch(/YCODING_(ANTIGRAVITY|MUSE)_/)
 })
 
 test.each([

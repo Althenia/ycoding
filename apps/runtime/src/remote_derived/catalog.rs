@@ -122,7 +122,7 @@ pub async fn get(
         crate::catalog_ops::discover_antigravity(core.antigravity.as_ref(), &catalog).await;
     let ag_provider = linked
         .as_ref()
-        .map(|linked| linked.provider_for(catalog.antigravity_route()))
+        .map(|linked| linked.provider())
         .filter(|provider| provider.disabled != Some(true));
     let mut providers = catalog
         .available_providers(&saved)

@@ -13,6 +13,7 @@ enum Ledger {
 
     @MainActor
     static func run(title: String, size: NSSize, content: some View) -> Never {
+        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else { exit(77) }
         let app = NSApplication.shared
         _ = app.setActivationPolicy(.accessory)
         let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: 160, y: 240), size: size), styleMask: [.titled, .miniaturizable],

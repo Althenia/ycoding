@@ -1066,9 +1066,27 @@ impl Transcript {
             "session.compaction.ended"
             | "session.compaction.started"
             | "session.compaction.failed"
-            | "session.shell.started"
-            | "session.shell.ended"
             | "session.context.observed" => {}
+            "session.shell.started" => {
+                let Some(message) = shell_started(session, event) else {
+                    return Event::Resnapshot;
+                };
+                if field(&message, "id").is_some_and(|id| self.find(id).is_some())
+                    || field(&message, "shellID").is_some_and(|shell_id| {
+                        self.messages.iter().any(|row| {
+                            row["type"] == "shell" && field(row, "shellID") == Some(shell_id)
+                        })
+                    })
+                {
+                    return Event::Ignored;
+                }
+                self.messages.push(message);
+            }
+            "session.shell.ended" => {
+                if !apply_shell_ended(&mut self.messages, session, event) {
+                    return Event::Resnapshot;
+                }
+            }
             "session.moved"
             | "session.deleted"
             | "session.archived"
@@ -1666,6 +1684,69 @@ fn dots_write_notice(session: &str, event: &Value) -> Option<Value> {
         "time": {"created": created.epoch_millis()},
         "metadata": metadata,
     }))
+}
+
+fn shell_started(session: &str, event: &Value) -> Option<Value> {
+    let data = &event["data"];
+    let shell = &data["shell"];
+    if field(data, "sessionID") != Some(session) {
+        return None;
+    }
+    let shell_id = field(shell, "id")?;
+    let command = shell["command"].as_str()?;
+    let status = field(shell, "status")?;
+    let event_id = event::Id::new(field(event, "id")?).ok()?;
+    let id = session_message::Id::from_event(&event_id);
+    let created = DateTimeUtcFromMillis::new(event["created"].as_f64()?).ok()?;
+    let mut row = json!({
+        "id": id.as_lossless().as_str()?,
+        "type": "shell",
+        "shellID": shell_id,
+        "command": command,
+        "status": status,
+        "time": {"created": created.epoch_millis()},
+    });
+    if let Some(metadata) = event.get("metadata").filter(|value| value.is_object()) {
+        row["metadata"] = metadata.clone();
+    }
+    Some(row)
+}
+
+fn apply_shell_ended(messages: &mut [Value], session: &str, event: &Value) -> bool {
+    let data = &event["data"];
+    let shell = &data["shell"];
+    let output = &data["output"];
+    let (Some(shell_id), Some(status), Some(completed)) = (
+        field(shell, "id"),
+        field(shell, "status"),
+        event["created"]
+            .as_f64()
+            .and_then(|ms| DateTimeUtcFromMillis::new(ms).ok()),
+    ) else {
+        return false;
+    };
+    if field(data, "sessionID") != Some(session) || !output.is_object() {
+        return false;
+    }
+    let Some(message) = messages
+        .iter_mut()
+        .rev()
+        .find(|row| row["type"] == "shell" && field(row, "shellID") == Some(shell_id))
+    else {
+        return false;
+    };
+    message["status"] = json!(status);
+    match shell.get("exit").filter(|value| !value.is_null()) {
+        Some(exit) => message["exit"] = exit.clone(),
+        None => {
+            if let Some(object) = message.as_object_mut() {
+                object.remove("exit");
+            }
+        }
+    }
+    message["output"] = output.clone();
+    message["time"]["completed"] = json!(completed.epoch_millis());
+    true
 }
 
 struct Page<'a> {
@@ -2430,6 +2511,265 @@ mod tests {
                     .collect::<String>()
                     .contains("Wrote 3 bytes to changed.rs")
         }));
+    }
+
+    #[test]
+    fn live_shell_started_and_ended_render_without_snapshot() {
+        // Captured from an isolated ycoding-runtime serve --stdio session via
+        // `ycoding-tui api session.snapshot` and `ycoding-tui api session.log`.
+        let session = "ses_d301517b2ffeHrRHbuCFftK2xa";
+        let epoch = "9b3cda84-1809-431a-828c-26024bb338bc";
+        let before: Value = json!({
+            "sourceEpoch": epoch,
+            "session": {
+                "id": session,
+                "projectID": "global",
+                "cost": 0,
+                "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "time": {"created": 1798784608463_i64, "updated": 1798784608463_i64},
+                "title": "Shell capture",
+                "location": {
+                    "directory": "/private/tmp/ycoding-shell-capture/project"
+                },
+                "subpath": "private/tmp/ycoding-shell-capture/project",
+                "scope": "bound"
+            },
+            "messages": [],
+            "watermark": {"type": "log.synced", "aggregateID": session, "seq": 0},
+            "oversized": [],
+            "matches": [],
+            "outline": []
+        });
+        let started_ok = json!({
+            "id": "evt_87f267c687b32ce529c868dcb3037007",
+            "created": 1798784608623_i64,
+            "sourceEpoch": epoch,
+            "type": "session.shell.started",
+            "durable": {"aggregateID": session, "seq": 1, "version": 1},
+            "data": {
+                "sessionID": session,
+                "shell": {
+                    "id": "sh_2cfeae95b001pW5ew0mJAVAwE3",
+                    "status": "running",
+                    "command": "echo MARKER-LIVE",
+                    "cwd": "/private/tmp/ycoding-shell-capture/project",
+                    "shell": "/bin/sh",
+                    "file": "/tmp/ycoding-shell-capture/data/ycoding/shell/global/sh_2cfeae95b001pW5ew0mJAVAwE3.out",
+                    "pid": 38560,
+                    "metadata": {"sessionID": session},
+                    "time": {"started": 1798784608622_i64}
+                }
+            }
+        });
+        let ended_ok = json!({
+            "id": "evt_46bcef00010bff84bfc399d3ed9937b4",
+            "created": 1798784608645_i64,
+            "sourceEpoch": epoch,
+            "type": "session.shell.ended",
+            "durable": {"aggregateID": session, "seq": 2, "version": 1},
+            "data": {
+                "sessionID": session,
+                "shell": {
+                    "id": "sh_2cfeae95b001pW5ew0mJAVAwE3",
+                    "status": "exited",
+                    "command": "echo MARKER-LIVE",
+                    "cwd": "/private/tmp/ycoding-shell-capture/project",
+                    "shell": "/bin/sh",
+                    "file": "/tmp/ycoding-shell-capture/data/ycoding/shell/global/sh_2cfeae95b001pW5ew0mJAVAwE3.out",
+                    "pid": 38560,
+                    "exit": 0,
+                    "metadata": {"sessionID": session},
+                    "time": {"started": 1798784608622_i64, "completed": 1798784608623_i64}
+                },
+                "output": {
+                    "output": "MARKER-LIVE\n",
+                    "cursor": 12,
+                    "size": 12,
+                    "truncated": false
+                }
+            }
+        });
+        let started_fail = json!({
+            "id": "evt_cb1fea524120b786509f03c9e238c52f",
+            "created": 1798784608753_i64,
+            "sourceEpoch": epoch,
+            "type": "session.shell.started",
+            "durable": {"aggregateID": session, "seq": 5, "version": 1},
+            "data": {
+                "sessionID": session,
+                "shell": {
+                    "id": "sh_2cfeae9dc001dfTn1mmgUE6Kfr",
+                    "status": "running",
+                    "command": "echo MARKER-FAIL && exit 7",
+                    "cwd": "/private/tmp/ycoding-shell-capture/project",
+                    "shell": "/bin/sh",
+                    "file": "/tmp/ycoding-shell-capture/data/ycoding/shell/global/sh_2cfeae9dc001dfTn1mmgUE6Kfr.out",
+                    "pid": 38563,
+                    "metadata": {"sessionID": session},
+                    "time": {"started": 1798784608753_i64}
+                }
+            }
+        });
+        let ended_fail = json!({
+            "id": "evt_52165bd341ce79f0796ad3c8b23edf9d",
+            "created": 1798784608762_i64,
+            "sourceEpoch": epoch,
+            "type": "session.shell.ended",
+            "durable": {"aggregateID": session, "seq": 6, "version": 1},
+            "data": {
+                "sessionID": session,
+                "shell": {
+                    "id": "sh_2cfeae9dc001dfTn1mmgUE6Kfr",
+                    "status": "exited",
+                    "command": "echo MARKER-FAIL && exit 7",
+                    "cwd": "/private/tmp/ycoding-shell-capture/project",
+                    "shell": "/bin/sh",
+                    "file": "/tmp/ycoding-shell-capture/data/ycoding/shell/global/sh_2cfeae9dc001dfTn1mmgUE6Kfr.out",
+                    "pid": 38563,
+                    "exit": 7,
+                    "metadata": {"sessionID": session},
+                    "time": {"started": 1798784608753_i64, "completed": 1798784608754_i64}
+                },
+                "output": {
+                    "output": "MARKER-FAIL\n",
+                    "cursor": 12,
+                    "size": 12,
+                    "truncated": false
+                }
+            }
+        });
+        let expected_after_messages = json!([
+            {
+                "id": "msg_87f267c687b32ce529c868dcb3037007",
+                "time": {"created": 1798784608623_i64, "completed": 1798784608645_i64},
+                "type": "shell",
+                "shellID": "sh_2cfeae95b001pW5ew0mJAVAwE3",
+                "command": "echo MARKER-LIVE",
+                "status": "exited",
+                "exit": 0,
+                "output": {
+                    "output": "MARKER-LIVE\n",
+                    "cursor": 12,
+                    "size": 12,
+                    "truncated": false
+                }
+            },
+            {
+                "id": "msg_cb1fea524120b786509f03c9e238c52f",
+                "time": {"created": 1798784608753_i64, "completed": 1798784608762_i64},
+                "type": "shell",
+                "shellID": "sh_2cfeae9dc001dfTn1mmgUE6Kfr",
+                "command": "echo MARKER-FAIL && exit 7",
+                "status": "exited",
+                "exit": 7,
+                "output": {
+                    "output": "MARKER-FAIL\n",
+                    "cursor": 12,
+                    "size": 12,
+                    "truncated": false
+                }
+            }
+        ]);
+
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/private/tmp/ycoding-shell-capture/project".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact(session.into()),
+        );
+        app.transcript.latest(session, epoch, before).unwrap();
+
+        let mut wrong_epoch = started_ok.clone();
+        wrong_epoch["sourceEpoch"] = json!("wrong-epoch");
+        assert_eq!(
+            app.transcript.event(session, epoch, &wrong_epoch),
+            Event::WrongEpoch
+        );
+        assert_eq!(
+            app.transcript.event(session, epoch, &started_ok),
+            Event::Applied
+        );
+        assert_eq!(
+            app.transcript.event(session, epoch, &started_ok),
+            Event::Ignored
+        );
+        assert_eq!(app.transcript.messages.len(), 1);
+        assert_eq!(
+            app.transcript.event(session, epoch, &ended_ok),
+            Event::Applied
+        );
+        assert_eq!(
+            app.transcript.event(session, epoch, &started_fail),
+            Event::Applied
+        );
+        assert_eq!(
+            app.transcript.event(session, epoch, &ended_fail),
+            Event::Applied
+        );
+        assert_eq!(
+            Value::Array(app.transcript.messages.clone()),
+            expected_after_messages
+        );
+        let mut duplicate_shell = started_ok.clone();
+        duplicate_shell["id"] = json!("evt_87f267c687b32ce529c868dcb3037008");
+        duplicate_shell["durable"]["seq"] = json!(7);
+        assert_eq!(
+            app.transcript.event(session, epoch, &duplicate_shell),
+            Event::Ignored
+        );
+        assert_eq!(app.transcript.messages.len(), 2);
+
+        let frame = crate::view::frame(&app, (110, 40));
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| {
+                if line.spans.is_empty() {
+                    line.text.clone()
+                } else {
+                    line.spans
+                        .iter()
+                        .map(|(_, text)| text.as_str())
+                        .collect::<String>()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("$ echo MARKER-LIVE"),
+            "missing ok command row:\n{text}"
+        );
+        assert!(
+            text.contains("MARKER-LIVE"),
+            "missing ok output row:\n{text}"
+        );
+        assert!(
+            text.contains("$ echo MARKER-FAIL && exit 7"),
+            "missing fail command row:\n{text}"
+        );
+        assert!(
+            text.contains("MARKER-FAIL"),
+            "missing fail output row:\n{text}"
+        );
+        assert!(text.contains("exit 7"), "missing exit 7 badge:\n{text}");
+
+        let mut orphan_end = ended_ok.clone();
+        orphan_end["id"] = json!("evt_46bcef00010bff84bfc399d3ed9937b5");
+        orphan_end["durable"]["seq"] = json!(9);
+        orphan_end["data"]["shell"]["id"] = json!("sh_unseen");
+        assert_eq!(
+            app.transcript.event(session, epoch, &orphan_end),
+            Event::Resnapshot
+        );
+        let mut bad_end = ended_ok;
+        bad_end["id"] = json!("evt_46bcef00010bff84bfc399d3ed9937b6");
+        bad_end["durable"]["seq"] = json!(10);
+        bad_end["data"]["output"] = Value::Null;
+        assert_eq!(
+            app.transcript.event(session, epoch, &bad_end),
+            Event::Resnapshot
+        );
     }
 
     #[test]

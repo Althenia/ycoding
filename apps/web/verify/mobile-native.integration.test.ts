@@ -1,421 +1,709 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { launchBrowser, decodeArray, decodeNumber, decodeRecord, decodeString } from "./cdp"
+import { decodeArray, decodeNumber, decodeRecord, decodeString, launchBrowser, serving, type Page } from "./cdp"
+import { current, drag, editor, element, idle, input, named, nav, point, screen, searchBox, tab, tap } from "./phone-connected-actions"
 
 const port = 4617
+const fixture = `http://127.0.0.1:${port}/verify/remote.html`
 const executable = process.env.YCODING_WEB_CHROME
 if (!executable) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
-let server: ReturnType<typeof Bun.spawn> | undefined
-let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
-type Page = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>
+let server: ReturnType<typeof Bun.spawn>
+let browser: Awaited<ReturnType<typeof launchBrowser>>
 
 beforeAll(async () => {
-  server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: new URL("..", import.meta.url).pathname, env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
-  for (let attempt = 0; attempt < 300; attempt++) {
-    if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then(response => response.ok, () => false)) {
-      browser = await launchBrowser(executable, 390, 844)
-      const warm = await browser.openPage()
-      await warm.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
-      for (let load = 0; load < 300 && !await warm.evaluate(`!!document.querySelector('.top-bar__switcher')`, (value) => value === true); load++) await Bun.sleep(100)
-      await warm.close()
-      return
-    }
-    await Bun.sleep(100)
-  }
-  throw new Error("The local mobile fixture did not start")
-}, 30_000)
-afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited }, 30_000)
+  server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
+    cwd: new URL("..", import.meta.url).pathname,
+    env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore",
+  })
+  await serving(fixture)
+  browser = await launchBrowser(executable, 390, 844)
+  const warm = await open("view=chat")
+  try {
+    await current(warm, "focus")
+    await until(warm, `!!${element(editor)}`)
+  } finally { await warm.close() }
+}, 90_000)
 
-async function until(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 750; attempt++) {
+afterAll(async () => {
+  try { await browser?.close() } finally {
+    server?.kill()
+    if (server) await server.exited
+  }
+}, 30_000)
+
+const header = ".phone__header"
+const run = `${header} [aria-label="Run details"]`
+const field = element(editor)
+const scroll = element(".phone__scroll")
+const modal = "dialog[open]"
+const sheet = (name: string) => `dialog.phone-sheet[open][aria-label="${name}"]`
+const workspace = '.phone-library__workspace button[aria-label="Workspace"]'
+const sessionSearch = 'input[aria-label="Find a session"]'
+const sessionRows = 'ul[aria-label="Chats"] .phone-chat'
+const operations = 'window.remoteMutationReport().map(item => item.operation)'
+
+async function until(page: Page, expression: string, timeout = 15_000) {
+  const deadline = performance.now() + timeout
+  while (performance.now() < deadline) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(40)
   }
-  throw new Error(`Mobile state did not settle: ${expression}`)
+  const position = await page.evaluate(`({ screen: ${screen}, dialog: ${element(modal)}?.ariaLabel, focus: document.activeElement?.ariaLabel ?? document.activeElement?.tagName })`)
+  throw new Error(`Mobile state did not settle: ${expression} in ${JSON.stringify(position)}`)
 }
-async function open(query: string, width = 390, height = 844) {
-  const page = await browser!.openPage()
-  await page.setViewport(width, height)
+
+async function open(query: string, width = 390, height = 844, safeArea?: [number, number]) {
+  const page = await browser.openPage()
+  const phone = width < 768 || height < 600
+  if (phone) await page.setMobileViewport(width, height)
+  if (!phone) await page.setViewport(width, height)
   await page.setCoarsePointer(true)
-  await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=dark&${query}`)
-  await until(page, `!!document.querySelector('.top-bar:not([inert]) .top-bar__switcher')`)
+  if (safeArea) await page.setSafeAreaInsets(...safeArea)
+  await page.navigate(`${fixture}?theme=dark&${query}`)
+  await until(page, phone ? `!!${element('.phone[data-phone-screen] .phone__page[aria-busy="false"]')}` : `!!${element('.top-bar:not([inert]) .top-bar__switcher')}`, 60_000)
   await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove()`)
+  await idle(page)
+  expect(await page.evaluate(`[document.querySelectorAll('.phone[data-phone-screen]').length, document.querySelectorAll('.top-bar').length]`)).toEqual(phone ? [1, 0] : [0, 1])
   return page
 }
-const named = (name: string) => `[...document.querySelectorAll('button,a')].find(element=>element.getClientRects().length&&!element.closest('[inert]')&&(element.getAttribute('aria-label')||element.textContent).trim()===${JSON.stringify(name)})`
-const click = (page: Page, name: string) => page.evaluate(`${named(name)}.click()`)
-const sheetOpen = `!!document.querySelector('dialog[open].overlay--sessions-sheet')`
-async function openSheet(page: Page) {
-  await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
-  await until(page, sheetOpen)
+
+async function capture(page: Page, name: string) {
+  const dir = process.env.YCODING_WEB_CAPTURE_DIR
+  if (dir) await Bun.write(`${dir}/mobile-${name}.png`, Buffer.from(await page.screenshot(), "base64"))
 }
-async function tapSwitcher(page: Page) {
-  const point = await page.evaluate(`(()=>{const box=document.querySelector('.top-bar:not([inert]) .top-bar__switcher').getBoundingClientRect();return {x:box.left+box.width/2,y:box.top+box.height/2}})()`, (value: unknown) => { const record = decodeRecord(value); return { x: decodeNumber(record["x"]), y: decodeNumber(record["y"]) } })
-  await page.touch("touchStart", point.x, point.y)
-  await page.touch("touchEnd")
-  await until(page, sheetOpen)
+
+async function click(page: Page, name: string, parent = "") {
+  const control = named(name, parent)
+  await until(page, `Boolean(${control})`)
+  await idle(page)
+  await tap(page, control)
 }
-async function goTo(page: Page, destination: string) {
-  await openSheet(page)
-  await page.evaluate(`document.querySelector('dialog[open].overlay--sessions-sheet .destinations a[data-destination="${destination}"]').click()`)
-  await until(page, `location.pathname===${JSON.stringify(destination === "chat" ? "/remote/session" : `/remote/${destination}`)} && !document.querySelector('dialog[open].overlay--sessions-sheet')`)
+
+async function opened(page: Page, name: string) {
+  const selector = sheet(name)
+  await until(page, `Boolean(${element(selector)})`)
+  await idle(page)
+  expect(await page.evaluate(`(() => {
+    const dialog = ${element(selector)}
+    const body = dialog.querySelector('.overlay__body')
+    const box = dialog.querySelector('.overlay__surface').getBoundingClientRect()
+    return {
+      only: document.querySelectorAll('dialog[open]').length === 1,
+      contained: dialog.matches(':modal') && dialog.contains(document.activeElement),
+      anchored: Math.abs(box.bottom - visualViewport.offsetTop - visualViewport.height) <= 1 && box.top >= visualViewport.offsetTop - 1,
+      width: box.width === innerWidth && body.scrollWidth <= body.clientWidth + 1,
+      overscroll: getComputedStyle(body).overscrollBehaviorY,
+    }
+  })()`), name).toEqual({ only: true, contained: true, anchored: true, width: true, overscroll: "contain" })
 }
-async function settled(page: Page) {
-  await until(page, `document.getAnimations().every(animation=>animation.effect?.getComputedTiming().iterations===Infinity||(!animation.pending&&animation.playState!=='running'))`)
+
+async function runDetails(page: Page) {
+  await tap(page, element(run))
+  await opened(page, "Run details")
 }
-async function swipe(page: Page, x: number, y: number, dx: number, dy: number) {
-  await page.touch("touchStart", x, y)
-  for (let step = 1; step <= 6; step++) { await page.touch("touchMove", x + dx * step / 6, y + dy * step / 6); await Bun.sleep(16) }
-  await page.touch("touchEnd")
+
+async function runAction(page: Page, action: string, title: string) {
+  await runDetails(page)
+  await click(page, action, sheet("Run details"))
+  await opened(page, title)
 }
+
+async function closed(page: Page, selector: string) {
+  await until(page, `!${element(modal)} && document.activeElement === ${element(selector)}`)
+  await idle(page)
+}
+
 async function dismissDown(page: Page, selector = "dialog[open] .overlay__head") {
-  await settled(page)
-  const point = await page.evaluate(`(()=>{const box=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return {x:box.left+box.width/2,y:box.top+12}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, x: (decodeNumber)(record["x"]), y: (decodeNumber)(record["y"]) } })
-  await swipe(page, point.x, point.y, 0, 90)
+  await idle(page)
+  const handle = await page.evaluate(`(() => {
+    const box = ${element(selector)}.getBoundingClientRect()
+    return { x: box.left + box.width / 2, y: box.top + 12 }
+  })()`, decodeRecord)
+  await drag(page, decodeNumber(handle.x), decodeNumber(handle.y), 0, 90)
 }
+
 async function noOverflow(page: Page) {
   expect(await page.evaluate(`document.documentElement.scrollWidth-document.documentElement.clientWidth`)).toBeLessThanOrEqual(1)
 }
-async function touchTargets(page:Page,selector:string){
-  expect(await page.evaluate(`([...document.querySelectorAll(${JSON.stringify(selector)})].filter(node=>node.getClientRects().length).map(node=>{const box=node.getBoundingClientRect();return {name:node.getAttribute('aria-label')??node.textContent,width:box.width,height:box.height}}).filter(box=>box.width<44||box.height<44))`)).toEqual([])
+
+async function touchTargets(page: Page, selector: string) {
+  const targets = await page.evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(selector)}))
+    .filter(node => node.checkVisibility({visibilityProperty:true})).map(node => {
+      const box = node.getBoundingClientRect()
+      return { name: node.ariaLabel ?? node.innerText, width: box.width, height: box.height }
+    })`, decodeArray(value => {
+    const record = decodeRecord(value)
+    return { name: decodeString(record.name), width: decodeNumber(record.width), height: decodeNumber(record.height) }
+  }))
+  expect(targets.length, selector).toBeGreaterThan(0)
+  expect(targets.filter(box => box.width < 44 || box.height < 44), selector).toEqual([])
 }
 
-test("phone header, composer and companion keep every action touch-sized with green focus return", async () => {
+test("phone header, composer and Run details keep every action touch-sized with green focus return", async () => {
   const page = await open("view=chat&paletteAcceptance=1&team=two&acceptedPreview=1")
   try {
-    await until(page, `!!document.querySelector('.companion-context-trigger') && !!document.querySelector('.composer__input')`)
-    for (const selector of [".companion-context-trigger", ".yc-notification-center__trigger", '[aria-label="Open Team"]', '[aria-label="Add to conversation"]', ".mini-composer__send"]) {
-      expect(await page.evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].some(element=>element.getClientRects().length)`)).toBe(true)
-      await touchTargets(page, selector)
-    }
+    await until(page, `!!${element('.phone-reply__actions [aria-label="Copy message"]')} && !!${field}`)
+    expect(await page.evaluate(`Array.from(document.querySelectorAll('.phone__header button'), button => button.ariaLabel)`)).toEqual(["Back", "Run details", "More"])
+    await touchTargets(page, ".phone__header button")
+    await touchTargets(page, '.phone-compose__row [aria-label="Attach"]')
+    await touchTargets(page, '.phone-compose__row [aria-label="Voice"]')
+    await input(page, editor, "Keep this draft")
+    await touchTargets(page, '.phone-compose__row [aria-label="Send"]')
     await page.pressKey("Tab", "Tab", 9)
-    await page.evaluate(`document.querySelector('.companion-context-trigger').focus({preventScroll:true})`)
-    expect(await page.evaluate(`(()=>{const button=document.querySelector('.companion-context-trigger'),style=getComputedStyle(button),probe=document.createElement('span');probe.style.color='var(--yc-focus)';button.append(probe);const color=getComputedStyle(probe).color;probe.remove();return button.matches(':focus-visible')&&parseFloat(style.outlineWidth)>=2&&style.outlineColor===color})()`)).toBe(true)
-    await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
-    await until(page, `!!document.querySelector('#session-companion-panel .companion')`)
-    await touchTargets(page, '#session-companion-panel .companion button')
+    await page.evaluate(`${element(run)}.focus({preventScroll:true})`)
+    await idle(page)
     expect(await page.evaluate(`(() => {
-      const panel = document.querySelector('#session-companion-panel');
-      const header = panel.querySelector('.companion__header');
-      const back = panel.querySelector('.companion__back');
-      const headerBox = header.getBoundingClientRect();
-      const hitHeader = document.elementFromPoint(headerBox.left + headerBox.width / 2, headerBox.top + headerBox.height / 2);
-      const copy = document.querySelector('.transcript-message__copy--assistant');
-      const body = document.querySelector('.transcript-message--assistant .transcript-message__text');
-      const copyBox = copy?.getBoundingClientRect();
-      const bodyBox = body?.getBoundingClientRect();
-      const rowBox = document.querySelector('.composer-resident .composer__row').getBoundingClientRect();
-      const dockBox = document.querySelector('.composer-resident .composer__dock').getBoundingClientRect();
-      const gap = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-space-1'));
+      const button = ${element(run)}, style = getComputedStyle(button), probe = document.createElement('span')
+      probe.style.color = 'var(--yc-focus)'
+      button.append(probe)
+      const color = getComputedStyle(probe).color
+      probe.remove()
+      return button.matches(':focus-visible') && parseFloat(style.outlineWidth) >= 2 && style.outlineColor === color
+    })()`)).toBe(true)
+    const composer = `document.querySelector('.phone-compose__row').getBoundingClientRect().top`
+    const top = await page.evaluate(composer)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await opened(page, "Run details")
+    await touchTargets(page, "dialog[open] button")
+    for (const action of ["Context", "Notifications", "Team & processes", "Approvals"]) await touchTargets(page, `dialog[open] [aria-label="${action}"]`)
+    expect(await page.evaluate(`(() => {
+      const panel = document.querySelector('dialog[open] .overlay__surface')
+      const header = panel.querySelector('.phone-sheet__head')
+      const box = header.getBoundingClientRect()
+      const copy = document.querySelector('.phone-reply__actions [aria-label="Copy message"]')
+      const body = copy.closest('.phone-reply').querySelector('.phone-reply__body').getBoundingClientRect()
+      const row = document.querySelector('.phone-compose__row').getBoundingClientRect()
+      const dock = document.querySelector('.phone-compose__notes').getBoundingClientRect()
+      const approval = panel.querySelector('[aria-label="Approvals"]')
       return {
         panelHeight: panel.getBoundingClientRect().height >= 360,
-        backInHeader: header.contains(back),
-        headerTopmost: panel.contains(hitHeader),
-        copyClearOfText: !copyBox || !bodyBox || copyBox.bottom <= bodyBox.top + 1,
-        dockClearOfRow: dockBox.bottom <= document.querySelector('.composer-resident .composer__body').getBoundingClientRect().top && Math.abs(rowBox.top - dockBox.bottom - gap) <= 1,
-      };
-    })()`)).toEqual({ panelHeight: true, backInHeader: true, headerTopmost: true, copyClearOfText: true, dockClearOfRow: true })
+        closeInHeader: !!header.querySelector('[aria-label="Close Run details"]'),
+        headerTopmost: header.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)),
+        copyClearOfText: copy.getBoundingClientRect().top >= body.bottom - 1,
+        dockClearOfRow: Math.abs(row.top - dock.bottom - 4) <= 1,
+        readableApproval: approval.getBoundingClientRect().width >= panel.clientWidth - 32 && approval.innerText.trim().length > 4,
+      }
+    })()`)).toEqual({ panelHeight: true, closeInHeader: true, headerTopmost: true, copyClearOfText: true, dockClearOfRow: true, readableApproval: true })
+    await capture(page, "run-details")
     await page.pressEscape()
-    await until(page, `!document.querySelector('#session-companion-panel:not([aria-hidden="true"])')`)
-    expect(await page.evaluate(`document.activeElement===document.querySelector('.companion-context-trigger')`)).toBe(true)
-    const more = await page.evaluate(`(()=>{const box=document.querySelector('.composer-toolbar__more').getBoundingClientRect();return {x:box.left+box.width/2,y:box.top+box.height/2}})()`, (value: unknown) => { const record = decodeRecord(value); return { x: decodeNumber(record["x"]), y: decodeNumber(record["y"]) } })
-    await page.touch("touchStart", more.x, more.y)
-    await page.touch("touchEnd")
-    await until(page, `!!document.querySelector('.composer-toolbar__secondary[data-open="true"]')`)
-    expect(await page.evaluate(`(() => {
-      const panel = document.querySelector('.composer-toolbar__secondary[data-open="true"]');
-      const trigger = panel.querySelector('.session-status__autonomous-trigger');
-      const panelBox = panel.getBoundingClientRect();
-      const triggerBox = trigger.getBoundingClientRect();
-      return {
-        noClip: panel.scrollWidth <= panel.clientWidth + 1,
-        readableApproval: triggerBox.width >= panelBox.width - 32 && trigger.textContent.trim().length > 4,
-      };
-    })()`)).toEqual({ noClip: true, readableApproval: true })
+    await closed(page, run)
+    expect(await page.evaluate(composer)).toBe(top)
+    await runDetails(page)
+    await click(page, "Context", modal)
+    await current(page, "context")
+    expect(await page.evaluate(`${element('.pd-context [aria-label="19% used"]')}.textContent`)).toBe("19%")
     await page.pressEscape()
-    await until(page, `!document.querySelector('.composer-toolbar__secondary[data-open="true"]')`)
-    await page.evaluate(`document.querySelector('.yc-notification-center__trigger').click()`)
-    await until(page, `!!document.querySelector('#yc-notification-panel')`)
-    await settled(page)
+    await current(page, "focus")
+    await closed(page, run)
+    expect(await page.evaluate(composer)).toBe(top)
+    await click(page, "More", header)
+    await opened(page, "Session actions")
+    await touchTargets(page, "dialog[open] button")
+    await page.pressEscape()
+    await closed(page, '.phone__header [aria-label="More"]')
+    await runAction(page, "Notifications", "Notifications")
     expect(await page.evaluate(`(() => {
-      const sheet = document.querySelector('#yc-notification-panel');
-      const close = sheet.querySelector('.yc-notification-panel__close');
-      const box = sheet.getBoundingClientRect();
-      const closeBox = close.getBoundingClientRect();
-      const hitCenter = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
-      const hitBottom = document.elementFromPoint(box.left + box.width / 2, box.bottom - 12);
-      return {
-        anchoredBottom: Math.abs(box.bottom - innerHeight) <= 1,
-        fullWidth: Math.abs(box.width - innerWidth) <= 1,
-        closeSized: closeBox.width >= 44 && closeBox.height >= 44,
-        sheetTopmost: sheet.contains(hitCenter) && sheet.contains(hitBottom),
-      };
-    })()`)).toEqual({ anchoredBottom: true, fullWidth: true, closeSized: true, sheetTopmost: true })
-    await click(page, "Close notifications")
-    await until(page, `!document.querySelector('#yc-notification-panel')`)
+      const panel = document.querySelector('dialog[open] .overlay__surface')
+      const box = panel.getBoundingClientRect()
+      const close = panel.querySelector('[aria-label="Close Notifications"]').getBoundingClientRect()
+      return close.width >= 44 && close.height >= 44 && panel.contains(document.elementFromPoint(box.width / 2, box.top + box.height / 2)) &&
+        panel.contains(document.elementFromPoint(box.width / 2, box.bottom - 12)) && panel.innerText.includes('Inbox')
+    })()`)).toBe(true)
+    await click(page, "Close Notifications")
+    await closed(page, run)
+    expect(await page.evaluate(`${field}.value`)).toBe("Keep this draft")
+    expect(await page.evaluate(operations)).toEqual([])
     await noOverflow(page)
   } finally { await page.close() }
 }, 30_000)
 
-test("phone destinations in the Sessions sheet keep six single-line touch targets and switch views", async () => {
+const destinations = ["Chat", "Sessions", "Projects", "Workspaces", "Usage", "Settings"]
+const shortcuts = '.phone-shortcuts[aria-label="Workspace destinations"]'
+
+async function filters(page: Page) {
+  await click(page, "Find a session")
+  await until(page, `!!${element(sessionSearch)} && !!${element(workspace)}`)
+  for (const selector of [workspace, '.phone__page select[aria-label="Status"]', sessionSearch]) await touchTargets(page, selector)
+  expect(await page.evaluate(`parseFloat(getComputedStyle(${element(sessionSearch)}).fontSize)`)).toBeGreaterThanOrEqual(16)
+}
+
+test("phone destinations in Find screens keep six single-line touch targets and switch views", async () => {
   const page = await open("view=chat&paletteAcceptance=1", 320)
   try {
     for (const width of [320, 390, 430]) {
-      await page.setViewport(width, 844)
-      await tapSwitcher(page)
-      await settled(page)
-      const nav = await page.evaluate(`(()=>{const links=[...document.querySelectorAll('dialog[open].overlay--sessions-sheet .destinations a')];return {labels:links.map(el=>el.querySelector('.destinations__label').textContent.trim()),heights:links.map(el=>el.getBoundingClientRect().height),widths:links.map(el=>el.getBoundingClientRect().width),lines:links.map(el=>{const range=document.createRange();range.selectNodeContents(el.querySelector('.destinations__label'));return range.getClientRects().length}),touch:links.map(el=>getComputedStyle(el).touchAction),taps:links.map(el=>getComputedStyle(el).webkitTapHighlightColor)}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, labels: (decodeArray(decodeString))(record["labels"]), heights: (decodeArray(decodeNumber))(record["heights"]), widths: (decodeArray(decodeNumber))(record["widths"]), lines: (decodeArray(decodeNumber))(record["lines"]), touch: (decodeArray(decodeString))(record["touch"]), taps: (decodeArray(decodeString))(record["taps"]) } })
-      expect(nav.labels).toEqual(["Chat", "Sessions", "Projects", "Workspaces", "Usage", "Settings"])
-      expect(nav.lines).toEqual(Array(6).fill(1))
-      expect(Math.min(...nav.heights)).toBeGreaterThanOrEqual(44)
-      expect(Math.min(...nav.widths)).toBeGreaterThanOrEqual(44)
-      expect(nav.touch).toEqual(Array(6).fill("manipulation"))
-      expect(nav.taps).toEqual(Array(6).fill("rgba(0, 0, 0, 0)"))
+      await page.setMobileViewport(width, 844)
+      await idle(page)
+      await runAction(page, "Find screens", "Find screens")
+      expect(await page.evaluate(`document.activeElement === ${element(searchBox)}`)).toBe(true)
+      expect(await page.evaluate(`Array.from(document.querySelectorAll('${shortcuts} button'), button => {
+        const label = button.querySelector('span'), range = document.createRange()
+        range.selectNodeContents(label)
+        const style = getComputedStyle(button), box = button.getBoundingClientRect()
+        return { label: label.innerText, lines: range.getClientRects().length, touch: style.touchAction, highlight: style.webkitTapHighlightColor,
+          reachable: button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) }
+      })`)).toEqual(destinations.map(label => ({ label, lines: 1, touch: "manipulation", highlight: "rgba(0, 0, 0, 0)", reachable: true })))
+      await touchTargets(page, `${shortcuts} button`)
+      expect(await page.evaluate(`${element(`${shortcuts} [aria-current="page"]`)}.dataset.destination`)).toBe("focus")
       await page.pressEscape()
-      await until(page, `!document.querySelector('dialog[open]')`)
-      await touchTargets(page,'.app-header button,.app-header a[href]')
+      await closed(page, run)
+      await touchTargets(page, ".phone__header button")
       await noOverflow(page)
     }
-    await page.setViewport(320,844)
-    for (const destination of ["projects", "sessions", "workspaces", "usage", "settings"]) {
-      await goTo(page, destination)
-      await settled(page)
-      await tapSwitcher(page)
-      expect(await page.evaluate(`document.querySelector('dialog[open].overlay--sessions-sheet .destinations [aria-current="page"]')?.dataset.destination`)).toBe(destination)
-      if(destination==='sessions'){
-        await until(page,`!!document.querySelector('dialog[open] .session-row')`)
-        await touchTargets(page,'dialog[open] .session-filters__option')
+    await page.setMobileViewport(320, 844)
+    for (const destination of ["projects", "sessions", "spaces", "usage", "settings"]) {
+      await runAction(page, "Find screens", "Find screens")
+      await tap(page, element(`${shortcuts} [data-destination="${destination}"]`))
+      await current(page, destination)
+      expect(await page.evaluate(`!!${element(modal)}`)).toBe(false)
+      expect(await page.evaluate(`${element(`${nav} [aria-current="page"]`)}.dataset.tab`)).toBe(destination === "sessions" ? "sessions" : "explore")
+      await touchTargets(page, ".phone__header button")
+      await touchTargets(page, `${nav} button`)
+      await noOverflow(page)
+      if (destination === "sessions") {
+        await filters(page)
+        await click(page, "Stream remote output safely", sessionRows)
       }
-      await page.pressEscape()
-      await until(page,`!document.querySelector('dialog[open]')`)
-      await touchTargets(page,'.app-header button,.app-header a[href]')
-      await noOverflow(page)
+      if (destination !== "sessions") await click(page, "Back", header)
+      await current(page, "focus")
+      expect(await page.evaluate(`new URLSearchParams(location.search).get('session_id')`)).toBe("ses_fixture")
     }
+    expect(await page.evaluate(operations)).toEqual([])
   } finally { await page.close() }
 }, 60_000)
 
-test("Sessions drawer preserves search and scroll through swipe-left and scrim dismissal", async () => {
-  const page = await open("view=chat&inventoryCount=1000&paletteAcceptance=1")
+const anchor = (page: Page, root: string) => page.evaluate(`(() => {
+  const host = ${root}, top = host.getBoundingClientRect().top
+  const row = Array.from(host.querySelectorAll('[data-session-id]')).find(node => node.getBoundingClientRect().bottom > top)
+  return { id: row.dataset.sessionId, offset: row.getBoundingClientRect().top - top }
+})()`, value => {
+  const record = decodeRecord(value)
+  return { id: decodeString(record.id), offset: decodeNumber(record.offset) }
+})
+
+async function checkAnchor(page: Page, root: string, saved: Awaited<ReturnType<typeof anchor>>) {
+  await idle(page)
+  const restored = await anchor(page, root)
+  expect(restored.id).toBe(saved.id)
+  expect(Math.abs(restored.offset - saved.offset)).toBeLessThanOrEqual(1)
+}
+
+test("Chats preserves search and scroll through swipe-left, sheet and scrim dismissal", async () => {
+  const page = await open("view=chat&inventoryCount=1000&paletteAcceptance=1", 320)
   try {
-    await page.setViewport(320,844)
-    await openSheet(page)
-    await until(page, `!!document.querySelector('dialog[open] .sessions-drawer__list .session-row')`)
-    await settled(page)
-    expect(await page.evaluate(`({ tooltip: document.querySelector('.owned-tooltip') !== null, kbd: [...document.querySelectorAll('dialog[open] .new-session__trigger kbd')].some(node => node.getClientRects().length > 0) })`)).toEqual({ tooltip: false, kbd: false })
-    expect(await page.evaluate(`getComputedStyle(document.querySelector('.sessions-drawer__list')).overscrollBehaviorY`)).toBe("contain")
-    await touchTargets(page,'dialog[open] .session-filters__option')
-    const bounds = await page.evaluate(`(()=>{const box=document.querySelector('.overlay--sessions-sheet .overlay__surface').getBoundingClientRect();return {width:box.width,height:box.height,top:box.top}})()`)
-    expect(bounds).toEqual({ width: 276, height: 844, top: 0 })
-    await page.evaluate(`(()=>{const input=document.querySelector('dialog[open] [aria-label="Search sessions"]');input.value='Inventory Session 4';input.dispatchEvent(new InputEvent('input',{bubbles:true}))})()`)
-    await until(page, `!!document.querySelector('dialog[open] [data-session-id="ses_inventory_4"]') && !document.querySelector('dialog[open] [data-session-id="ses_inventory_0"]')`)
+    await click(page, "Back", header)
+    await current(page, "sessions")
+    await until(page, `!!${element(sessionRows)}`)
+    expect(await page.evaluate(`({ tooltips: document.querySelectorAll('.owned-tooltip').length, keys: Array.from(document.querySelectorAll('.phone kbd')).filter(node => node.checkVisibility()).length,
+      scroll: getComputedStyle(${scroll}).overscrollBehaviorY, width: ${scroll}.clientWidth, height: ${scroll}.clientHeight, top: ${scroll}.getBoundingClientRect().top })`))
+      .toEqual({ tooltips: 0, keys: 0, scroll: "contain", width: 320, height: 714, top: 58 })
+    await filters(page)
+    await input(page, sessionSearch, "Inventory Session 4")
+    const fourth = '[data-session-id="ses_inventory_4"]'
+    await until(page, `!!${element(fourth)} && !${element('[data-session-id="ses_inventory_0"]')}`)
+    await tap(page, element(`${fourth} [data-manage]`))
+    await opened(page, "Session actions")
     await page.pressEscape()
-    await until(page, `!document.querySelector('dialog[open]')`)
-    await settled(page)
-    await openSheet(page)
-    await until(page, `!!document.querySelector('dialog[open] .sessions-drawer__list')`)
-    expect(await page.evaluate(`document.querySelector('dialog[open] [aria-label="Search sessions"]').value`)).toBe("Inventory Session 4")
-    await page.evaluate(`(()=>{const input=document.querySelector('dialog[open] [aria-label="Search sessions"]');input.value='';input.dispatchEvent(new InputEvent('input',{bubbles:true}))})()`)
-    await until(page, `!!document.querySelector('dialog[open] [data-session-id="ses_inventory_0"]')`)
-    await settled(page)
-    await until(page, `document.querySelector('.sessions-drawer__list').scrollHeight-document.querySelector('.sessions-drawer__list').clientHeight>300`)
-    await page.evaluate(`document.querySelector('.sessions-drawer__list').scrollTop=300`)
-    await page.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`)
-    await until(page, `document.querySelector('.sessions-drawer__list').scrollTop>200`)
-    const anchor = await page.evaluate(`(()=>{const root=document.querySelector('.sessions-drawer__list'),bounds=root.getBoundingClientRect(),row=[...root.querySelectorAll('[data-session-id]')].find(row=>row.getBoundingClientRect().bottom>bounds.top);return {id:row.dataset.sessionId,offset:row.getBoundingClientRect().top-bounds.top}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, id: (decodeString)(record["id"]), offset: (decodeNumber)(record["offset"]) } })
-    await swipe(page, 240, 360, -160, 2)
-    await until(page, `!document.querySelector('dialog[open].overlay--sessions-sheet')`)
-    expect(await page.evaluate(`document.activeElement?.classList.contains('top-bar__switcher')`)).toBe(true)
-    await settled(page)
-    await openSheet(page)
-    await until(page, `!!document.querySelector('dialog[open] .sessions-drawer__list')`)
-    await settled(page)
-    expect(await page.evaluate(`document.querySelector('dialog[open] [aria-label="Search sessions"]').value`)).toBe("")
-    expect(Math.abs(await page.evaluate(`(()=>{const root=document.querySelector('.sessions-drawer__list'),row=[...root.querySelectorAll('[data-session-id]')].find(row=>row.dataset.sessionId===${JSON.stringify(anchor.id)});return row.getBoundingClientRect().top-root.getBoundingClientRect().top})()`, decodeNumber) - anchor.offset)).toBeLessThanOrEqual(1)
-    await page.touch("touchStart", 310, 300)
+    await closed(page, `${fourth} [data-manage]`)
+    await tab(page, "Home", "home")
+    await tab(page, "Chats", "sessions")
+    expect(await page.evaluate(`${element(sessionSearch)}.value`)).toBe("Inventory Session 4")
+    await click(page, "Clear filters")
+    await until(page, `!!${element('[data-session-id="ses_inventory_0"]')} && ${scroll}.scrollHeight - ${scroll}.clientHeight > 300`)
+    await page.evaluate(`${scroll}.scrollTop = 300`)
+    await idle(page)
+    expect(await page.evaluate(`${scroll}.scrollTop`)).toBeGreaterThan(200)
+    const saved = await anchor(page, scroll)
+    const row = '[data-session-id="ses_inventory_8"]'
+    const center = await point(page, element(`${row} .phone-row`))
+    await drag(page, 240, center.y, -160, 2, true)
+    expect(await page.evaluate(`!!${element('[data-revealed],dialog[open]')}`)).toBe(false)
+    await checkAnchor(page, scroll, saved)
+    await drag(page, 240, center.y, -160, 2)
+    expect(await page.evaluate(`Array.from(document.querySelectorAll('[data-revealed]'), row => [row.dataset.sessionId, row.querySelector('[data-reveal-remove]').innerText])`)).toEqual([["ses_inventory_8", "Remove"]])
+    await page.pressEscape()
+    await until(page, `!${element('[data-revealed]')}`)
+    await checkAnchor(page, scroll, saved)
+    await tap(page, element(`${row} [data-manage]`))
+    await opened(page, "Session actions")
+    expect(await page.evaluate(`document.elementFromPoint(310, 6) === ${element(modal)}`)).toBe(true)
+    await page.touch("touchStart", 310, 6)
     await page.touch("touchEnd")
-    await until(page, `!document.querySelector('dialog[open].overlay--sessions-sheet')`)
+    await closed(page, `${row} [data-manage]`)
+    await checkAnchor(page, scroll, saved)
+    await tab(page, "Home", "home")
+    await tab(page, "Chats", "sessions")
+    await checkAnchor(page, scroll, saved)
+    expect(await page.evaluate(`${element(sessionSearch)}.value`)).toBe("")
+    expect(await page.evaluate(operations)).toEqual([])
   } finally { await page.close() }
 }, 45_000)
+
+test("wide Sessions drawer keeps its destinations, current route, search and scroll after Escape and scrim dismissal", async () => {
+  const page = await open("view=chat&inventoryCount=1000&paletteAcceptance=1", 1024)
+  const toggle = '.top-bar:not([inert]) .top-bar__switcher'
+  const drawer = 'dialog[open].overlay--sessions-sheet'
+  const list = element(`${drawer} .sessions-drawer__list`)
+  const search = `${drawer} [aria-label="Search sessions"]`
+  const show = async () => {
+    await tap(page, element(toggle))
+    await until(page, `!!${element(`${drawer} .session-row`)}`)
+    await idle(page)
+  }
+  try {
+    await show()
+    expect(await page.evaluate(`Array.from(document.querySelectorAll('${drawer} .destinations__label'), node => node.textContent.trim())`)).toEqual(destinations)
+    await touchTargets(page, `${drawer} .destinations a`)
+    await touchTargets(page, `${drawer} .session-filters__option`)
+    expect(await page.evaluate(`getComputedStyle(${list}).overscrollBehaviorY`)).toBe("contain")
+    await input(page, search, "Inventory Session 4")
+    await until(page, `!!${list}.querySelector('[data-session-id="ses_inventory_4"]') && !${list}.querySelector('[data-session-id="ses_inventory_0"]')`)
+    await page.pressEscape()
+    await closed(page, toggle)
+    await show()
+    expect(await page.evaluate(`${element(search)}.value`)).toBe("Inventory Session 4")
+    await tap(page, element(search))
+    await page.evaluate(`${element(search)}.select()`)
+    await page.pressKey("Backspace", "Backspace", 8)
+    expect(await page.evaluate(`${element(search)}.value`)).toBe("")
+    await until(page, `!!${list}.querySelector('[data-session-id="ses_inventory_0"]') && ${list}.scrollHeight - ${list}.clientHeight > 300`)
+    await idle(page)
+    const row = await point(page, element(`${drawer} [data-session-id="ses_inventory_0"]`))
+    await page.wheel(row.x, row.y, 0, 300)
+    await until(page, `${list}.scrollTop > 200`)
+    await idle(page)
+    expect(await page.evaluate(`${list}.scrollTop`)).toBeGreaterThan(200)
+    const saved = await anchor(page, list)
+    expect(await page.evaluate(`document.elementFromPoint(12, 300) === ${element(drawer)}`)).toBe(true)
+    await page.evaluate(`(() => {
+      const dialog = ${element(drawer)}
+      window.scrimClickThrough = false
+      document.addEventListener('click', event => { window.scrimClickThrough = !event.composedPath().includes(dialog) }, { once:true, capture:true })
+    })()`)
+    await page.touch("touchStart", 12, 300)
+    await page.touch("touchEnd")
+    await until(page, `!${element(modal)}`)
+    await idle(page)
+    expect(await page.evaluate(`({ clickThrough: window.scrimClickThrough, focused: document.activeElement === ${element(toggle)} })`)).toEqual({ clickThrough: false, focused: true })
+    await show()
+    await checkAnchor(page, list, saved)
+    expect(await page.evaluate(`${element(search)}.value`)).toBe("")
+    for (const destination of ["projects", "sessions", "workspaces", "usage", "settings"]) {
+      await tap(page, element(`${drawer} .destinations [data-destination="${destination}"]`))
+      await until(page, `location.pathname === '/remote/${destination}' && !${element(drawer)}`)
+      await idle(page)
+      await noOverflow(page)
+      await show()
+      expect(await page.evaluate(`${element(`${drawer} .destinations [aria-current="page"]`)}.dataset.destination`)).toBe(destination)
+    }
+    await page.pressEscape()
+    await closed(page, toggle)
+    expect(await page.evaluate(operations)).toEqual([])
+  } finally { await page.close() }
+}, 60_000)
 
 test("composer and model command sheets retain drafts, focus and reduced-motion dismissal", async () => {
   const page = await open("view=chat&paletteAcceptance=1")
   try {
-    await until(page, `!!document.querySelector('.composer-resident textarea')`)
-    expect(await page.evaluate(`parseFloat(getComputedStyle(document.querySelector('.composer-resident textarea')).fontSize)`)).toBeGreaterThanOrEqual(16)
-    await page.evaluate(`(()=>{const field=document.querySelector('.composer-resident textarea');field.focus();field.value='Keep my mobile draft';field.dispatchEvent(new InputEvent('input',{bubbles:true}))})()`)
-    await click(page, "Hide composer")
-    await until(page, `document.querySelector('.composer--collapsed')!==null`)
+    const draft = "Keep my mobile draft"
+    await until(page, `!!${field}`)
+    expect(await page.evaluate(`parseFloat(getComputedStyle(${field}).fontSize)`)).toBeGreaterThanOrEqual(16)
+    await input(page, editor, draft)
+    await runDetails(page)
+    await click(page, "Hide composer", modal)
+    await closed(page, ".phone-show-editor")
+    expect(await page.evaluate(`${field}.checkVisibility()`)).toBe(false)
     await click(page, "Show composer")
-    await until(page, `document.activeElement===document.querySelector('.composer-resident textarea')`)
-    await page.evaluate(`document.querySelector('.composer-resident .composer__mobile-trigger').click()`)
-    await until(page, `!!document.querySelector('dialog[open][aria-label="Choose agent and model"]')`)
-    await dismissDown(page)
-    await until(page, `!document.querySelector('dialog[open]')`)
-    await settled(page)
-    await page.evaluate(`document.querySelector('.composer-resident .model-control__trigger').click()`)
-    await until(page, `!!document.querySelector('dialog[open][aria-label="Choose model"]')`)
-    await dismissDown(page)
-    await until(page, `!document.querySelector('dialog[open]')`)
-    await settled(page)
+    await until(page, `document.activeElement === ${field}`)
+    expect(await page.evaluate(`${field}.value`)).toBe(draft)
+    for (const [action, title, search] of [["Agents", "Choose agent", "Search agents"], ["Models", "Choose model", "Search models and providers"]] as const) {
+      await runAction(page, action, title)
+      const selector = `${sheet(title)} input[aria-label="${search}"]`
+      expect(await page.evaluate(`parseFloat(getComputedStyle(${element(selector)}).fontSize)`)).toBeGreaterThanOrEqual(16)
+      await touchTargets(page, `${sheet(title)} button`)
+      await dismissDown(page, ".phone-sheet__head")
+      await closed(page, run)
+      expect(await page.evaluate(`${field}.value`)).toBe(draft)
+    }
     await page.setReducedMotion(true)
-    await page.evaluate(`document.querySelector('.app-header__palette').click()`)
-    await until(page, `!!document.querySelector('dialog[open].overlay--command-palette')`)
-    expect(await page.evaluate(`parseFloat(getComputedStyle(document.querySelector('#command-palette-input')).fontSize)`)).toBeGreaterThanOrEqual(16)
-    await dismissDown(page)
-    await until(page, `!document.querySelector('dialog[open]')`)
-    expect(await page.evaluate(`document.querySelector('.composer-resident textarea').value`)).toBe("Keep my mobile draft")
-    expect(await page.evaluate(`window.remoteMutationReport().filter(item=>['session.prompt','session.switchModel','session.command'].includes(item.operation)).length`)).toBe(0)
-    await page.setViewport(844, 390)
-    await noOverflow(page)
-    expect(await page.evaluate(`parseFloat(getComputedStyle(document.querySelector('.composer-resident textarea')).fontSize)`)).toBeGreaterThanOrEqual(16)
+    await tap(page, field)
+    await until(page, `document.activeElement === ${field}`)
+    await idle(page)
+    const selection = `[${field}.value, ${field}.selectionStart, ${field}.selectionEnd, ${field}.selectionDirection]`
+    const palette = 'dialog[open][aria-label="Command palette"]'
+    const search = element(`${palette} #command-palette-input`)
+    for (const [start, end, direction] of [[5, 14, "forward"], [2, 9, "backward"]] as const) {
+      const expected = [draft, start, end, direction]
+      await page.evaluate(`${field}.setSelectionRange(${start}, ${end}, '${direction}')`)
+      await idle(page)
+      expect(await page.evaluate(selection)).toEqual(expected)
+      await page.pressKey("k", "KeyK", 75, undefined, 4)
+      await until(page, `document.activeElement === ${search}`)
+      expect(await page.evaluate(selection)).toEqual(expected)
+      expect(await page.evaluate(`parseFloat(getComputedStyle(${search}).fontSize)`)).toBeGreaterThanOrEqual(16)
+      await touchTargets(page, `${palette} [role=option]`)
+      await dismissDown(page)
+      await closed(page, editor)
+      expect(await page.evaluate(selection)).toEqual(expected)
+      expect(await page.evaluate(`!!document.querySelector('dialog.overlay--command-palette')`)).toBe(false)
+    }
+    expect(await page.evaluate(operations)).toEqual([])
   } finally { await page.close() }
 }, 60_000)
 
+test("one visible composer keeps the draft and exact selection across rotation and both phone boundaries", async () => {
+  const page = await open("view=chat&paletteAcceptance=1")
+  try {
+    const draft = "Rotate this draft"
+    await input(page, editor, draft)
+    await page.evaluate(`${field}.setSelectionRange(5, 14, 'backward')`)
+    await idle(page)
+    const origin = await page.evaluate("performance.timeOrigin")
+    for (const [width, height, phone] of [[844, 390, true], [844, 599, true], [844, 600, false], [768, 844, false], [767, 844, true]] as const) {
+      await page.setMobileViewport(width, height)
+      await until(page, `!!${element(phone ? editor : '.top-bar__switcher')}`)
+      await idle(page)
+      expect(await page.evaluate(`(() => {
+        const fields = Array.from(document.querySelectorAll('textarea')).filter(node => node.checkVisibility() && !node.closest('[inert]'))
+        return { origin: performance.timeOrigin, viewport: [innerWidth, innerHeight], session: new URLSearchParams(location.search).get('session_id'),
+          phone: !!document.querySelector('.phone'), wide: !!document.querySelector('.top-bar'),
+          fields: fields.map(field => ({ draft: field.value, selection: [field.selectionStart, field.selectionEnd, field.selectionDirection],
+            focused: field === document.activeElement, legible: parseFloat(getComputedStyle(field).fontSize) >= 16 })) }
+      })()`), `${width}×${height}`).toEqual({ origin, viewport: [width, height], session: "ses_fixture", phone, wide: !phone,
+        fields: [{ draft, selection: [5, 14, "backward"], focused: true, legible: true }] })
+      await noOverflow(page)
+    }
+    expect(await page.evaluate(operations)).toEqual([])
+  } finally { await page.close() }
+}, 60_000)
+
+const scrollPosition = async (page: Page, button: string, distance: number) => {
+  await idle(page)
+  await page.evaluate(`${scroll}.scrollTop = ${distance}`)
+  const target = await point(page, element(button))
+  await idle(page)
+  const top = await page.evaluate(`${scroll}.scrollTop`, decodeNumber)
+  expect(top).toBeGreaterThan(0)
+  const offset = `${element(button)}.getBoundingClientRect().top - ${scroll}.getBoundingClientRect().top`
+  const before = await page.evaluate(offset, decodeNumber)
+  await page.touch("touchStart", target.x, target.y)
+  await page.touch("touchEnd")
+  return async () => {
+    await until(page, `document.activeElement === ${element(button)}`)
+    await idle(page)
+    expect(Math.abs(await page.evaluate(`${scroll}.scrollTop`, decodeNumber) - top)).toBeLessThanOrEqual(1)
+    expect(Math.abs(await page.evaluate(offset, decodeNumber) - before)).toBeLessThanOrEqual(1)
+  }
+}
+
 test("Projects and Coordination show phone detail with explicit return and preserved list scroll", async () => {
   const page = await open("scenario=coordination-projects-390", 390, 390)
-  const closeProjectSheet = async () => {
-    await settled(page)
-    if (await page.evaluate(`!!document.querySelector('dialog[open].project-sheet [role="tooltip"]')`)) {
-      await page.pressEscape()
-      expect(await page.evaluate(`!!document.querySelector('dialog[open].project-sheet') && !document.querySelector('[role="tooltip"]')`)).toBe(true)
-    }
-    await page.pressEscape()
-    await until(page, `!document.querySelector('dialog')`)
-  }
+  const project = '[data-project-id="cgrp_release"]'
+  const home = `${project} button[aria-label="Release train"]`
+  const details = '.phone-project-context [aria-label="Project"]'
+  const member = '[data-task-id="ses_docs"] [data-action="inspect-member"]'
   try {
-    const home = `document.querySelector('.project-box[data-project-id="cgrp_release"] .project-box__link--accent')`
-    await until(page, `document.querySelectorAll('.project-box').length===2`)
-    await settled(page)
-    await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop=120`)
-    const top = await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`, decodeNumber)
-    expect(top).toBeGreaterThan(0)
-    await page.evaluate(`${home}.click()`)
-    await until(page, `!!document.querySelector('.project-home')`)
-    await page.evaluate(`document.querySelector('.project-focus__more summary').click()`)
-    await until(page, `document.querySelector('.project-focus__more').open`)
-    await page.evaluate(`[...document.querySelectorAll('.project-focus__more button')].find((button) => button.textContent.trim() === 'All projects').click()`)
-    await until(page, `document.querySelectorAll('.project-box').length===2 && document.activeElement===${home}`)
-    expect(Math.abs(await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`, decodeNumber) - top)).toBeLessThanOrEqual(1)
-    await page.setViewport(390, 844)
-    await page.evaluate(`${home}.click()`)
-    await until(page, `!!${named("Open Master conversation for Release train")}`)
-    await click(page, "Open Master conversation for Release train")
-    await until(page, `!!document.querySelector('.top-bar .project-context-toggle')`)
-    await click(page, "Project")
-    await until(page, `!!${named("Expand project coordination")}`)
-    await click(page, "Expand project coordination")
-    await until(page, `!!document.querySelector('dialog[open][aria-label="Project coordination"]')`)
-    await page.evaluate(`document.querySelector('dialog[aria-label="Project coordination"] [data-action="inspect-member"]').click()`)
-    await until(page, `!!document.querySelector('.project-coordination__inspector')`)
-    expect(await page.evaluate(`(()=>{const master=document.querySelector('.project-coordination__master'),inspector=document.querySelector('.project-coordination__inspector'),body=inspector.closest('.overlay__body');return !master.getClientRects().length && Math.abs(inspector.getBoundingClientRect().top-body.getBoundingClientRect().top-parseFloat(getComputedStyle(body).paddingTop))<=1})()`)).toBe(true)
-    await click(page, "Back to members")
-    await until(page, `!document.querySelector('.project-coordination__inspector')`)
-    await page.pressEscape()
-    await until(page, `!document.querySelector('dialog[aria-label="Project coordination"]')`)
-    await closeProjectSheet()
-    const projectBarHeight = await page.evaluate(`document.querySelector('.top-bar .project-context-toggle').getBoundingClientRect().height`, decodeNumber)
+    await until(page, `document.querySelectorAll('.phone__page [data-project-id]').length === 2`)
+    const returned = await scrollPosition(page, home, 24)
+    await until(page, `!!${element(`${project} .project-home`)}`)
+    await click(page, "All projects")
+    await current(page, "projects")
+    await returned()
+    await page.setMobileViewport(390, 844)
+    await click(page, "Release train")
+    await until(page, `!!${element(`${project} .project-home`)}`)
+    await click(page, "Master chat", project)
+    await until(page, `${screen} === 'focus' && !!${field} && ${element('.phone')}.dataset.phoneView === 'ses_lead'`)
+    expect(await page.evaluate(`[location.pathname, new URLSearchParams(location.search).get('session_id')]`)).toEqual(["/remote/session", "ses_lead"])
+    await input(page, editor, "Retain project draft")
+    await runDetails(page)
+    await until(page, `!!${element(details)}`)
+    const height = `${element(details)}.getBoundingClientRect().height`
+    const projectBarHeight = await page.evaluate(height, decodeNumber)
     expect(projectBarHeight).toBeGreaterThanOrEqual(44)
-    await page.evaluate(`(()=>{const field=document.querySelector('.composer-resident textarea');field.value='Retain project draft';field.dispatchEvent(new InputEvent('input',{bubbles:true}))})()`)
-    await click(page, "Project")
-    await until(page, `!!document.querySelector('dialog[open].project-sheet .project-sheet__phone-details')`)
-    expect(await page.evaluate(`document.querySelector('dialog[open].project-sheet').innerText`)).toContain("Master of Release train")
-    for (const action of ["Project home", "Activity", "Refresh project"]) expect(await page.evaluate(`!!${named(action)}`)).toBe(true)
-    await closeProjectSheet()
-    expect(await page.evaluate(`document.activeElement?.getAttribute('aria-label')`)).toBe("Project")
-    expect(await page.evaluate(`document.querySelector('.composer-resident textarea').value`)).toBe("Retain project draft")
-    await touchTargets(page, '.top-bar .project-context-toggle')
-    await page.evaluate(`window.coordinationListFailure = true`)
-    await click(page, "Project")
-    await until(page, `!!document.querySelector('dialog[open].project-sheet .project-sheet__phone-details')`)
-    await page.evaluate(`[...document.querySelectorAll('dialog[open] .project-sheet__actions button')].find((button) => button.getAttribute('aria-label') === 'Refresh project').click()`)
-    await until(page, `!!document.querySelector('dialog[open] .project-sheet__phone-details .project-status__details button')`)
-    expect(await page.evaluate(`document.querySelector('dialog[open] .project-sheet__phone-details .project-context').innerText`)).toContain("Master of Release train")
-    await closeProjectSheet()
-    const details = `document.querySelector('.top-bar .project-context-toggle')`
-    expect(await page.evaluate(`${details}.dataset.stale`)).toBe("true")
-    expect(await page.evaluate(`${details}.getAttribute('aria-description')`)).toContain("Update failed")
-    expect(await page.evaluate(`(() => { const probe = document.createElement('span'); probe.style.color = 'var(--yc-warning-ink)'; document.body.append(probe); const matches = getComputedStyle(${details}).color === getComputedStyle(probe).color; probe.remove(); return matches })()`)).toBe(true)
-    expect(await page.evaluate(`document.querySelector('.top-bar .project-context-toggle').getBoundingClientRect().height`, decodeNumber)).toBe(projectBarHeight)
+    await touchTargets(page, details)
+    await tap(page, element(details))
+    await current(page, "project")
+    expect(await page.evaluate(`${element(project)}.innerText`)).toContain("Master of Release train")
+    for (const action of ["Project home", "Activity", "Refresh project"]) await touchTargets(page, `${project} [aria-label="${action}"]`)
+    await click(page, "Members", project)
+    await current(page, "members")
+    expect(await page.evaluate(`Array.from(document.querySelectorAll('.phone-member'), row => row.dataset.taskId)`)).toEqual(["ses_lead", "ses_docs", "ses_tests", "ses_api", "ses_audit"])
+    await tap(page, element(member))
+    const inspector = '[data-member-details="ses_docs"]'
+    await until(page, `!!${element(inspector)}`)
+    await idle(page)
+    expect(await page.evaluate(`(() => {
+      const panel = ${element(inspector)}
+      const top = ${scroll}.getBoundingClientRect().top + parseFloat(getComputedStyle(document.querySelector('.phone__page')).paddingTop)
+      return { only: !document.querySelector('.phone-member'), first: Math.abs(panel.getBoundingClientRect().top - top) <= 1,
+        name: panel.querySelector('h2').innerText, session: !!panel.querySelector('[aria-label="Open session"]') }
+    })()`)).toEqual({ only: true, first: true, name: "Docs worker", session: true })
+    await click(page, "Back to members")
+    await until(page, `!${element(inspector)} && document.activeElement === ${element(member)}`)
+    await page.pressEscape()
+    await current(page, "project")
+    await page.pressEscape()
+    await opened(page, "Run details")
+    expect(await page.evaluate(`document.activeElement === ${element(details)}`)).toBe(true)
+    await page.pressEscape()
+    await closed(page, run)
+    expect(await page.evaluate(`${field}.value`)).toBe("Retain project draft")
+    await runDetails(page)
+    await tap(page, element(details))
+    await current(page, "project")
+    await until(page, `${element(`${project} [aria-label="Refresh project"]`)}?.disabled === false`)
+    await page.evaluate("window.coordinationListFailure = true")
+    await click(page, "Refresh project", project)
+    await until(page, `!!${named("Retry projects")}`)
+    expect(await page.evaluate(`${scroll}.innerText`)).toContain("Showing the last confirmed revision.")
+    expect(await page.evaluate(`${element(project)}.innerText`)).toContain("Master of Release train")
+    await page.pressEscape()
+    await opened(page, "Run details")
+    expect(await page.evaluate(`${element('.phone-project-context')}.dataset.stale`)).toBe("true")
+    expect(await page.evaluate(`${element(details)}.getAttribute('aria-description')`)).toContain("Update failed")
+    expect(await page.evaluate(`(() => {
+      const probe = document.createElement('span')
+      probe.style.color = 'var(--yc-warning-ink)'
+      document.body.append(probe)
+      const matches = getComputedStyle(${element(details)}.querySelector('strong')).color === getComputedStyle(probe).color
+      probe.remove()
+      return matches
+    })()`)).toBe(true)
+    expect(await page.evaluate(height)).toBe(projectBarHeight)
+    await tap(page, element(details))
+    await current(page, "project")
+    await page.evaluate("window.coordinationListFailure = false")
+    await click(page, "Retry projects")
+    await until(page, `!${named("Retry projects")} && ${element(`${project} [aria-label="Master chat"]`)}?.disabled === false`)
+    await page.pressEscape()
+    await opened(page, "Run details")
+    expect(await page.evaluate(`${element('.phone-project-context')}.dataset.stale`)).toBe("false")
+    await page.pressEscape()
+    await closed(page, run)
+    expect(await page.evaluate(`${field}.value`)).toBe("Retain project draft")
+    expect(await page.evaluate(operations)).toEqual([])
     await noOverflow(page)
   } finally { await page.close() }
 }, 45_000)
 
 test("Workspaces detail closes back to the retained list and opens its genuine Sessions filter", async () => {
-  const page = await open("view=workspaces&workspaces=many", 320)
+  const page = await open("view=workspaces&workspaces=many", 320, 390)
+  const first = '.phone__page [data-workspace-id="workspace_fixture"] button'
   try {
-    await until(page, `document.querySelectorAll('.workspaces-page .workspace-nav__item').length>2`)
-    await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop=80`)
-    const top = await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`, decodeNumber)
-    await page.evaluate(`document.querySelector('.workspaces-page .workspace-nav__item button').click()`)
-    await until(page, `!!document.querySelector('dialog[open].overlay--workspace-details')`)
-    expect(await page.evaluate(`document.querySelector('dialog[open]').innerText.includes('/workspace/')`)).toBe(true)
-    await page.pressEscape()
-    await until(page, `!document.querySelector('dialog[open]')`)
-    expect(Math.abs(await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`, decodeNumber) - top)).toBeLessThanOrEqual(1)
-    await settled(page)
-    await page.evaluate(`document.querySelector('.workspaces-page .workspace-nav__item button').click()`)
-    await until(page, `!!document.querySelector('dialog[open].overlay--workspace-details')`)
-    await click(page, "Open workspace Sessions")
-    await until(page, `!!document.querySelector('.sessions-page__workspace-select')`)
+    await until(page, `document.querySelectorAll('.phone__page [data-workspace-id]').length === 5`)
+    const returned = await scrollPosition(page, '.phone__page [data-workspace-id="workspace_worktree"] button', 80)
+    await current(page, "location")
+    expect(await page.evaluate(`${element('.phone__card')}.innerText`)).toContain("/worktrees/repo_abc/office")
+    await click(page, "Back", header)
+    await current(page, "spaces")
+    await returned()
+    await page.setMobileViewport(320, 844)
+    await idle(page)
+    await tap(page, element(first))
+    await current(page, "location")
+    expect(await page.evaluate(`${element('.phone__card')}.innerText`)).toContain("/workspace/ycoding")
+    await click(page, "Open chats")
+    await current(page, "sessions")
+    await filters(page)
+    await until(page, `!!${element(`${sessionRows}[data-session-id="ses_fixture"]`)}`)
+    expect(await page.evaluate(`${element(workspace)}.innerText`)).toContain("ycoding")
+    expect(await page.evaluate(`remoteInventoryReport().inputs.some(input => input.workspace === 'workspace_fixture')`)).toBe(true)
+    expect(await page.evaluate(operations)).toEqual([])
     await noOverflow(page)
   } finally { await page.close() }
 }, 45_000)
 
-test("Usage and Settings keep stacked figures, detail sheets, full machine rows and touch switches", async () => {
-  const page = await open("view=usage&spend=large", 320)
+for (const width of [320, 390]) test(`Usage and Settings keep stacked figures, detail sheets, full machine rows and touch switches at ${width}px`, async () => {
+  const page = await open("view=usage&spend=large", width)
   try {
-    for (const width of [320, 390]) {
-      await page.setViewport(width, 844)
-      await until(page, `document.querySelectorAll('.usage-distribution__legend li').length>0`)
-      await noOverflow(page)
-      expect(await page.evaluate(`getComputedStyle(document.querySelector('.usage-providers')).gridTemplateColumns.split(' ').length===1`)).toBe(true)
-      await page.evaluate(`document.querySelector('.usage-provider .usage-details-trigger').click()`)
-      await until(page, `!!document.querySelector('dialog[open].overlay--usage-details')`)
-      await settled(page)
-      expect(await page.evaluate(`(()=>{const box=document.querySelector('dialog[open] .overlay__surface').getBoundingClientRect();return box.bottom<=innerHeight+1 && box.top>=0})()`)).toBe(true)
-      await dismissDown(page)
-      await until(page, `!document.querySelector('dialog[open]')`)
-      await settled(page)
-    }
-    await goTo(page, "settings")
-    await until(page, `!!document.querySelector('.route-panel:not([inert]) .preferences__back')`)
-    await page.evaluate(`document.querySelector('.route-panel:not([inert]) .preferences__back').click()`)
-    const machineNav = `[...document.querySelectorAll('.route-panel:not([inert]) .preferences__rail nav button')].find(button => button.textContent.trim() === 'Machine & pairing' && button.getClientRects().length)`
-    await until(page, `!!${machineNav}`)
-    await page.evaluate(`${machineNav}.click()`)
-    await until(page, `!!document.querySelector('.route-panel:not([inert]) select[aria-label="Active machine"]')`)
-    await page.evaluate(`[...document.querySelectorAll('.preferences__more summary')].find(node => node.textContent.trim() === 'More').click()`)
-    await until(page, `!!document.querySelector('.machine-row')`)
-    expect(await page.evaluate(`(() => {
-      const list = document.querySelector('.machine-row');
-      const owner = list.getBoundingClientRect();
-      const rows = [...list.querySelectorAll('li')];
-      return { noHorizontalScroll: list.scrollWidth === list.clientWidth, rows: rows.map((row, index) => {
-        const box = row.getBoundingClientRect();
-        const name = row.querySelector('.machine-row__name');
-        const action = row.querySelector('.machine-row__connect');
-        const button = action.getBoundingClientRect();
-        return { name: name.textContent, action: action.textContent, stacked: index === 0 || box.top > rows[index - 1].getBoundingClientRect().bottom, visible: box.left >= owner.left && box.right <= owner.right && button.right <= box.right && name.scrollWidth <= name.clientWidth && button.height >= 44 };
-      }) };
-    })()`)).toEqual({ noHorizontalScroll: true, rows: [
-      { name: "Studio Mac", action: "Connected", stacked: true, visible: true },
-      { name: "Laptop", action: "Connect", stacked: true, visible: true },
-    ] })
-    await page.evaluate(`document.querySelector('.route-panel:not([inert]) .preferences__back').click()`)
-    const notificationsNav = `[...document.querySelectorAll('.route-panel:not([inert]) .preferences__rail nav button')].find(button => button.textContent.trim() === 'Notifications' && button.getClientRects().length)`
-    await until(page, `!!${notificationsNav}`)
-    await page.evaluate(`${notificationsNav}.click()`)
-    await until(page, `!![...document.querySelectorAll('.route-panel:not([inert]) .preferences__more > summary')].find(node => node.checkVisibility())`)
-    await page.evaluate(`[...document.querySelectorAll('.route-panel:not([inert]) .preferences__more > summary')].find(node => node.checkVisibility()).click()`)
-    await until(page, `!!document.querySelector('.notification-table')`)
-    const matrix = await page.evaluate(`(()=>{const table=document.querySelector('.notification-table');return {headers:[...table.querySelectorAll('thead th')].slice(1).map(el=>{const range=document.createRange();range.selectNodeContents(el);return range.getClientRects().length}),targets:[...table.querySelectorAll('label.switch')].map(el=>el.getBoundingClientRect().height)}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, headers: (decodeArray(decodeNumber))(record["headers"]), targets: (decodeArray(decodeNumber))(record["targets"]) } })
-    expect(Math.min(...matrix.targets)).toBeGreaterThanOrEqual(44)
-    expect(matrix.headers.every(lines => lines === 1)).toBe(true)
+    const provider = '.phone-providers [aria-label^="Quota details for Codex"]'
+    await until(page, `!!${element(provider)} && !!${element('.phone-distribution li')}`)
     await noOverflow(page)
+    expect(await page.evaluate(`(() => {
+      const list = document.querySelector('.phone-providers')
+      const rows = [...list.querySelectorAll('button')]
+      const legend = [...document.querySelectorAll('.phone-distribution li')]
+      return { columns: getComputedStyle(list).gridTemplateColumns.split(' ').length,
+        stacked: rows.every((row, i) => !i || row.getBoundingClientRect().top >= rows[i - 1].getBoundingClientRect().bottom),
+        fits: [...rows, ...legend].every(row => row.scrollWidth <= row.clientWidth + 1),
+        legend: legend.map(row => [row.querySelector('strong').innerText, row.querySelector('span').innerText, row.querySelector('small').innerText]) }
+    })()`)).toEqual({ columns: 1, stacked: true, fits: true, legend: [["Codex", "70%", "$18.40"], ["OpenRouter", "20%", "$5.20"], ["Claude", "10%", "$2.70"]] })
+    await touchTargets(page, ".phone-providers button")
+    await tap(page, element(provider))
+    await opened(page, "Quota details")
+    await until(page, `!!${named("Weekly", modal)}`)
+    expect(await page.evaluate(`${named("Session", modal)}.innerText`)).toContain("38% used")
+    expect(await page.evaluate(`${named("Weekly", modal)}.innerText`)).toContain("72% used")
+    await click(page, "Weekly", modal)
+    expect(await page.evaluate(`${element('dialog[open] .pd-fact')}.innerText`)).toContain("Used: 72% · Limit: No limit data · Left: No balance data")
+    await capture(page, `quota-${width}`)
+    await dismissDown(page, ".phone-sheet__head")
+    await closed(page, provider)
+    await click(page, "Find screens", header)
+    await current(page, "search")
+    await tap(page, element('button[data-destination="settings"]'))
+    await current(page, "settings")
+    await click(page, "Machine & pairing")
+    await current(page, "setmachine")
+    await click(page, "Current device")
+    await current(page, "machines")
+    expect(await page.evaluate(`(() => {
+      const list = document.querySelector('.phone__page .pd-rows'), owner = list.getBoundingClientRect()
+      const rows = [...list.querySelectorAll('.phone-row')]
+      return { noHorizontalScroll: list.scrollWidth === list.clientWidth, rows: rows.map((row, index) => {
+        const box = row.getBoundingClientRect(), name = row.querySelector('strong')
+        return { name: name.innerText, status: row.querySelector('.phone-row__value').innerText,
+          stacked: index === 0 || box.top >= rows[index - 1].getBoundingClientRect().bottom,
+          visible: box.left >= owner.left && box.right <= owner.right && name.scrollWidth <= name.clientWidth && box.height >= 44 && box.width >= 44 }
+      }) }
+    })()`)).toEqual({ noHorizontalScroll: true, rows: [
+      { name: "Studio Mac", status: "Current", stacked: true, visible: true },
+      { name: "Laptop", status: "Online", stacked: true, visible: true },
+    ] })
+    for (const [machine, action] of [["Studio Mac", "Disconnect"], ["Laptop", "Connect"]] as const) {
+      await click(page, machine)
+      await current(page, "remote")
+      expect(await page.evaluate(`${named("Target")}.innerText`)).toContain(machine)
+      const control = await point(page, named(action))
+      expect(Math.min(control.width, control.height)).toBeGreaterThanOrEqual(44)
+      await click(page, "Back", header)
+      await current(page, "machines")
+    }
+    await click(page, "Back", header)
+    await current(page, "setmachine")
+    await click(page, "Back", header)
+    await current(page, "settings")
+    expect(await page.evaluate(`document.activeElement === ${named("Machine & pairing")}`)).toBe(true)
+    await click(page, "Notifications")
+    await current(page, "setnotifications")
+    await touchTargets(page, '.pd-alerts [role="switch"]')
+    expect(await page.evaluate(`(() => {
+      const table = document.querySelector('.pd-alerts')
+      return { headers: Array.from(table.querySelectorAll('thead th'), node => {
+        const range = document.createRange()
+        range.selectNodeContents(node)
+        return [node.innerText, range.getClientRects().length]
+      }), switches: Array.from(table.querySelectorAll('tbody tr'), row =>
+        Array.from(row.querySelectorAll('button[role=switch][aria-checked]'), control => control.ariaLabel)) }
+    })()`)).toEqual({ headers: [["Event", 1], ["In app", 1], ["System", 1]],
+      switches: ["Work finished", "Needs your attention", "Machine offline", "Quota pace"].map(label => [`${label} · In app`, `${label} · System`]) })
+    await page.evaluate(`document.querySelector('.pd-alerts').scrollIntoView({block:'center',behavior:'instant'})`)
+    await capture(page, `alerts-${width}`)
+    await noOverflow(page)
+    await click(page, "Back", header)
+    await current(page, "settings")
+    expect(await page.evaluate(`document.activeElement === ${named("Notifications")}`)).toBe(true)
+    await click(page, "Keyboard shortcuts")
+    await current(page, "setshortcuts")
+    await click(page, "Search commands")
+    await until(page, `document.activeElement === ${element('dialog[open][aria-label="Command palette"] #command-palette-input')}`)
+    await page.pressEscape()
+    await closed(page, '.phone__page [aria-label="Search commands"]')
+    expect(await page.evaluate(operations)).toEqual([])
   } finally { await page.close() }
 }, 60_000)
 
 test("public phone top bars retain navigation, article contents and changelog filter sheets", async () => {
-  const page = await browser!.openPage()
+  const page = await browser.openPage()
   try {
     await page.setCoarsePointer(true)
     for (const [path, width] of [["/", 320], ["/docs", 390], ["/docs/quickstart", 320], ["/changelog", 390], ["/not-a-route", 320]] as const) {
@@ -425,21 +713,25 @@ test("public phone top bars retain navigation, article contents and changelog fi
       await noOverflow(page)
       await click(page, "Navigation")
       await until(page, `!!document.querySelector('dialog[open][aria-label="Navigation"]')`)
-      await settled(page)
+      await idle(page)
       expect(await page.evaluate(`document.querySelector('dialog[open] .overlay__surface').getBoundingClientRect().height`)).toBeLessThan(844)
       await dismissDown(page)
       await until(page, `!document.querySelector('dialog[open]')`)
-      await settled(page)
+      await idle(page)
       if (path === "/docs/quickstart") {
         await click(page, "On this page")
         await until(page, `!!document.querySelector('dialog[open][aria-label="On this page"] a[href^="#"]')`)
-        await page.evaluate(`document.querySelector('dialog[open] a[href^="#"]').click()`)
-        await until(page, `!document.querySelector('dialog[open]')`)
+        const article = element('dialog[open] a[href^="#"]')
+        const hash = await page.evaluate(`${article}.hash`, decodeString)
+        expect(hash.length).toBeGreaterThan(1)
+        await tap(page, article)
+        await until(page, `!document.querySelector('dialog[open]') && location.hash === ${JSON.stringify(hash)}`)
       }
       if (path === "/changelog") {
         await click(page, "Filters")
         await until(page, `!!document.querySelector('dialog[open][aria-label="Filters"]')`)
-        await click(page, "Fixed")
+        await click(page, "Fixed", modal)
+        expect(await page.evaluate(`${named("Fixed", modal)}.getAttribute('aria-pressed')`)).toBe("true")
         await page.pressEscape()
         await until(page, `!document.querySelector('dialog[open]')`)
       }
@@ -447,154 +739,177 @@ test("public phone top bars retain navigation, article contents and changelog fi
   } finally { await page.close() }
 }, 90_000)
 
+async function aboveKeyboard(page: Page, short: boolean) {
+  await until(page, `!!document.querySelector('.phone[data-keyboard-open]')`)
+  await idle(page)
+  expect(await page.evaluate(`(() => {
+    const viewport = visualViewport, root = document.querySelector('.phone'), app = root.getBoundingClientRect()
+    const input = ${field}.getBoundingClientRect()
+    const bottom = viewport.offsetTop + viewport.height
+    return {
+      short: root.dataset.keyboardOpen === 'short',
+      inset: Math.abs(parseFloat(getComputedStyle(root).getPropertyValue('--yc-keyboard-inset')) - (innerHeight - bottom)) <= 1,
+      appEndsAtVisibleBottom: Math.abs(app.bottom - bottom) <= 1 && Math.abs(app.top - viewport.offsetTop) <= 1,
+      inputVisible: input.height >= 44 && input.bottom <= bottom + 1 && input.top >= viewport.offsetTop - 1,
+      focused: document.activeElement === ${field},
+      tabs: !!document.querySelector('.phone__tabs,.session-list-toggle'),
+    }
+  })()`)).toEqual({ short, inset: true, appEndsAtVisibleBottom: true, inputVisible: true, focused: true, tabs: false })
+}
+
 test("native visual-viewport events keep focused controls above an occluded viewport with real safe-area insets", async () => {
-  const page = await browser!.openPage()
+  const page = await open("view=chat&paletteAcceptance=1", 390, 844, [24, 20])
   try {
-    await page.setMobileViewport(390, 844)
-    await page.setSafeAreaInsets(24, 20)
-    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&paletteAcceptance=1&theme=dark`)
-    await until(page, `!!document.querySelector('.composer-resident textarea')`)
-    await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove()`)
-    expect(await page.evaluate(`[...document.querySelectorAll('.session-list-toggle')].some(el => el.getClientRects().length > 0)`)).toBe(false)
-    expect(await page.evaluate(`parseFloat(getComputedStyle(document.querySelector('.app > .app__head')).paddingTop)`)).toBe(24)
-    await openSheet(page)
-    await settled(page)
-    expect(await page.evaluate(`(() => { const probe = document.createElement('i'); probe.style.paddingBottom = 'var(--yc-space-3)'; document.body.append(probe); const base = parseFloat(getComputedStyle(probe).paddingBottom); probe.remove(); return parseFloat(getComputedStyle(document.querySelector('dialog[open].overlay--sessions-sheet .destinations')).paddingBottom) - base })()`)).toBe(20)
+    await until(page, `!!${field}`)
+    expect(await page.evaluate(`parseFloat(getComputedStyle(${element(header)}).paddingTop)`)).toBe(24)
+    expect(await page.evaluate(`parseFloat(getComputedStyle(${element('.phone-compose')}).paddingBottom) - 14`)).toBe(20)
+    await runAction(page, "Find screens", "Find screens")
+    expect(await page.evaluate(`parseFloat(getComputedStyle(${element('dialog[open] .overlay__surface')}).paddingBottom)`)).toBe(20)
     await page.pressEscape()
-    await until(page, `!document.querySelector('dialog[open]')`)
-    await page.evaluate(`document.querySelector('.composer-resident textarea').focus()`)
+    await closed(page, run)
+    await input(page, editor, "Keep me visible")
     await page.pinch(190, 350, 1.5)
-    await until(page, `visualViewport.height<innerHeight-100 && visualViewport.offsetTop>0`)
-    await until(page, `document.documentElement.hasAttribute('data-keyboard-open') || document.querySelector('.app').hasAttribute('data-keyboard-open')`)
-    expect(await page.evaluate(`(()=>{const viewport=visualViewport,box=document.querySelector('.composer-resident textarea').getBoundingClientRect();return box.bottom<=viewport.offsetTop+viewport.height+1})()`)).toBe(true)
-    await page.evaluate(`document.querySelector('.composer-resident .model-control__trigger').click()`)
-    await until(page, `!!document.querySelector('dialog[open][aria-label="Choose model"]')`)
-    await settled(page)
-    expect(await page.evaluate(`(()=>{const viewport=visualViewport,box=document.querySelector('dialog[open] .overlay__surface').getBoundingClientRect();return box.top>=viewport.offsetTop-1&&box.bottom<=viewport.offsetTop+viewport.height+1})()`)).toBe(true)
+    await until(page, `visualViewport.height < innerHeight - 100 && visualViewport.offsetTop > 0`)
+    await aboveKeyboard(page, false)
+    expect(await page.evaluate(`parseFloat(getComputedStyle(${element('.phone-compose')}).paddingBottom)`)).toBe(14)
+    for (const [control, title] of [[element(run), "Run details"], [named("Models", modal), "Choose model"]] as const) {
+      const center = await point(page, control)
+      const viewport = await page.evaluate(`({ x: visualViewport.offsetLeft, y: visualViewport.offsetTop })`, decodeRecord)
+      await page.touch("touchStart", center.x - decodeNumber(viewport.x), center.y - decodeNumber(viewport.y))
+      await page.touch("touchEnd")
+      await opened(page, title)
+    }
+    expect(await page.evaluate(`!!${element('dialog[open] input[aria-label="Search models and providers"]')}`)).toBe(true)
     await page.pressEscape()
-    await until(page, `!document.querySelector('dialog[open]')`)
+    await closed(page, run)
+    expect(await page.evaluate(`${field}.value`)).toBe("Keep me visible")
+    expect(await page.evaluate(operations)).toEqual([])
   } finally { await page.close() }
 }, 45_000)
 
-test("landscape keyboard fits the composer in the visible height and returns the companion on close", async () => {
-  const page = await browser!.openPage()
+test("landscape keyboard fits the composer in the visible height and returns the run strip on close", async () => {
+  const page = await open("view=chat&paletteAcceptance=1&team=two", 844, 390, [20, 0])
   try {
-    await page.setMobileViewport(844, 390)
-    await page.setSafeAreaInsets(20, 0)
-    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&paletteAcceptance=1&team=two&theme=dark`)
-    await until(page, `!!document.querySelector('.composer-resident textarea')`)
-    await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove()`)
-    expect(await page.evaluate(`[...document.querySelectorAll('.session-list-toggle')].some(el => el.getClientRects().length > 0)`)).toBe(false)
-    await click(page, "Open Team")
-    await until(page, `!!document.querySelector('#session-companion-panel:not([aria-hidden="true"])')`)
-    expect(await page.evaluate(`parseFloat(getComputedStyle(document.querySelector('.app > .app__head')).paddingTop)`)).toBeGreaterThanOrEqual(20)
-    await settled(page)
-    const before = await page.evaluate(`document.querySelector('#session-companion-panel').getBoundingClientRect().height`, decodeNumber)
-    await page.evaluate(`document.querySelector('.composer-resident textarea').focus()`)
+    const strip = '.phone-compose__run'
+    await until(page, `!!${element(strip)} && !!${field}`)
+    expect(await page.evaluate(`parseFloat(getComputedStyle(${element(header)}).paddingTop)`)).toBe(20)
+    const height = `${element(strip)}.getBoundingClientRect().height`
+    const before = await page.evaluate(height, decodeNumber)
+    expect(before).toBe(46)
+    await tap(page, element(strip))
+    await opened(page, "Run details")
+    await until(page, `!!${element('dialog[open] .phone-worker[data-task-id="ses_child"]')}`)
+    await page.pressEscape()
+    await closed(page, strip)
+    await input(page, editor, "Keep this landscape draft")
     await page.pinch(420, 100, 1.5)
-    await until(page, `document.querySelector('.app').hasAttribute('data-keyboard-open')`)
-    expect(await page.evaluate(`(() => {
-      const app = document.querySelector('.app').getBoundingClientRect();
-      const input = document.querySelector('.composer-resident textarea').getBoundingClientRect();
-      const panel = document.querySelector('#session-companion-panel');
-      const bottom = visualViewport.offsetTop + visualViewport.height;
-      return {
-        appEndsAtVisibleBottom: app.bottom <= bottom + 1,
-        inputVisible: input.height >= 24 && input.bottom <= bottom + 1 && input.top >= visualViewport.offsetTop - 1,
-        companionLaidOut: panel.getClientRects().length > 0,
-        companionStillOpen: panel.getAttribute('aria-hidden') !== 'true',
-      };
-    })()`)).toEqual({ appEndsAtVisibleBottom: true, inputVisible: true, companionLaidOut: false, companionStillOpen: true })
+    await aboveKeyboard(page, true)
+    expect(await page.evaluate(`!${element(strip)} && ${element(run)}.checkVisibility()`)).toBe(true)
     await noOverflow(page)
     await page.pinch(420, 100, 1 / 1.5)
-    await until(page, `!document.querySelector('.app').hasAttribute('data-keyboard-open')`)
-    await until(page, `Math.abs(document.querySelector('#session-companion-panel').getBoundingClientRect().height - ${before}) <= 1`)
+    await until(page, `!document.querySelector('.phone[data-keyboard-open]')`)
+    await page.pressEscape()
+    await until(page, `!!${element(strip)}`)
+    expect(Math.abs(await page.evaluate(height, decodeNumber) - before)).toBeLessThanOrEqual(1)
+    expect(await page.evaluate(`${field}.value`)).toBe("Keep this landscape draft")
+    await tap(page, element(strip))
+    await opened(page, "Run details")
+    expect(await page.evaluate(`Array.from(document.querySelectorAll('dialog[open] .phone-worker'), row => row.dataset.taskId)`)).toEqual(["ses_child", "ses_second"])
+    await page.pressEscape()
+    await closed(page, strip)
+    expect(await page.evaluate(operations)).toEqual([])
   } finally { await page.close() }
 }, 45_000)
 
 test("phone Team inspection has an explicit return to the retained direct-child list", async () => {
   const page = await open("view=chat&paletteAcceptance=1&team=two&childTranscript=ready&childQuestion=1")
+  const worker = 'dialog[open] .phone-worker[data-task-id="ses_child"]'
+  const child = `${worker} button`
+  const body = element("dialog[open] .overlay__body")
   try {
     await page.setReducedMotion(true)
-    await click(page, "Open Team")
-    await until(page, `!!document.querySelector('#session-companion-panel')`)
-    await touchTargets(page,'#session-companion-panel .companion__pill')
-    await click(page, "Expand Team")
-    await until(page, `!!document.querySelector('dialog[open][aria-label="Team overview"] [data-action="inspect-child"]')`)
+    await runDetails(page)
+    await until(page, `!!${element(child)} && ${named("Check run", modal)}?.innerText.includes("No foreground run")`)
+    expect(await page.evaluate(`!!${named("Stop run", modal)}`)).toBe(false)
+    await touchTargets(page, "dialog[open] .phone-worker button")
     expect(await page.evaluate(`(() => {
-      const usage = document.querySelector('dialog[open][aria-label="Team overview"] .team-overview__child .team-view__usage');
-      const labels = [...usage.querySelectorAll('dt')];
+      const labels = Array.from(${element(worker)}.querySelectorAll('dt'))
       return {
+        names: labels.map(label => label.innerText),
         stacked: labels[2].getBoundingClientRect().top > labels[0].getBoundingClientRect().top,
         readable: labels.every(label => label.scrollWidth <= label.clientWidth),
-      };
-    })()`)).toEqual({ stacked: true, readable: true })
-    await page.evaluate(`document.querySelector('dialog[aria-label="Team overview"] [data-action="inspect-child"]').focus()`)
+      }
+    })()`)).toEqual({ names: ["Tokens (inclusive)", "Cost (inclusive)", "Context", "Step cache"], stacked: true, readable: true })
+    await page.evaluate(`${element(child)}.focus(); ${element(child)}.scrollIntoView({block:'center', behavior:'instant'})`)
+    await idle(page)
+    const offset = `${element(child)}.getBoundingClientRect().top - ${body}.getBoundingClientRect().top`
+    const before = await page.evaluate(offset, decodeNumber)
+    expect(await page.evaluate(`${body}.scrollTop`)).toBeGreaterThan(0)
     await page.pressKey("Enter", "Enter", 13, "\r")
-    await until(page, `document.querySelector('.team-overview__inspector .team-conversation__message') !== null && document.activeElement === document.querySelector('.team-overview__back')`)
-    expect(await page.evaluate(`!document.querySelector('.team-overview__children').getClientRects().length`)).toBe(true)
-    const inspectorGeometry = await page.evaluate(`(() => {
-      const inspector = document.querySelector('.team-overview__inspector');
-      const body = inspector.closest('.overlay__body');
-      const focus = document.activeElement;
-      const style = getComputedStyle(focus);
-      const ringStart = focus.getBoundingClientRect().left - parseFloat(style.outlineWidth) - parseFloat(style.outlineOffset);
+    const back = '.phone__header [aria-label="Back"]'
+    await until(page, `${screen} === 'agent' && document.activeElement === ${element(back)} && ${element('.phone-child')}?.innerText.includes('Transcript from ses_child.')`)
+    await idle(page)
+    expect(await page.evaluate(`(() => {
+      const focus = document.activeElement, style = getComputedStyle(focus), box = focus.getBoundingClientRect()
+      const ringStart = box.left - parseFloat(style.outlineWidth) - parseFloat(style.outlineOffset)
+      const owners = [${scroll}, ...${scroll}.querySelectorAll('*')].filter(node => node.scrollHeight > node.clientHeight && ['auto', 'scroll'].includes(getComputedStyle(node).overflowY))
       return {
-        ringVisible: focus.matches(':focus-visible') && style.outlineStyle === 'solid' && [inspector, body].every(node => getComputedStyle(node).overflowX === 'visible' || ringStart >= node.getBoundingClientRect().left + node.clientLeft),
-        verticalOwners: [inspector, body].filter(node => node.scrollHeight > node.clientHeight && ['auto', 'scroll'].includes(getComputedStyle(node).overflowY)).length,
-      };
-    })()`)
-    const headerTop = `document.querySelector('dialog[aria-label="Team overview"] .overlay__head').getBoundingClientRect().top`
-    const fixedHeader = await page.evaluate(headerTop)
+        ringVisible: focus.matches(':focus-visible') && style.outlineStyle === 'solid' && ringStart >= 0,
+        oneOwner: owners.length === 1 && owners[0] === ${scroll},
+        listHidden: !document.querySelector('dialog[open], .phone-worker'),
+        task: document.querySelector('.phone__page [data-task-id]').dataset.taskId,
+      }
+    })()`)).toEqual({ ringVisible: true, oneOwner: true, listHidden: true, task: "ses_child" })
+    const headerTop = `${element(header)}.getBoundingClientRect().top`
+    const fixed = await page.evaluate(headerTop)
     await page.pressKey("End", "End", 35)
-    await until(page, `(() => {
-      const inspector = document.querySelector('.team-overview__inspector');
-      return [inspector, inspector.closest('.overlay__body')].some(node => node.scrollTop > 0 && node.scrollHeight - node.clientHeight - node.scrollTop <= 1);
-    })()`)
-    const reachedEnd = await page.evaluate(`(() => {
-      const inspector = document.querySelector('.team-overview__inspector');
-      const body = inspector.closest('.overlay__body');
-      return body.scrollTop > 0 && inspector.scrollTop === 0 && inspector.lastElementChild.getBoundingClientRect().bottom <= body.getBoundingClientRect().top + body.clientHeight + 1;
-    })()`)
-    expect(await page.evaluate(headerTop)).toBe(fixedHeader)
+    await until(page, `${scroll}.scrollTop > 0 && ${scroll}.scrollHeight - ${scroll}.clientHeight - ${scroll}.scrollTop <= 1`)
+    expect(await page.evaluate(`${element('.phone-child')}.getBoundingClientRect().bottom <= ${scroll}.getBoundingClientRect().bottom + 1`)).toBe(true)
+    expect(await page.evaluate(headerTop)).toBe(fixed)
+    await capture(page, "child-tail")
     await page.pressKey("Home", "Home", 36)
-    await click(page, "Back to children")
-    await until(page, `!document.querySelector('.team-overview__inspector')`)
-    expect(await page.evaluate(`document.activeElement?.getAttribute('data-action')`)).toBe("inspect-child")
+    await until(page, `${scroll}.scrollTop === 0`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await opened(page, "Run details")
+    await until(page, `${named("Check run", modal)}?.innerText.includes("No foreground run")`)
+    expect(await page.evaluate(`document.activeElement === ${element(child)} && document.activeElement.matches(':focus-visible')`)).toBe(true)
+    expect(Math.abs(await page.evaluate(offset, decodeNumber) - before)).toBeLessThanOrEqual(1)
+    expect(await page.evaluate(`Array.from(document.querySelectorAll('dialog[open] .phone-worker'), row => row.dataset.taskId)`)).toEqual(["ses_child", "ses_second"])
     await page.pressEscape()
-    await until(page, `!document.querySelector('dialog[open][aria-label="Team overview"]')`)
-    await settled(page)
-    const activity = await page.evaluate(`(() => {
-      const body = document.querySelector('#session-companion-panel');
-      const start = body.getBoundingClientRect().left + body.clientLeft;
-      return {
-        fits: body.scrollWidth === body.clientWidth && [...body.querySelectorAll('.companion__header, .rl-pane-tabs-row')].every(band => { const box = band.getBoundingClientRect(); return box.left >= start && box.right <= start + body.clientWidth; }),
-        focused: document.activeElement === body.querySelector('[aria-label="Expand Team"]') && document.activeElement.matches(':focus-visible'),
-      };
-    })()`)
-    await page.pressEscape()
-    await until(page, `!document.querySelector('#session-companion-panel:not([aria-hidden="true"])')`)
-    expect(await page.evaluate(`document.activeElement?.getAttribute('aria-label')`)).toBe("Open Team")
+    await closed(page, run)
+    expect(await page.evaluate(operations)).toEqual([])
     await noOverflow(page)
-    expect({ inspectorGeometry, reachedEnd, activity }).toEqual({ inspectorGeometry: { ringVisible: true, verticalOwners: 1 }, reachedEnd: true, activity: { fits: true, focused: true } })
   } finally { await page.close() }
 }, 45_000)
 
 test("a selector handle swipe dismisses staged choice without confirming it", async () => {
   const page = await open("scenario=session-list-390")
   try {
-    await until(page, `!!document.querySelector('.sessions-page [aria-label="Workspace"]')`)
-    await page.evaluate(`document.querySelector('.sessions-page__find .sessions-page__more > summary').click()`)
-    await until(page, `document.querySelector('.sessions-page [aria-label="Workspace"]').checkVisibility()`)
-    const label = await page.evaluate(`document.querySelector('.sessions-page [aria-label="Workspace"]').textContent`)
-    await page.evaluate(`document.querySelector('.sessions-page [aria-label="Workspace"]').click()`)
-    await until(page, `!!document.querySelector('dialog[open].custom-select__dialog')`)
-    await page.evaluate(`document.querySelector('dialog[open] [role="option"][aria-selected="false"]').click()`)
-    await settled(page)
-    const handle = await page.evaluate(`(()=>{const surface=document.querySelector('dialog[open] .overlay__surface'),box=surface.getBoundingClientRect();return {x:box.left+box.width/2,y:box.top+parseFloat(getComputedStyle(surface).paddingTop)+parseFloat(getComputedStyle(surface,'::before').height)/2}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, x: (decodeNumber)(record["x"]), y: (decodeNumber)(record["y"]) } })
-    await swipe(page, handle.x, handle.y, 0, 90)
-    await until(page, `!document.querySelector('dialog[open]')`)
-    expect(await page.evaluate(`document.querySelector('.sessions-page [aria-label="Workspace"]').textContent`)).toBe(label)
-    expect(await page.evaluate(`document.activeElement===document.querySelector('.sessions-page [aria-label="Workspace"]')`)).toBe(true)
+    await filters(page)
+    const trigger = element(workspace)
+    const label = await page.evaluate(`${trigger}.innerText`, decodeString)
+    await tap(page, trigger)
+    const selector = 'dialog[open].custom-select__dialog[aria-label="Select workspace"]'
+    await until(page, `!!${element(selector)}`)
+    await idle(page)
+    const selected = element(`${selector} [role="option"][aria-selected="true"]`)
+    const previous = await page.evaluate(`${selected}.id`, decodeString)
+    await tap(page, element(`${selector} [role="option"][aria-selected="false"]`))
+    expect(await page.evaluate(`${selected}.id`)).not.toBe(previous)
+    expect(await page.evaluate(`${trigger}.innerText`)).toBe(label)
+    await idle(page)
+    const handle = await page.evaluate(`(() => {
+      const surface = ${element(`${selector} .overlay__surface`)}, box = surface.getBoundingClientRect()
+      return { x: box.left + box.width / 2, y: box.top + parseFloat(getComputedStyle(surface).paddingTop) + parseFloat(getComputedStyle(surface, '::before').height) / 2 }
+    })()`, decodeRecord)
+    await drag(page, decodeNumber(handle.x), decodeNumber(handle.y), 0, 90)
+    await closed(page, workspace)
+    expect(await page.evaluate(`${trigger}.innerText`)).toBe(label)
+    await tap(page, trigger)
+    await until(page, `!!${selected}`)
+    expect(await page.evaluate(`${selected}.id`)).toBe(previous)
+    await page.pressEscape()
+    await closed(page, workspace)
+    expect(await page.evaluate(operations)).toEqual([])
   } finally { await page.close() }
 }, 45_000)

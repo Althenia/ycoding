@@ -80,7 +80,17 @@
   .mg-detail dt { margin-block-start:8px; }
 }
 
-.preferences--management .preferences__body { padding: clamp(26px, 4vw, 55px) clamp(22px, 5.1vw, 100px) 72px; }
+.preferences--management .preferences__body {
+  --management-inset: clamp(22px, 5.1vw, 100px);
+  padding: clamp(26px, 4vw, 55px) var(--management-inset) 72px;
+}
+@supports (scrollbar-gutter: stable) and selector(::-webkit-scrollbar) {
+  @media (min-width: 768px) and (pointer: fine) and (forced-colors: none) {
+    .preferences--management .preferences__body {
+      padding-inline-end: calc(var(--management-inset) - var(--yc-scrollbar-size));
+    }
+  }
+}
 .preferences--management .preferences__inner { max-inline-size: 945px; }
 .preferences--management .preferences__heading { display: block; margin-block-end: 25px; }
 .preferences--management .preferences__heading h1 { margin-block-start: 8px; }

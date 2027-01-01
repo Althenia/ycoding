@@ -3,7 +3,7 @@ use std::sync::Arc;
 use ycoding_ai::{
     ai_sdk,
     auth::{Auth, Credential, ProviderAuth},
-    google, google_interactions,
+    google,
     llm::{
         Message, Model, Part, Reasoning, Request, Role, ToolCall, ToolDefinition, ToolResult,
         ToolResultValue,
@@ -345,15 +345,6 @@ routes! {
     .unwrap()
     .model("fixture-model"),
     gemini_keeps_earlier_input => keyed(google::route(google::Config::default())).model("gemini-2.5-flash"),
-    antigravity_interactions_keeps_earlier_input => google_interactions::route(google_interactions::Config {
-        access_token: Credential::value("fixture"),
-        identity: google_interactions::Identity {
-            user_agent: "fixture".into(),
-            google_api_client: "fixture".into(),
-        },
-        defaults: Default::default(),
-    })
-    .model("fixture-model"),
 }
 
 #[test]

@@ -231,10 +231,29 @@ describe("approved token contract", () => {
     for (const tokens of [light, dark]) expect(tokens["--yc-focus"]).toBe(tokens["--yc-accent-graphic"])
   })
 
+  test("the default dark Cue & Recall card uses the suite gradient and outline without changing other schemes", async () => {
+    const tokens = await readStylesheet("tokens.css")
+    const dark = blockDeclarations(tokens, '[data-theme="dark"]')
+    const light = rootDeclarations(tokens)
+    expect(light["--yc-suite-card-start"]).toBe(light["--yc-plane-sheet"])
+    expect(light["--yc-suite-card-end"]).toBe(light["--yc-plane-sheet"])
+    expect(light["--yc-suite-card-line"]).toBe(light["--yc-line-divider"])
+    expect(pick(dark, ["--yc-suite-card-start", "--yc-suite-card-end", "--yc-suite-card-line"])).toEqual({
+      "--yc-suite-card-start": "#1b1d27", "--yc-suite-card-end": "#161821", "--yc-suite-card-line": "#303340",
+    })
+    const cards = await readStylesheet("../remote/ui/session-tool-pages.css")
+    const paint = declarationsWhere(cards, rule => rule.header === ':root[data-theme="dark"][data-scheme="default"] .session-tool-page--recall > details')
+    expect(paint.background).toBe("linear-gradient(125deg, var(--yc-suite-card-start), var(--yc-suite-card-end))")
+    expect(paint["border-color"]).toBe("var(--yc-suite-card-line)")
+    const fallback = declarationsWhere(cards, rule => rule.header === ".session-tool-page__card")
+    expect(fallback.background).toBe("var(--yc-plane-sheet)")
+    expect(fallback.border).toContain("var(--yc-line-divider)")
+  })
+
   test("keeps the Signal desk, sheet and role grammar for pages without the workbench", async () => {
     const sheet = await readStylesheet("tokens.css")
-    const light = declarationsWhere(sheet, (rule) => rule.header === ':root[data-scheme="default"]:not(:has(.app))')
-    const dark = declarationsWhere(sheet, (rule) => rule.header === ':root[data-scheme="default"][data-theme="dark"]:not(:has(.app))')
+    const light = declarationsWhere(sheet, (rule) => rule.header === ':root[data-scheme="default"]:not(:has(.app, main.phone))')
+    const dark = declarationsWhere(sheet, (rule) => rule.header === ':root[data-scheme="default"][data-theme="dark"]:not(:has(.app, main.phone))')
     expect(pick(light, ["--yc-plane-canvas", "--yc-line-dot", "--yc-plane-sheet", "--yc-plane-recess", "--yc-line-divider", "--yc-ink", "--yc-ink-secondary", "--yc-accent-solid", "--yc-success-solid", "--yc-radius-composer"])).toEqual({
       "--yc-plane-canvas": "#fbf9f4", "--yc-line-dot": "#d0d2da", "--yc-plane-sheet": "#ffffff", "--yc-plane-recess": "#eae8e3", "--yc-line-divider": "#c3c6d7",
       "--yc-ink": "#1b1c19", "--yc-ink-secondary": "#434655", "--yc-accent-solid": "#004ac6", "--yc-success-solid": "#245c3e", "--yc-radius-composer": "12px",

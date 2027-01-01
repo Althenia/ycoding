@@ -81,3 +81,34 @@ impl Semantic {
         Ok(seal)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::recall::semantic::Config;
+
+    #[test]
+    fn prepare_generation_rejects_disallowed_or_unready_semantic_without_creating_files() {
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-staging-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let models = root.join("models");
+        let vectors = root.join("vectors");
+        let semantic = Semantic::new(Config::new(models, Some(vectors.clone())));
+
+        assert!(matches!(
+            semantic.prepare_generation("rev-1", &[], || false),
+            Err(Error::Deadline)
+        ));
+        assert!(matches!(
+            semantic.prepare_generation("rev-1", &[], || true),
+            Err(Error::Busy)
+        ));
+        assert!(!vectors.exists());
+    }
+}

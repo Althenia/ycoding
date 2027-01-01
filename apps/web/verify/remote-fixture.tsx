@@ -120,6 +120,7 @@ const relayURL = accountParams.get("relay")
 const relayAddress = relayURL === null ? undefined : new URL(relayURL)
 if (relayAddress !== undefined && (relayAddress.protocol !== "ws:" || relayAddress.hostname !== "127.0.0.1")) throw new Error("Verification relay must be loopback")
 const remoteScenarioData = remoteScenario(accountParams)
+const noTeam = accountParams.get("team") === "none"
 const parity = remoteScenarioData?.name === "connected-evidence" ? accountParams.get("parity") : undefined
 const roster = [
   { sessionID, title: "Coordinate the v0.16 release", state: "running" },
@@ -246,7 +247,9 @@ const syntheticHttp: RemoteHttp = {
     if (replaces !== undefined && accountParams.get("enrollment") === "used") return usedEnrollment(replaces)
     enrollmentRequests.push(replaces === undefined ? "create" : `replace ${replaces}`)
     const issued = enrollmentRequests.length
-    const enrollmentID = `enr_fixture_${issued}${enrollmentStore === null ? "" : `_${Date.now()}`}`
+    const enrollmentID = enrollmentStore === null
+      ? `enr_fixture_${String(issued).padStart(8, "0")}`
+      : `enr_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`
     const expiresAt = Date.now() + 600_000
     savePendingEnrollments([{ enrollmentID, createdAt: Date.now(), expiresAt }, ...pendingEnrollments().filter((entry) => entry.enrollmentID !== replaces)])
     return ok({ enrollmentID, code: issued === 1 ? "AAAA-BBBB-CCCC-DDDD-EEEE" : "FFFF-GGGG-HHHH-JJJJ-KKKK", expiresAt })
@@ -565,6 +568,11 @@ const staleInputs = new Set<string>()
 const lostPendingReceipts = new Set<string>()
 const notesDigest = "32beecb58a128af8248504600bd203dcc676adf41045300485655e6b8780a01d"
 const imageDigests = ["a", "b", "c", "e"].map((letter) => `${letter}${"0".repeat(63)}`)
+const generatedImage = accountParams.get("generatedImage")
+const heldImage = Promise.withResolvers<void>()
+let imageReleases = 0
+let imageReads = 0
+if (generatedImage) Object.assign(window, { releaseImage: heldImage.resolve, imageReleases: () => imageReleases })
 /** `promptImages=wide` attaches two different screenshots to the newest prompt, the second a very wide strip. */
 if (accountParams.get("promptImages") === "wide") {
   const newest = messages.findLastIndex((entry) => typeof entry === "object" && entry !== null && Reflect.get(entry, "type") === "user")
@@ -715,6 +723,10 @@ const catalog = {
     { providerID: "anthropic", providerName: "Anthropic", id: "claude-opus-5-5", name: "Claude Opus 5.5", variants: ["high", "max"] },
     { providerID: "openai", providerName: "OpenAI", id: "gpt-6-sol", name: "GPT-6 Sol", variants: ["low", "medium", "high", "xhigh"] },
     { providerID: "openai", providerName: "OpenAI", id: "gpt-6-luna", name: "GPT-6 Luna", variants: ["none", "low", "medium", "high"] },
+    ...(accountParams.has("profileCatalog") ? [
+      { providerID: "local", id: "orchard", name: "Orchard", variants: ["medium"], profiles: [{ name: "Lab", active: false, variants: ["high", "max"] }] },
+      { providerID: "local", id: "orchard-fast", name: "Orchard Fast", variants: ["medium"], profiles: [{ name: "Lab", active: false, variants: ["high", "max"] }], speed: { base: "orchard", tier: "fast" } },
+    ] : []),
     { providerID: "openrouter", providerName: "OpenRouter", id: "perceptron/perceptron-mk1.5", name: "Perceptron Mk1.5", variants: [] },
     ...(accountParams.get("largeCatalog") === "1" ? Array.from({ length: 548 }, (_, index) => ({ providerID: "test", providerName: "Catalog test", id: `model-${index + 5}`, name: `Catalog model ${index + 5}`, variants: [] })) : []),
   ],
@@ -864,6 +876,7 @@ type Fixture = {
   readonly team: () => void
   readonly teamCancelled: () => void
   readonly teamShellKilled: () => void
+  readonly teamSettled: () => void
   readonly teamPrompt: (id: string) => Promise<string>
   readonly createdSideChatID: () => string | undefined
   readonly status: (running: readonly string[], attention: readonly string[], failed?: readonly string[], lost?: readonly string[]) => void
@@ -907,6 +920,9 @@ function createFixtureStore(): Fixture {
     await store.reloadMessages()
   }
   let sourceEpoch = "epoch_fixture"
+  let foregroundID = statusRunning.has(sessionID) && accountParams.get("team") !== "two" && !accountParams.has("gathering") &&
+    remoteScenarioData?.name !== "reading-room" && remoteScenarioData?.name !== "connected-evidence" ? "fixture-initial" : undefined
+  let missedTerminal = false
   let probeStarted = false
   let probeClock = 0
   let probeCaptured = "after"
@@ -914,6 +930,7 @@ function createFixtureStore(): Fixture {
   const readingForm = { ...form, id: "frm_reading", fields: [{ key: "q0", type: "string", title: "Decision", description: "Keep the reader's position?", options: [] }] }
   let responseCaptured: RemoteCapturedChangesPage["data"] = []
   let teamReported = false
+  let secondReported = false
   let teamCancelState: "running" | "cancelling" | "cancelled" = "running"
   let teamShellKilled = false
   let createdSideChatID: string | undefined
@@ -952,12 +969,14 @@ function createFixtureStore(): Fixture {
   const formRequests: { operation: string; input: Readonly<Record<string, unknown>> | undefined }[] = []
   const mutationRequests: { operation: string; input: Readonly<Record<string, unknown>> | undefined }[] = []
   let integrationSwitches = { plugins: true, mcpServers: true }
-  const dotsOutcome = (operation: "dots.get" | "dots.set" | "dots.attach", input: Readonly<Record<string, unknown>> | undefined, deviceID: string): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
-    if (operation === "dots.attach") {
+  const dotsOutcome = (operation: "dots.get" | "dots.set" | "dots.attach" | "dots.detach", input: Readonly<Record<string, unknown>> | undefined, deviceID: string): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+    if (operation === "dots.attach" || operation === "dots.detach") {
       mutationRequests.push({ operation, input })
-      if (!dotsState(deviceID).enabled || !accountParams.get("dotsExecutorName") || typeof input?.replaceOthers !== "boolean" || JSON.stringify(input.expectedTarget) !== JSON.stringify(dotsTarget(deviceID)))
-        return { status: "failed", error: { code: "invalid_message", message: "Refresh and confirm the current computer." } }
-      dotsAttached.add(deviceID)
+      const attaching = operation === "dots.attach"
+      if (!dotsState(deviceID).enabled || !accountParams.get("dotsExecutorName") || attaching === dotsAttached.has(deviceID) || (attaching ? input?.replaceOthers !== false : input?.replaceOthers !== undefined) || JSON.stringify(input?.expectedTarget) !== JSON.stringify(dotsTarget(deviceID)))
+        return { status: "failed", error: { code: "invalid_message", message: "Refresh and check the current computer." } }
+      if (attaching) dotsAttached.add(deviceID)
+      if (!attaching) dotsAttached.delete(deviceID)
       return { status: "ok", value: { data: dotsStatus(deviceID) } }
     }
     if (operation === "dots.get") {
@@ -1192,12 +1211,19 @@ function createFixtureStore(): Fixture {
     { id: "workspace_other", projectID: "prj_other", directory: "/workspace/other", name: "Other repository" },
   ]
   let workspacesExposed = false
-  let meetingPhase = "idle"
+  const silentMeeting = accountParams.get("meetingRecord") === "silent"
+  let meetingPhase = silentMeeting ? "left" : "idle"
   let speakingEnabled = false
   let muted = false
   let meetingRevision = 0
   const engineeringID = accountParams.has("passive") ? "meet_passive_fixture" : "meeting_fixture"
   const privateTranslation = accountParams.has("privateTranslation")
+  const meetingRoute = {
+    live_provider: privateTranslation ? "google" : "openai",
+    live_model: privateTranslation ? "gemini-4-live-translate" : "live-example",
+    live_profile: "review",
+    voice: "example",
+  }
   let participation = "when-addressed"
   const engineering = accountParams.has("engineering") ? {
     status: "unconfirmed", linked: false, deleted: false, corrected: false, passive: accountParams.has("passive"),
@@ -1252,6 +1278,12 @@ function createFixtureStore(): Fixture {
     return { id: workspaces.find((workspace) => workspace.projectID === projectID && workspace.directory === directory)?.id
       ?? `wsp_${projectID}_${directory.replaceAll("/", "_")}`,
       projectID, directory, name: directory.split("/").at(-1) ?? projectID }
+  }
+  if (remoteScenarioData?.name === "workspace-directory") {
+    for (const session of sessions) {
+      const workspace = groupOf(session)
+      if (!workspaces.some(item => item.id === workspace.id)) workspaces.push(workspace)
+    }
   }
   /** Requests this synthetic agent has already answered; a later list read omits them. */
   const answered = new Set<string>()
@@ -1351,7 +1383,7 @@ function createFixtureStore(): Fixture {
         if (readiness === "hold") return new Promise<RemoteRequestOutcome>(() => undefined)
         if (readiness === "fail") return { status: "failed", error: { code: "internal_error", message: "Synthetic capabilities read failed" } }
         const voiceIssue = readiness === "off" ? "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json." : readiness === "unconfigured" ? `voice.${provider}.profile is not set. Add a ${provider === "google" ? "Google" : "OpenAI"} API-key profile in Integrations, then set voice.${provider}.profile in ycoding.json.` : undefined
-        return { status: "ok", value: { enabled: true, configured: true, providers: ["openai", "google"], default_provider: privateTranslation ? "google" : "openai", default_model: privateTranslation ? "gemini-4-live-translate" : "live-example", default_profile: "review", default_voice: "example", voice_enabled: readiness !== "off", voice_configured: readiness === "ready", voice_provider: provider, ...(readiness === "ready" ? { voice_profile: provider === "openai" ? "work" : "studio" } : { voice_setup_issue: voiceIssue }) } }
+        return { status: "ok", value: { enabled: true, configured: true, providers: ["openai", "google"], default_provider: meetingRoute.live_provider, default_model: meetingRoute.live_model, default_profile: meetingRoute.live_profile, default_voice: meetingRoute.voice, voice_enabled: readiness !== "off", voice_configured: readiness === "ready", voice_provider: provider, ...(readiness === "ready" ? { voice_profile: provider === "openai" ? "work" : "studio" } : { voice_setup_issue: voiceIssue }) } }
       }
       if (operation === "meeting.review") {
         if (!engineering || engineering.deleted) return { status: "ok", value: { cards: [], moments: [], conclusions: [] } }
@@ -1490,6 +1522,10 @@ function createFixtureStore(): Fixture {
       if (engineering && operation === "meeting.intelligence" && input?.meeting_id === engineeringID) return { status: "ok", value: {
         meeting_id: engineeringID, segments: engineering.passive ? [] : [{ id: "line-3", text: "เพิ่ม tests for invalid timezone", source: "remote", start_ms: 33900 }], findings: [], proposals: [],
       } }
+      if (silentMeeting && operation === "meeting.intelligence") {
+        if (input?.meeting_id !== "meeting_fixture") throw new Error("Unexpected silent meeting")
+        return { status: "ok", value: { meeting_id: "meeting_fixture", segments: [], findings: [], proposals: [] } }
+      }
       if (operation === "meeting.intelligence") return { status: "ok", value: {
         meeting_id: "meeting_fixture", summary: "Discussed retry policy.",
         segments: Array.from({ length: 32 }, (_, index) => ({ id: `line-${index}`, source: "remote", text: `Review retry timing ${index}` })),
@@ -1527,15 +1563,26 @@ function createFixtureStore(): Fixture {
         if (operation === "meeting.control" && ["enable-speaking", "disable-speaking"].includes(String(input?.action))) speakingEnabled = input?.action === "enable-speaking"
       }
       return { status: "ok", value: {
-        ...(meetingPhase === "idle" ? {} : { meeting_id: "meeting_fixture", session_id: sessionID }),
+        ...(meetingPhase === "idle" ? {} : { meeting_id: "meeting_fixture", session_id: sessionID, ...meetingRoute }),
         ...hostOffer,
-        ...(privateTranslation ? { live_provider: "google", live_model: "gemini-4-live-translate", live_profile: "review" } : {}),
         phase: meetingPhase, mode: participation, muted, speaking_enabled: speakingEnabled, revision: meetingRevision,
         dropped_audio_ms: 0, speaking: false,
       } }
     }
     if (operation === "session.attachment.read") {
       const digest = input?.digest
+      if (generatedImage) {
+        const read = ++imageReads
+        return originalFetch("/icons/icon-512.png").then(async (response): Promise<RemoteRequestOutcome> => {
+          const data = new Uint8Array(await response.arrayBuffer())
+          const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data))
+          if (targetSessionID !== sessionID || digest !== Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join(""))
+            return { status: "failed", error: { code: "forbidden", message: "Not this Session’s image" } }
+          if (generatedImage === "hold") await heldImage.promise
+          if (generatedImage === "corrupt" && read === 1) data[0] = 0
+          return { status: "ok", value: { data, mime: "image/png", release: () => { imageReleases++ } } }
+        })
+      }
       if (digest === notesDigest) return { status: "ok", value: { data: new Uint8Array(512).fill(65), mime: "text/plain", release: () => {} } }
       if (typeof digest !== "string" || !imageDigests.includes(digest)) return { status: "failed", error: { code: "not_found", message: "Attachment not found" } }
       return fixtureImage(digest).then((data) => ({ status: "ok", value: { data, mime: "image/png", release: () => {} } }))
@@ -1914,7 +1961,7 @@ function createFixtureStore(): Fixture {
     if (transcriptProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "probe_reply_4", path: "src/probe.ts", additions: 1, deletions: 1, status: "modified", files: [{ path: "src/probe.ts", diff: `@@ -1 +1 @@\n-before\n+${probeCaptured}`, additions: 1, deletions: 1, status: "modified" }] }] } }
     if (connectionMode === "offline" || (sessionInventoryOffline && operation === "session.list")) return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
     if (operation.startsWith("coordination.")) return coordinationOutcome(operation, input)
-    if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach") return dotsOutcome(operation, input, "dev_studio")
+    if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach" || operation === "dots.detach") return dotsOutcome(operation, input, "dev_studio")
     if (operation === "mcp.list") return { status: "ok", value: { data: mcpServers } }
     if (operation === "mcp.add") {
       const address = (input?.config as { readonly url?: string } | undefined)?.url ?? ""
@@ -1933,6 +1980,8 @@ function createFixtureStore(): Fixture {
     }
     if (operation === "session.interrupt") {
       mutationRequests.push({ operation, input })
+      if (input?.expectedExecutionID !== undefined && (input.signalOnly !== true || targetSessionID !== sessionID || input.expectedExecutionID !== foregroundID))
+        return { status: "failed", error: { code: "invalid_message", message: "The selected execution has changed" } }
       queueMicrotask(() => emitEvent(targetSessionID, { type: "session.execution.interrupted", durable: { aggregateID: targetSessionID, seq: nextSeq++, version: 1 }, data: { sessionID: targetSessionID } }))
       return { status: "ok", value: undefined }
     }
@@ -1964,10 +2013,23 @@ function createFixtureStore(): Fixture {
       })
     }
     if (operation === "catalog.get") return { status: "ok", value: catalog }
-    if (operation === "session.file.find" || operation === "workspace.file.find") {
-      const query = typeof input?.query === "string" ? input.query.toLowerCase() : ""
-      const limit = typeof input?.limit === "number" ? input.limit : 20
-      return { status: "ok", value: { files: fixtureFiles.filter((file) => file.path.toLowerCase().includes(query)).slice(0, limit) } }
+    if (operation === "fs.find") {
+      const limit = input?.limit === undefined ? 20 : input.limit
+      if (typeof input?.query !== "string" || input.query.length > 200 || typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 50)
+        return { status: "failed", error: { code: "invalid_message", message: "Invalid remote file search bounds" } }
+      if (input.type !== undefined && input.type !== "file" && input.type !== "directory")
+        return { status: "failed", error: { code: "invalid_message", message: "Invalid entry type" } }
+      if (Object.keys(input).some(key => key !== "query" && key !== "limit" && key !== "type"))
+        return { status: "failed", error: { code: "invalid_message", message: "Invalid file search" } }
+      const directory = targetWorkspaceID === undefined
+        ? (createdSessions.get(targetSessionID) ?? sessions.find(session => session.id === targetSessionID))?.location?.directory
+        : workspaces.find(workspace => workspace.id === targetWorkspaceID)?.directory
+      if (!directory) return { status: "failed", error: { code: "not_found", message: "File search workspace not found" } }
+      prepareRemoteRequest(operation, targetWorkspaceID === undefined ? { sessionID: targetSessionID, input } : { workspaceID: targetWorkspaceID, input })
+      const query = input.query.toLowerCase()
+      const data = fixtureFiles.filter(file => file.uri.startsWith(`file://${directory}/`) && (input.type === undefined || file.kind === input.type) && file.path.toLowerCase().includes(query))
+        .slice(0, limit).map(file => ({ path: file.path, type: file.kind, uri: file.uri }))
+      return { status: "ok", value: { data } }
     }
     if (operation === "session.status") return { status: "ok", value: {
       running: emptyBackend ? [] : [...statusRunning],
@@ -2093,6 +2155,7 @@ function createFixtureStore(): Fixture {
       }
       return { status: "ok", value: null }
     }
+    if (operation === "session.switchModel" && accountParams.has("profileCatalog") && fixtureRecord(input?.model) && input.model.id === "nope") return { status: "failed", error: { code: "invalid_message", message: "Model local/nope is not available" } }
     if (operation === "session.switchModel" || operation === "session.switchAgent") return { status: "ok", value: null }
     if (operation === "fs.browse") {
       const requested = typeof input?.directory === "string" && input.directory.trim() ? input.directory.trim() : "/Users/me"
@@ -2139,6 +2202,10 @@ function createFixtureStore(): Fixture {
       if (accountParams.get("workspaces") === "overflow") return { status: "ok", value: { data: [
         ...workspaces,
         ...Array.from({ length: 20 }, (_, index) => ({ id: `workspace_more_${index}`, projectID: `project_more_${index}`, directory: `/workspace/example-${index}`, name: `Example ${index + 1}` })),
+      ] } }
+      if (accountParams.get("workspaces") === "long-path") return { status: "ok", value: { data: [
+        ...workspaces,
+        { id: "workspace_long", projectID: "prj_long", directory: `/workspace/${"long_path_".repeat(12)}release`, name: "release" },
       ] } }
       if (accountParams.get("workspaces") === "many") return { status: "ok", value: { data: [
         { id: "workspace_fixture", projectID: "prj_remote", directory: "/workspace/ycoding", name: "ycoding" },
@@ -2263,14 +2330,14 @@ function createFixtureStore(): Fixture {
         const running = data.filter((task) => task.state === "running").length
         return { status: "ok", value: { data: { data, summary: { total: data.length, active: running, running, waiting: 0 }, cursor: {} } } }
       }
-      const tasks = targetSessionID === sessionID && accountParams.get("team") !== "none" ? [{
+      const tasks = targetSessionID === sessionID && !noTeam ? [{
         sessionID: "ses_child", parentID: sessionID, description: "Fix flaky suite", agent: "general", model, background: true,
         ...(teamSize === 5 ? { pinnedAt: ago(10) } : {}),
         state: childQuestion && !childQuestionAnswered && teamSize < 4 ? "waiting" : teamReported ? "completed" : teamCancelState, revision: teamReported ? 2 : teamCancelState === "running" ? 1 : 2,
         ...(childQuestion && !childQuestionAnswered && teamSize < 4 ? { question: { id: "qst_fixture", text: "May I update the scoped tests?", time: ago(1) } } : {}),
         time: { created: ago(30), updated: ago(teamReported ? 0 : 4) },
       }, ...(teamSize >= 2 ? [{ sessionID: "ses_second", parentID: sessionID, description: "Inspect source", agent: "researcher", model, background: true,
-        state: teamSize >= 4 ? "supervising" : "running", revision: 1, time: { created: ago(20), updated: ago(2) } }] : []),
+        state: secondReported ? "completed" : teamSize >= 4 ? "supervising" : "running", revision: secondReported ? 2 : 1, time: { created: ago(20), updated: ago(2) } }] : []),
       ...(teamSize >= 4 ? [{ sessionID: "ses_third", parentID: sessionID, description: "Mock socket drops", agent: "tester", model, background: true,
         state: childQuestion && !childQuestionAnswered ? "waiting" : "running", revision: childQuestionAnswered ? 3 : 1,
         ...(childQuestion && !childQuestionAnswered ? { question: { id: "qst_fixture", text: "May I update the scoped tests?", time: ago(1) } } : {}),
@@ -2314,7 +2381,7 @@ function createFixtureStore(): Fixture {
       { id: "sh_one", ownerID: sessionID, command: "bun test test/session-page.test.ts", status: "running", startedAt: parityShellOneStartedAt },
       { id: "sh_two", ownerID: sessionID, command: "finished-check", status: "exited", startedAt: parityShellTwoStartedAt, completedAt: parityShellTwoCompletedAt },
     ] } }
-    if (operation === "session.team.shell.list") return { status: "ok", value: { data: teamShellKilled || remoteScenarioData?.name === "reading-room" || remoteScenarioData?.name === "connected-evidence" ? [] : [{ id: "sh_team", ownerID: "ses_child", command: "bun test", status: "running", startedAt: teamShellStartedAt }] } }
+    if (operation === "session.team.shell.list") return { status: "ok", value: { data: teamShellKilled || noTeam || remoteScenarioData?.name === "reading-room" || remoteScenarioData?.name === "connected-evidence" ? [] : [{ id: "sh_team", ownerID: "ses_child", command: "bun test", status: "running", startedAt: teamShellStartedAt }] } }
     if (operation === "session.team.shell.control") {
       if (targetSessionID !== sessionID || input?.shellID !== "sh_team" || input.action !== "stop") return { status: "failed", error: { code: "forbidden", message: "Shell is outside this family" } }
       return { status: "ok", value: {} }
@@ -2330,6 +2397,11 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: { data: created } }
     }
     if (operation === "session.family.activity" && accountParams.get("familyActivity") === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding" } }
+    if (operation === "session.family.activity" && Array.isArray(input?.sessionIDs) && input.sessionIDs.length === 0 && targetSessionID === sessionID) {
+      const root = foregroundID ? { sessionID, executing: true, executionID: foregroundID } : { sessionID, executing: false }
+      return { status: "ok", value: { data: [root] } }
+    }
+    if (operation === "session.family.activity" && noTeam) return { status: "ok", value: { data: [{ sessionID, executing: statusRunning.has(sessionID) }] } }
     if (operation === "session.family.activity" && (remoteScenarioData?.name === "reading-room" || remoteScenarioData?.name === "connected-evidence")) return { status: "ok", value: { data: [{ sessionID, executing: false }] } }
     if (operation === "session.family.activity") return { status: "ok", value: { data: [
       { sessionID, executing: accountParams.get("team") !== "two" && !accountParams.has("gathering"), ...(accountParams.get("team") === "two" || accountParams.has("gathering") ? {} : { activity: { kind: "tool", room: "developer", text: "Editing store.ts" } }) },
@@ -2545,7 +2617,9 @@ function createFixtureStore(): Fixture {
       pendingInputs = operation === "session.pending.remove" ? pendingInputs.filter((entry) => entry !== row) : pendingInputs.map((entry) => entry === row ? { ...Object(entry), delivery: "steer" } : entry)
       return { status: "ok", value: null }
     }
-    if (operation === "session.pending.list" && (pendingInputs.length > 0 || pendingOperations.length > 0)) return { status: "ok", value: { data: pendingInputs } }
+    if (operation === "session.pending.list" && (pendingInputs.length > 0 || pendingOperations.length > 0 || promptOutcome === "unknown" && targetSessionID === sessionID)) return { status: "ok", value: { data: pendingInputs } }
+    if (operation === "session.message" && promptOutcome === "unknown" && targetSessionID === sessionID && typeof input?.messageID === "string" && mutationRequests.some(entry => entry.operation === "session.prompt" && entry.input?.id === input.messageID))
+      return { status: "failed", error: { code: "not_found", message: "Prompt not found in this Session" } }
     if (operation === "event.subscribe") {
       if (targetSessionID !== undefined) subscribedSessions.add(targetSessionID)
       return { status: "ok", value: { subscription_id: `sub_fixture_${++nextSubscriptionID}` } }
@@ -2555,7 +2629,13 @@ function createFixtureStore(): Fixture {
     return { status: "ok", value: null }
   }
 
-  const emitEvent = (sessionID: string, event: unknown) => handlers?.onEvents?.(sessionID, [event])
+  const emitEvent = (target: string, event: unknown) => {
+    if (target === sessionID && event && typeof event === "object" && "type" in event) {
+      if (event.type === "session.execution.started" || event.type === "session.step.started" && !foregroundID) foregroundID = `fixture-${nextSeq}`
+      if (event.type === "session.execution.interrupted" || event.type === "session.execution.succeeded" || event.type === "session.execution.failed") foregroundID = undefined
+    }
+    handlers?.onEvents?.(target, [event])
+  }
   Object.assign(window, {
     remoteCancelQuestion: () => {
       answered.add(form.id)
@@ -2585,7 +2665,7 @@ function createFixtureStore(): Fixture {
   Object.assign(window, { remoteMachineStatuses: machineStatuses })
   const laptopOutcome = (operation: string, input: Readonly<Record<string, unknown>> | undefined, targetSessionID: string | undefined,
     own: RemoteTransportHandlers): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
-    if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach") return dotsOutcome(operation, input, "dev_laptop")
+    if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach" || operation === "dots.detach") return dotsOutcome(operation, input, "dev_laptop")
     if (operation === "notice.subscribe" || operation === "notice.list")
       return { status: "ok", value: noticePageValue({ notices: operation === "notice.list" ? [] : [...laptopNotices], total: laptopNotices.length, unavailable: false }) }
     if (operation === "notice.read" || operation === "notice.readAll") {
@@ -2704,6 +2784,10 @@ function createFixtureStore(): Fixture {
   })
 
   const drop = () => {
+    if (missedTerminal) {
+      foregroundID = undefined
+      missedTerminal = false
+    }
     open = false
     handlers?.onStatus?.({ kind: "closed", code: 1006, reason: "synthetic disconnect", retryable: true })
     handlers?.onStatus?.({ kind: "connecting", attempt: 1 })
@@ -2809,6 +2893,7 @@ function createFixtureStore(): Fixture {
   return {
     noticeFrame: (frame: RemoteNoticeFrame) => handlers?.onNotices?.(frame),
     store: exposedStore, drop, stream, team, invalidateSessions: () => handlers?.onSessions?.(), missTerminal: () => {
+      missedTerminal = true
       emitEvent(sessionID, { type: "session.execution.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID } })
       statusRunning = new Set()
       snapshotWatermark = nextSeq++
@@ -2816,6 +2901,14 @@ function createFixtureStore(): Fixture {
       teamCancelState = "cancelled"
       emitEvent(sessionID, { id: "evt_team_cancelled", type: "session.synthetic", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
         data: { sessionID, messageID: "msg_team_cancelled", text: "Subagent cancelled", metadata: { source: "subagent_notification", childID: "ses_child", type: "cancelled", revision: 3 } } })
+    }, teamSettled: () => {
+      teamReported = true
+      secondReported = true
+      teamShellKilled = true
+      for (const childID of ["ses_child", "ses_second"]) emitEvent(sessionID, { id: `evt_done_${childID}`, type: "session.synthetic", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
+        data: { sessionID, messageID: `msg_done_${childID}`, text: "Finished", metadata: { source: "subagent_notification", childID, type: "completed", revision: 2 } } })
+      emitEvent(sessionID, { id: "evt_shell_finished", type: "session.synthetic", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
+        data: { sessionID, messageID: "msg_shell_finished", text: "Shell finished", metadata: { source: "shell", shellID: "sh_team", type: "completed" } } })
     }, teamShellKilled: () => {
       teamShellKilled = true
       emitEvent(sessionID, { id: "evt_team_shell_killed", type: "session.synthetic", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
@@ -3042,11 +3135,11 @@ function escapesClipping(element: Element): boolean {
  */
 function remoteShellOutputReport() {
   return [...document.querySelectorAll(".transcript-shell-output")].map((element) => {
-    const container = element.closest(".shell, .transcript-tool")
+    const container = element.closest(".shell, .phone-shell, .transcript-tool")
     return {
-      container: container?.classList.contains("shell") === true ? "shell" : "tool",
+      container: container?.matches(".shell, .phone-shell") ? "shell" : "tool",
       command:
-        container?.querySelector(".shell__header code")?.textContent ??
+        container?.querySelector(".shell__header code, .phone-shell > button code")?.textContent ??
         container?.querySelector(".transcript-tool__name")?.textContent ??
         "",
       output: element.querySelector("pre.output code")?.textContent ?? undefined,
@@ -3087,8 +3180,8 @@ function remoteMutationReport() {
 ;(window as typeof window & { remoteFormReport?: typeof remoteFormReport }).remoteFormReport = remoteFormReport
 ;(window as typeof window & { remoteMutationReport?: typeof remoteMutationReport }).remoteMutationReport = remoteMutationReport
 ;(window as typeof window & { remoteOperationReport?: typeof fixture.operationReport }).remoteOperationReport = fixture.operationReport
-;(window as typeof window & { remoteTeamControl?: { cancelled: typeof fixture.teamCancelled; shellKilled: typeof fixture.teamShellKilled; prompt: typeof fixture.teamPrompt; createdID: typeof fixture.createdSideChatID } }).remoteTeamControl = {
-  cancelled: fixture.teamCancelled, shellKilled: fixture.teamShellKilled, prompt: fixture.teamPrompt, createdID: fixture.createdSideChatID,
+;(window as typeof window & { remoteTeamControl?: { cancelled: typeof fixture.teamCancelled; settled: typeof fixture.teamSettled; shellKilled: typeof fixture.teamShellKilled; prompt: typeof fixture.teamPrompt; createdID: typeof fixture.createdSideChatID } }).remoteTeamControl = {
+  cancelled: fixture.teamCancelled, settled: fixture.teamSettled, shellKilled: fixture.teamShellKilled, prompt: fixture.teamPrompt, createdID: fixture.createdSideChatID,
 }
 ;(window as typeof window & { remoteStatus?: typeof fixture.status }).remoteStatus = fixture.status
 ;(window as typeof window & { remoteMissTerminal?: typeof fixture.missTerminal }).remoteMissTerminal = fixture.missTerminal
@@ -3106,7 +3199,7 @@ window.history.replaceState(null, "", `${fixturePath}?${fixtureSearch}${fixtureH
 
 function FixturePage() {
   onMount(() => {
-    if (remoteScenarioData?.openControl === undefined || remoteScenarioData.openControl === "device") return
+    if (remoteScenarioData?.openControl !== "enrollment" || remoteScenarioData.viewport === 390) return
     let attempts = 0
     const open = () => {
       attempts += 1

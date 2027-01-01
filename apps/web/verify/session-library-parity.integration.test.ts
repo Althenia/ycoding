@@ -225,15 +225,19 @@ const decodeLibrarySnapshot = (value: unknown) => {
 
 const snapshotScript = `(() => {
   const visible = (el) => Boolean(el && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0 && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden')
+  const phoneLayout = Boolean(document.querySelector('.phone'))
   const suiteRail = document.querySelector('.suite-page .preferences__rail')
   const statusButtons = [...document.querySelectorAll('.session-filters[role="group"][aria-label="Session status"] button.session-filters__option')]
   const findPressed = (list, re) => list.find((el) => re.test(el.textContent?.trim() ?? ''))?.getAttribute('aria-pressed') ?? ''
-  const rows = [...document.querySelectorAll('.sessions-table__row[data-session-id]')].map((el) => {
-    const openBtn = el.querySelector('button.sessions-table__select')
+  const rowNodes = phoneLayout
+    ? [...document.querySelectorAll('ul[aria-label="Chats"] .phone-chat[data-session-id]')]
+    : [...document.querySelectorAll('.sessions-table__row[data-session-id]')]
+  const rows = rowNodes.map((el) => {
+    const openBtn = phoneLayout ? el.querySelector('button[aria-label^="Open "]') : el.querySelector('button.sessions-table__select')
     const openCue = openBtn
-    const manageBtn = el.querySelector('button[data-tooltip="Manage session"]')
+    const manageBtn = phoneLayout ? el.querySelector('button[data-manage]') : el.querySelector('button[data-tooltip="Manage session"]')
     const rowRect = el.getBoundingClientRect()
-    const actions = [...el.querySelectorAll('.sessions-table__actions button')].map((btn) => {
+    const actions = [...(phoneLayout ? el.querySelectorAll('button') : el.querySelectorAll('.sessions-table__actions button'))].map((btn) => {
       const br = btn.getBoundingClientRect()
       return { left: br.left, right: br.right, width: br.width, height: br.height }
     })
@@ -255,16 +259,17 @@ const snapshotScript = `(() => {
   })
   document.querySelector('.sessions-page__find > .sessions-page__more:not([open]) > summary')?.click()
   const pageText = document.querySelector('.sessions-page')?.textContent ?? ''
+  const phoneScroll = phoneLayout ? document.querySelector('.phone__scroll') : null
   return {
-    h1: document.querySelector('h1.page-head__title')?.textContent?.trim() ?? '',
+    h1: (phoneLayout ? document.querySelector('.phone__header h1') : document.querySelector('h1.page-head__title'))?.textContent?.trim() ?? '',
     checkBar: document.querySelector('#checkBar')?.textContent?.trim() ?? '',
     carouselCount: String(document.querySelectorAll('.running-sessions').length),
     suiteRailVisible: visible(suiteRail),
     suiteRailWidth: suiteRail ? String(Math.round(suiteRail.getBoundingClientRect().width)) : '0',
     suiteCurrent: suiteRail?.querySelector('button[aria-current="page"]')?.textContent?.trim() ?? '',
     duplicateInnerRail: document.querySelector('.sessions-page__rail') !== null,
-    workspaceVisible: visible(document.querySelector('.sessions-page__workspace-select')),
-    fullSearchVisible: visible(document.querySelector('.sessions-page__find input[type="search"]')),
+    workspaceVisible: visible(phoneLayout ? document.querySelector('.phone-library__workspace button[aria-label="Workspace"]') : document.querySelector('.sessions-page__workspace-select')),
+    fullSearchVisible: visible(phoneLayout ? document.querySelector('input[aria-label="Find a session"]') : document.querySelector('.sessions-page__find input[type="search"]')),
     hasRemovedRestore: /Restore removed/i.test(pageText),
     rows,
     emptyNote: /No Sessions yet|Nothing matches that filter\\./i.test(pageText) || document.querySelector('.sessions-page__empty') !== null,
@@ -297,13 +302,15 @@ const snapshotScript = `(() => {
       return getComputedStyle(bar).backgroundColor === expected
     })(),
     headingInViewport: (() => {
-      const h1 = document.querySelector('h1.page-head__title')
+      const h1 = phoneLayout ? document.querySelector('.phone__header h1') : document.querySelector('h1.page-head__title')
       if (!h1 || !visible(h1)) return false
       const r = h1.getBoundingClientRect()
       return r.top >= 0 && r.bottom <= window.innerHeight
     })(),
     newChatInViewport: (() => {
-      const btn = [...document.querySelectorAll('.sessions-page .page-head button')].find((el) => /New chat/i.test(el.textContent?.trim() ?? ''))
+      const btn = phoneLayout
+        ? document.querySelector('.phone__page button[aria-label^="New chat"]')
+        : [...document.querySelectorAll('.sessions-page .page-head button')].find((el) => /New chat/i.test(el.textContent?.trim() ?? ''))
       if (!btn || !visible(btn)) return false
       const r = btn.getBoundingClientRect()
       return r.top >= 0 && r.bottom <= window.innerHeight
@@ -320,7 +327,7 @@ const snapshotScript = `(() => {
       return inner ? getComputedStyle(inner).maxWidth : ''
     })(),
     viewportWidth: window.innerWidth,
-    overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth || Boolean(phoneScroll && phoneScroll.scrollWidth > phoneScroll.clientWidth + 1),
   }
 })()`
 
@@ -582,6 +589,11 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
       expect(phone.allPagesVisible).toBe(true)
       expect(phone.overflowX).toBe(false)
       await page.setViewport(1363, 936)
+      await waitForExpression(
+        page,
+        `document.querySelector('.session-filters[role="group"][aria-label="Session status"] button.session-filters__option') !== null`,
+        "wide session filters restored at 1363px",
+      )
 
       await page.evaluate(clickStatusButton("^Recent\\b"))
       await waitForExpression(
@@ -701,7 +713,7 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
       await page.setViewport(375, 812)
       await waitForExpression(
         page,
-        `document.querySelectorAll('.sessions-table__row[data-session-id]').length === 4`,
+        `document.querySelectorAll('ul[aria-label="Chats"] .phone-chat[data-session-id]').length === 4`,
         "mobile viewport rows settled",
       )
       const mobile = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
@@ -737,6 +749,13 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
           if (next) expect(btn.right).toBeLessThanOrEqual(next.left + 1)
         }
       }
+      await page.evaluate(`document.querySelector('.suite-page button.preferences__back[aria-label="All pages"]')?.click()`)
+      await waitForExpression(
+        page,
+        `Boolean(document.querySelector('.suite-page.preferences--list .preferences__rail button[aria-current="page"]'))`,
+        "All pages rail opens on 375px Session library",
+      )
+      expect(await page.evaluate(`document.querySelector('.suite-page .preferences__rail button[aria-current="page"]')?.textContent?.trim() ?? ''`, decodeString)).toBe("Session library")
     } finally {
       await page.close()
       await relay.stop()

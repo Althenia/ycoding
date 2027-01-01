@@ -74,6 +74,19 @@ Every crate, and each folder with its own rules, carries an `AGENTS.md` that say
 
 Dependencies point one way: Schema, then Store, AI and JSONC, then Core, then Runtime; Crash depends on no workspace crate. Clients depend on Protocol, MoQ, Crash and Schema, never on Core or Runtime. `python3 script/rust-workspace-check.py` fails when Schema, Protocol, Crash, Store, AI, Core or Runtime gains or loses a workspace dependency.
 
+### Local Mac inspection
+
+Core uses the pinned [YEcho SDK](./vendor/yecho-v2/PROVENANCE.json) with Meet and Discord. The SDK source tree includes modified inputs, not a clean revision of its base. The workspace check verifies the vendored subset against the full source manifest. Do not edit these files or use a sibling checkout. The importer accepts a fresh, independently verified export only when the destination is absent.
+
+For a local Apple Silicon build, use a private Cargo target and build directory outside the checkout. The Discord helper must be the unmodified darwin-arm64 directory assembled with the verified SDK’s pinned packaging inputs. Set `speech` to the `libycoding_speech.dylib` from the same Cargo build, `helper` to that helper directory and `out` to a fresh absolute path outside the checkout. All input paths must be absolute.
+
+```sh
+YCODING_VERSION=0.5.0-local.1 cargo build --locked --offline --release -p ycoding-runtime -p ycoding-tui -p ycoding-desktop --bins
+bun script/local-macos.ts "$CARGO_TARGET_DIR/release" "$speech" "$helper" "$out"
+```
+
+This stages the CLI, Runtime, extension, native host, Interaction helper, Discord helper and Desktop components for inspection. It does not sign, install, register or start anything. The Desktop components are not an application bundle. Release signing and verification remain mandatory for distribution.
+
 ## Making a change
 
 1. Verify the premise. Treat a reported path, symbol, cause or expected behavior as a hypothesis and check it against the checkout.
@@ -95,6 +108,7 @@ cargo test --locked -p ycoding-tui --bin ycoding-tui message::tests::completed_s
 cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-crash -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
 python3 script/rust-workspace-check.py
+python3 -B script/yecho-sdk.py
 ```
 
 Replace the test path with the cases you changed. Integration tests live under each crate's `tests/` directory, for example `cargo test --locked -p ycoding-core --test session_runner_integration <case>`.

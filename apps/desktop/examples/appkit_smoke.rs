@@ -3,7 +3,12 @@
 mod offscreen;
 
 #[cfg(target_os = "macos")]
+#[path = "../tests/fixture_guard/require.rs"]
+mod fixture_guard;
+
+#[cfg(target_os = "macos")]
 fn main() -> Result<(), String> {
+    fixture_guard::require()?;
     use gpui::{AppContext as _, Context, QuitMode, Window, div, prelude::*};
     use std::{cell::RefCell, rc::Rc, time::Duration};
     use ycoding_desktop::gpui_input::{Input, check_protected_input};

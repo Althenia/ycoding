@@ -214,6 +214,21 @@ mod rows {
                 })
             })
             .unwrap_or(item);
+        if item.variant_only() {
+            let preferred = recent
+                .and_then(|choice| choice.variant.as_deref())
+                .or_else(|| prior.filter(|(id, _, _)| **id == item.identity)?.2);
+            let variant = preferred
+                .into_iter()
+                .chain(["medium", "high", "low"])
+                .find_map(|level| item.variants.iter().find(|value| *value == level))
+                .or_else(|| item.variants.first());
+            return ModelChoice {
+                identity: item.identity.clone(),
+                profile: None,
+                variant: variant.cloned(),
+            };
+        }
         if let Some(recent) = recent {
             return recent.clone();
         }
@@ -247,7 +262,7 @@ mod rows {
                 .profiles
                 .iter()
                 .any(|profile| profile.name == name && profile.active),
-            None => !item.enabled,
+            None => !item.enabled && !item.variant_only(),
         }
     }
 
@@ -258,7 +273,7 @@ mod rows {
                 .profiles
                 .iter()
                 .any(|profile| profile.name == name && profile.active),
-            None => item.enabled,
+            None => item.enabled || item.variant_only(),
         };
         if !verified || item.context_limit == 0 {
             return "Context unavailable".into();
@@ -507,6 +522,42 @@ mod tests {
         assert_eq!(context(&items[0], Some("Home")), "128,512 tokens");
         assert_eq!(context(&items[0], Some("Work")), "Context unavailable");
         assert_eq!(context(&items[0], Some("Missing")), "Context unavailable");
+    }
+
+    #[test]
+    fn antigravity_variant_only_rows_offer_efforts_without_a_profile_or_base() {
+        let mut model = item("antigravity", "gemini-4-neon");
+        model.enabled = false;
+        model.profiles.clear();
+        model.variants = vec!["low".into(), "medium".into(), "high".into()];
+        let items = std::slice::from_ref(&model);
+        let listed = rows(items, &[], "neon");
+        assert_eq!(listed.len(), 1);
+        let selected = choose(items, listed[0].item, None, None);
+        assert!(!needs_profile(&model, &selected));
+        assert_eq!(selected.variant.as_deref(), Some("medium"));
+        assert_eq!(crate::view::variants(&model, None).unwrap(), model.variants);
+        assert_eq!(context(&model, None), "128,512 tokens");
+        let recent = choice(&model, None);
+        assert_eq!(choose(items, &model, None, Some(&recent)), recent);
+        let catalog = crate::ui::ModelCatalog {
+            configured: Vec::new(),
+            source: crate::ui::ModelSource::Directory(None),
+            items: vec![model],
+            current: None,
+            default: None,
+            running: false,
+            agents: Vec::new(),
+            location_default: None,
+        };
+        assert!(crate::view::listed_choice(&catalog, &selected));
+        for variant in [None, Some("max".into())] {
+            let invalid = ModelChoice {
+                variant,
+                ..selected.clone()
+            };
+            assert!(!crate::view::listed_choice(&catalog, &invalid));
+        }
     }
 
     #[test]

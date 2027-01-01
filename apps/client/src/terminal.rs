@@ -188,7 +188,7 @@ impl Target<'_> {
             }
             query.append_pair("ticket", ticket);
         }
-        let _ = compio::rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let limits = WebSocketConfig::default()
             .max_message_size(Some(LIMIT + 1))
             .max_frame_size(Some(LIMIT + 1));

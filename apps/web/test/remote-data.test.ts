@@ -263,11 +263,72 @@ describe("remote data", () => {
       const mutation = test.store.state().mutations.find((entry) => entry.kind === "command")
       expect(mutation).toMatchObject({ state: "sending", operation: "session.command", input: { command: "build" } })
       if (!mutation) throw new Error("missing uncertain command")
+      test.store.setDraft("ses_a", "Newer draft")
       await waitFor(() => commands === 2 && test.store.state().mutations.length === 0)
       expect(test.relay.requests.filter((request) => request.operation === "session.command").map((request) => request.input?.id)).toEqual([mutation.input.id, mutation.input.id])
+      const sent = test.relay.requests.filter(request => request.operation === "session.command")
+      expect(sent.map(request => request.sessionID)).toEqual(["ses_a", "ses_a"])
+      expect(sent[1]?.input).toEqual(sent[0]?.input)
+      const checked = test.relay.requests.slice(test.relay.requests.indexOf(sent[0]!) + 1, test.relay.requests.indexOf(sent[1]!))
+      expect(checked.filter(request => request.sessionID === "ses_a").map(request => request.operation)).toEqual(expect.arrayContaining(["session.pending.list", "session.snapshot"]))
+      expect(test.store.state().view?.messages.filter(message => message.id === mutation.input.id)).toHaveLength(1)
+      expect(test.store.state().drafts.ses_a).toBe("Newer draft")
       expect(test.store.state().mutationToasts ?? []).toEqual([])
     } finally { await test.stop() }
   })
+  for (const disposition of ["pending", "promoted", "unreadable", "advanced", "moved", "expired twice", "wrong receipt"] as const) {
+    test(`command deadline: ${disposition} keeps the original identity without a blind replay`, async () => {
+      const issued = { id: "msg_local_1", command: "build", arguments: "--fast", delivery: "queue", files: [{ uri: "file:///work/a.ts" }] }
+      let attempts = 0
+      const test = await setup(request => {
+        if (request.operation === "session.command") {
+          attempts += 1
+          if (disposition === "wrong receipt") return { ok: true, value: { data: { id: "msg_other", delivery: "queue" } } }
+          return "silent"
+        }
+        if (!attempts || request.sessionID !== "ses_a") return "default"
+        if (request.operation === "session.pending.list") {
+          if (disposition === "unreadable") return { ok: false, code: "internal_error", message: "Pending list is not readable" }
+          if (disposition === "pending") return { ok: true, value: { data: [{
+            id: issued.id, sessionID: "ses_a", type: "user", delivery: "queue", admittedSeq: 1, timeCreated: 1, data: { text: "Expanded command" },
+          }] } }
+        }
+        if (request.operation === "session.snapshot" && ["promoted", "advanced", "moved"].includes(disposition)) return { ok: true, value: {
+          sourceEpoch: "epoch_1", session: { id: "ses_a", location: { directory: disposition === "moved" ? "/different" : "/work" } },
+          messages: disposition === "promoted" ? [{ id: issued.id, type: "user", text: "Expanded command", time: { created: 1 } }] : [],
+          watermark: { type: "log.synced", aggregateID: "ses_a", seq: disposition === "moved" ? 0 : 2 },
+        } }
+        return "default"
+      }, 100)
+      try {
+        await test.store.load()
+        await waitFor(() => test.store.state().sessions.length === 2)
+        await test.store.selectSession("ses_a")
+        expect(await test.store.runCommand({ command: "build", arguments: "--fast", delivery: "queue", files: issued.files })).toBe(true)
+        test.store.setDraft("ses_a", "Keep typing")
+        await waitFor(() => attempts > 0 && test.store.state().mutations.every(entry => entry.state !== "sending"))
+        const delivered = disposition === "pending" || disposition === "promoted"
+        expect(test.store.state().mutations).toEqual(delivered ? [] : [expect.objectContaining({
+          id: issued.id, kind: "command", sessionID: "ses_a", state: "unknown", phase: "admitting", input: issued,
+        })])
+        const requests = test.relay.requests.filter(request => request.operation === "session.command")
+        expect(requests).toHaveLength(disposition === "expired twice" ? 2 : 1)
+        for (const request of requests) {
+          expect(request.sessionID).toBe("ses_a")
+          expect(request.input).toEqual(issued)
+        }
+        const reads = test.relay.requests.slice(test.relay.requests.indexOf(requests[0]!) + 1)
+        if (disposition !== "wrong receipt") expect(reads.some(request => request.operation === "session.pending.list" && request.sessionID === "ses_a")).toBe(true)
+        expect(reads.some(request => request.operation === "session.prompt" || request.operation === "session.shell")).toBe(false)
+        expect(test.store.state().view?.messages.filter(message => message.id === issued.id)).toMatchObject([{
+          kind: "user", text: delivered ? "Expanded command" : "/build --fast", state: disposition === "promoted" ? "promoted" : "pending",
+        }])
+        expect(test.store.state().drafts.ses_a).toBe("Keep typing")
+        expect(test.store.state().mutationToasts).toEqual([])
+      } finally { await test.stop() }
+    })
+  }
+
   test("a frame arriving before the status read cannot be overwritten by that read", async () => {
     let release: (() => void) | undefined
     const gate = new Promise<void>((resolve) => { release = resolve })

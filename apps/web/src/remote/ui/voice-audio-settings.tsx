@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import { browserAuditionEngine, classifyAuditionError, createAudition, cueLevels, localVoices, renderCue, type AuditionEngine, type AuditionRequest, type AuditionState, type CueMoment } from "../voice-audition"
 import { cloudPreviewEngine, openPcmOutput } from "../voice-preview"
 import { useRemote } from "../context"
-import { availableVoiceSources, voiceAccount, voiceAccounts, voiceSourceChange, clampVoicePreferences, cloudPreviewDisclosureKey, SESSIONLESS_PREVIEW_ID, voiceBusy, chooseVoicePreferences, voicePreviewRoute, voiceSessionlessPreviewRoute, setVoiceSessionlessPreviewRoute, cues, defaultVoicePreferences, locales, personas, sampleLine, setVoiceSettingsOpen, voiceConnection, voiceGate, voicePreferences, voiceReadiness, voiceRoute, voiceSummaries, voiceSettingsOpen, type VoiceConnection, type VoicePreferences, type VoicePreviewRoute, type VoiceReadiness } from "../voice-preference"
+import { voiceSourceOptions, voiceAccount, voiceAccounts, voiceSourceChange, clampVoicePreferences, cloudPreviewDisclosureKey, SESSIONLESS_PREVIEW_ID, voiceBusy, chooseVoicePreferences, voicePreviewRoute, voiceSessionlessPreviewRoute, setVoiceSessionlessPreviewRoute, cues, defaultVoicePreferences, locales, personas, sampleLine, setVoiceSettingsOpen, voiceConnection, voiceGate, voicePreferences, voiceReadiness, voiceRoute, voiceSummaries, voiceSettingsOpen, type VoiceConnection, type VoicePreferences, type VoicePreviewRoute, type VoiceReadiness } from "../voice-preference"
 import "./voice-audio-settings.css"
 
 type Tab = "voice" | "persona" | "sounds"
@@ -61,6 +61,7 @@ export function cloudPreviewDisclosure(provider: "geminiLive" | "openaiRealtime"
 
 export function cloudPreviewIssue(requestRoute: "geminiLive" | "openaiRealtime", readiness: VoiceReadiness | undefined, token?: string): string | undefined {
   const issue = voiceGate(readiness)
+  if (issue && readiness?.voiceRoutes) return issue
   if (issue) return issue.replace(/voice\.(?:openai|google)\.profile/, `voice.${requestRoute === "geminiLive" ? "google" : "openai"}.profile`)
   if (readiness?.voiceRoutes || token) {
     return voiceAccount(readiness, requestRoute, token) ? undefined : "Choose an account in Voice & audio. The previous route is unavailable."
@@ -437,7 +438,7 @@ export function VoiceAccountPicker(props: {
 
 export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; readonly initialTab?: Tab; readonly readiness?: VoiceReadiness; readonly onClose: () => void; readonly onSaved: (saved: VoicePreferences, persisted: boolean, cloudPreviewAllowed?: boolean) => void }): JSX.Element {
   const serverReadiness = () => props.readiness ?? voiceReadiness()
-  const [draft, setDraft] = createSignal<VoicePreferences>(clampVoicePreferences(props.initial ?? voicePreferences(), serverReadiness()))
+  const [draft, setDraft] = createSignal(clampVoicePreferences(props.initial ?? voicePreferences(), serverReadiness()))
   const [tab, setTab] = createSignal<Tab>(props.initialTab ?? "voice")
   const [moment, setMoment] = createSignal<CueMoment>("listen")
   const [deviceVoices, setDeviceVoices] = createSignal<readonly SpeechSynthesisVoice[]>([])
@@ -475,7 +476,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
   }
   const route = () => voiceRoute(draft().source)
   const cloud = () => draft().source !== "device"
-  const availableSources = () => availableVoiceSources(serverReadiness())
+  const sourceOptions = () => voiceSourceOptions(serverReadiness(), draft().source)
   const setupIssue = () => {
     const source = cloudSource()
     return source ? cloudPreviewIssue(source, serverReadiness(), draft().routeToken) : undefined
@@ -594,9 +595,10 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     return tab() === "sounds" ? `${cueLabel()}${draft().cue === "off" ? "" : ` · ${moments.find((item) => item.id === moment())!.label}`}` : `${voiceName()} · ${personaLabel()}`
   }
   const heroKey = () => tab() === "sounds" ? `cue:${draft().cue}:${moment()}` : `hero:${draft().source}:${voiceID()}:${draft().persona}`
-  const voiceRows = (): readonly Row[] => draft().source === "device"
+  const source = createMemo(() => draft().source)
+  const voiceRows = createMemo<readonly Row[]>(() => source() === "device"
     ? deviceVoices().map((voice) => ({ id: voice.voiceURI, label: voice.name, detail: `${voice.lang} · On this device` }))
-    : route().voices.map((voice) => ({ id: voice.id, label: voice.id, detail: voice.description }))
+    : voiceRoute(source()).voices.map((voice) => ({ id: voice.id, label: voice.id, detail: voice.description })))
   const error = () => { const state = audition(); return (cloudBlocked() ? setupIssue() : undefined) ?? (state.kind === "error" ? state.message : "") }
   const note = () => {
     if (draft().source === "device") return `${deviceVoices().length === 0 ? "No local voices for this language are available in this browser. Choose another language or a provider voice. " : ""}Device samples play in this browser only and open no microphone, provider, Session or tool. Session voice chat is local only and will not start.`
@@ -604,25 +606,25 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     const machine = voiceConnection()?.machine ?? "a connected machine"
     return `Voices play from ${machine} through your ${provider} account${profile() ? ` (API key profile “${profile()}”)` : ""}, which may charge for audio.`
   }
-  const choiceRow = (row: Row, selected: boolean, key: string, change: Partial<VoicePreferences>, onPreview: () => void, muted = false) => {
+  const choiceRow = (row: Row, selected: () => boolean, key: () => string, select: () => void, onPreview: () => void, muted = false) => {
     const rowCloudBlocked = () => tab() !== "sounds" && cloudBlocked()
     const rowDisabled = () => muted || (tab() === "sounds" && draft().cue === "off") || (tab() === "persona" && draft().source === "device" && !speaks())
     return (
-    <div class="voice-lab__choice" data-selected={String(selected)}>
+    <div class="voice-lab__choice" data-selected={String(selected())}>
       <button
         type="button"
         class="voice-lab__disc"
-        aria-label={playingKey() === key ? `Stop preview of ${row.label}` : `Preview ${row.label}`}
+        aria-label={playingKey() === key() ? `Stop preview of ${row.label}` : `Preview ${row.label}`}
         aria-disabled={rowCloudBlocked() ? "true" : undefined}
         data-tooltip={rowCloudBlocked() ? setupIssue() : undefined}
         title={rowCloudBlocked() ? setupIssue() : undefined}
         disabled={rowDisabled()}
         onClick={onPreview}
-      ><Glyph name={muted ? "mute" : playingKey() === key ? "stop" : "play"} /></button>
-      <button type="button" class="voice-lab__select" aria-label={`Use ${row.label}`} aria-pressed={selected} onClick={() => selectRow(change)}>
+      ><Glyph name={muted ? "mute" : playingKey() === key() ? "stop" : "play"} /></button>
+      <button type="button" class="voice-lab__select" aria-label={`Use ${row.label}`} aria-pressed={selected()} onClick={select}>
         <span class="voice-lab__labels"><strong>{row.label}</strong><small>{row.detail}</small></span>
         <Show when={tab() === "voice"}>
-          <span class="voice-lab__mini" aria-hidden="true"><For each={Array.from({ length: 20 }, (_, i) => i)}>{(i) => <i style={{ height: `${2 + 17 * (key === measuredKey() ? levels()?.[Math.floor(i * (levels()?.length ?? 0) / 20)] ?? 0 : 0)}px` }} />}</For></span>
+          <span class="voice-lab__mini" aria-hidden="true"><For each={Array.from({ length: 20 }, (_, i) => i)}>{(i) => <i style={{ height: `${2 + 17 * (key() === measuredKey() ? levels()?.[Math.floor(i * (levels()?.length ?? 0) / 20)] ?? 0 : 0)}px` }} />}</For></span>
         </Show>
         <span class="voice-lab__radio" aria-hidden="true" />
         <Glyph name="check" class="voice-lab__selected" />
@@ -631,12 +633,17 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     )
   }
   return (
-    <div class="voice-lab__frame" data-tab={tab()} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); close() } }}>
-      <div class="voice-lab__scroll">
+    <div class="voice-lab__frame" data-tab={tab()} onKeyDown={(event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return
+      if (event.target instanceof Element && event.target.closest("select:open")) return
+      event.preventDefault()
+      close()
+    }}>
       <header class="voice-lab__head">
         <h1 id="voice-lab-title"><small>Settings</small><Glyph name="chevron" class="voice-lab__crumb" /><Glyph name="wave" />Voice &amp; audio</h1>
         <button type="button" class="voice-lab__close" aria-label="Close without saving" title="Close without saving" onClick={close}><Glyph name="close" /></button>
       </header>
+      <div class="voice-lab__scroll">
       <div class="voice-lab__preview">
         <section class="voice-lab__hero" aria-label="Voice preview">
           <button type="button" class="voice-lab__listen" autofocus aria-label={playingKey() ? "Stop preview" : "Play sample"} title={playingKey() ? "Stop preview" : cloudBlocked() ? setupIssue() : "Play sample"} data-tooltip={cloudBlocked() ? setupIssue() : undefined} aria-disabled={tab() !== "sounds" && cloudBlocked() ? "true" : undefined} disabled={tab() === "sounds" ? draft().cue === "off" : !speaks()} onClick={() => playingKey() ? preview.cancel() : preview.listen(heroKey())}><Glyph name={playingKey() ? "stop" : "play"} /></button>
@@ -678,12 +685,24 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
           <section>
             <div class="voice-lab__sources">
               <div class="voice-lab__source"><label for="voice-lab-source">Source</label>
-                <select id="voice-lab-source" value={draft().source} onChange={(event) => { const next = availableSources().find(source => source.id === event.currentTarget.value); if (!next || next.id === draft().source) return; preview.cancel(); update(voiceSourceChange(next.id, serverReadiness())); refreshDevices() }}>
-                  <For each={availableSources()}>{(source) => <option value={source.id}>{source.label}</option>}</For>
+                <select id="voice-lab-source" value={draft().source} onChange={(event) => {
+                  const next = sourceOptions().find(option => option.id === event.currentTarget.value && !option.disabled)
+                  if (!next || next.id === draft().source) return
+                  preview.cancel()
+                  update(voiceSourceChange(next.id, serverReadiness()))
+                  refreshDevices()
+                }}>
+                  <For each={sourceOptions()}>{option => <option value={option.id} selected={option.id === draft().source} disabled={option.disabled}>{option.label}</option>}</For>
                 </select>
               </div>
               <div class="voice-lab__source"><label for="voice-lab-locale">Language</label>
-                <select id="voice-lab-locale" value={draft().locale} onChange={(event) => { preview.cancel(); update({ locale: event.currentTarget.value as VoicePreferences["locale"] }); refreshDevices() }}>
+                <select id="voice-lab-locale" value={draft().locale} onChange={(event) => {
+                  const locale = locales.find(option => option.id === event.currentTarget.value)
+                  if (!locale) return
+                  preview.cancel()
+                  update({ locale: locale.id })
+                  refreshDevices()
+                }}>
                   <For each={locales}>{(locale) => <option value={locale.id}>{locale.label}</option>}</For>
                 </select>
               </div>
@@ -700,7 +719,8 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
                 when={voiceRows().length > 0}
                 fallback={<p class="voice-lab__empty">No local voices for this language are available in this browser.</p>}
               >
-                <For each={voiceRows()}>{(row) => choiceRow(row, row.id === voiceID(), `voice:${draft().source}:${row.id}`, { voices: { ...draft().voices, [draft().source]: row.id } }, () => preview.previewVoiceRow(row.id))}</For>
+                <For each={voiceRows()}>{row => choiceRow(row, () => row.id === voiceID(), () => `voice:${source()}:${row.id}`,
+                  () => selectRow({ voices: { ...draft().voices, [source()]: row.id } }), () => preview.previewVoiceRow(row.id))}</For>
               </Show>
             </div>
             <Show when={cloudSource() !== undefined}><p class="voice-lab__note voice-lab__hint">{route().speed ? "" : "This route speaks at its natural speed. "}Changes apply the next time you start voice chat.</p></Show>
@@ -710,7 +730,8 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
           <section>
             <p class="voice-lab__intro">Choose how YCoding replies. Hear the same task in three styles.</p>
             <div class="voice-lab__choices voice-lab__personas">
-              <For each={personas}>{(persona) => choiceRow(persona, persona.id === draft().persona, `persona:${persona.id}:${draft().source}:${voiceID()}`, { persona: persona.id }, () => preview.previewPersonaRow(persona.id))}</For>
+              <For each={personas}>{persona => choiceRow(persona, () => persona.id === draft().persona, () => `persona:${persona.id}:${source()}:${voiceID()}`,
+                () => selectRow({ persona: persona.id }), () => preview.previewPersonaRow(persona.id))}</For>
             </div>
             <p class="voice-lab__note">Persona changes the wording and pace of a reply. Your coding model and permissions stay the same.</p>
           </section>
@@ -719,7 +740,8 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
           <section>
             <p class="voice-lab__intro">Pick a sound for Live Control, then try each cue below.</p>
             <div class="voice-lab__choices">
-              <For each={cues}>{(cue) => choiceRow(cue, cue.id === draft().cue, `cue:${cue.id}:${moment()}`, { cue: cue.id }, () => preview.previewCueRow(cue.id), cue.id === "off")}</For>
+              <For each={cues}>{cue => choiceRow(cue, () => cue.id === draft().cue, () => `cue:${cue.id}:${moment()}`,
+                () => selectRow({ cue: cue.id }), () => preview.previewCueRow(cue.id), cue.id === "off")}</For>
             </div>
             <div class="voice-lab__cues">
               <For each={moments}>{(item) => <button type="button" disabled={draft().cue === "off"} aria-pressed={moment() === item.id} onClick={() => { preview.previewCueRow(draft().cue, item.id); setMoment(item.id) }}><Glyph name={playingKey() === `cue:${draft().cue}:${item.id}` ? "stop" : "play"} />{item.label}</button>}</For>

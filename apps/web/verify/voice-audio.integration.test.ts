@@ -28,6 +28,8 @@ afterAll(async () => { await browser?.close(); server?.kill(); if (server) await
 
 async function capture(page: Page, name: string) {
   if (!captures) return
+  await page.evaluate(`document.fonts.ready.then(() => true)`)
+  await waitFor(page, `!document.querySelector('dialog.voice-lab')?.getAnimations().some(animation => animation.animationName === 'voice-lab-fade' && animation.playState === 'running')`)
   mkdirSync(captures, { recursive: true })
   writeFileSync(join(captures, `${name}.png`), Buffer.from(await page.screenshot(), "base64"))
 }
@@ -176,6 +178,41 @@ test("Escape closes the panel without saving and returns focus to the control th
     await waitFor(page, `document.querySelector('dialog.voice-lab') === null`)
     expect(await page.evaluate(`document.activeElement.id`)).toBe("opener")
     expect(await page.evaluate(`window.voiceSaved().persona`)).toBe("direct")
+  } finally { await page.close() }
+}, 30_000)
+
+test("Escape dismisses only the open voice picker, then the dialog without saving or starting audio", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setMobileViewport(390, 844)
+    await page.setReducedMotion(true)
+    await page.navigate(url)
+    const key = "ycoding.voice.v2:picker"
+    const saved = JSON.stringify({ version: 2, source: "openaiRealtime", provider: "openaiRealtime", routeToken: "a".repeat(64), locale: "th" })
+    await page.evaluate(`localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(saved)})`)
+    await page.navigate(`${url}?initialRuntime=picker`)
+    await waitFor(page, `typeof window.voiceOpen === 'function'`)
+    await press(page, "#opener")
+    const source = `document.querySelector('#voice-lab-source')`
+    await waitFor(page, `${source}?.value === 'openaiRealtime'`)
+    expect(await page.evaluate(`[${source}.selectedOptions[0].label, ${source}.selectedOptions[0].disabled, document.querySelector('.voice-lab__save').disabled, document.querySelector('.voice-lab__listen').getAttribute('aria-disabled')]`)).toEqual(["OpenAI Realtime unavailable", true, true, "true"])
+    await press(page, "#voice-lab-source")
+    await waitFor(page, `${source}.matches(':open')`)
+    await page.pressEscape()
+    expect(await page.evaluate(`[document.querySelector('dialog.voice-lab')?.open, ${source}?.matches(':open'), document.activeElement.id, ${source}?.value]`)).toEqual([true, false, "voice-lab-source", "openaiRealtime"])
+    await page.setMobileViewport(320, 568)
+    await page.evaluate(`document.querySelector('#voice-lab-speed').scrollIntoView({ block: 'center' })`)
+    expect(await page.evaluate(`(() => {
+      const dialog = document.querySelector('dialog.voice-lab')
+      const head = dialog.querySelector('.voice-lab__head').getBoundingClientRect()
+      const foot = dialog.querySelector('.voice-lab__foot').getBoundingClientRect()
+      const speed = dialog.querySelector('#voice-lab-speed')
+      const box = speed.getBoundingClientRect()
+      return [head.top - dialog.getBoundingClientRect().top, box.width >= 44, head.bottom <= box.top && box.bottom <= foot.top, document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === speed]
+    })()`)).toEqual([1, true, true, true])
+    await page.pressEscape()
+    await waitFor(page, `document.querySelector('dialog.voice-lab') === null`)
+    expect(await page.evaluate(`[document.activeElement.id, localStorage.getItem(${JSON.stringify(key)}), window.voiceStarts(), window.voiceSent()]`)).toEqual(["opener", saved, [], []])
   } finally { await page.close() }
 }, 30_000)
 

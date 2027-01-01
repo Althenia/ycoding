@@ -13,7 +13,8 @@ export function validReportPrice(value: Record<string, unknown>) {
 export function readUsageCost(value: unknown): RemoteUsageCost | undefined {
   if (!record(value) || !count(value.pricedRequests) || !count(value.unpricedRequests) ||
     value.known !== undefined && !usageNumber(value.known) || value.total !== undefined && !usageNumber(value.total) ||
-    (value.known === undefined) !== (value.pricedRequests === 0) ||
+    value.partialRequests !== undefined && (!count(value.partialRequests) || value.partialRequests === 0 || value.partialRequests > value.unpricedRequests) ||
+    (value.known === undefined) !== (value.pricedRequests === 0 && value.partialRequests === undefined) ||
     (value.known === undefined) !== (value.provenance === undefined) ||
     value.provenance !== undefined && value.provenance !== "recorded" && value.provenance !== "current_catalog" ||
     value.total !== undefined && (value.unpricedRequests !== 0 || value.total !== value.known)) return undefined

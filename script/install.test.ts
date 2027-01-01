@@ -21,7 +21,47 @@ afterEach(async () => {
 })
 
 describe("combined installer", () => {
-  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.50", "0.5.0-alpha.60", "0.5.0-alpha.70", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
+  test("selects across preserved release pages without a download", async () => {
+    const releases = await Bun.file(path.join(import.meta.dir, "ycoding-releases-through-alpha6.json")).json()
+    const source = await readFile(installer, "utf8")
+    const selector = source.match(/^stable_rust_version\(\) \{[\s\S]*?^\}/m)?.[0]
+    expect(selector).toBeDefined()
+    const select = (rows: unknown[], previous = "", truncate = false) => {
+      const input = JSON.stringify(rows)
+      const result = Bun.spawnSync(["/bin/sh", "-c", selector + '\nstable_rust_version /dev/stdin 12'], {
+        env: { PATH: "/usr/bin:/bin", version: previous },
+        stdin: Buffer.from(truncate ? input.slice(0, -1) : input),
+      })
+      return [result.exitCode, result.stdout.toString().trim()]
+    }
+    expect(releases).toHaveLength(35)
+    expect(select(releases.slice(0, 12))).toEqual([42, ""])
+    expect(select(releases.slice(12, 24))).toEqual([42, "0.4.2"])
+    expect(select(releases.slice(24), "0.4.2")).toEqual([0, "0.4.2"])
+    expect(select(releases.slice(0, 11))).toEqual([43, ""])
+    expect(select(releases.slice(24), "0.4.2", true)).toEqual([1, ""])
+    expect(select([], "0.4.2")).toEqual([0, "0.4.2"])
+    expect(select(releases.slice(0, 13))).toEqual([1, ""])
+  })
+
+  test("checks preserved explicit pins offline without changing the home directory", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "ycoding-check-"))
+    temporary.push(home)
+    const source = await readFile(installer, "utf8")
+    for (const version of ["0.4.2", "0.5.0-alpha.6", "0.4.2", "v0.4.2"]) {
+      const result = Bun.spawnSync(["/bin/sh", "-c", source, "install.sh", "--check"], {
+        cwd: home,
+        env: { HOME: home, TMPDIR: home, PATH: "/usr/bin:/bin", YCODING_VERSION: version },
+        timeout: 4000,
+      })
+      const invalid = version.startsWith("v")
+      expect(result.exitCode).toBe(invalid ? 1 : 0)
+      expect(result.stdout.toString()).toBe(invalid ? "" : "- " + version + "\n")
+      expect(await readdir(home)).toEqual([])
+    }
+  })
+
+  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.4.3-alpha.3", "0.4.3-alpha.4", "0.5.0-alpha.1", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.50", "0.5.0-alpha.60", "0.5.0-alpha.70", "0.5.0-alpha.80", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
     const f = await desktopFixture(version)
     const base = `https://github.com/Althenia/ycoding/releases/download/v${version}`
     const result = await f.run()
@@ -680,12 +720,12 @@ exit 0
     }
   })
 
-  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7"]
+  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8"]
   const previewPairs = previousBuilds.slice(1).flatMap((preview, index) =>
     previousBuilds.slice(0, index + 2).map((previous) => ({ previous, preview })),
   )
 
-  test.each(["0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7"].flatMap((version) =>
+  test.each(["0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8"].flatMap((version) =>
     ["Linux", "Darwin"].map((system) => ({ version, system })),
   ))("Mac-only preview %p refuses a fresh x64 install before any request or change", async (item) => {
     const f = await setup({ system: item.system, machine: "x86_64", version: item.version })
@@ -2892,7 +2932,7 @@ describe("Linux x64 releases", () => {
     expect(await releaseRequests(fixture)).toEqual([])
   })
 
-  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.4.10", "0.5.0-alpha.40", "0.5.0-alpha.50", "0.5.0-alpha.60", "0.5.0-alpha.70", "0.5.0-rc.1", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
+  test.each(["0.4.3-alpha.2", "0.4.3-alpha.3", "0.4.7", "0.4.10", "0.5.0-alpha.40", "0.5.0-alpha.50", "0.5.0-alpha.60", "0.5.0-alpha.70", "0.5.0-alpha.80", "0.5.0-rc.1", "0.5.0"])("installs the v%s Linux package with its runtime, Chrome host and receipt", async (version) => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version })
     const files = { "ycoding-native": nativeExecutable, "ycoding-runtime": "#!/bin/sh\nexit 0\n", "ycoding-chrome-host": "#!/bin/sh\nexit 1\n" }
     for (const [name, content] of Object.entries(files)) await writeExecutable(path.join(fixture.fixture, name), content)

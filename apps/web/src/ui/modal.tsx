@@ -42,10 +42,17 @@ export function Modal(props: {
   const [frame, setFrame] = createSignal<ReturnType<typeof visualViewportFrame>>()
   const close = () => {
     if (closing()) return
+    const opener = props.returnFocus
+    const selection = opener instanceof HTMLTextAreaElement
+      ? { value: opener.value, start: opener.selectionStart, end: opener.selectionEnd, direction: opener.selectionDirection }
+      : undefined
     setClosing(true)
     if (element?.open) element.close()
     props.onDismiss?.()
     props.returnFocus.focus({ preventScroll: true })
+    if (selection && opener instanceof HTMLTextAreaElement && document.activeElement === opener && opener.value === selection.value) {
+      opener.setSelectionRange(selection.start, selection.end, selection.direction)
+    }
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       props.onClose()
       return
@@ -102,10 +109,13 @@ export function Modal(props: {
       onCancel={(event) => { event.preventDefault(); event.stopPropagation(); close() }}
       onPointerDown={(event) => {
         setPointerFocus(true)
-        if (event.target === element) scrimPointer = event.pointerId
+        scrimPointer = event.target === element && event.isPrimary && event.button === 0 ? event.pointerId : undefined
       }}
       onPointerUp={(event) => {
-        const outside = scrimPointer === event.pointerId && event.target === element
+        if (scrimPointer !== event.pointerId || event.target !== element) scrimPointer = undefined
+      }}
+      onClick={(event) => {
+        const outside = scrimPointer !== undefined && event.target === element
         scrimPointer = undefined
         if (!outside || !surface) return
         const box = surface.getBoundingClientRect()
@@ -130,7 +140,7 @@ export function Modal(props: {
         if (!start || !touch || event.touches.length) return
         const dx = touch.clientX - start.x
         const dy = touch.clientY - start.y
-        if (start.drawer ? dx < -48 && Math.abs(dx) > Math.abs(dy) * 1.5 : dy > 48 && dy > Math.abs(dx) * 1.5) {
+        if (start.drawer ? dx < -48 && Math.abs(dx) > Math.abs(dy) * 1.5 : dy > 64 && dy > Math.abs(dx) * 1.5) {
           event.preventDefault()
           close()
         }

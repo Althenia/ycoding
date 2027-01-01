@@ -397,6 +397,26 @@ describe("Projects reads and changes", () => {
     expect(calls.find((call) => call.operation === "coordination.get")?.request?.input).toEqual({ groupID: "cgrp_1" })
   })
 
+  test("a paused Project child is readable but cannot turn Stop or removal into a partial success", async () => {
+    const child = (sessionID: string, state: string) => ({ sessionID, parentID: "ses_lead", description: "Audit", state, revision: 1, time: { created: 1, updated: 2 } })
+    const { queries, calls, client } = incidents((operation, request) => {
+      if (operation === "coordination.get" && request?.input?.groupID === detail.id) return { status: "ok", value: { data: detail } }
+      if (operation === "session.team.shell.list") return { status: "ok", value: { data: [] } }
+      if (operation !== "session.subagent.list") throw new Error(`Unexpected ${operation}`)
+      const data = request?.sessionID === "ses_lead" ? [child("ses_held", "paused"), child("ses_live", "running")] : []
+      return { status: "ok", value: { data: { data, cursor: {} } } }
+    })
+    try {
+      const project = readProject({ data: detail })!
+      const work = await client.fetchQuery(queries.projectWork(scope, project, true))
+      expect(work.families[0]?.tasks.map(row => row.state)).toEqual(["paused", "running"])
+      for (const action of ["stop", "remove"] as const) {
+        expect(await queries.controlProjectTasks(scope, detail.id, 4, action)).toMatchObject({ status: "failed", message: expect.stringContaining("paused") })
+      }
+      expect(new Set(calls.map(call => call.operation))).toEqual(new Set(["coordination.get", "session.subagent.list", "session.team.shell.list"]))
+    } finally { client.clear() }
+  })
+
   test("Stop and Restart use the Project roster, not the selected family or unrelated stopped history", async () => {
     const status = new Map([["sh_master", "running"], ["sh_member", "running"], ["sh_old", "killed"]])
     const changed: string[] = []

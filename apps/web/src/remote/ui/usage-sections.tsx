@@ -14,19 +14,24 @@ export function UsageSectionFeedback(props: {
   readonly kind?: "usage" | "chart"
   readonly retained?: boolean
   readonly preparingTimedOut?: boolean
-  readonly retry: () => void
+  readonly offline?: string
+  readonly retry?: () => void
 }) {
   const phase = () => props.state?.phase
   const timedOutPreparing = () => phase() === "preparing" && props.preparingTimedOut === true
+  const retry = () => <Show when={props.retry}><button class="button button--secondary" type="button" disabled={!props.connected} onClick={props.retry}>Retry</button></Show>
   return <>
+    <Show when={!props.connected && !props.state?.data && props.offline && phase() !== "error" && phase() !== "unsupported"}>
+      <p class="usage-message" role="status">{props.offline}</p>
+    </Show>
     <Show when={props.connected && props.retained !== true && props.state?.data === undefined && !timedOutPreparing() && (phase() === undefined || phase() === "loading" || phase() === "preparing")}>
       <LoadingPlaceholder kind={props.kind ?? "usage"} label={phase() === "preparing" ? `Preparing ${props.label}…` : `Loading ${props.label}…`} />
     </Show>
     <Show when={props.retained !== true && timedOutPreparing()}>
-      <p class="usage-message" role="status">Still preparing {props.label}. <button class="button button--secondary" type="button" disabled={!props.connected} onClick={props.retry}>Retry</button></p>
+      <p class="usage-message" role="status">Still preparing {props.label}. {retry()}</p>
     </Show>
     <Show when={phase() === "error"}>
-      <p class="usage-message" role="alert">{props.state?.message} <button class="button button--secondary" type="button" disabled={!props.connected} onClick={props.retry}>Retry</button></p>
+      <p class="usage-message" role="alert">{props.state?.message} {retry()}</p>
     </Show>
     <Show when={phase() === "unsupported"}><p class="usage-message" role="status">{props.state?.message ?? "Update YCoding on this machine to see usage."}</p></Show>
   </>

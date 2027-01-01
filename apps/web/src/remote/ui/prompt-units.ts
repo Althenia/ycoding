@@ -1,5 +1,6 @@
 import { commandPreview } from "@ycoding-ai/remote/atelier"
 import { recordedPrompt } from "../view-model"
+import { mediaLabels } from "../presentation/media-results"
 import { dotSteerDisplay, modelLabel, toolShellID, toolSummary, toolTone, visibleTranscriptMessages, type AssistantPart, type MessageAttachment, type RemoteMessageView, type SessionView } from "../projection"
 
 type UnitAnswer = { readonly messageID: string; readonly ordinal: number; readonly text: string }
@@ -42,8 +43,10 @@ export type PromptUnit = {
   /** Model Steps (assistant messages) in the unit. */
   readonly steps: number
   readonly tools: number
+  readonly mediaResult?: true
   readonly final?: UnitAnswer
   readonly partial?: UnitAnswer
+  readonly shortened?: true
   readonly agent?: string
   readonly model?: string
   readonly error?: string
@@ -104,7 +107,7 @@ function settledReply(group: readonly RemoteMessageView[]) {
   while (index >= 0) {
     const step = group[index]
     if (step?.kind !== "assistant" || step.error !== undefined || step.completed === undefined) return undefined
-    if (step.parts.length > 0) return answerAfterTools(step)
+    if (step.shortened || step.parts.length > 0) return step
     if (!quietNotice(group[index - 1])) return undefined
     index -= 2
     while (quietNotice(group[index])) index -= 1
@@ -117,7 +120,8 @@ export function responseReason(unit: PromptUnit) {
   if (unit.error?.trim()) return unit.error
   if (unit.status === "interrupted") return "Response interrupted"
   if (unit.status === "failed") return "Response failed"
-  return unit.final ? undefined : "No answer reported"
+  if (unit.shortened) return "Shortened reply. Read the whole message in Focus."
+  return unit.final || unit.mediaResult ? undefined : "No answer reported"
 }
 
 export function currentPromptActivity(messages: readonly RemoteMessageView[]) {
@@ -168,9 +172,10 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
       : lastAssistant?.error !== undefined || last && session === "failed" ? "failed"
       : assistants.length === 0 ? "interrupted"
       : "done"
-    const answer = status === "done" && lastAssistant?.parts.length === 0 ? settledReply(group) : answerAfterTools(lastAssistant)
+    const source = status === "done" && lastAssistant?.parts.length === 0 && !lastAssistant.shortened ? settledReply(group) : lastAssistant
+    const answer = answerAfterTools(source)
     const error = lastAssistant?.error?.trim() || (last && session === "failed" ? failure?.trim() : undefined)
-    const incomplete = status === "failed" || status === "interrupted" || lastAssistant?.error !== undefined
+    const incomplete = status === "failed" || status === "interrupted" || lastAssistant?.error !== undefined || !!source?.shortened
     const times = group.flatMap((message) => "created" in message && typeof message.created === "number" ? [message.created] : [])
     const ended = running ? undefined : Math.max(...assistants.map((message) => message.completed ?? message.created), ...(times.length ? [times.at(-1)!] : []))
     return {
@@ -183,8 +188,10 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
       ...(ended !== undefined && Number.isFinite(ended) ? { ended } : {}),
       steps: assistants.length,
       tools: tools.length,
+      ...(tools.some(tool => mediaLabels(tool).length) ? { mediaResult: true } : {}),
       ...(answer && !incomplete ? { final: answer } : {}),
       ...(answer && incomplete ? { partial: answer } : {}),
+      ...(source?.shortened ? { shortened: true } : {}),
       ...(lastAssistant?.agent ? { agent: lastAssistant.agent } : {}),
       ...(modelLabel(lastAssistant?.model) ? { model: modelLabel(lastAssistant?.model) } : {}),
       ...(error ? { error } : {}),

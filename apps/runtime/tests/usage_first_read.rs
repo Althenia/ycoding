@@ -13,13 +13,21 @@ use ycoding_core::ycoding_store::{Options, Store, native, resources::Request, se
 use ycoding_protocol::connection::Outcome;
 use ycoding_protocol::v5;
 
-const PASSWORD: &str = "synthetic-usage-fixture";
-
 async fn start(directory: &Directory) -> (Runtime, Client) {
-    let mut command = directory.command("test-v1", "latest");
+    use ycoding_runtime::launch::{Parsed, parse_launch};
+    let mut command = directory.command(env!("CARGO_PKG_VERSION"), "latest");
+    let Parsed::Run(config) = parse_launch(&["serve".into(), "--stdio".into()], |key| {
+        command
+            .get_envs()
+            .find_map(|(name, value)| (name == key).then(|| value?.to_str().map(str::to_owned))?)
+    })
+    .unwrap() else {
+        panic!("missing runtime configuration")
+    };
+    assert!(config.password_generated);
     command
         .current_dir(&directory.0)
-        .env("YCODING_PASSWORD", PASSWORD);
+        .env("YCODING_PASSWORD", &config.password);
     let runtime = Runtime::spawn(command, &["serve", "--stdio", "--port", "0"]);
     let ready = parse_json(&runtime.ready()).unwrap();
     let address = launcher::string(&ready, "url")
@@ -27,7 +35,7 @@ async fn start(directory: &Directory) -> (Runtime, Client) {
         .unwrap()
         .parse()
         .unwrap();
-    let client = Client::open(address, &[("authorization", basic(PASSWORD))])
+    let client = Client::open(address, &[("authorization", basic(&config.password))])
         .await
         .unwrap();
     (runtime, client)
@@ -55,6 +63,151 @@ fn stop(mut runtime: Runtime, client: Client) {
     drop(client);
     drop(runtime.child.stdin.take());
     assert!(runtime.wait().success());
+}
+
+async fn create(directory: &Directory, client: &mut Client) -> String {
+    let location = directory.0.to_str().unwrap();
+    let session: v5::SessionCreateResult = wire::ask(
+        client,
+        "session.create",
+        wire::location_scope(location),
+        v5::SessionCreateRequest {
+            payload: v5::SessionCreateRequestPayload {
+                location: Some(v5::LocationRef {
+                    directory: text(location),
+                    workspace_id: None,
+                }),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    units(&session.data.id)
+}
+
+#[compio::test]
+async fn isolated_usage_reads_need_no_client_retry_on_boot_or_restart() {
+    let directory = Directory::new();
+    let (mut runtime, mut client) = start(&directory).await;
+    let id = create(&directory, &mut client).await;
+    for restart in 0..=1 {
+        let started = std::time::Instant::now();
+        let summary: v5::SessionUsageResult = wire::ask(
+            &mut client,
+            "session.usage",
+            session_scope(&id),
+            v5::SessionUsageRequest {
+                params: v5::SessionUsageRequestParams {
+                    session_id: text(&id),
+                },
+                query: None,
+            },
+        )
+        .await;
+        assert_eq!(summary.data.logical, 0);
+        let report: v5::SessionUsageReportResult = wire::ask(
+            &mut client,
+            "session.usageReport",
+            session_scope(&id),
+            v5::SessionUsageReportRequest {
+                params: v5::SessionUsageReportRequestParams {
+                    session_id: text(&id),
+                },
+                query: query(),
+                additions: None,
+            },
+        )
+        .await;
+        let all: v5::UsageGetResult =
+            wire::ask(&mut client, "usage.get", machine(), v5::UsageGetRequest {}).await;
+        let grouped: v5::UsageReportResult = wire::ask(
+            &mut client,
+            "usage.report",
+            machine(),
+            v5::UsageReportRequest {
+                query: query(),
+                additions: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            (
+                report.data.total.logical,
+                all.data.logical,
+                grouped.data.total.logical
+            ),
+            (0, 0, 0)
+        );
+        eprintln!(
+            "restart={restart} first four reads: {:?}",
+            started.elapsed()
+        );
+        stop(runtime, client);
+        if restart == 1 {
+            break;
+        }
+        (runtime, client) = start(&directory).await;
+    }
+}
+
+#[compio::test]
+async fn isolated_usage_stage_rejects_a_concurrent_session_rename() {
+    use ycoding_core::session::{lifecycle::Change, store::Service};
+    use ycoding_core::ycoding_store::analytics::{self, UsageStageFence};
+    let directory = Directory::new();
+    let (runtime, mut client) = start(&directory).await;
+    let id = create(&directory, &mut client).await;
+    stop(runtime, client);
+    let store = Store::open(
+        directory.0.join("data/ycoding/core.redb"),
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+    )
+    .unwrap();
+    let client = store.client();
+    let sessions = Service::new(client.clone());
+    let id = ycoding_core::ycoding_schema::session::Id::new(id).unwrap();
+    let reports = support::report_support::start(client.clone());
+    let handle = client.analytics().unwrap();
+    let snapshot = client.snapshot().unwrap();
+    let fence = UsageStageFence {
+        delivery: UsageStageFence::capture_delivery(&snapshot, &client)
+            .unwrap()
+            .unwrap(),
+        source_versions: UsageStageFence::versions(
+            &snapshot,
+            ycoding_core::usage_view::USAGE_SOURCE_TABLES,
+        )
+        .unwrap(),
+        epoch: Default::default(),
+        expected_epoch: 0,
+        price_epochs: Default::default(),
+    };
+    drop(snapshot);
+    let build = handle.begin_usage(fence).unwrap();
+    let started = std::time::Instant::now();
+    let title = env!("CARGO_PKG_NAME");
+    assert!(
+        sessions
+            .change(&id, Change::Rename(title.into()))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        sessions.get(&id).unwrap().unwrap().title.as_str(),
+        Some(title)
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let result = handle.publish_usage(build);
+    if result.is_err() {
+        handle.abort_usage(build, false).unwrap();
+    }
+    drop(reports);
+    store.shutdown().unwrap();
+    assert!(
+        matches!(result, Err(analytics::Error::Unavailable)),
+        "source write must reject the in-flight publication: {result:?}"
+    );
 }
 
 #[compio::test]

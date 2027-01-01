@@ -2049,6 +2049,30 @@ mod tests {
     }
 
     #[test]
+    fn grok_subscription_lists_the_model_and_all_reported_efforts() {
+        let levels = ["low", "medium", "high", "xhigh"];
+        let model = json!({
+            "providerID":"grok", "id":"grok-4.7", "name":"Grok 4.7", "enabled":true,
+            "variants":levels.map(|id| json!({"id":id})),
+            "profiles":[{"name":"work", "variants":levels}]
+        });
+        let models = [model.clone()];
+        let list = options(&models, &Stage::List, "", None, &[]);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Grok/Grok 4.7");
+        for profile in [None, Some("work".to_owned())] {
+            let stage = Stage::Variant(model.clone(), profile);
+            let rows = options(&models, &stage, "", None, &[]);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.title.as_str())
+                    .collect::<Vec<_>>(),
+                levels
+            );
+        }
+    }
+
+    #[test]
     fn variant_picker_shows_only_offered_efforts_and_actions() {
         let mut app = crate::session::App::new(
             ycoding_client::Location {

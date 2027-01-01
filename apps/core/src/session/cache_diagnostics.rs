@@ -62,7 +62,7 @@ pub(super) fn mechanism(route_id: &str, provider_id: &str, reported: bool) -> &'
         | "openai-compatible-chat"
         | "openai-compatible-responses"
         | "ai-sdk:@ai-sdk/openai" => "openai-prefix-cache",
-        "gemini" | "ai-sdk:@ai-sdk/google" | "antigravity-interactions" => "gemini-prefix-cache",
+        "gemini" | "ai-sdk:@ai-sdk/google" => "gemini-prefix-cache",
         "claude-agent" | "antigravity-acp" => "provider-reported",
         "unknown" => match provider_id {
             "openai" | "ycoding" => "openai-prefix-cache",

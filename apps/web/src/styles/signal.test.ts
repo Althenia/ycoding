@@ -8,8 +8,8 @@ const rule = async (file: string, selector: string) => declarationsWhere(await r
 test("Signal matches browser chrome, the offline fallback and installed launch colors", async () => {
   const offline = await Bun.file(new URL("../../public/offline.html", import.meta.url)).text()
   const manifest = await Bun.file(new URL("../../public/manifest.webmanifest", import.meta.url)).json()
-  const light = { ...await rule("tokens.css", ":root"), ...await rule("tokens.css", ':root[data-scheme="default"]:not(:has(.app))') }
-  const dark = { ...await rule("tokens.css", '[data-theme="dark"]'), ...await rule("tokens.css", ':root[data-scheme="default"][data-theme="dark"]:not(:has(.app))') }
+  const light = { ...await rule("tokens.css", ":root"), ...await rule("tokens.css", ':root[data-scheme="default"]:not(:has(.app, main.phone))') }
+  const dark = { ...await rule("tokens.css", '[data-theme="dark"]'), ...await rule("tokens.css", ':root[data-scheme="default"][data-theme="dark"]:not(:has(.app, main.phone))') }
   expect(DEFAULT_CANVAS).toEqual({ light: "#fbf9f4", dark: "#0b0e15" })
   expect(manifest).toMatchObject({ background_color: DEFAULT_CANVAS.dark, theme_color: DEFAULT_CANVAS.dark })
   for (const palette of [light, dark]) {

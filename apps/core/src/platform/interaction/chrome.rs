@@ -33,6 +33,7 @@ pub struct Peer {
 }
 pub struct Transport {
     authority: Weak<Authority>,
+    helper: Option<Weak<super::macos::Adapter>>,
     origin: String,
     profiles: Profiles,
     current: Mutex<Option<Weak<Connection>>>,
@@ -81,6 +82,22 @@ impl Transport {
         origin: &str,
         profiles: PathBuf,
     ) -> Result<Arc<Self>, Error> {
+        Self::build(authority, None, origin, profiles)
+    }
+    pub(super) fn new_bound(
+        authority: &Arc<Authority>,
+        helper: &Arc<super::macos::Adapter>,
+        origin: &str,
+        profiles: PathBuf,
+    ) -> Result<Arc<Self>, Error> {
+        Self::build(authority, Some(Arc::downgrade(helper)), origin, profiles)
+    }
+    fn build(
+        authority: &Arc<Authority>,
+        helper: Option<Weak<super::macos::Adapter>>,
+        origin: &str,
+        profiles: PathBuf,
+    ) -> Result<Arc<Self>, Error> {
         let url = Url::parse(origin).map_err(|_| Error("not_loopback"))?;
         if url.scheme() != "http"
             || url.host_str() != Some("127.0.0.1")
@@ -95,6 +112,7 @@ impl Transport {
         }
         Ok(Arc::new(Self {
             authority: Arc::downgrade(authority),
+            helper,
             origin: url.origin().ascii_serialization(),
             profiles: Profiles {
                 path: profiles,
@@ -106,11 +124,14 @@ impl Transport {
             closed: AtomicBool::new(false),
         }))
     }
+    pub fn admit_origin(bind_origin: &str, url: &str, origin: &str, address: &str) -> bool {
+        matches!(address, "127.0.0.1" | "::ffff:127.0.0.1")
+            && origin == format!("chrome-extension://{EXTENSION_ID}")
+            && (url == CONNECT_PATH || url == format!("{bind_origin}{CONNECT_PATH}"))
+    }
     pub fn admit(&self, url: &str, origin: &str, address: &str) -> bool {
         !self.closed.load(Ordering::Acquire)
-            && matches!(address, "127.0.0.1" | "::ffff:127.0.0.1")
-            && origin == format!("chrome-extension://{EXTENSION_ID}")
-            && (url == CONNECT_PATH || url == format!("{}{CONNECT_PATH}", self.origin))
+            && Self::admit_origin(&self.origin, url, origin, address)
     }
     pub fn connect(self: &Arc<Self>, peer: Peer) -> Result<Channel, Error> {
         if !self.admit(&peer.url, &peer.origin, &peer.address) {
@@ -446,7 +467,7 @@ impl Connection {
             version == LIVE_CONTROL_VERSION && frame["flowVersion"] == 1,
             Ordering::Release,
         );
-        let credential = match text(&frame, "type") {
+        let (credential, authority) = match text(&frame, "type") {
             "enroll" => {
                 let label = text(&frame, "profileLabel");
                 if !valid_profile_label(label) {
@@ -465,13 +486,26 @@ impl Connection {
                     self.disconnect(4401);
                     return Ok(());
                 }
+                let live = transport.authority.upgrade().ok_or(Error("unavailable"))?;
+                if let Some(helper) = &transport.helper {
+                    let Some(helper) = helper.upgrade() else {
+                        self.disconnect(1011);
+                        return Ok(());
+                    };
+                    if !live.verify_native_helper(&helper).await
+                        || self.ended.load(Ordering::Acquire)
+                    {
+                        self.disconnect(1011);
+                        return Ok(());
+                    }
+                }
                 let credential = secret_value()?;
                 transport.profiles.update(id,Some(json!({"profileID":id,"digest":hash(&credential),"label":label,"created":now()}))).await?;
                 if self.ended.load(Ordering::Acquire) {
                     transport.profiles.update(id, None).await?;
                     return Ok(());
                 }
-                Some(credential)
+                (Some(credential), live)
             }
             "authenticate" | "forget" => {
                 let credential = text(&frame, "credential");
@@ -492,7 +526,20 @@ impl Connection {
                     self.disconnect(4401);
                     return Ok(());
                 }
-                None
+                let live = transport.authority.upgrade().ok_or(Error("unavailable"))?;
+                if let Some(helper) = &transport.helper {
+                    let Some(helper) = helper.upgrade() else {
+                        self.disconnect(1011);
+                        return Ok(());
+                    };
+                    if !live.verify_native_helper(&helper).await
+                        || self.ended.load(Ordering::Acquire)
+                    {
+                        self.disconnect(1011);
+                        return Ok(());
+                    }
+                }
+                (None, live)
             }
             _ => return Err(Error("authentication")),
         };
@@ -515,7 +562,6 @@ impl Connection {
             }
             prior.disconnect(1008);
         }
-        let authority = transport.authority.upgrade().ok_or(Error("unavailable"))?;
         let native = authority.register("chrome", Arc::new(ChromeDriver(Arc::downgrade(self))))?;
         let mut events = native.subscribe().ok_or(Error("unavailable"))?;
         *self.native.lock().unwrap_or_else(|e| e.into_inner()) = Some(native.clone());

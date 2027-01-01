@@ -26,6 +26,20 @@ const text = (ordinal: number, body: string): AssistantPart => ({
 })
 
 describe("tool-grouping", () => {
+  test("generated images stay with their owning calls between adjacent runs of grouped tools", () => {
+    const direct = tool("image", { name: "image_gen", status: "running" })
+    const nested = tool("wrapper", { name: "execute", structured: { toolCalls: [{ name: "image_gen", id: "nested", index: 0, status: "failed" }] } })
+    const groups = groupAssistantParts([tool("one"), tool("two"), direct, nested, tool("three"), tool("four")], "grouped")
+    expect(groups.map(group => group.key)).toEqual(["tool-group:one", "tool:image", "tool:wrapper", "tool-group:three"])
+    expect(groups[1]?.parts).toEqual([direct])
+    expect(groups[2]?.parts).toEqual([nested])
+  })
+
+  test("subscription videos: native and nested jobs remain visible beside grouped steps", () => {
+    const parts = [tool("read"), tool("direct", { name: "video_gen" }), tool("nested", { name: "execute", structured: { toolCalls: [{ name: "video_gen" }] } }), tool("one"), tool("two")]
+    expect(groupAssistantParts(parts, "grouped").map(group => group.key)).toEqual(["tool:read", "tool:direct", "tool:nested", "tool-group:one"])
+  })
+
   test("groups consecutive non-interactive tools when mode is grouped and keeps separate mode ungrouped", () => {
     const parts: AssistantPart[] = [
       reasoning(0, "Checking"),

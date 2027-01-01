@@ -101,7 +101,7 @@ Use embedded Geist for interface text and embedded Geist Mono for compact status
 
 ## Layout
 
-- **Signal Deck popup (`320px`)**: The `chrome` band pairs the 20px brand mark and title with a compact connected pill. On connected idle collapse `#deck-body` and both dividers. In the footer, show Forget this profile and Mini panel only when available. Hide the empty footer.
+- **Signal Deck popup (`320px`)**: The `chrome` band pairs the 20px brand mark and title with a compact connected pill. On connected idle collapse `#deck-body` and both dividers. In the footer, show `Allow Flow downloads` (`#allow-downloads`) only on a paired profile that has not granted optional `downloads`, alongside Forget this profile and Mini panel only when available. Hide the empty footer.
 - **Mini panel (`340px`)**: A `chrome` header band carries `#session` and `#status`. The `canvas` body frames `img#frame` in a `field` viewport above an action row of `button#capture`, `button#resume` (hidden unless paused), and `button#stop`, followed by `#feedback`.
 - Wrap all status, target, reason, and error text within the container width. Keep all controls keyboard accessible with a 2px `primary` `:focus-visible` outline (`2px` offset), `44px` coarse-pointer targets, and `@media (forced-colors: active)` system colors.
 

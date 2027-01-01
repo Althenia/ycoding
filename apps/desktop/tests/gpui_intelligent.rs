@@ -1,5 +1,7 @@
 #![cfg(target_os = "macos")]
 
+mod fixture_guard;
+
 use gpui::{Context, TestAppContext, Window, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -727,12 +729,7 @@ fn expand_inline_and_ask_about_this_preview_context_without_sending(cx: &mut Tes
 
 #[test]
 fn saved_scenario_reads_on_board_and_timeline_and_reopens_in_focus() {
-    let fixture = std::env::current_exe()
-        .expect("test executable")
-        .ancestors()
-        .map(|directory| directory.join("examples/visual_scene"))
-        .find(|example| example.is_file())
-        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
+    let fixture = fixture_guard::scene();
     for viewport in ["1440x1400", "1000x700"] {
         let result = std::process::Command::new(&fixture)
             .args(["--offscreen", "--intelligent-journey", viewport])
@@ -1804,12 +1801,7 @@ fn a_held_out_malformed_block_keeps_the_words_and_the_original_response_without_
 
 #[test]
 fn lens_bicycle_and_workers_journeys_run_in_the_native_fixture() {
-    let fixture = std::env::current_exe()
-        .expect("test executable")
-        .ancestors()
-        .map(|directory| directory.join("examples/visual_scene"))
-        .find(|example| example.is_file())
-        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
+    let fixture = fixture_guard::scene();
     for journey in ["--lens-journey", "--bicycle-journey", "--workers-journey"] {
         let result = std::process::Command::new(&fixture)
             .args(["--offscreen", journey, "1440x1400"])
@@ -1826,12 +1818,7 @@ fn lens_bicycle_and_workers_journeys_run_in_the_native_fixture() {
 static FIXTURE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn visual_scene() -> std::path::PathBuf {
-    std::env::current_exe()
-        .expect("test executable")
-        .ancestors()
-        .map(|directory| directory.join("examples/visual_scene"))
-        .find(|example| example.is_file())
-        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene")
+    fixture_guard::scene()
 }
 
 struct Scene {

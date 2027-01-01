@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { runInNewContext } from "node:vm"
 import { copyChromeExtension } from "../../../script/chrome-extension.ts"
 import { createChromeController, storedLink } from "../controller.js"
+import { flowPage, flowURL, validFlowRequest, validFlowResult } from "../flow.js"
 import { createChromeKernel, scriptMethods } from "../kernel.js"
 import { pageOperation, previewFrame } from "../page.js"
 
@@ -20,7 +21,8 @@ function jpegFixture(width, height, size = 32) {
 }
 
 async function rejectsWith(promise, code) {
-  expect(await promise.catch((error) => error)).toMatchObject({ code })
+  const [result] = await Promise.allSettled([promise])
+  expect(result).toMatchObject({ status: "rejected", reason: { code } })
 }
 
 function observationPage(rows) {
@@ -130,6 +132,544 @@ async function lease(f) {
   const challenge = await pending(f)
   return f.controller.attach({ target: challenge.target, proof: f.controller.approve({ ...challenge.request, grouping: "move" }, selection) })
 }
+
+const flowEntry = "https://labs.google/fx/tools/flow"
+const flowJob = `vid_${"a".repeat(32)}`
+const flowSettings = { operation: "generate", model: "omni_flash_1_2", aspectRatio: "16:9", resolution: "720p", duration: 6, audio: true, outputs: 1 }
+const prepare = { jobID: flowJob, kind: "prepare", settings: flowSettings }
+const project = { account: "b".repeat(64), project: "c".repeat(64) }
+const item = "d".repeat(64)
+const transferID = "e".repeat(32)
+const ready = { state: "ready", ...project, settings: flowSettings, estimate: 18, remaining: 120, subscription: true, paid: false }
+const original = { jobID: flowJob, kind: "download", ...project, item, resolution: "720p", transferID }
+const downloadStatus = { jobID: flowJob, kind: "downloadStatus", ...project, item, transferID }
+const stage = { jobID: flowJob, kind: "stage", ...project, prompt: "A red paper sailboat.", settings: flowSettings, estimate: 18, inputs: [] }
+const frameData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMQ6XH5DwADgAHknm6XcAAAAABJRU5ErkJggg=="
+const frameBytes = Buffer.from(frameData, "base64")
+const startUpload = { jobID: flowJob, kind: "uploadStart", ...project, transferID, index: 0, role: "first", mime: "image/png",
+  bytes: frameBytes.length, digest: new Bun.CryptoHasher("sha256").update(frameBytes).digest("hex") }
+const chunk = { jobID: flowJob, kind: "uploadChunk", transferID, offset: 0, data: frameData }
+const endUpload = { jobID: flowJob, kind: "uploadEnd", transferID }
+
+test("Flow only recognizes the exact Labs HTTPS entry point and same-site project paths", async () => {
+  for (const url of [flowEntry, `${flowEntry}/project/${ref}`])
+    expect(Boolean(flowURL(url)), url).toBe(true)
+  for (const url of ["https://flow.google.com/", `${flowEntry}/`, `https://labs.google/fx/en-US/tools/flow/project/${ref}`,
+    "https://labs.google/fx/fr/tools/flow", "http://flow.google.com/", "https://flow.google.com.example.test/",
+    "https://example.test/flow.google.com", "https://flow.google.com:444/", "https://user@flow.google.com/",
+    "https://labs.google/fx/tools/flowing", "https://labs.google/fx/tools/other",
+    "https://labs.google.example.test/fx/tools/flow", "https://labs.google/", "https://labs.google/fx/tools/flow%2Fproject/one",
+    `${flowEntry}/project/${ref}/edit/${ref}`, `${flowEntry}/project/../flow`, `${flowEntry}/project/%2e%2e/flow`, `${flowEntry}?account=test`,
+    `${flowEntry}#redirect`, "javascript:void(0)", "blob:https://flow.google.com/id", "file:///flow", "", null])
+    expect(Boolean(flowURL(url)), String(url)).toBe(false)
+})
+
+test("Flow accepts only typed packets and exact visible keys, never scripts, arbitrary URLs, selectors, aliases or paths", async () => {
+  const packets = [prepare, { ...prepare, ...project }, { ...prepare, ...project, resume: true }, startUpload, chunk, endUpload,
+    { jobID: flowJob, kind: "select", ...project, item, index: 0, role: "source" }, stage,
+    { jobID: flowJob, kind: "submit", ...project, proof: "1".repeat(64) }, { jobID: flowJob, kind: "track", ...project },
+    { jobID: flowJob, kind: "track", ...project, item }, { jobID: flowJob, kind: "cancel", ...project, item }, original, downloadStatus]
+  for (const packet of packets) {
+    expect(validFlowRequest(packet), packet.kind).toBe(true)
+    for (const extra of [{ selector: "button" }, { source: "test" }, { url: flowEntry }, { path: "out.mp4" }, { jobID: "vid_1" },
+      { jobID: flowJob.toUpperCase() }, { jobId: flowJob }])
+      expect(validFlowRequest({ ...packet, ...extra }), `${packet.kind}: ${Object.keys(extra).join(",")}`).toBe(false)
+    for (const key of ["account", "project", "item", "digest", "proof", "transferID"].filter((key) => key in packet)) {
+      for (const invalid of ["", 1, null, "x".repeat(packet[key].length), "A".repeat(packet[key].length), packet[key].slice(1), `${packet[key]}0`])
+        expect(validFlowRequest({ ...packet, [key]: invalid }), `${packet.kind}: ${key}=${invalid}`).toBe(false)
+    }
+  }
+  for (const packet of [null, [], "prepare", {}, { kind: "unknown", jobID: flowJob }, { ...stage, prompt: " \n" },
+    { ...prepare, resume: true }, { ...prepare, resume: true, project: project.project }, { ...prepare, resume: true, account: project.account },
+    { ...stage, inputs: [{ ...project, index: 0, role: "first", digest: item }] }, { ...stage, estimate: -1 },
+    { ...original, resolution: "1080p" }, { ...original, resolution: "upscale" }, { ...chunk, offset: -1 }, { ...chunk, offset: 0.1 },
+    { ...chunk, data: "" }, { ...chunk, data: "%%%" }, { ...chunk, data: "Q!Q=" }, { ...chunk, data: "QR==" }, { ...chunk, data: "AAB=" },
+    { ...chunk, data: "AA==AA==" }, { ...chunk, data: Buffer.alloc(147457).toString("base64") }])
+    expect(validFlowRequest(packet), packet?.kind).toBe(false)
+  expect(validFlowRequest({ ...chunk, data: Buffer.alloc(147456).toString("base64") })).toBe(true)
+})
+
+test("Flow checks one output and the distinct Omni and Veo duration, resolution and operation limits", async () => {
+  const valid = (changes) => validFlowRequest({ ...prepare, settings: { ...flowSettings, ...changes } })
+  for (const bad of [{ operation: "delete" }, { model: "veo" }, { outputs: 0 }, { outputs: 2 }, { outputs: "1" }, { audio: 1 }, { audio: null },
+    { aspectRatio: "1:1" }, { resolution: "1080p" }, { duration: 2 }, { duration: 16 }, { duration: 6.1 }, { duration: "6" },
+    { operation: "extend", duration: 11 }, { operation: "extend", duration: 2 }, { paid: true }, { selector: "button" }])
+    expect(valid(bad), JSON.stringify(bad)).toBe(false)
+  for (const operation of ["generate", "animate", "reference", "edit", "extend"]) {
+    expect(valid({ operation, duration: 3, resolution: "360p", aspectRatio: "9:16" })).toBe(true)
+    expect(valid({ operation, duration: operation === "extend" ? 10 : 15, audio: false })).toBe(true)
+  }
+  const veo = (changes) => valid({ model: "veo_3_1_lite", ...changes })
+  for (const duration of [4, 6, 8]) {
+    expect(veo({ duration })).toBe(true)
+    expect(veo({ duration, operation: "animate" })).toBe(true)
+    expect(veo({ duration, operation: "reference" })).toBe(duration === 8)
+  }
+  for (const changes of [{ operation: "edit" }, { operation: "extend" }, { duration: 3 }, { duration: 5 }, { duration: 10 }, { resolution: "360p" }])
+    expect(veo(changes), JSON.stringify(changes)).toBe(false)
+})
+
+test("Flow measures the literal UTF-8 prompt, keeps line breaks, and can preserve an unrequested audio setting", async () => {
+  const prompt = "🌿".repeat(4095) + "\nabc"
+  expect(Buffer.byteLength(prompt)).toBe(16 * 1024)
+  expect(validFlowRequest({ ...stage, prompt })).toBe(true)
+  expect(validFlowRequest({ ...stage, prompt: `${prompt}!` })).toBe(false)
+  expect(validFlowRequest({ ...stage, prompt: "one\u0000two" })).toBe(false)
+  const request = structuredClone(prepare)
+  delete request.settings.audio
+  expect(validFlowRequest(request)).toBe(true)
+  expect(validFlowResult(request, { ...ready, settings: request.settings })).toBe(false)
+  for (const audio of [false, true]) expect(validFlowResult(request, { ...ready, settings: { ...flowSettings, audio } })).toBe(true)
+})
+
+test("Flow bounds declared file sizes by role and MIME, independently of the chunk limit", async () => {
+  for (const [role, mime, maxMiB] of [["first", "image/png", 20], ["reference", "image/jpeg", 20], ["source", "video/mp4", 128]]) {
+    const bytes = maxMiB * 1024 * 1024
+    const packet = { ...startUpload, role, mime, bytes }
+    expect(validFlowRequest(packet), role).toBe(true)
+    for (const bad of [0, 1.5, -1, String(bytes), bytes + 1]) expect(validFlowRequest({ ...packet, bytes: bad }), `${role}:${bad}`).toBe(false)
+  }
+  for (const bad of [{ role: "mask" }, { index: -1 }, { index: 0.5 }, { mime: "image/gif" }, { mime: "video/mp4" },
+    { role: "source" }, { mime: "image/svg+xml" }]) expect(validFlowRequest({ ...startUpload, ...bad }), JSON.stringify(bad)).toBe(false)
+})
+
+test("Flow input manifests enforce ordered roles, one source and three references without aliases", async () => {
+  const input = (role, index) => ({ index, role, digest: String(index).repeat(64) })
+  const first = input("first", 0)
+  const last = input("last", 1)
+  const source = { index: 0, role: "source", item }
+  const refs = [0, 1, 2, 3].map((index) => input("reference", index))
+  const valid = (operation, inputs) => validFlowRequest({ ...stage, settings: { ...flowSettings, operation }, inputs })
+  expect(valid("generate", [])).toBe(true)
+  expect(valid("generate", [first])).toBe(false)
+  expect(valid("animate", [first])).toBe(true)
+  expect(valid("animate", [first, last])).toBe(true)
+  for (const inputs of [[], [last], [last, first], [first, first], [first, refs[1]], [first, last, refs[2]], [{ ...first, item }]])
+    expect(valid("animate", inputs), JSON.stringify(inputs)).toBe(false)
+  expect(valid("reference", refs.slice(0, 3))).toBe(true)
+  expect(valid("reference", refs)).toBe(false)
+  expect(valid("reference", [first])).toBe(false)
+  for (const operation of ["edit", "extend"]) {
+    expect(valid(operation, [source])).toBe(true)
+    expect(valid(operation, [input("source", 0), ...refs.slice(1)])).toBe(true)
+    expect(valid(operation, [source, ...refs.slice(1)])).toBe(true)
+    for (const inputs of [[], [first], [source, source], [source, last], [source, refs[2]], [{ ...source, digest: first.digest }]])
+      expect(valid(operation, inputs), JSON.stringify(inputs)).toBe(false)
+  }
+})
+
+test("Flow results reject private fields, forged receipt identities, substitutions, overage and wrong byte totals", async () => {
+  const request = { ...prepare, ...project }
+  const track = { jobID: flowJob, kind: "track", ...project, item }
+  const downloaded = { state: "downloaded", transferID, bytes: 128 * 1024 * 1024 }
+  for (const [flow, value] of [[request, ready], [stage, { state: "staged", proof: item }], [track, { state: "generating", item, progress: 0 }],
+    [track, { state: "complete", item }], [downloadStatus, downloaded], [chunk, { state: "uploading", offset: frameBytes.length }]]) {
+    expect(validFlowResult(flow, value), flow.kind).toBe(true)
+    for (const leak of ["url", "filename", "prompt", "email", "diagnostics", "data", "selector", "rawID"])
+      expect(validFlowResult(flow, { ...value, [leak]: "unrelated page data" }), `${flow.kind}:${leak}`).toBe(false)
+  }
+  for (const change of [{ account: item }, { project: item }, { paid: true }, { subscription: false }, { estimate: 121 }, { remaining: null },
+    { estimate: "18" }, { settings: { ...flowSettings, audio: false } }, { settings: { ...flowSettings, duration: 8 } }])
+    expect(validFlowResult(request, { ...ready, ...change }), JSON.stringify(change)).toBe(false)
+  for (const invalid of [{ state: "generating", progress: 101, item }, { state: "generating", progress: -1, item },
+    { state: "complete", item: project.project }, { state: "complete", item, credits: -1 }, { state: "complete" },
+    { state: "failed", code: "untrusted: https://example.test/" }, { state: "paused", reason: "untrusted" }])
+    expect(validFlowResult(track, invalid), JSON.stringify(invalid)).toBe(false)
+  for (const change of [{ bytes: 0 }, { bytes: downloaded.bytes + 1 }, { bytes: 0.5 }, { transferID: "1".repeat(32) }])
+    expect(validFlowResult(downloadStatus, { ...downloaded, ...change })).toBe(false)
+  expect(validFlowResult(chunk, { state: "uploading", offset: frameBytes.length + 1 })).toBe(false)
+})
+
+async function flowGrant(f, url = flowEntry, sessionID = "session-a") {
+  const request = { candidateID: crypto.randomUUID(), sessionID, purpose: "attach", expiresAt: f.setTime ? 600 : Date.now() + 60_000, mode: "owned", url }
+  f.controller.offer(request)
+  const [target] = await f.controller.inventory(request)
+  const { proof } = await f.controller.autoProof(request)
+  return f.controller.attach({ target, proof })
+}
+
+function flowFixture(operation = async () => ready) {
+  const owned = []
+  const f = fixture({
+    attach: async (tab, scope, fence) => {
+      fence()
+      const url = new URL(tab?.url ?? scope.url)
+      const tabId = tab?.id ?? 2 + owned.length
+      if (!tab) {
+        owned.push(tabId)
+        f.tabs.set(tabId, { ...page, id: tabId, url: url.href, active: false })
+      }
+      return { owned: !tab, tabId, windowId: scope.windowId, document: "document-a", origin: url.origin,
+        pathname: url.pathname, url: url.href }
+    },
+    observe: async (target, fence) => {
+      fence()
+      return { pathname: target.pathname, elements: [{ id: ref, role: "button", label: "Google Account: Flow Tester", editable: false }] }
+    },
+    resume: async (_target, fence) => fence(),
+    flow: async (target, flow, fence) => {
+      fence()
+      f.effects.push(["flow", target.tabId, structuredClone(flow)])
+      return operation(target, flow, fence)
+    },
+  })
+  return f
+}
+
+async function freshFlow(f, lease, flow = prepare) {
+  const observed = await f.controller.observe({ ...lease, flowJobID: flowJob })
+  expect(observed).toEqual({ revision: lease.revision + 1, pathname: lease.pathname, elements: [] })
+  return { ...lease, revision: observed.revision, flow }
+}
+
+test("Flow refuses a stale observation or foreign Session on a real owned background grant", async () => {
+  const f = flowFixture()
+  const attached = await flowGrant(f)
+  try {
+    const observed = await f.controller.observe({ ...attached, flowJobID: flowJob })
+    const input = { ...attached, revision: observed.revision, flow: prepare }
+    await rejectsWith(f.controller.flow({ ...attached, flow: prepare }), "stale")
+    expect(observed).toEqual({ revision: 2, pathname: attached.pathname, elements: [] })
+    await rejectsWith(f.controller.flow({ ...input, sessionID: "session-b" }), "ownership")
+    await rejectsWith(f.controller.flow({ ...input, leaseID: crypto.randomUUID() }), "ownership")
+    await rejectsWith(f.controller.flow({ ...input, epoch: attached.epoch + 1 }), "ownership")
+    await rejectsWith(f.controller.flow({ ...input, flowJobID: `vid_${"2".repeat(32)}` }), "ownership")
+    await rejectsWith(f.controller.flow({ ...input, pathname: "/fx/tools/other" }), "stale")
+    expect(f.effects).toEqual([])
+    expect(await f.controller.flow(input)).toEqual(ready)
+    await rejectsWith(f.controller.flow(input), "stale")
+    expect(f.effects).toEqual([["flow", 2, prepare]])
+  } finally {
+    await f.controller.detach(attached)
+  }
+})
+
+test("two Sessions can own different Flow jobs but neither a job nor a Session can occupy a second lease", async () => {
+  const f = flowFixture()
+  const first = await freshFlow(f, await flowGrant(f))
+  const second = await flowGrant(f, flowEntry, "session-b")
+  const spare = await flowGrant(f)
+  const secondJob = `vid_${"2".repeat(32)}`
+  try {
+    await rejectsWith(f.controller.observe({ ...second, flowJobID: flowJob }), "ownership")
+    await rejectsWith(f.controller.observe({ ...spare, flowJobID: secondJob }), "ownership")
+    const observed = await f.controller.observe({ ...second, flowJobID: secondJob })
+    expect(observed).toEqual({ revision: 2, elements: [], pathname: second.pathname })
+    const other = { ...second, revision: observed.revision, flow: { ...prepare, jobID: secondJob } }
+    await rejectsWith(f.controller.flow({ ...other, flow: prepare }), "ownership")
+    await rejectsWith(f.controller.flow({ ...first, flow: other.flow }), "ownership")
+    expect(f.effects).toEqual([])
+    expect(await Promise.all([f.controller.flow(first), f.controller.flow(other)])).toEqual([ready, ready])
+    expect(f.effects).toEqual([["flow", 2, prepare], ["flow", 3, other.flow]])
+  } finally {
+    await f.controller.reset()
+  }
+})
+
+test("Flow needs an observation, an unexpired deadline and the current intent, then consumes the revision across other action kinds", async () => {
+  const f = flowFixture()
+  const attached = await flowGrant(f)
+  try {
+    await rejectsWith(f.controller.flow({ ...attached, flow: prepare }), "stale")
+    const input = await freshFlow(f, attached)
+    f.controller.fence({ ...input, intent: 2 })
+    await rejectsWith(f.controller.flow({ ...input, intent: 1 }), "stale")
+    await rejectsWith(f.controller.flow({ ...input, intent: 2, deadline: 500 }), "stopped")
+    expect(f.effects).toEqual([])
+    expect(await f.controller.flow({ ...input, intent: 2, deadline: 501 })).toEqual(ready)
+    await rejectsWith(f.controller.run({ ...input, ...script, intent: 2, runID: crypto.randomUUID() }), "stale")
+    await rejectsWith(f.controller.perform({ ...input, intent: 2, callID: crypto.randomUUID(),
+      action: { platform: "chrome", type: "scroll", deltaY: 2 } }), "stale")
+    expect(f.effects).toEqual([["flow", 2, prepare]])
+  } finally {
+    await f.controller.detach(attached)
+  }
+})
+
+test("Flow may only bind at the first observation, never upgrade an already inspected ordinary lease", async () => {
+  const f = flowFixture()
+  const attached = await flowGrant(f)
+  try {
+    const ordinary = await f.controller.observe(attached)
+    expect(ordinary.elements).toHaveLength(1)
+    const input = { ...attached, revision: ordinary.revision }
+    await rejectsWith(f.controller.observe({ ...input, flowJobID: flowJob }), "policy")
+    await rejectsWith(f.controller.flow({ ...input, flow: prepare }), "stale")
+    expect(f.effects).toEqual([])
+  } finally {
+    await f.controller.detach(attached)
+  }
+})
+
+test.each(["user_takeover", "file_chooser", "dialog", "captcha", "sensitive"])("Flow pause for %s prevents replay until Resume and a new observation", async (reason) => {
+  const paused = { state: "paused", reason }
+  const f = flowFixture(async () => f.effects.length === 1 ? paused : ready)
+  const input = await freshFlow(f, await flowGrant(f))
+  try {
+    expect(await f.controller.flow(input)).toEqual(paused)
+    expect(f.controller.lease(input.leaseID).paused).toBe(reason)
+    await rejectsWith(f.controller.observe(input), "paused")
+    expect(await f.controller.flow(input)).toEqual(paused)
+    expect(f.effects).toEqual([["flow", 2, prepare]])
+    expect(await f.controller.resume(input, true)).toBe(true)
+    await rejectsWith(f.controller.flow(input), "stale")
+    expect(await f.controller.flow(await freshFlow(f, input))).toEqual(ready)
+    expect(f.effects).toEqual([["flow", 2, prepare], ["flow", 2, prepare]])
+  } finally {
+    await f.controller.detach(input)
+  }
+})
+
+test.each(["stop", "disconnect", "target_lost"])("Flow discards a late response after %s and cannot use the old lease again", async (event) => {
+  const start = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const f = flowFixture(async () => { start.resolve(); return finish.promise })
+  const input = await freshFlow(f, await flowGrant(f))
+  const pending = f.controller.flow(input)
+  try {
+    await Promise.race([start.promise, pending.then(() => { throw new Error("flow returned before dispatch") })])
+    await rejectsWith(f.controller.flow(input), "busy")
+    if (event === "stop") await f.controller.block(input)
+    if (event === "disconnect") await f.controller.reset()
+    if (event === "target_lost") f.controller.invalidate(2, event)
+    await rejectsWith(f.controller.flow(input), "ownership")
+    finish.resolve(ready)
+    await rejectsWith(pending, "stopped")
+    expect(f.revoked).toEqual([{ leaseID: input.leaseID, epoch: input.epoch,
+      reason: { stop: "stopped", disconnect: "disconnected", target_lost: "target_lost" }[event] }])
+    expect(f.effects).toEqual([["flow", 2, prepare], ["detach", 2]])
+  } finally {
+    finish.resolve(ready)
+    await Promise.allSettled([pending, f.controller.detach(input)])
+  }
+})
+
+test("Flow denies an existing Flow tab and an owned unrelated tab without invoking the adapter", async () => {
+  const existing = flowFixture()
+  existing.tabs.get(1).url = flowEntry
+  const attached = await lease(existing)
+  existing.tabs.get(1).active = false
+  const other = flowFixture()
+  const foreign = await flowGrant(other, page.url)
+  try {
+    for (const [f, grant] of [[existing, attached], [other, foreign]]) {
+      await rejectsWith(f.controller.observe({ ...grant, flowJobID: flowJob }), "policy")
+      const observed = await f.controller.observe(grant)
+      await rejectsWith(f.controller.flow({ ...grant, revision: observed.revision, flow: prepare }), "policy")
+    }
+    expect(existing.effects).toEqual([])
+    expect(other.effects).toEqual([])
+  } finally {
+    await Promise.all([existing.controller.detach(attached), other.controller.detach(foreign)])
+  }
+})
+
+test("Flow only follows a verified same-origin project transition and requires a new observation afterwards", async () => {
+  const pathname = `/fx/tools/flow/project/${ref}`
+  const result = { state: "preparing", pathname }
+  const f = flowFixture(async (target) => {
+    if (target.pathname === pathname) return ready
+    Object.assign(target, { pathname, url: `https://labs.google${pathname}`, document: "document-b" })
+    return result
+  })
+  const lease = await freshFlow(f, await flowGrant(f))
+  try {
+    expect(await f.controller.flow(lease)).toEqual(result)
+    await rejectsWith(f.controller.flow(lease), "stale")
+    const next = await freshFlow(f, { ...lease, pathname })
+    expect(await f.controller.flow(next)).toEqual(ready)
+    expect(f.effects).toEqual([["flow", 2, prepare], ["flow", 2, prepare]])
+  } finally {
+    await f.controller.detach(lease)
+  }
+  const redirected = flowFixture(async (target) => {
+    Object.assign(target, { origin: "https://example.test", pathname, url: `https://example.test${pathname}`, document: "document-c" })
+    return result
+  })
+  const other = await freshFlow(redirected, await flowGrant(redirected))
+  await rejectsWith(redirected.controller.flow(other), "target_lost")
+  expect(redirected.controller.lease(other.leaseID)).toBeUndefined()
+  expect(redirected.effects).toEqual([["flow", 2, prepare], ["detach", 2]])
+})
+
+test("Flow rejects expired results even if a caller supplies a deadline beyond eight seconds", async () => {
+  const f = flowFixture(async () => { f.setTime(8500); return ready })
+  const input = await freshFlow(f, await flowGrant(f))
+  try {
+    await rejectsWith(f.controller.flow({ ...input, deadline: 90_000 }), "stopped")
+    await rejectsWith(f.controller.flow(input), "stale")
+    expect(f.effects).toEqual([["flow", 2, prepare]])
+  } finally {
+    await f.controller.detach(input)
+  }
+})
+
+test("selecting the Flow tab during a step fences a late ready result and requires Resume", async () => {
+  const f = flowFixture(async () => { f.controller.activated(2, 2); return ready })
+  const input = await freshFlow(f, await flowGrant(f))
+  try {
+    expect(await f.controller.flow(input)).toEqual({ state: "paused", reason: "user_takeover" })
+    f.controller.activated(1, 2)
+    await rejectsWith(f.controller.observe({ ...input, flowJobID: flowJob }), "paused")
+    expect(await f.controller.resume(input, true)).toBe(true)
+    await rejectsWith(f.controller.flow(input), "stale")
+    expect(f.effects).toEqual([["flow", 2, prepare]])
+  } finally {
+    await f.controller.detach(input)
+  }
+})
+
+test("Flow refuses a malformed packet before dispatch, then binds a valid request to one job per lease", async () => {
+  const f = flowFixture()
+  const input = await freshFlow(f, await flowGrant(f))
+  try {
+    for (const flow of [null, { ...prepare, selector: "#generate" }, { ...prepare, settings: { ...flowSettings, outputs: 2 } },
+      { ...prepare, jobID: "wrong" }, { ...original, url: "https://example.test/asset" }])
+      await rejectsWith(f.controller.flow({ ...input, flow }), "invalid")
+    expect(f.effects).toEqual([])
+    expect(await f.controller.flow(input)).toEqual(ready)
+    const next = await freshFlow(f, input, { ...prepare, jobID: `vid_${"b".repeat(32)}` })
+    await rejectsWith(f.controller.flow(next), "ownership")
+    expect(f.effects).toEqual([["flow", 2, prepare]])
+  } finally {
+    await f.controller.detach(input)
+  }
+})
+
+test("Flow reserves exactly the upload revision until one uploadEnd; takeover discards residual chunks", async () => {
+  const animate = { ...prepare, settings: { ...flowSettings, operation: "animate" } }
+  const uploaded = { state: "uploaded", index: 0, digest: startUpload.digest }
+  const f = flowFixture(async (_target, request) => ({ prepare: { ...ready, settings: animate.settings },
+    uploadStart: { state: "uploading", offset: 0 }, uploadChunk: { state: "uploading", offset: frameBytes.length }, uploadEnd: uploaded })[request.kind])
+  const lease = await freshFlow(f, await flowGrant(f), animate)
+  try {
+    expect(await f.controller.flow(lease)).toEqual({ ...ready, settings: animate.settings })
+    const input = await freshFlow(f, lease, startUpload)
+    expect(await f.controller.flow(input)).toEqual({ state: "uploading", offset: 0 })
+    await rejectsWith(f.controller.flow(input), "stale")
+    await rejectsWith(f.controller.flow({ ...input, flow: chunk, revision: input.revision - 1 }), "stale")
+    await rejectsWith(f.controller.flow({ ...input, flow: chunk, sessionID: "session-b" }), "ownership")
+    expect(await f.controller.flow({ ...input, flow: chunk })).toEqual({ state: "uploading", offset: frameBytes.length })
+    expect(await f.controller.flow({ ...input, flow: endUpload })).toEqual(uploaded)
+    await rejectsWith(f.controller.flow({ ...input, flow: endUpload }), "stale")
+    expect(f.effects.map(([, , flow]) => flow.kind)).toEqual(["prepare", "uploadStart", "uploadChunk", "uploadEnd"])
+    const next = await freshFlow(f, input, { ...startUpload, index: 1, role: "last", transferID: "2".repeat(32) })
+    expect(await f.controller.flow(next)).toEqual({ state: "uploading", offset: 0 })
+    const stale = { ...next, flow: { ...chunk, transferID: next.flow.transferID } }
+    expect(f.controller.takeover(next)).toBe(true)
+    expect(await f.controller.flow(stale)).toEqual({ state: "paused", reason: "user_takeover" })
+    expect(await f.controller.resume(next)).toBe(true)
+    await rejectsWith(f.controller.flow(stale), "stale")
+    expect(f.effects.map(([, , flow]) => flow.kind)).toEqual(["prepare", "uploadStart", "uploadChunk", "uploadEnd", "uploadStart"])
+  } finally {
+    await f.controller.detach(lease)
+  }
+})
+
+test.each(["gap", "overlap", "overflow", "partial", "observe", "fence"])("Flow drops an interrupted upload after %s without a second drop or a preview", async (reason) => {
+  const animate = { ...prepare, settings: { ...flowSettings, operation: "animate" } }
+  const initial = { ...ready, settings: animate.settings }
+  const f = flowFixture(async (_target, request) => ({ prepare: initial, uploadStart: { state: "uploading", offset: 0 },
+    uploadChunk: { state: "uploading", offset: 4 } })[request.kind])
+  const lease = await freshFlow(f, await flowGrant(f), animate)
+  try {
+    expect(await f.controller.flow(lease)).toEqual(initial)
+    const input = await freshFlow(f, lease, startUpload)
+    expect(await f.controller.flow(input)).toEqual({ state: "uploading", offset: 0 })
+    const data = frameBytes.subarray(0, 4).toString("base64")
+    await rejectsWith(f.controller.flow({ ...input, flow: { ...chunk, data, transferID: "f".repeat(32) } }), "stale")
+    expect(await f.controller.flow({ ...input, flow: { ...chunk, data } })).toEqual({ state: "uploading", offset: 4 })
+    if (reason === "observe") await freshFlow(f, input)
+    if (reason === "fence") f.controller.fence({ ...input, intent: 2 })
+    if (reason === "partial") await rejectsWith(f.controller.flow({ ...input, flow: endUpload }), "invalid")
+    if (["gap", "overlap", "overflow"].includes(reason)) {
+      const broken = { ...chunk, offset: { gap: 5, overlap: 3, overflow: 4 }[reason], data: reason === "overflow" ? frameData : data }
+      await rejectsWith(f.controller.flow({ ...input, flow: broken }), "invalid")
+    }
+    await rejectsWith(f.controller.flow({ ...input, flow: { ...chunk, offset: 4, data } }), "stale")
+    await rejectsWith(f.controller.flow({ ...input, flow: endUpload }), "stale")
+    expect(f.effects.map(([, , flow]) => flow.kind)).toEqual(["prepare", "uploadStart", "uploadChunk"])
+  } finally {
+    await f.controller.detach(lease)
+  }
+})
+
+test("Flow rejects extra controller actions and untrusted results without releasing account or unrelated page data", async () => {
+  const f = flowFixture(async () => ({ ...ready, extra: "unrelated page data" }))
+  const input = await freshFlow(f, await flowGrant(f))
+  try {
+    await rejectsWith(f.controller.observe(input), "invalid")
+    await rejectsWith(f.controller.observe({ ...input, flowJobID: `vid_${"c".repeat(32)}` }), "ownership")
+    await rejectsWith(f.controller.observe({ ...input, flowJobID: flowJob, check: { anchor: ref, absent: true } }), "invalid")
+    await rejectsWith(f.controller.run({ ...input, ...script, runID: crypto.randomUUID() }), "policy")
+    await rejectsWith(f.controller.perform({ ...input, callID: crypto.randomUUID(), action: { platform: "chrome", type: "scroll", deltaY: 2 } }), "policy")
+    expect(f.effects).toEqual([])
+    await rejectsWith(f.controller.flow(input), "invalid")
+    await rejectsWith(f.controller.flow(input), "ownership")
+    expect(f.effects).toEqual([["flow", 2, prepare], ["detach", 2]])
+    expect(f.revoked).toEqual([{ leaseID: input.leaseID, epoch: input.epoch, reason: "uncertain" }])
+  } finally {
+    await f.controller.detach(input)
+  }
+})
+
+test("Flow binds the one-use proof, account, project, actual settings and confirmed estimate; a simultaneous submission dispatches only once", async () => {
+  const proof = "1".repeat(64)
+  const submit = { jobID: flowJob, kind: "submit", ...project, proof }
+  const f = flowFixture(async (_target, flow) => ({ prepare: ready, stage: { state: "staged", proof }, submit: { state: "submitted", item },
+    track: { state: "generating", item, progress: 35 }, cancel: { state: "cancelled" } })[flow.kind])
+  const lease = await freshFlow(f, await flowGrant(f))
+  try {
+    expect(await f.controller.flow(lease)).toEqual(ready)
+    const draft = await freshFlow(f, lease, stage)
+    for (const change of [{ account: item }, { project: item }]) await rejectsWith(f.controller.flow({ ...draft, flow: { ...stage, ...change } }), "ownership")
+    for (const change of [{ estimate: 17 }, { settings: { ...flowSettings, duration: 7 } }, { settings: { ...flowSettings, audio: false } }])
+      await rejectsWith(f.controller.flow({ ...draft, flow: { ...stage, ...change } }), "stale")
+    await rejectsWith(f.controller.flow({ ...draft, flow: submit }), "stale")
+    expect(await f.controller.flow(draft)).toEqual({ state: "staged", proof })
+    const call = await freshFlow(f, draft, submit)
+    await rejectsWith(f.controller.flow({ ...call, flow: { ...submit, proof: item } }), "stale")
+    expect(await Promise.all([f.controller.flow(call), rejectsWith(f.controller.flow(call), "busy")])).toEqual([{ state: "submitted", item }, undefined])
+    await rejectsWith(f.controller.flow(call), "stale")
+    const track = await freshFlow(f, call, { jobID: flowJob, kind: "track", ...project, item })
+    await rejectsWith(f.controller.flow({ ...track, flow: submit }), "stale")
+    await rejectsWith(f.controller.flow({ ...track, flow: { ...track.flow, item: proof } }), "ownership")
+    expect(await f.controller.flow(track)).toEqual({ state: "generating", item, progress: 35 })
+    const cancel = await freshFlow(f, track, { ...track.flow, kind: "cancel" })
+    expect(await f.controller.flow(cancel)).toEqual({ state: "cancelled" })
+    await rejectsWith(f.controller.flow(await freshFlow(f, cancel, cancel.flow)), "stale")
+    expect(f.effects.map(([, , flow]) => flow.kind)).toEqual(["prepare", "stage", "submit", "track", "cancel"])
+  } finally {
+    await f.controller.detach(lease)
+  }
+})
+
+test("Flow resume can track one existing item and retrieve its original at the requested quality but never stage or generate", async () => {
+  const resumed = { ...prepare, ...project, resume: true }
+  const match = { jobID: flowJob, kind: "track", ...project, item }
+  const f = flowFixture(async (_target, flow) => ({ prepare: { state: "ready", ...project }, track: { state: "complete", item },
+    download: { state: "downloading" }, downloadStatus: { state: "downloaded", transferID, bytes: 21 * 1024 * 1024 } })[flow.kind])
+  const lease = await freshFlow(f, await flowGrant(f), resumed)
+  try {
+    expect(await f.controller.flow(lease)).toEqual({ state: "ready", ...project })
+    const track = await freshFlow(f, lease, match)
+    for (const flow of [stage, prepare, startUpload, original, { jobID: flowJob, kind: "track", ...project }, { jobID: flowJob, kind: "submit", ...project, proof: item }])
+      await rejectsWith(f.controller.flow({ ...track, flow }), "stale")
+    expect(await f.controller.flow(track)).toEqual({ state: "complete", item })
+    const download = await freshFlow(f, track, original)
+    await rejectsWith(f.controller.flow({ ...download, flow: { ...original, resolution: "360p" } }), "stale")
+    await rejectsWith(f.controller.flow({ ...download, flow: { ...original, item: project.account } }), "ownership")
+    expect(await f.controller.flow(download)).toEqual({ state: "downloading" })
+    const status = await freshFlow(f, download, downloadStatus)
+    await rejectsWith(f.controller.flow({ ...status, flow: original }), "stale")
+    await rejectsWith(f.controller.flow({ ...status, flow: { ...downloadStatus, transferID: "1".repeat(32) } }), "stale")
+    expect(await f.controller.flow(status)).toEqual({ state: "downloaded", transferID, bytes: 21 * 1024 * 1024 })
+    await rejectsWith(f.controller.flow(await freshFlow(f, status, original)), "stale")
+    expect(f.effects.map(([, , flow]) => flow.kind)).toEqual(["prepare", "track", "download", "downloadStatus"])
+  } finally {
+    await f.controller.detach(lease)
+  }
+})
 
 test("cancelling an automatic attach during Chrome setup disposes the only target and cannot replay", async () => {
   const started = Promise.withResolvers()
@@ -673,7 +1213,8 @@ function windowKernel(options = {}) {
         const input = params.arguments?.[0]?.value
         if (method === "Runtime.callFunctionOn" && options.browser && ["observe", "click", "fill"].includes(input?.operation))
           return { result: { value: options.browser.operate(input, params.functionDeclaration) } }
-        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: `top-${tabId}`, loaderId: tabs.get(tabId).loaderId ?? "document", url: tabs.get(tabId).url, securityOrigin: "https://example.test" } } }
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: `top-${tabId}`, loaderId: tabs.get(tabId).loaderId ?? "document", url: tabs.get(tabId).url,
+          securityOrigin: options.securityOrigin ?? "https://example.test" }, childFrames: options.childFrames } }
         if (method === "Page.navigate") {
           const loaderId = "reloaded"
           tabs.get(tabId).url = params.url
@@ -711,10 +1252,231 @@ function windowKernel(options = {}) {
   return { api, kernel, tabs, groups, effects, commands, icons }
 }
 
+test.each(["incognito", "redirect", "security origin", "new document", "new child frame", "moved tab", "different group", "discarded"])(
+  "Flow rechecks the inactive top frame at dispatch: %s revokes only the changed target", async (change) => {
+    const injected = []
+    const options = { securityOrigin: "https://labs.google", onCommand(method, params) {
+      if (method === "Runtime.callFunctionOn" && params.functionDeclaration !== pageOperation.toString()) injected.push(method)
+    } }
+    const f = windowKernel(options)
+    const revoked = []
+    f.controller = createChromeController(f.kernel, { revoked: (reason) => revoked.push(reason) })
+    const input = await freshFlow(f, await flowGrant(f))
+    try {
+      const tab = f.tabs.get(4)
+      expect(tab).toMatchObject({ url: flowEntry, active: false })
+      const prior = injected.length
+      if (change === "incognito") tab.incognito = true
+      if (change === "redirect") tab.url = "https://example.test/fx/tools/flow"
+      if (change === "security origin") options.securityOrigin = "https://example.test"
+      if (change === "new document") tab.loaderId = "new-document"
+      if (change === "new child frame") options.childFrames = [{ frame: { id: "unrelated" } }]
+      if (change === "moved tab") tab.windowId = 8
+      if (change === "different group") tab.groupId = 11
+      if (change === "discarded") tab.discarded = true
+      await rejectsWith(f.controller.flow(input), "stale")
+      expect(f.controller.lease(input.leaseID)).toBeUndefined()
+      await rejectsWith(f.controller.flow(input), "ownership")
+      expect(revoked).toEqual([{ leaseID: input.leaseID, epoch: input.epoch, reason: "changed" }])
+      expect(injected.length).toBe(prior)
+      expect(f.effects.filter(([method]) => ["click", "tabs.update", "windows.update", "tabs.highlight"].includes(method))).toEqual([])
+    } finally {
+      await f.controller.detach(input)
+    }
+  })
+
+const originalURL = "https://labs.google/original.mp4?asset=synthetic-test"
+const chromeID = 87
+const fileName = `YCoding/${transferID}.mp4`
+const originalBytes = 20 * 1024 * 1024 + 1
+const completeFile = { id: chromeID, state: "complete", filename: `/fixture/Downloads/${fileName}`, exists: true,
+  mime: "video/mp4", url: originalURL, finalUrl: originalURL, bytesReceived: originalBytes, totalBytes: originalBytes,
+  fileSize: originalBytes, danger: "safe", incognito: false, paused: false }
+
+async function downloadGrant(results, href = originalURL) {
+  const f = windowKernel({ securityOrigin: "https://labs.google" })
+  const calls = []
+  const operations = []
+  const violations = []
+  const send = f.api.debugger.sendCommand
+  f.api.debugger.sendCommand = async (target, method, params) => {
+    if (method !== "Runtime.callFunctionOn" || params.functionDeclaration !== flowPage.toString()) return send(target, method, params)
+    const input = params.arguments[0].value
+    const request = input.flow
+    if (target.tabId !== 4 || target.sessionId || params.executionContextId !== 4 || input.origin !== "https://labs.google" ||
+      input.pathname !== `/fx/tools/flow/project/${ref}` || request.jobID !== flowJob) violations.push([target, input.pathname, request.kind])
+    operations.push(request.kind)
+    const answer = { prepare: { state: "ready", ...project }, track: { state: "complete", item },
+      download: { state: "original", href }, downloadStatus: { state: "checking" } }[request.kind]
+    if (!answer) throw new Error("unexpected injected operation")
+    return { result: { value: answer } }
+  }
+  f.api.permissions = {
+    contains: async (query) => {
+      expect(query).toEqual({ permissions: ["downloads"] })
+      return true
+    },
+  }
+  f.api.downloads = {
+    download: async (options) => { calls.push(["download", options]); return chromeID },
+    search: async (query) => { calls.push(["search", query]); return results.shift() },
+    cancel: async (id) => { calls.push(["cancel", id]) },
+  }
+  f.controller = createChromeController(f.kernel, { revoked: () => {} })
+  const lease = await flowGrant(f, `${flowEntry}/project/${ref}`)
+  try {
+    const resume = await freshFlow(f, lease, { ...prepare, ...project, resume: true })
+    expect(await f.controller.flow(resume)).toEqual({ state: "ready", ...project })
+    const track = await freshFlow(f, resume, { jobID: flowJob, kind: "track", ...project, item })
+    expect(await f.controller.flow(track)).toEqual({ state: "complete", item })
+    expect(calls).toEqual([])
+    const request = await freshFlow(f, track, original)
+    return { ...f, request, calls, operations, violations }
+  } catch (error) {
+    await f.controller.detach(lease)
+    throw error
+  }
+}
+
+const downloadCall = ["download", { url: originalURL, filename: fileName, saveAs: false, conflictAction: "uniquify" }]
+const searchCall = ["search", { id: chromeID }]
+
+test("Flow download starts once and only a complete, exact Chrome ID returns the original byte count", async () => {
+  const f = await downloadGrant([[{ ...completeFile, state: "in_progress", bytesReceived: 100, fileSize: -1 }], [completeFile]])
+  try {
+    expect(await f.controller.flow(f.request)).toEqual({ state: "downloading" })
+    await rejectsWith(f.controller.flow(f.request), "stale")
+    expect(f.calls).toEqual([downloadCall])
+    const status = await freshFlow(f, f.request, downloadStatus)
+    expect(await f.controller.flow(status)).toEqual({ state: "downloading" })
+    expect(await f.controller.flow(await freshFlow(f, status, downloadStatus))).toEqual({ state: "downloaded", transferID, bytes: originalBytes })
+    expect(f.operations).toEqual(["prepare", "track", "download", "downloadStatus", "downloadStatus"])
+    expect(f.violations).toEqual([])
+  } finally {
+    await f.controller.detach(f.request)
+  }
+  expect(f.calls).toEqual([downloadCall, searchCall, searchCall])
+})
+
+test("Flow refuses non-HTTPS, cross-site, credentialed or ambiguous original links without any downloads access", async () => {
+  for (const href of ["https://example.test/original.mp4", "https://labs.google.example.test/original.mp4", "http://labs.google/original.mp4",
+    "https://guest@labs.google/original.mp4", "blob:https://labs.google/uuid", "file:///Downloads/original.mp4", "data:video/mp4;base64,AAAA"]) {
+    const f = await downloadGrant([], href)
+    try {
+      expect(await f.controller.flow(f.request), href).toEqual({ state: "failed", code: "download" })
+    } finally {
+      await f.controller.detach(f.request)
+    }
+    expect(f.calls).toEqual([])
+    expect(f.violations).toEqual([])
+  }
+})
+
+test("Flow Stop cancels only its in-flight Chrome download and cannot inspect it after the lease ends", async () => {
+  const f = await downloadGrant([])
+  try {
+    expect(await f.controller.flow(f.request)).toEqual({ state: "downloading" })
+    await f.controller.block(f.request)
+    await rejectsWith(f.controller.flow({ ...f.request, flow: downloadStatus }), "ownership")
+  } finally {
+    await f.controller.detach(f.request)
+  }
+  expect(f.calls).toEqual([downloadCall, ["cancel", chromeID]])
+  expect(f.violations).toEqual([])
+})
+
+test.each([
+  ["foreign Chrome ID", { id: chromeID + 1 }],
+  ["unrelated file", { filename: "/fixture/Downloads/other.mp4" }],
+  ["collision suffix", { filename: `/fixture/Downloads/YCoding/${transferID} (1).mp4` }],
+  ["missing file", { exists: false }],
+  ["unconfirmed final URL", { finalUrl: "" }],
+  ["incognito download", { incognito: true }],
+  ["pending safety check", { danger: "asyncScanning" }],
+  ["paused download", { paused: true }],
+  ["HTTP response", { mime: "text/html" }],
+  ["different signed link", { url: `${originalURL}1` }],
+  ["cross-origin redirect", { finalUrl: "https://example.test/original.mp4" }],
+  ["same-origin redirect", { finalUrl: "https://labs.google/unrelated.mp4" }],
+  ["truncated file", { fileSize: originalBytes - 1 }],
+  ["unfinished bytes", { bytesReceived: originalBytes - 1 }],
+  ["empty file", { fileSize: 0, bytesReceived: 0, totalBytes: 0 }],
+  ["larger than 128 MiB", { fileSize: 134_217_729, bytesReceived: 134_217_729, totalBytes: 134_217_729 }],
+  ["interruption", { state: "interrupted", error: "NETWORK_FAILED" }],
+])("Flow refuses download completion for %s and never scans for an alternative", async (reason, change) => {
+  const f = await downloadGrant([[{ ...completeFile, ...change }]])
+  try {
+    expect(await f.controller.flow(f.request)).toEqual({ state: "downloading" })
+    const status = await freshFlow(f, f.request, downloadStatus)
+    expect(await f.controller.flow(status)).toEqual({ state: "failed", code: reason === "interruption" ? "interrupted" : "download" })
+    await rejectsWith(f.controller.flow(await freshFlow(f, status, downloadStatus)), "stale")
+    expect(f.operations).toEqual(["prepare", "track", "download", "downloadStatus"])
+    expect(f.violations).toEqual([])
+  } finally {
+    await f.controller.detach(f.request)
+  }
+  expect(f.calls).toEqual(reason === "foreign Chrome ID" ? [downloadCall, searchCall, ["cancel", chromeID]] : [downloadCall, searchCall])
+})
+
+test("Flow cancels only the reserved ID after a missing, multi-row or oversized in-progress record", async () => {
+  for (const records of [[], [completeFile, { ...completeFile, id: chromeID + 1 }],
+    [{ ...completeFile, state: "in_progress", totalBytes: 134_217_729 }]]) {
+    const f = await downloadGrant([records])
+    try {
+      expect(await f.controller.flow(f.request)).toEqual({ state: "downloading" })
+      expect(await f.controller.flow(await freshFlow(f, f.request, downloadStatus))).toEqual({ state: "failed", code: "download" })
+    } finally {
+      await f.controller.detach(f.request)
+    }
+    expect(f.calls).toEqual([downloadCall, searchCall, ["cancel", chromeID]])
+  }
+})
+
+test("Flow cancels the exact ID if Chrome only returns it after Stop, without a lookup or retry", async () => {
+  const f = await downloadGrant([])
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  f.api.downloads.download = (options) => {
+    f.calls.push(["download", options])
+    started.resolve()
+    return finish.promise
+  }
+  const pending = f.controller.flow(f.request)
+  try {
+    await Promise.race([started.promise, pending.then(() => { throw new Error("download never reached Chrome") })])
+    const stop = f.controller.block(f.request)
+    await rejectsWith(f.controller.flow(f.request), "ownership")
+    finish.resolve(chromeID)
+    await stop
+    await rejectsWith(pending, "stopped")
+  } finally {
+    finish.resolve(chromeID)
+    await Promise.allSettled([pending, f.controller.detach(f.request)])
+  }
+  expect(f.calls).toEqual([downloadCall, ["cancel", chromeID]])
+})
+
 async function packagedChrome(options, check) {
   const root = await mkdtemp(join(tmpdir(), "interaction-consent-"))
-  const { api, tabs, effects, commands } = windowKernel({ active: 1, browser: options.browser })
+  const { api, tabs, effects, commands } = windowKernel({ active: 1, browser: options.browser, securityOrigin: options.securityOrigin })
+  if (options.downloads) api.downloads = options.downloads
   const event = () => ({ addListener(listener) { this.listener = listener } })
+  let downloadsPermitted = options.downloadsGranted === true
+  const permissionRequests = []
+  if (options.permissions !== false) {
+    api.permissions = {
+      onAdded: event(),
+      onRemoved: event(),
+      contains: async (query) => {
+        expect(query).toEqual({ permissions: ["downloads"] })
+        return downloadsPermitted
+      },
+      request: async (query) => {
+        permissionRequests.push(query)
+        return downloadsPermitted
+      },
+    }
+  }
   const profileID = "p".repeat(43)
   const credential = "c".repeat(43)
   const stored = {}
@@ -813,13 +1575,148 @@ async function packagedChrome(options, check) {
       await tick()
     }
     await check({ api, tabs, effects, commands, stored, sockets, socket, request, rpc, inventory, reconnect, click, tick,
-      service, profileID, credential })
+      service, profileID, credential, permissionRequests, setDownloadsPermitted: (value) => { downloadsPermitted = value } })
   } finally {
     socket()?.close(4401)
     await tick()
     await rm(root, { recursive: true, force: true })
   }
 }
+
+test.each(["download", "search", "cancel", "complete", "permission"])("packaged Flow handshake requires optional downloads permission and all scoped download methods: %s", async (feature) => {
+  const attempts = []
+  const downloads = Object.fromEntries(["download", "search", "cancel"].filter((method) => method !== feature)
+    .map((method) => [method, (...args) => { attempts.push([method, args]); throw new Error("unexpected download API call") }]))
+  await packagedChrome({ downloads, downloadsGranted: feature !== "permission" }, async ({ socket, click, profileID, credential, tick, rpc, effects, permissionRequests }) => {
+    await click("#connect")
+    socket().dispatchEvent(new Event("open"))
+    const capability = feature === "complete" ? { flowVersion: 1 } : {}
+    expect(socket().sent).toEqual([{ type: "enroll", version: 3, profileID, profileLabel: "Chrome 153", ...capability }])
+    socket().receive({ type: "authenticated", version: feature === "complete" ? 2 : 3, credential })
+    await tick()
+    const response = await rpc("flow", { sessionID: "session-a", leaseID: crypto.randomUUID(), epoch: 1, revision: 2, flow: prepare })
+    expect(response).toEqual({ type: "error", id: expect.any(String), code: "unsupported" })
+    expect(attempts).toEqual([])
+    expect(permissionRequests).toEqual([])
+    expect(effects).toEqual([])
+  })
+})
+
+test("packaged Flow omits flowVersion until optional downloads is granted, reconnects when granted, and disables Flow on revoke", async () => {
+  const attempts = []
+  const downloads = {
+    download: async (...args) => { attempts.push(["download", args]); throw new Error("unexpected download") },
+    search: async (...args) => { attempts.push(["search", args]); return [] },
+    cancel: async (...args) => { attempts.push(["cancel", args]) },
+  }
+  await packagedChrome({ paired: true, downloads, downloadsGranted: false, securityOrigin: new URL(flowEntry).origin },
+    async ({ api, socket, sockets, profileID, credential, tick, inventory, request, rpc, permissionRequests, setDownloadsPermitted }) => {
+      api.runtime.onStartup.listener()
+      await tick()
+      socket().dispatchEvent(new Event("open"))
+      expect(socket().sent).toEqual([{ type: "authenticate", version: 3, profileID, credential, extensionID: "fixture" }])
+      socket().receive({ type: "authenticated", version: 3 })
+      await tick()
+      expect(await api.runtime.sendMessage({ type: "status", windowId: 2 })).toMatchObject({ ok: true, downloadsGranted: false })
+      expect(await rpc("flow", { sessionID: "session-a", leaseID: crypto.randomUUID(), epoch: 1, revision: 2, flow: prepare }))
+        .toEqual({ type: "error", id: expect.any(String), code: "unsupported" })
+      expect(permissionRequests).toEqual([])
+
+      setDownloadsPermitted(true)
+      api.permissions.onAdded.listener({ permissions: ["downloads"] })
+      await tick()
+      await tick()
+      expect(sockets).toHaveLength(2)
+      socket().dispatchEvent(new Event("open"))
+      expect(socket().sent).toEqual([{ type: "authenticate", version: 3, profileID, credential, extensionID: "fixture", flowVersion: 1 }])
+      socket().receive({ type: "authenticated", version: 3 })
+      await tick()
+      expect(await api.runtime.sendMessage({ type: "status", windowId: 2 })).toMatchObject({ ok: true, downloadsGranted: true })
+
+      const offer = request("owned")
+      offer.selection.url = flowEntry
+      const approved = await inventory(offer, true)
+      const lease = (await rpc("attach", approved)).result
+      const observed = await rpc("observe", { ...lease, flowJobID: flowJob })
+      expect(observed.result).toEqual({ pathname: "/fx/tools/flow", revision: 2, elements: [] })
+
+      setDownloadsPermitted(false)
+      api.permissions.onRemoved.listener({ permissions: ["downloads"] })
+      await tick()
+      expect(await api.runtime.sendMessage({ type: "status", windowId: 2 })).toMatchObject({ ok: true, downloadsGranted: false })
+      expect(await rpc("flow", { ...lease, revision: 2, flow: prepare }))
+        .toEqual({ type: "error", id: expect.any(String), code: "unsupported" })
+      expect(attempts).toEqual([])
+      expect(permissionRequests).toEqual([])
+    })
+})
+
+test("Flow rejects download and downloadStatus just in time when optional downloads permission is revoked", async () => {
+  const first = await downloadGrant([completeFile])
+  try {
+    first.api.permissions = { contains: async () => false }
+    expect(await first.controller.flow(first.request)).toEqual({ state: "failed", code: "download" })
+    expect(first.calls).toEqual([])
+  } finally {
+    await first.controller.detach(first.request)
+  }
+  const second = await downloadGrant([completeFile])
+  try {
+    expect(await second.controller.flow(second.request)).toEqual({ state: "downloading" })
+    expect(second.calls).toEqual([downloadCall])
+    second.api.permissions = { contains: async () => false }
+    expect(await second.controller.flow(await freshFlow(second, second.request, downloadStatus))).toEqual({ state: "failed", code: "download" })
+    expect(second.calls).toEqual([downloadCall, ["cancel", chromeID]])
+  } finally {
+    await second.controller.detach(second.request)
+  }
+  const third = await downloadGrant([completeFile])
+  try {
+    expect(await third.controller.flow(third.request)).toEqual({ state: "downloading" })
+    expect(third.calls).toEqual([downloadCall])
+    third.api.permissions = { contains: async () => false }
+    third.api.downloads = undefined
+    expect(await third.controller.flow(await freshFlow(third, third.request, downloadStatus))).toEqual({ state: "failed", code: "download" })
+    expect(third.calls).toEqual([downloadCall])
+  } finally {
+    await third.controller.detach(third.request)
+  }
+})
+
+test("packaged Flow authenticates with capability 1, requires an owned job grant and fences the grant after reconnect", async () => {
+  const downloads = { download: async () => { throw new Error("unexpected download") }, search: async () => [], cancel: async () => {} }
+  await packagedChrome({ paired: true, downloads, downloadsGranted: true, securityOrigin: new URL(flowEntry).origin },
+    async ({ socket, api, profileID, credential, tick, inventory, request, rpc, tabs, effects, commands }) => {
+      const authenticate = async () => {
+        socket().dispatchEvent(new Event("open"))
+        expect(socket().sent).toEqual([{ type: "authenticate", version: 3, profileID, credential, extensionID: "fixture", flowVersion: 1 }])
+        socket().receive({ type: "authenticated", version: 3 })
+        await tick()
+      }
+      await authenticate()
+      const offer = request("owned")
+      offer.selection.url = flowEntry
+      const approved = await inventory(offer, true)
+      const lease = (await rpc("attach", approved)).result
+      expect(lease).toMatchObject({ sessionID: offer.sessionID, revision: 1 })
+      expect(tabs.get(4)).toMatchObject({ active: false, url: flowEntry })
+      const observed = await rpc("observe", { ...lease, flowJobID: flowJob })
+      expect(observed.result).toEqual({ pathname: "/fx/tools/flow", revision: 2, elements: [] })
+      const input = { ...lease, revision: 2, flow: prepare }
+      expect((await rpc("flow", { ...input, sessionID: "session-b" })).code).toBe("ownership")
+      expect((await rpc("flow", { ...input, revision: 1 })).code).toBe("stale")
+      const invalid = await rpc("flow", { ...input, flow: { ...prepare, url: "https://example.test/private" } })
+      expect(invalid).toEqual({ type: "error", id: expect.any(String), code: "invalid" })
+      socket().close()
+      await tick()
+      api.alarms.onAlarm.listener({ name: "ycoding-reconnect" })
+      await tick()
+      await authenticate()
+      expect((await rpc("flow", input)).code).toBe("ownership")
+      expect(commands.filter((method) => method === "Page.navigate")).toHaveLength(1)
+      expect(effects.filter(([method]) => ["tabs.update", "windows.update", "tabs.highlight", "click"].includes(method))).toEqual([])
+    })
+})
 
 test("packaged Connect pairs once, then every Session request controls background tabs with zero prompts, including scripts and irreversible confirmations", async () => {
   const submit = { role: "button", label: "Submit", type: "submit", form: {} }

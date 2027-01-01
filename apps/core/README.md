@@ -37,7 +37,7 @@ setup. Built-in plugin IDs are unaffected.
 
 ## Supported providers
 
-The native catalog loads bundled models.dev snapshots and filters out retired routes. Native families are OpenAI API and Codex/ChatGPT subscriptions; Anthropic API and Claude Code subscriptions; Google Gemini; Antigravity (`google_interactions` OAuth and ACP); OpenRouter; and generic OpenAI-compatible Chat/Responses and Anthropic-compatible Messages endpoints, which accept explicit remote or localhost base URLs without requiring credentials.
+The native catalog loads bundled models.dev snapshots and filters out retired routes. Native families are OpenAI API and Codex/ChatGPT subscriptions; Anthropic API and Claude Code subscriptions; Google Gemini; Grok subscriptions; OpenRouter; and generic OpenAI-compatible Chat/Responses and Anthropic-compatible Messages endpoints, which accept explicit remote or localhost base URLs without requiring credentials. Antigravity models come from the local `agy` CLI over ACP, not saved OAuth profiles.
 
 Admitted Responses package entrypoints retain Responses routing with or without
 the optional `aisdk:` prefix.

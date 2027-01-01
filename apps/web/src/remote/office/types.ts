@@ -1,3 +1,5 @@
+import type { TeamTaskView } from "../team-read"
+
 export type OfficeStatus =
   | "unknown" | "idle" | "working" | "thinking" | "tool"
   | "attention" | "interrupted" | "failed" | "offline" | "reconnecting"
@@ -36,7 +38,7 @@ export type SelectedSession = {
   readonly unknownOutcome: boolean
 }
 
-type TaskState = "starting" | "running" | "waiting" | "supervising" | "cancelling" | "cancelled" | "completed" | "failed" | "lost"
+type TaskState = TeamTaskView["state"]
 
 export type TeamMember = {
   readonly sessionID: string

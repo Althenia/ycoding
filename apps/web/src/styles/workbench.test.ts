@@ -65,7 +65,8 @@ describe("Web workbench geometry and motion", () => {
   test("the reference curve and the tab, entry, viewer, settle and assembly durations are tokens", () => {
     const tokens = at(base)
     expect(tokens["--yc-ease-workbench"]).toBe("cubic-bezier(0.2, 0.82, 0.26, 1)")
-    expect([tokens["--yc-dur-tab"], tokens["--yc-dur-enter"], tokens["--yc-dur-viewer"], tokens["--yc-dur-settle-model"], tokens["--yc-dur-assemble"]]).toEqual(["380ms", "330ms", "390ms", "450ms", "740ms"])
+    const shared = at(`${base}, .phone .meeting-page-host`)
+    expect([tokens["--yc-dur-tab"], tokens["--yc-dur-enter"], shared["--yc-dur-viewer"], tokens["--yc-dur-settle-model"], tokens["--yc-dur-assemble"]]).toEqual(["380ms", "330ms", "390ms", "450ms", "740ms"])
     expect(tokens["--yc-motion-ease"]).toBe("var(--yc-ease-workbench)")
   })
 

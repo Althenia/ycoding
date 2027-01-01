@@ -27,3 +27,4 @@ ycoding-protocol = { path = "../protocol" }
 ycoding-schema = { path = "../schema" }
 rusqlite.workspace = true
 ring.workspace = true
+rustls.workspace = true

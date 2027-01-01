@@ -199,6 +199,7 @@ export function MeetingTranslationView(props: MeetingTranslationViewProps) {
 }
 
 export type MeetingEmptyStateProps = {
+  readonly selected?: boolean
   readonly elapsedMs?: bigint | number
   readonly notes?: MeetingIntelligence
   readonly ended?: boolean
@@ -209,7 +210,13 @@ export type MeetingEmptyStateProps = {
 }
 
 export function MeetingEmptyState(props: MeetingEmptyStateProps) {
-  const isEnded = () => props.ended !== false
+  const missing = () => !props.selected && !props.notes && props.ended === undefined && !props.interrupted
+  const status = () => {
+    if (props.interrupted) return "FINALIZATION INTERRUPTED"
+    if (props.ended === true) return "MEETING ENDED"
+    if (props.ended === false) return "MEETING IN PROGRESS"
+    return "MEETINGS"
+  }
   const retained = () => props.notes?.segments ?? []
   const speech = () => retained().some(segment => ["remote", "microphone", "system"].includes(textOf(segment.source) ?? "") && textOf(segment.text)?.trim())
   const planText = () => textOf(props.notes?.plan)?.trim()
@@ -219,19 +226,29 @@ export function MeetingEmptyState(props: MeetingEmptyStateProps) {
     (props.notes?.findings.length ?? 0) > 0 ||
     (props.notes?.proposals.length ?? 0) > 0
 
+  const title = () => {
+    if (missing()) return "No meeting selected"
+    if (props.interrupted) return "Finalization interrupted"
+    if (speech()) return "Speech captured"
+    if (props.ended === false) return "No speech captured yet"
+    if (!props.notes) return "Transcript not reported"
+    return props.ended ? "No speech detected" : "Meeting status not reported"
+  }
   return (
-    <section class="meeting-empty-view" aria-label="Meeting without speech">
+    <section class="meeting-empty-view" aria-label={title()}>
       <div class="meeting-empty-band focus-scenery">
         <FocusScenery />
-        <span class="meeting-meta meeting-empty-band__eyebrow">{props.interrupted ? "FINALIZATION INTERRUPTED" : isEnded() ? "MEETING ENDED" : "MEETING IN PROGRESS"} · {formatElapsedClock(props.elapsedMs)}</span>
-        <h1>{props.interrupted ? "Finalization interrupted" : speech() ? "Speech captured" : isEnded() ? "No speech detected" : "No speech captured yet"}</h1>
+        <span class="meeting-meta meeting-empty-band__eyebrow">{missing() ? status() : `${status()} · ${formatElapsedClock(props.elapsedMs)}`}</span>
+        <h1>{title()}</h1>
       </div>
       <p class="meeting-empty">
-        {props.interrupted
+        {missing() ? "Choose a recent meeting or start a new one to see its transcript and notes." : props.interrupted
           ? retained().length || hasNotes()
             ? "Retained entries and notes are preserved below. Check the audio source before starting again."
             : "Finalization was interrupted before transcript text arrived. Check the audio source before starting again."
-          : retained().length ? "Recorded entries are preserved below." : isEnded()
+          : retained().length ? "Recorded entries are preserved below." : props.ended === undefined || props.ended && !props.notes
+            ? "The transcript has not been confirmed. Check the meeting before starting another one."
+          : props.ended
             ? "No transcript was created. Check the audio source before the next call."
             : "No finalized transcript lines yet. Check the audio source or wait for speech."}
       </p>

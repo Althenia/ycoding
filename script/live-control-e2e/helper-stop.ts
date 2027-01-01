@@ -1,3 +1,4 @@
+import { requireIsolatedMac } from "./isolation"
 import { dlopen, FFIType } from "bun:ffi"
 import { spawn } from "node:child_process"
 import { rmSync } from "node:fs"
@@ -111,6 +112,7 @@ export async function probeBlock(helper: string[], bundleID: string, timeoutSeco
 }
 
 if (import.meta.main) {
+  requireIsolatedMac()
   const [mode, executable, argument, extra] = process.argv.slice(2)
   if (!executable) throw new Error("Usage: helper-stop.ts detach <helper> [rounds] [idle seconds] | block <helper> <bundle ID> [rounds]")
   if (mode === "block") {

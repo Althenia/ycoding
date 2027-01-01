@@ -1,11 +1,11 @@
+import { useComposerMemory, type ComposerContext } from "./composer-memory"
+import { PhoneEditor, type PhoneComposerOptions } from "./phone/editor"
 import { agentsSkillsScopeKey, readAgentsSkillsScope } from "./agents-skills-prefs"
 import { For, Show, createComputed, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, useContext, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
-import { appUpdate } from "../../pwa/update"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
-import { watchVisualViewport } from "../../ui/visual-viewport"
 import { catalogKey, type CatalogTarget, type CatalogView, type FileOption } from "../catalog"
 import { autonomyCategories, nextApprovalMode, nextExecutionMode, type AutonomyMode } from "../autonomy"
 import { useRemote } from "../context"
@@ -14,9 +14,9 @@ import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
 import { processingGlowActive } from "./status-footer-model"
 import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch, heldSend, recordedPrompt } from "../view-model"
 import type { ModelRefView, SessionView } from "../projection"
-import { nextMessageModel, applyMention, autocompleteBound, createDraftRevisions, createSelectionSlots, autocompleteGap, effortLabel, autoModelLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
+import { nextMessageModel, applyMention, autocompleteBound, autocompleteGap, effortLabel, autoModelLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
 import { ComposerPicker } from "./composer-picker"
-import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAttachment, type ComposerAttachment } from "./composer-attachment"
+import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, imageDraftScope, type ComposerAttachment } from "./composer-attachment"
 import { ModelControl } from "./model-control"
 import { ComposerStatus } from "./status-bar"
 import { ComposerShortcuts, navigateWorkspace } from "./composer-shortcuts"
@@ -44,6 +44,17 @@ function readComposerDockCollapsed() {
 
 export type ComposerSubmission = ReturnType<typeof submission>
 
+function attachmentPreview(item: ComposerAttachment) {
+  if (!item.generated) return item.uri
+  const url = URL.createObjectURL(item.generated.preview)
+  onCleanup(() => URL.revokeObjectURL(url))
+  return url
+}
+
+export function composerEscapeLayer() {
+  return document.querySelector('dialog[open], :is(:popover-open), [role="menu"]:not([popover], [hidden]), .owned-tooltip, .mini-picker__surface, .session-status__popover, .message-action-overlay, .custom-select__surface')
+}
+
 export function MiniComposer(props: {
   readonly target?: CatalogTarget
   readonly modelPreviewWorkspaceID?: string
@@ -54,6 +65,7 @@ export function MiniComposer(props: {
   readonly sendDescription?: string
   readonly running?: boolean
   readonly allowEmpty?: boolean
+  readonly draftKey?: string
   readonly onSubmit: (value: ComposerSubmission) => void | boolean | Promise<void | boolean>
   readonly interruptPending?: boolean
   readonly onInterrupt?: () => void
@@ -61,7 +73,7 @@ export function MiniComposer(props: {
   readonly stopping?: boolean
   readonly onStopJustSent?: () => void
   readonly onCycleApproval?: () => void
-  readonly phoneSummary?: boolean
+  readonly phone?: PhoneComposerOptions
   readonly metadataMount?: HTMLElement
   readonly companionContextOpen?: boolean
   readonly onOpenContext?: () => void
@@ -74,20 +86,21 @@ export function MiniComposer(props: {
   const evidence = useContext(EvidenceContext)
   const context = () => !props.allowEmpty && props.target && "sessionID" in props.target && props.target.sessionID === remote.state().activeSessionID && evidence?.attached().length ? evidence : undefined
   const answerView = () => !props.allowEmpty && props.target && "sessionID" in props.target && props.target.sessionID === remote.state().view?.id ? remote.state().view : undefined
-  const [drafts, setDrafts] = createSignal<Record<string, { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }>>({})
+  const memory = useComposerMemory()
+  const [drafts, setDrafts] = memory.contexts
   const emptyAttachments: readonly ComposerAttachment[] = []
   const emptyParts: readonly MentionPart[] = []
   const targetKey = createMemo(() => props.target ? catalogKey(props.target) : undefined)
-  const draftKey = createMemo(() => props.allowEmpty ? "landing" : targetKey() === undefined ? undefined : JSON.stringify([targetKey(), remote.state().activeDeviceID ?? null]))
+  const draftKey = createMemo(() => props.draftKey ?? (props.allowEmpty || props.target ? memory.scope(props.target) : undefined))
   const draft = () => drafts()[draftKey() ?? ""]
-  const updateDraft = (update: (current: { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }) => { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }) => {
+  const updateDraft = (update: (current: ComposerContext) => ComposerContext) => {
     const key = draftKey()
     if (key) setDrafts((current) => ({ ...current, [key]: update(current[key] ?? { attachments: emptyAttachments, parts: emptyParts }) }))
   }
   const agent = () => draft()?.agent
   const setAgent = (value: string | undefined) => updateDraft((current) => ({ ...current, agent: value }))
-  const [modelsByTarget, setModelsByTarget] = createSignal<Record<string, ModelRefView>>({})
-  const [forcedModelSwitches, setForcedModelSwitches] = createSignal<Record<string, { readonly revision: number }>>({})
+  const [modelsByTarget, setModelsByTarget] = memory.models
+  const [forcedModelSwitches, setForcedModelSwitches] = memory.forced
   const [recentModels, setRecentModels] = createSignal(readRecentModels())
   const rememberedVariants = new Map<string, string>()
   const rememberedVariantLimit = 64
@@ -99,17 +112,20 @@ export function MiniComposer(props: {
       rememberedVariants.delete(oldest)
     }
   }
-  const [delivery, setDelivery] = createSignal<"steer" | "queue">("steer")
+  const delivery = () => draft()?.delivery ?? "steer"
+  const setDelivery = (value: "steer" | "queue") => updateDraft(item => ({ ...item, delivery: value }))
   const [voiceStatus, setVoiceStatus] = createSignal<VoiceStatus>()
   const attachments = () => draft()?.attachments ?? emptyAttachments
   const setAttachments = (value: readonly ComposerAttachment[] | ((current: readonly ComposerAttachment[]) => readonly ComposerAttachment[])) => updateDraft((current) => ({ ...current, attachments: typeof value === "function" ? value(current.attachments) : value }))
   const [attachmentError, setAttachmentError] = createSignal<string>()
-  const [reading, setReading] = createSignal(0)
-  onCleanup(appUpdate.holdWhile(() => reading() > 0 || Object.values(drafts()).some(item => item.attachments.length > 0)))
-  const [collapsedPastesByDraft, setCollapsedPastesByDraft] = createSignal<Record<string, readonly CollapsedPaste[]>>({})
+  const reading = () => memory.reading(draftKey() ?? "")
+  const clearAttachmentError = () => {
+    setAttachmentError(undefined)
+    memory.report(draftKey() ?? "")
+  }
+  const [collapsedPastesByDraft, setCollapsedPastesByDraft] = memory.pastes
   const emptyPastes: readonly CollapsedPaste[] = []
-  let pasteSeq = 0
-  const pasteDraftKey = createMemo(() => JSON.stringify([remote.state().activeDeviceID ?? null, draftKey() ?? ""]))
+  const pasteDraftKey = () => draftKey() ?? ""
   const collapsedPastes = () => collapsedPastesByDraft()[pasteDraftKey()] ?? emptyPastes
   const setCollapsedPastes = (update: (current: readonly CollapsedPaste[]) => readonly CollapsedPaste[]) => {
     const key = pasteDraftKey()
@@ -118,26 +134,26 @@ export function MiniComposer(props: {
   const addCollapsedPaste = (raw: string) => {
     const normalized = normalizePasteText(raw)
     const entry: CollapsedPaste = {
-      id: `paste-${++pasteSeq}`,
+      id: crypto.randomUUID(),
       text: normalized,
       lineCount: countPasteLines(normalized),
       expanded: false,
     }
     setCollapsedPastes((current) => [...current, entry])
-    setAttachmentError(undefined)
+    clearAttachmentError()
   }
   const hasSubmission = () => props.allowEmpty === true || props.text.trim() !== "" || attachments().length > 0 || collapsedPastes().length > 0
   const interruptAction = () => props.running && props.onInterrupt && !hasSubmission()
   const sendUnavailable = () => {
     const desk = context()
-    return props.sendDisabled || reading() > 0 || !hasSubmission() || answerContextBlocked(answerView()) || !!desk && (desk.preparing() || desk.attached().some(item => !desk.current(item)))
+    return props.sendDisabled || reading() || !hasSubmission() || props.allowEmpty && !!props.target && !!model() && targetCatalog()?.status !== "ready" || answerContextBlocked(answerView()) || !!desk && (desk.preparing() || desk.attached().some(item => !desk.current(item)))
   }
   const [dragging, setDragging] = createSignal(false)
   const parts = () => draft()?.parts ?? emptyParts
   const setParts = (value: readonly MentionPart[]) => updateDraft((current) => ({ ...current, parts: value }))
   const [cursor, setCursor] = createSignal(0)
-  const selectionSlots = createSelectionSlots()
-  const openSession = () => props.target && "sessionID" in props.target ? props.target.sessionID : undefined
+  const selectionSlots = memory.slots
+  const openSession = draftKey
   let shownSession = openSession()
   createComputed(() => {
     const next = openSession()
@@ -158,11 +174,8 @@ export function MiniComposer(props: {
   const [fileSearching, setFileSearching] = createSignal(false)
   const [highlighted, setHighlighted] = createSignal<{ kind: string; value: string }>()
   const [unresolved, setUnresolved] = createSignal<string>()
-  const [dismissed, setDismissed] = createSignal<string>()
   const [bound, setBound] = createSignal<number>()
   const [gap, setGap] = createSignal<number>()
-  const [mobileOpen, setMobileOpen] = createSignal(false)
-  const [phone, setPhone] = createSignal(false)
   const [contextOpen, setContextOpen] = createSignal(false)
   const [contextPinned, setContextPinned] = createSignal(false)
   const [contextLeaving, setContextLeaving] = createSignal(false)
@@ -176,9 +189,21 @@ export function MiniComposer(props: {
   let fileInput: HTMLInputElement | undefined
   let folderInput: HTMLInputElement | undefined
   let pathPickerTrigger: HTMLButtonElement | undefined
-  let mobileTrigger: HTMLButtonElement | undefined
-  let mobileSheet: HTMLElement | undefined
   let contextTrigger: HTMLButtonElement | undefined
+  onMount(() => {
+    const field = input
+    if (!field) return
+    const key = draftKey()
+    const slot = key ? selectionSlots.recall(key, props.text) : undefined
+    if (slot) {
+      field.setSelectionRange(slot.start, slot.end, slot.direction)
+      setCursor(slot.start)
+    }
+    onCleanup(() => {
+      const current = shownSession
+      if (current) selectionSlots.park(current, field.selectionStart, field.selectionEnd, field.selectionDirection)
+    })
+  })
   const contextClose = createDebouncer(() => { if (!contextPinned()) closeContext() }, { wait: 100 })
   let request = 0
   let attachmentGeneration = 0
@@ -190,7 +215,7 @@ export function MiniComposer(props: {
     const field = event.currentTarget
     const generation = pickerGeneration.get(field)
     pickerGeneration.delete(field)
-    if (generation === undefined || generation === attachmentGeneration) void addFiles(Array.from(field.files ?? []))
+    if (generation === undefined || generation === attachmentGeneration) addFiles(Array.from(field.files ?? []))
     field.value = ""
   }
 
@@ -230,7 +255,7 @@ export function MiniComposer(props: {
     if (!target || !("sessionID" in target)) return []
     return remote.state().mutations.filter(item => item.sessionID === target.sessionID && (item.kind === "prompt" || item.kind === "command") && (heldSend(item) || item.phase === "evidence" && item.state !== "sending"))
   })
-  const collapsed = () => dockCollapsed() && sessionTarget()
+  const collapsed = () => !props.phone && dockCollapsed() && sessionTarget()
   const currentSessionID = () => props.target && "sessionID" in props.target ? props.target.sessionID : undefined
   const latestReplyID = (view: SessionView | undefined) => view?.messages.findLast((message) => message.kind === "assistant" && message.completed !== undefined)?.id
   const predictionView = () => props.target && "sessionID" in props.target && remote.state().view?.id === props.target.sessionID ? remote.state().view : undefined
@@ -301,21 +326,7 @@ export function MiniComposer(props: {
     const session = current()
     return session === undefined ? undefined : nextMessageModel(session, catalog())
   }
-  let observedDeviceID = remote.state().activeDeviceID
-  let observedModelScope = JSON.stringify([observedDeviceID, remote.state().generation])
-  createEffect(() => {
-    const deviceID = remote.state().activeDeviceID
-    const scope = JSON.stringify([deviceID, remote.state().generation])
-    if (scope === observedModelScope) return
-    observedModelScope = scope
-    setModelsByTarget({})
-    setForcedModelSwitches({})
-    if (deviceID !== observedDeviceID) {
-      observedDeviceID = deviceID
-      attachmentGeneration++
-      setDrafts({})
-    }
-  })
+  const observedDeviceID = () => remote.state().activeDeviceID
   createEffect(() => {
     const key = modelKey()
     const sessionID = props.target && "sessionID" in props.target ? props.target.sessionID : undefined
@@ -340,6 +351,10 @@ export function MiniComposer(props: {
   const modelChoice = createMemo<ReturnType<typeof modelSelection>>(() => {
     if (sessionTarget() && (!current() || requestedModel() === undefined)) return { model: model() }
     return catalog()?.status === "ready" ? modelSelection(catalog()!.models, requestedModel()) : { model: requestedModel() }
+  })
+  const [blockedSend, setBlockedSend] = createSignal(false)
+  createEffect(() => {
+    if (!modelChoice().blocked) setBlockedSend(false)
   })
   const selectedModel = () => modelChoice().model
   const variantKey = (chosen: { readonly providerID: string; readonly id: string }, profile?: string) => JSON.stringify([chosen.providerID, chosen.id, profile])
@@ -367,6 +382,11 @@ export function MiniComposer(props: {
     setModel(chosen)
     writePreferredModel(undefined, chosen)
     setRecentModels(rememberRecentModel(undefined, chosen))
+  }
+  const useCustomModel = async (model: ModelRefView) => {
+    const sessionID = currentSessionID()
+    if (await remote.store.switchModel(model)) return undefined
+    return remote.state().mutations.findLast((item) => item.kind === "model" && item.sessionID === sessionID)?.detail ?? "The runtime did not accept this model."
   }
   const autoControl = () => {
     if (!sessionTarget()) return {
@@ -397,24 +417,57 @@ export function MiniComposer(props: {
   createEffect(() => {
     const key = modelKey()
     if (!key || targetCatalog()?.status !== "ready" || !props.registerPaletteModel) return
+    const ready = () => key === modelKey() && catalog()?.status === "ready" && !props.disabled && remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
     const release = props.registerPaletteModel({
       key,
       selected: selectedModel,
       recent: recentModels,
       rememberedVariant,
+      ...(sessionTarget() ? {
+        auto: () => ready() ? autoControl() : undefined,
+        custom: async (model: ModelRefView) => ready() && current() ? useCustomModel(model) : "Reconnect to this Session before switching models.",
+      } : {}),
       choose: (chosen) => {
-        if (key !== modelKey() || catalog()?.status !== "ready" || props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected") return
-        const selection = modelSelection(catalog()!.models, chosen)
-        if (!selection.blocked && selection.model) chooseModel(selection.model)
+        if (!ready()) return
+        if (!catalog()!.models.some(item => item.providerID === chosen.providerID && item.id === chosen.id)) return
+        chooseModel(chosen)
       },
     })
     onCleanup(release)
   })
   const setDock = (event: ComposerDockEvent) => {
+    if (props.phone) return
     const next = composerDockCollapsed(dockCollapsed(), event)
     setDockCollapsed(next)
     try { localStorage.setItem(composerDockStorageKey, String(next)) } catch {}
   }
+  onMount(() => {
+    if (props.allowEmpty || !evidence) return
+    const attached = (uri: string) => attachments().some(item => item.generated && item.uri === uri && item.generated.scope === imageDraftScope(remote.state()))
+    evidence.setImageDraft({ attached, add: image => {
+      if (props.disabled || !image.generated || attached(image.uri) || image.generated.scope !== imageDraftScope(remote.state()) ||
+        currentSessionID() !== remote.state().activeSessionID || !input?.isConnected || input.closest("[inert]")) return
+      setDock("palette-draft")
+      const combined = [...attachments(), image]
+      const issue = attachmentLimit(combined)
+      setAttachmentError(issue)
+      if (issue) return
+      setAttachments(combined)
+      input.focus({ preventScroll: true })
+    } })
+    evidence.setVideoDraft({ add: (scope, line) => {
+      if (props.disabled || scope !== imageDraftScope(remote.state()) || currentSessionID() !== remote.state().activeSessionID ||
+        !input?.isConnected || input.closest("[inert]")) return
+      const field = input
+      const start = field.selectionStart, end = field.selectionEnd, direction = field.selectionDirection
+      const text = props.text
+      setDock("palette-draft")
+      if (!text.split("\n").includes(line)) edit(text + (text && !text.endsWith("\n") ? "\n" : "") + line, text ? start : line.length)
+      field.focus({ preventScroll: true })
+      if (text) field.setSelectionRange(start, end, direction)
+    } })
+    onCleanup(() => { evidence.setImageDraft(undefined); evidence.setVideoDraft(undefined) })
+  })
   const speed = () => generationSpeedDisplay(activeView(), diagnosticsModel())
   const contextWindow = () => contextWindowDisplay(activeView(), diagnosticsModel())
   const primaryAgents = () => (targetCatalog()?.agents ?? []).filter((item) => item.mode !== "subagent" && !item.hidden)
@@ -429,7 +482,6 @@ export function MiniComposer(props: {
     const auto = autoControl()
     return auto?.active ? autoModelLabel(catalog()?.models ?? [], auto.using) : footerModelName(selectedModel(), speeds()?.base)
   }
-  const mobileLabel = () => `${primaryAgents().find((item) => item.id === selectedAgent())?.name ?? selectedAgent() ?? "Default agent"} · ${modelName()}${selectedModel()?.variant ? ` · ${effortLabel(selectedModel()!.variant!)}` : ""}${selectedModel()?.profile ? ` · profile ${selectedModel()?.profile}` : ""}`
   const contextLabel = () => {
     const value = contextWindow()
     return value ? `${value.usedPercent}% used · ${value.leftPercent}% left` : ""
@@ -438,9 +490,7 @@ export function MiniComposer(props: {
     const value = contextWindow()
     return value ? `Context window: ${[contextLabel(), value.tokens, value.provenance].filter(Boolean).join(", ")}` : ""
   }
-  const agentName = () => primaryAgents().find((item) => item.id === selectedAgent())?.name ?? selectedAgent() ?? "Default agent"
   const modelText = () => `${modelName()}${selectedModel()?.variant ? ` ${effortLabel(selectedModel()!.variant!).toLowerCase()}` : ""}`
-  const speedTier = () => speeds()?.active ?? "standard"
   const glowWanted = () => props.glow === true && !collapsed() && processingGlowActive(activeView())
   const closeContext = () => {
     contextClose.cancel()
@@ -455,7 +505,7 @@ export function MiniComposer(props: {
     setContextLeaving(false)
   }
   const queueContextClose = () => contextClose.maybeExecute()
-  const trigger = createMemo(() => suggestionTrigger(props.text, cursor(), dismissed()), undefined, {
+  const trigger = createMemo(() => suggestionTrigger(props.text, cursor(), draft()?.dismissedHint), undefined, {
     equals: (previous, next) => previous === next || !!previous && !!next && tokenKey(previous) === tokenKey(next),
   })
   const options = createMemo(() => trigger() && !(trigger()!.trigger === "@" && fileError()) ? optionsForTrigger(trigger()!.trigger, trigger()!.query, targetCatalog(), fileResult(), !!props.target && "sessionID" in props.target) : [])
@@ -468,13 +518,13 @@ export function MiniComposer(props: {
   const dismissSuggestions = (returnFocus = true) => {
     const match = trigger()
     if (!match) return
-    setDismissed(tokenKey(match))
+    updateDraft(current => ({ ...current, dismissedHint: tokenKey(match) }))
     if (returnFocus) queueMicrotask(() => input?.focus())
   }
   const measureBound = () => {
     if (!inputWrap) return
     const viewport = window.visualViewport
-    const region = inputWrap.closest<HTMLElement>(".workspace__scroll") ?? inputWrap.closest(".workspace__main")?.querySelector<HTMLElement>(":scope > .workspace__scroll")
+    const region = inputWrap.closest<HTMLElement>(".workspace__scroll") ?? inputWrap.closest(".workspace__main, .phone")?.querySelector<HTMLElement>(":scope > .workspace__scroll, :scope > .phone__scroll")
     const top = Math.max(viewport?.offsetTop ?? 0, region?.getBoundingClientRect().top ?? 0)
     const card = inputWrap.closest(".composer__body") ?? inputWrap
     const available = card.getBoundingClientRect().top - top
@@ -506,7 +556,7 @@ export function MiniComposer(props: {
   createEffect(() => {
     if (!suggesting()) return
     measureBound()
-    const card = inputWrap?.closest(".composer__body")
+    const card = inputWrap?.closest(".composer__body, .phone-compose")
     const resize = new ResizeObserver(measureBound)
     if (card) resize.observe(card)
     const viewport = window.visualViewport
@@ -530,10 +580,10 @@ export function MiniComposer(props: {
     const key = modelKey()
     if (key) untrack(() => void remote.store.loadCatalog(catalogTarget()!))
     setUnresolved(undefined)
+    setBlockedSend(false)
     rememberedVariants.clear()
     setFileResult([])
     setAttachmentError(undefined)
-    setMobileOpen(false)
     untrack(() => closeContext())
   })
   createEffect(() => {
@@ -547,36 +597,26 @@ export function MiniComposer(props: {
     if (model() !== undefined && !modelChoice().blocked && forcedModelSwitches()[modelKey() ?? ""] === undefined && !changingModel() && sameModel(chosen, currentModel())) setModel(undefined)
   })
   onMount(() => {
-    if (!props.phoneSummary) return
-    const media = window.matchMedia("(max-width: 767px)")
-    const follow = () => {
-      setPhone(media.matches)
-      if (!media.matches) setMobileOpen(false)
-    }
-    const releaseViewport = watchVisualViewport(follow)
-    media.addEventListener("change", follow)
-    onCleanup(() => { media.removeEventListener("change", follow); releaseViewport() })
-  })
-  onMount(() => {
     const resident = inputWrap?.closest<HTMLElement>(".composer-resident")
     const main = resident?.parentElement
     if (!resident || !main?.classList.contains("workspace__main")) return
     let reserve = -1
+    const stack = () => main.querySelectorAll(":scope > .workspace__scroll ~ *")
     const measure = () => {
-      const children = [...main.children]
-      const scroll = children.findIndex((child) => child.classList.contains("workspace__scroll"))
-      const tops = children.slice(scroll + 1).filter((child) => child.getClientRects().length > 0).map((child) => child.getBoundingClientRect().top)
-      const next = scroll < 0 || resident.getClientRects().length === 0 || resident.classList.contains("route-panel--idle") || tops.length === 0 ? 0 : composerReserve(Math.min(...tops), main.getBoundingClientRect().bottom)
+      const tops = [...stack()].filter((child) => child.getClientRects().length > 0).map((child) => child.getBoundingClientRect().top)
+      const next = resident.getClientRects().length === 0 || resident.classList.contains("route-panel--idle") || tops.length === 0 ? 0 : composerReserve(Math.min(...tops), main.getBoundingClientRect().bottom)
       if (next === reserve) return
       reserve = next
       main.style.setProperty("--yc-composer-reserve", `${next}px`)
       window.dispatchEvent(new CustomEvent("ycoding:composer-reserve"))
     }
+    const field = input
+    field?.addEventListener("input", measure)
     const resize = new ResizeObserver(measure)
     const observeRows = () => {
       resize.disconnect()
       resize.observe(main)
-      for (const child of main.children) resize.observe(child)
+      for (const child of stack()) resize.observe(child)
       measure()
     }
     const rows = new MutationObserver(observeRows)
@@ -585,6 +625,7 @@ export function MiniComposer(props: {
     idle.observe(resident, { attributes: true, attributeFilter: ["class"] })
     observeRows()
     onCleanup(() => {
+      field?.removeEventListener("input", measure)
       resize.disconnect()
       rows.disconnect()
       idle.disconnect()
@@ -592,6 +633,7 @@ export function MiniComposer(props: {
     })
   })
   onMount(() => {
+    if (props.phone) return
     const expand = () => setDock("palette-draft")
     window.addEventListener("ycoding:composer-expand", expand)
     onCleanup(() => window.removeEventListener("ycoding:composer-expand", expand))
@@ -606,9 +648,6 @@ export function MiniComposer(props: {
     onCleanup(() => { document.removeEventListener("pointerdown", outside) })
   })
   createEffect(() => { if (!contextWindow() && contextOpen()) closeContext() })
-  createEffect(() => {
-    if (mobileOpen()) queueMicrotask(() => mobileSheet?.querySelector<HTMLButtonElement>('.mini-picker__trigger')?.focus())
-  })
   const findFiles = createDebouncer((query: string, id: number) => {
     void remote.store.findFiles(props.target!, query, 50).then((result) => {
       if (id !== request) return
@@ -619,6 +658,7 @@ export function MiniComposer(props: {
       if (id === request) { setFileSearching(false); setFileError("File search failed") }
     })
   }, { wait: 220 })
+  onCleanup(() => { request++; findFiles.cancel() })
   createEffect(() => {
     const match = trigger()
     const key = targetKey()
@@ -646,11 +686,11 @@ export function MiniComposer(props: {
     setUnresolved(undefined)
     setParts(reconcileMentions(props.text, text, parts()))
     props.onText(text)
-    setAttachmentError(undefined)
+    clearAttachmentError()
     setCursor(position)
     if (autocomplete) autocomplete.scrollTop = 0
     const next = triggerAt(text, position)
-    if (!next || tokenKey(next) !== dismissed()) setDismissed(undefined)
+    if (draft()?.dismissedHint && (!next || tokenKey(next) !== draft()?.dismissedHint)) updateDraft(current => ({ ...current, dismissedHint: undefined }))
   }
   const select = (index: number) => {
     const option = options()[index]
@@ -664,7 +704,7 @@ export function MiniComposer(props: {
   }
   const insertSelectedPath = (selection: PathSelection) => {
     const formatted = /\s/.test(selection.path) ? `"${selection.path}"` : selection.path
-    const pos = Math.min(Math.max(cursor(), 0), props.text.length)
+    const pos = Math.min(Math.max(input?.selectionStart ?? cursor(), 0), props.text.length)
     const before = props.text.slice(0, pos)
     const after = props.text.slice(pos)
     const prefix = before.length > 0 && !/\s$/.test(before) ? " " : ""
@@ -680,25 +720,11 @@ export function MiniComposer(props: {
       folderInput.setAttribute("directory", "")
     }
   })
-  const addFiles = async (files: readonly File[]) => {
-    if (props.disabled || !files.length) return
-    const error = attachmentLimit([...attachments(), ...files])
-    if (error) { setAttachmentError(error); return }
-    const generation = attachmentGeneration
-    setReading((count) => count + 1)
-    try {
-      const encoded = await Promise.all(files.map(encodeAttachment))
-      if (generation !== attachmentGeneration) return
-      const combined = [...attachments(), ...encoded]
-      const invalid = attachmentLimit(combined)
-      if (invalid) { setAttachmentError(invalid); return }
-      setAttachments(combined)
-      setAttachmentError(undefined)
-    } catch (cause) {
-      if (generation === attachmentGeneration) setAttachmentError(cause instanceof Error ? cause.message : "Could not read the attachment.")
-    } finally {
-      setReading((count) => Math.max(0, count - 1))
-    }
+  const addFiles = (files: readonly File[]) => {
+    const key = draftKey()
+    if (!key || props.disabled || !files.length) return
+    setAttachmentError(undefined)
+    void memory.addFiles(key, files)
   }
   const receiveFiles = (data: DataTransfer, event: ClipboardEvent | DragEvent) => {
     const items = Array.from(data.items).filter((item) => item.kind === "file")
@@ -711,7 +737,7 @@ export function MiniComposer(props: {
       return true
     }
     input.focus({ preventScroll: true })
-    void addFiles(files)
+    addFiles(files)
     return true
   }
   onMount(() => {
@@ -719,7 +745,7 @@ export function MiniComposer(props: {
     const form = field?.form
     if (!field || !form) return
     const focus = (event: MouseEvent) => {
-      if (event.target instanceof Element && event.target.matches(".composer__body, .composer__body-inner, .mini-composer__input-wrap")) field.focus({ preventScroll: true })
+      if (event.target instanceof Element && event.target.matches(".composer__body, .composer__body-inner, .mini-composer__input-wrap, .phone-compose__row")) field.focus({ preventScroll: true })
     }
     const paste = (event: ClipboardEvent) => {
       const data = event.clipboardData
@@ -742,15 +768,27 @@ export function MiniComposer(props: {
       field.setRangeText(normalizePasteText(text), field.selectionStart, field.selectionEnd, "end")
       edit(field.value, field.selectionStart)
     }
+    const drag = (event: DragEvent) => {
+      if (event.dataTransfer?.types.includes("Files")) event.preventDefault()
+    }
+    const drop = (event: DragEvent) => {
+      if (!event.defaultPrevented && event.dataTransfer) receiveFiles(event.dataTransfer, event)
+    }
+    if (props.phone) {
+      form.addEventListener("dragover", drag)
+      form.addEventListener("drop", drop)
+    }
     form.addEventListener("click", focus)
     document.addEventListener("paste", paste)
     onCleanup(() => {
       form.removeEventListener("click", focus)
+      form.removeEventListener("dragover", drag)
+      form.removeEventListener("drop", drop)
       document.removeEventListener("paste", paste)
     })
   })
   const send = async () => {
-    if (props.disabled || sendUnavailable()) return
+    if (props.disabled || sendUnavailable() || props.phone && !props.text.trim() && !attachments().length && !collapsedPastes().length) return
     const chosenAgent = selectedAgent()
     const chosenModel = selectedModel()
     const pendingAgent = current()?.agent === chosenAgent ? undefined : chosenAgent
@@ -761,9 +799,13 @@ export function MiniComposer(props: {
     const submittedPasteKey = pasteDraftKey()
     const submittedAgent = agent()
     const submittedKey = draftKey()
-    const submittedDeviceID = observedDeviceID
+    const submittedDeviceID = observedDeviceID()
     const effectiveText = mergeCollapsedPastes(submittedPastes, props.text)
     const requested = submission(effectiveText, submittedParts, targetCatalog(), queuedDraftDelivery(props.text, queuedDraft(), delivery()), pendingAgent, pendingModel, modelPending() && forcedModelSwitches()[modelKey() ?? ""] !== undefined)
+    if (submittedAttachments.some(item => item.generated && (requested.kind !== "prompt" || item.generated.scope !== imageDraftScope(remote.state())))) {
+      setAttachmentError("Use this image in a message to its original Session, or remove it and attach it again.")
+      return
+    }
     if (requested.kind === "invalid") {
       if ("unresolved" in requested) setUnresolved(props.text)
       else setAttachmentError(requested.message)
@@ -772,6 +814,10 @@ export function MiniComposer(props: {
     setUnresolved(undefined)
     if (context() && (requested.kind !== "prompt" || !requested.input.text.trim())) {
       setAttachmentError("Write a question or remove the recorded context before using a command.")
+      return
+    }
+    if (props.phone && (requested.kind === "promptGenerate" || requested.kind === "suggest")) {
+      props.phone.nav.go(requested.kind === "promptGenerate" ? "prompt" : "suggest", { sessionID: sessionIDForTarget() })
       return
     }
     if (requested.kind === "promptGenerate") {
@@ -789,7 +835,7 @@ export function MiniComposer(props: {
       setCursor(0)
       return
     }
-    if ((requested.kind === "prompt" || requested.kind === "command") && modelChoice().blocked) { setAttachmentError(modelChoice().warning); return }
+    if ((requested.kind === "prompt" || requested.kind === "command") && modelChoice().blocked) { setBlockedSend(true); return }
     if (requested.kind !== "prompt" && requested.kind !== "command" && (!props.target || !("sessionID" in props.target))) {
       setAttachmentError("Open a session to use this slash action.")
       return
@@ -801,6 +847,11 @@ export function MiniComposer(props: {
     const files = [...("input" in requested && requested.input && "files" in requested.input ? requested.input.files ?? [] : []), ...attachments().map((item) => ({ uri: item.uri, name: item.name }))]
     if (files.length > 64) { setAttachmentError("A message can contain at most 64 files. Remove an attachment before sending."); return }
     const generation = attachmentGeneration
+    const owner = sessionIDForTarget()
+    const submitted = owner ? memory.snapshot(props.target) : undefined
+    const previous = new Set(remote.state().mutations.map(item => item.id))
+    const release = memory.reserve(submittedKey ?? "")
+    if (!release) return
     try {
       const accepted = requested.kind === "command"
         ? await props.onSubmit({ kind: "command", input: { ...requested.input, ...(files.length ? { files } : {}) } })
@@ -811,24 +862,35 @@ export function MiniComposer(props: {
         if (generation === attachmentGeneration && files.length && remote.state().transport.kind === "open" && remote.state().uploadError) setAttachmentError(remote.state().uploadError)
         return
       }
-      if (submittedKey && submittedDeviceID === observedDeviceID) setDrafts((current) => {
+      if (submitted && submittedDeviceID === observedDeviceID() && (requested.kind === "command" || requested.kind === "prompt")) {
+        const pending = remote.state().mutations.filter(item => item.sessionID === owner && item.kind === requested.kind && !previous.has(item.id))
+        if (pending.length === 1) memory.receipts.set(pending[0]!.id, { ...submitted, context: { ...submitted.context, delivery: requested.input.delivery } })
+      }
+      if (submittedKey && submittedDeviceID === observedDeviceID()) setDrafts((current) => {
         const draft = current[submittedKey]
         if (!draft) return current
-        return { ...current, [submittedKey]: { ...draft, parts: draft.parts === submittedParts ? emptyParts : draft.parts, attachments: draft.attachments === submittedAttachments ? emptyAttachments : draft.attachments, agent: draft.agent === submittedAgent ? undefined : draft.agent } }
+        return { ...current, [submittedKey]: { ...draft, delivery: props.phone && draft.delivery === submitted?.context.delivery ? undefined : draft.delivery, parts: draft.parts === submittedParts ? emptyParts : draft.parts, attachments: draft.attachments === submittedAttachments ? emptyAttachments : draft.attachments, agent: draft.agent === submittedAgent ? undefined : draft.agent } }
       })
-      if (submittedPastes.length > 0 && submittedDeviceID === observedDeviceID) setCollapsedPastesByDraft((current) => {
+      if (submittedPastes.length > 0 && submittedDeviceID === observedDeviceID()) setCollapsedPastesByDraft((current) => {
         if (current[submittedPasteKey] !== submittedPastes) return current
         const next = { ...current }
         delete next[submittedPasteKey]
         return next
       })
-      if (generation === attachmentGeneration) setAttachmentError(undefined)
+      if (generation === attachmentGeneration) clearAttachmentError()
     } catch (cause) {
       if (generation === attachmentGeneration) setAttachmentError(cause instanceof Error ? cause.message : "The attachment could not be sent.")
-    }
+    } finally { release() }
   }
   const keyDown: JSX.EventHandler<HTMLTextAreaElement, KeyboardEvent> = (event) => {
-    if (event.isComposing || event.keyCode === 229) return
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+    if (props.phone && event.key === "Escape") {
+      if (props.phone.nav.sheet() || composerEscapeLayer()) return
+      if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+        event.preventDefault()
+        return
+      }
+    }
     if (options().length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault()
       setHighlighted(options()[(active() + (event.key === "ArrowDown" ? 1 : -1) + options().length) % options().length])
@@ -850,15 +912,18 @@ export function MiniComposer(props: {
       usePrediction()
       return
     }
+    if (props.phone && event.key === "Enter" && !event.ctrlKey && !event.metaKey) return
     if (event.key === "Escape") {
       if (prediction()) {
         event.preventDefault()
         dismissPrediction()
         return
       }
+      if (props.phone) return
       if (!props.running && predictionSource()) dismissPrediction()
-      if (!props.running && props.justSent && !event.repeat && !event.defaultPrevented && props.onStopJustSent) {
+      if (!props.running && props.justSent && !event.repeat && props.onStopJustSent) {
         event.preventDefault()
+        if (props.stopping || props.interruptPending || props.disabled || !activeView()) return
         if (window.dispatchEvent(new CustomEvent("ycoding:collapse-decision-dock", { cancelable: true }))) props.onStopJustSent()
         return
       }
@@ -877,43 +942,8 @@ export function MiniComposer(props: {
       void send()
     }
   }
-  const useCustomModel = async (model: ModelRefView) => {
-    if (await remote.store.switchModel(model)) return undefined
-    return remote.state().mutations.findLast((item) => item.kind === "model")?.detail ?? "The runtime did not accept this model."
-  }
   const modelPicker = () => <ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} custom={sessionTarget() ? useCustomModel : undefined} auto={autoControl()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} />
-  return <>
-    <Show when={pathPickerOpen()}><Portal>
-      <RemotePathPicker
-        open={pathPickerOpen()}
-        mode="any"
-        confirmLabel="Insert path"
-        returnFocus={pathPickerTrigger}
-        onPickLocalFolder={() => folderInput?.click()}
-        onClose={() => setPathPickerOpen(false)}
-        onSelect={(selection) => { setPathPickerOpen(false); insertSelectedPath(selection) }}
-      />
-    </Portal></Show>
-    <Show when={mobileOpen()}><Portal>
-        <Modal class="overlay--sheet overlay--agent-model" label="Choose agent and model" returnFocus={mobileTrigger!} onClose={() => setMobileOpen(false)}>
-        <section ref={mobileSheet} class="composer__selection-sheet">
-          <Show when={contextWindow()}>{(value) => <div class="composer__context-summary"><strong>Context window</strong><div class="composer__context-bar" aria-hidden="true"><span class="composer__context-bar-fill" style={{ width: `${Math.min(100, value().fraction * 100)}%` }} /></div><span>{contextLabel()}</span><span>{value().tokens}</span></div>}</Show>
-          <div class="composer__selection-options"><ComposerPicker label="Agent" icon="user" placeholder="Default agent" value={selectedAgent()} pending={agentPending()} options={primaryAgents().map((item) => ({ value: item.id, label: item.name, detail: item.description }))} disabled={props.disabled || targetCatalog()?.status !== "ready"} onChange={setAgent} /><ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} custom={sessionTarget() ? useCustomModel : undefined} auto={autoControl()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} /></div>
-        </section>
-        </Modal>
-    </Portal></Show>
-    <SharedComposerSurface classList={{ "composer--collapsed": collapsed(), "composer--phone-summary": props.phoneSummary === true, "composer--metadata-in-transcript": props.metadataMount !== undefined, "composer--footer": props.footer !== undefined }} collapsed={collapsed()} dragging={dragging()} onSubmit={(event) => event.preventDefault()}
-      onDragOver={(event) => {
-        if (!event.dataTransfer?.types.includes("Files")) return
-        event.preventDefault()
-        setDragging(!props.disabled && !collapsed())
-      }}
-      onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false) }}
-      onDrop={(event) => {
-        setDragging(false)
-        if (!event.defaultPrevented && event.dataTransfer) receiveFiles(event.dataTransfer, event)
-      }}
-      tray={<Show when={attachments().length || collapsedPastes().length || context() || answerChips(answerView()).length}><div class="composer__attachments" aria-label="Attachments">
+  const tray = () => <Show when={attachments().length || collapsedPastes().length || context() || answerChips(answerView()).length}><div class="composer__attachments" aria-label="Attachments">
         <Show when={context()}>{desk => <EvidenceTray desk={desk()} />}</Show>
         <AnswerContextTray view={answerView()} />
         <For each={collapsedPastes()}>{(paste) => <div class="composer__paste">
@@ -937,14 +967,19 @@ export function MiniComposer(props: {
             />
           </Show>
         </div>}</For>
-        <For each={attachments()}>{(item) => <div class="composer__attachment" classList={{ "composer__attachment--image": attachmentIsImage(item) }}><Show when={attachmentIsImage(item)}><img src={item.uri} alt={`${item.name} preview`} draggable={false} /></Show><span class="composer__attachment-name">{item.name}</span><span class="composer__attachment-size">{item.size < 1024 ? `${item.size} B` : `${(item.size / 1024).toFixed(1)} KiB`}</span><button type="button" aria-label={`Remove ${item.name}`} onClick={() => { setAttachments((items) => items.filter((entry) => entry.id !== item.id)); setAttachmentError(undefined) }}><Icon name="close" /></button></div>}</For><Show when={attachments().length}><span class="composer__attachments-summary">{attachmentCapacitySummary(attachments())}</span></Show></div></Show>}
-      fieldRef={(element) => { inputWrap = element }} accessories={<Show when={!props.allowEmpty}><PendingTray /></Show>} field={<>
+        <For each={attachments()}>{(item) => <div class="composer__attachment" classList={{ "composer__attachment--image": attachmentIsImage(item) }}><Show when={attachmentIsImage(item)}><img src={attachmentPreview(item)} alt={`${item.name} preview`} draggable={false} /></Show><span class="composer__attachment-name">{item.name}</span><span class="composer__attachment-size">{item.size < 1024 ? `${item.size} B` : `${(item.size / 1024).toFixed(1)} KiB`}</span><button type="button" aria-label={`Remove ${item.name}`} onClick={() => { setAttachments((items) => items.filter((entry) => entry.id !== item.id)); clearAttachmentError() }}><Icon name="close" /></button></div>}</For><Show when={attachments().length}><span class="composer__attachments-summary">{attachmentCapacitySummary(attachments())}</span></Show></div></Show>
+  const field = () => <>
         <Show when={glowWanted()}><span class="composer-glow" aria-hidden="true" /></Show>
-        <input ref={fileInput} class="composer__file-input" type="file" multiple aria-label="Choose files" onClick={rememberPicker} onChange={takeFiles} />
-        <input ref={folderInput} class="composer__file-input" type="file" multiple aria-label="Choose local folder" onClick={rememberPicker} onChange={takeFiles} />
-        <textarea ref={input} class="composer__input" rows={1} wrap="soft" data-single-line-prediction={prediction() || (acceptedPrediction()?.sessionID === currentSessionID() && props.text === acceptedPrediction()?.text) ? "" : undefined} aria-label="Message your agent" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={suggesting()} aria-controls={suggesting() ? "composer-autocomplete" : undefined} aria-activedescendant={options().length ? `composer-option-${active()}` : undefined}
-          placeholder={prediction()?.text ?? (props.allowEmpty ? "Describe a task, paste a stack trace, or reference @files…" : props.running ? "Steer or add a message…" : "Message YCoding…")} disabled={props.disabled} value={props.text}
+        <input ref={fileInput} class="composer__file-input" hidden={!!props.phone} type="file" multiple aria-label="Choose files" onClick={rememberPicker} onChange={takeFiles} />
+        <input ref={folderInput} class="composer__file-input" hidden={!!props.phone} type="file" multiple aria-label="Choose local folder" onClick={rememberPicker} onChange={takeFiles} />
+        <textarea ref={input} class="composer__input" rows={1} wrap="soft" data-single-line-prediction={prediction() || (acceptedPrediction()?.sessionID === currentSessionID() && props.text === acceptedPrediction()?.text) ? "" : undefined} aria-label={props.phone ? "Message YCoding" : "Message your agent"} role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={suggesting()} aria-controls={suggesting() ? "composer-autocomplete" : undefined} aria-activedescendant={options().length ? `composer-option-${active()}` : undefined}
+          placeholder={prediction()?.text ?? (props.phone ? "Message YCoding" : props.allowEmpty ? "Describe a task, paste a stack trace, or reference @files…" : props.running ? "Steer or add a message…" : "Message YCoding…")} disabled={props.disabled} value={props.text}
           onInput={(event) => edit(event.currentTarget.value, event.currentTarget.selectionStart)}
+          onSelect={event => {
+            const key = draftKey()
+            const field = event.currentTarget
+            if (key) selectionSlots.park(key, field.selectionStart, field.selectionEnd, field.selectionDirection)
+          }}
           onPaste={(event) => {
             const data = event.clipboardData
             if (!data || event.defaultPrevented || props.disabled || collapsed()) return
@@ -968,11 +1003,78 @@ export function MiniComposer(props: {
           <Show when={searchingFiles() && !fileSearching() && !fileError() && fileResult().length === 0}><p class="mini-composer__suggestions-status" role="status">No matching files in this workspace.</p></Show>
           <Show when={fileError()}><p class="mini-composer__suggestions-status" role="status">{fileError()}</p><button type="button" class="mini-composer__suggestions-retry" aria-label="Retry file search" onPointerDown={(event) => event.preventDefault()} onClick={retryFiles}>Retry</button></Show>
         </div></Show>
-      </>} landing={props.allowEmpty} actions={
+  </>
+  const retryCatalog = () => <Show when={catalog()?.commandStatus === "error" || catalog()?.status === "error" || catalog()?.status === "unsupported"}>
+    <button type="button" class="composer__catalog-retry" aria-label="Retry agent and model catalog" data-tooltip={catalog()?.message ?? "The command catalog could not be loaded."}
+      disabled={props.disabled || remote.state().transport.kind !== "open"} onClick={() => {
+        const target = catalogTarget()
+        if (target) void remote.store.loadCatalog(target, { refresh: true })
+      }}><Icon name="refresh" size={16} />Retry models</button>
+  </Show>
+  const predictionAction = () => <Show when={prediction()}>
+    <button type="button" class="button button--ghost composer__use-prediction" onClick={usePrediction}>Use suggestion</button>
+  </Show>
+  const feedback = () => <>
+      <p class="composer__attachment-disclosure visually-hidden">Device files only · browser cannot read host paths</p>
+      <Show when={voiceStatus()}>{status => <p class="field__hint composer__voice-status" data-state={status().error ? "error" : undefined} role="status">{status().text}</p>}</Show>
+      <Show when={props.interruptPending}><p class="field__hint" role="status">Interrupting…</p></Show>
+      <Show when={props.stopping}><p class="field__hint" role="status">Stopping the prompt you just sent…</p></Show>
+      <Show when={pendingSend()}>{item => <p class="field__hint" role="status">{item().requestedModel && item().phase === "preparing" ? `Preparing ${footerModelName(item().requestedModel, undefined)}${item().requestedModel?.variant ? ` · ${item().requestedModel?.variant}` : ""} · ` : ""}Sending {item().label}…</p>}</Show>
+      <Show when={!pendingSend() && modelPending()}><p class="field__hint composer__next-send" role="status">Next send: {modelText()}</p></Show>
+      <Show when={unresolved() === props.text}><p class="field__hint" role="status">{targetCatalog()?.status === "ready" || targetCatalog()?.commandStatus === "ready" && targetCatalog()?.commands.some(item => props.text.trim().split(/\s/, 1)[0] === `/${item.name}`) ? "Catalog updated. Send again to continue." : catalog()?.status === "loading" && catalog()?.commandStatus !== "error" ? "Checking slash commands… Draft not sent." : "Command not verified. Draft not sent."}</p></Show>
+      <Show when={!props.phone && heldSends().length > 0}><div class="composer__held-switches">
+        <For each={heldSends()}>{(item) => <div class="composer__held-switch">
+          <p class="field__hint" role="status">{item.state === "unknown" && item.phase !== "preparing" ? "Outcome unknown. Check the Session before retrying." : `${item.label} not sent.`} {item.detail}</p>
+          <span class="composer__held-preview">{typeof item.input.text === "string" && recordedPrompt(item.input.text).text || (typeof item.input.arguments === "string" ? item.input.arguments : item.label)}</span>
+          <button type="button" class="button button--secondary button--small" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => void remote.store.retryMutation(item.id)}>{item.phase === "evidence" ? "Recheck and retry prompt" : heldModelSwitch(item) ? "Retry model switch and send" : `Retry ${item.label.toLowerCase()}`}</button>
+          <button type="button" class="button button--ghost button--small" onClick={() => remote.store.dismissMutation(item.id)}>{item.phase === "evidence" ? "Dismiss prompt" : `Discard unsent ${item.label}`}</button>
+        </div>}</For>
+      </div></Show>
+      <Show when={(blockedSend() ? modelChoice().warning : undefined) ?? attachmentError() ?? memory.issue(draftKey() ?? "")}>{error => <p class="composer__attachment-error" role="alert">{error()}</p>}</Show>
+      <Show when={catalog()?.status === "unsupported"}><p class="field__hint composer__catalog-status" role="status">Update YCoding on the connected machine to load agents and models.</p></Show>
+      <Show when={modelChoice().warning}>{(warning) => <p class="field__hint composer__model-warning" role="status">{warning()}</p>}</Show>
+      <Show when={upload()}>{(value) => <div class="composer__upload" role="status"><span>Uploading {value().name} · {value().percent}%</span><progress aria-label={`Uploading ${value().name}`} value={value().percent} max="100" /><button type="button" onClick={() => remote.store.cancelUpload()}>Cancel upload</button></div>}</Show>
+  </>
+  const pathPicker = () => <Show when={props.phone ? props.phone.nav.machineFiles() && props.phone.nav.sheet()?.target.sessionID === sessionIDForTarget() : pathPickerOpen()}><Portal>
+    <RemotePathPicker
+      open
+      mode="any"
+      confirmLabel="Insert path"
+      returnFocus={props.phone?.nav.opener() ?? pathPickerTrigger}
+      onPickLocalFolder={() => folderInput?.click()}
+      onClose={() => props.phone ? props.phone.nav.back() : setPathPickerOpen(false)}
+      onSelect={selection => {
+        if (!props.phone) setPathPickerOpen(false)
+        insertSelectedPath(selection)
+      }}
+    />
+  </Portal></Show>
+  if (props.phone) return <>{pathPicker()}<PhoneEditor options={props.phone} tray={tray()} field={field()} feedback={<>
+    {feedback()}{retryCatalog()}{predictionAction()}
+    <Show when={activeView()}><PendingTray /></Show>
+  </>}
+    bind={node => { inputWrap = node }} filled={!!props.text.trim() || !!attachments().length || !!collapsedPastes().length}
+    blocked={sendUnavailable()} pending={memory.submitting().has(draftKey() ?? "")} disabled={props.disabled}
+    submit={() => void send()} delivery={delivery()} adjust={() => setDelivery("steer")} /></>
+  return <>
+    {pathPicker()}
+    <SharedComposerSurface classList={{ "composer--collapsed": collapsed(), "composer--metadata-in-transcript": props.metadataMount !== undefined, "composer--footer": props.footer !== undefined }} collapsed={collapsed()} dragging={dragging()} onSubmit={(event) => event.preventDefault()}
+      onDragOver={(event) => {
+        if (!event.dataTransfer?.types.includes("Files")) return
+        event.preventDefault()
+        setDragging(!props.disabled && !collapsed())
+      }}
+      onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false) }}
+      onDrop={(event) => {
+        setDragging(false)
+        if (!event.defaultPrevented && event.dataTransfer) receiveFiles(event.dataTransfer, event)
+      }}
+      tray={tray()}
+      fieldRef={(element) => { inputWrap = element }} accessories={<Show when={!props.allowEmpty}><PendingTray /></Show>} field={field()} landing={props.allowEmpty} actions={
         <div class="composer__actions">
-          <Show when={sessionTarget()} fallback={<><button type="button" class="composer__attach" aria-label="Attach files" aria-description="Attaches files chosen in this browser (up to 20 MiB per file, 40 MiB total). Host filesystem paths are not read by the browser." disabled={props.disabled || reading() > 0} onClick={() => fileInput?.click()} data-tooltip="Attach files"><Icon name="paperclip" size={16} /></button>
+          <Show when={sessionTarget()} fallback={<><button type="button" class="composer__attach" aria-label="Attach files" aria-description="Attaches files chosen in this browser (up to 20 MiB per file, 40 MiB total). Host filesystem paths are not read by the browser." disabled={props.disabled || reading()} onClick={() => fileInput?.click()} data-tooltip="Attach files"><Icon name="paperclip" size={16} /></button>
           <button ref={pathPickerTrigger} type="button" class="composer__browse-path" aria-label="Browse machine files or folders" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => setPathPickerOpen(true)} data-tooltip="Browse files & folders"><Icon name="folder" size={16} /></button></>}>
-            <ComposerShortcuts screen={34} disabled={props.disabled || reading() > 0} attach={() => fileInput?.click()} />
+            <ComposerShortcuts screen={34} disabled={props.disabled || reading()} attach={() => fileInput?.click()} />
             {modelPicker()}
             <button type="button" class="composer__sessions" aria-label="Open sessions" data-tooltip="Open sessions" onClick={() => navigateWorkspace(4)}><Icon name="sessions" size={18} /></button>
             <ComposerShortcuts screen={37} meetingActive={props.meetingActive} />
@@ -981,29 +1083,9 @@ export function MiniComposer(props: {
           <Show when={props.voiceScope && sessionIDForTarget()}><VoiceControl sessionID={sessionIDForTarget()} owner={voiceOwner()} suspended={collapsed() || props.disabled} start={remote.store.startVoice} onStatus={setVoiceStatus} /></Show>
           <ComposerSubmit kind={interruptAction() ? "interrupt" : props.allowEmpty ? "new" : "send"} busy={interruptAction() ? props.interruptPending : undefined} description={!interruptAction() && props.sendDisabled ? props.sendDescription : undefined} disabled={props.disabled || (interruptAction() ? props.interruptPending : sendUnavailable())} onClick={() => { if (interruptAction()) props.onInterrupt?.(); else void send() }} />
         </div>
-      } feedback={<>
-      <p class="composer__attachment-disclosure visually-hidden">Device files only · browser cannot read host paths</p>
-      <Show when={voiceStatus()}>{status => <p class="field__hint composer__voice-status" data-state={status().error ? "error" : undefined} role="status">{status().text}</p>}</Show>
-      <Show when={props.interruptPending}><p class="field__hint" role="status">Interrupting…</p></Show>
-      <Show when={props.stopping}><p class="field__hint" role="status">Stopping the prompt you just sent…</p></Show>
-      <Show when={pendingSend()}>{item => <p class="field__hint" role="status">{item().requestedModel && item().phase === "preparing" ? `Preparing ${footerModelName(item().requestedModel, undefined)}${item().requestedModel?.variant ? ` · ${item().requestedModel?.variant}` : ""} · ` : ""}Sending {item().label}…</p>}</Show>
-      <Show when={!pendingSend() && modelPending()}><p class="field__hint composer__next-send" role="status">Next send: {modelText()}</p></Show>
-      <Show when={unresolved() === props.text}><p class="field__hint" role="status">{targetCatalog()?.status === "ready" || targetCatalog()?.commandStatus === "ready" && targetCatalog()?.commands.some(item => props.text.trim().split(/\s/, 1)[0] === `/${item.name}`) ? "Catalog updated. Send again to continue." : catalog()?.status === "loading" && catalog()?.commandStatus !== "error" ? "Checking slash commands… Draft not sent." : "Command not verified. Draft not sent."}</p></Show>
-      <Show when={heldSends().length > 0}><div class="composer__held-switches">
-        <For each={heldSends()}>{(item) => <div class="composer__held-switch">
-          <p class="field__hint" role="status">{item.state === "unknown" && item.phase !== "preparing" ? "Outcome unknown. Check the Session before retrying." : `${item.label} not sent.`} {item.detail}</p>
-          <span class="composer__held-preview">{typeof item.input.text === "string" && recordedPrompt(item.input.text).text || (typeof item.input.arguments === "string" ? item.input.arguments : item.label)}</span>
-          <button type="button" class="button button--secondary button--small" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => void remote.store.retryMutation(item.id)}>{item.phase === "evidence" ? "Recheck and retry prompt" : heldModelSwitch(item) ? "Retry model switch and send" : `Retry ${item.label.toLowerCase()}`}</button>
-          <button type="button" class="button button--ghost button--small" onClick={() => remote.store.dismissMutation(item.id)}>{item.phase === "evidence" ? "Dismiss prompt" : `Discard unsent ${item.label}`}</button>
-        </div>}</For>
-      </div></Show>
-      <Show when={attachmentError()}><p class="composer__attachment-error" role="alert">{attachmentError()}</p></Show>
-      <Show when={catalog()?.status === "unsupported"}><p class="field__hint composer__catalog-status" role="status">Update YCoding on the connected machine to load agents and models.</p></Show>
-      <Show when={modelChoice().warning}>{(warning) => <p class="field__hint composer__model-warning" role="status">{warning()}</p>}</Show>
-      <Show when={upload()}>{(value) => <div class="composer__upload" role="status"><span>Uploading {value().name} · {value().percent}%</span><progress aria-label={`Uploading ${value().name}`} value={value().percent} max="100" /><button type="button" onClick={() => remote.store.cancelUpload()}>Cancel upload</button></div>}</Show>
-      </>} controls={<ComposerToolbar compact={props.phoneSummary === true && phone()} secondary={<Show when={!collapsed() && props.onCycleApproval}>{(cycle) => <ComposerStatus onCycleApproval={cycle()} />}</Show>}>
+      } feedback={feedback()} controls={<ComposerToolbar secondary={<Show when={!collapsed() && props.onCycleApproval}>{(cycle) => <ComposerStatus onCycleApproval={cycle()} />}</Show>}>
         <Show when={sessionTarget()}><ComposerShortcuts screen={38} active={props.activeWorkspaceTool} browseDisabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} browse={trigger => { pathPickerTrigger = trigger; setPathPickerOpen(true) }} /></Show>
-        <Show when={catalog()?.commandStatus === "error" || catalog()?.status === "error" || catalog()?.status === "unsupported"}><button type="button" class="composer__catalog-retry" aria-label="Retry agent and model catalog" data-tooltip={catalog()?.message ?? "The command catalog could not be loaded."} disabled={props.disabled} onClick={() => { const target = catalogTarget(); if (target) void remote.store.loadCatalog(target, { refresh: true }) }}><Icon name="refresh" size={16} />Retry models</button></Show>
+        {retryCatalog()}
         <div class="composer__control-set">
           <Show when={!props.allowEmpty}><button type="button" class="composer__delivery-toggle" aria-label={delivery() === "steer" ? "Steer mode; switch to Queue" : "Queue mode; switch to Steer"} aria-pressed={delivery() === "queue"} onClick={() => setDelivery(delivery() === "steer" ? "queue" : "steer")}>{delivery()}</button></Show>
         <ComposerPicker label="Agent" icon="user" placeholder="Default agent" value={selectedAgent()} pending={agentPending()} options={primaryAgents().map((item) => ({ value: item.id, label: item.name, detail: item.description }))} disabled={props.disabled || targetCatalog()?.status !== "ready"} onChange={setAgent} />
@@ -1011,10 +1093,9 @@ export function MiniComposer(props: {
         <Show when={contextWindow()}><div class="composer__context"><button ref={contextTrigger} type="button" class="composer__context-trigger" classList={{ "companion-context-trigger": props.onOpenContext !== undefined }} aria-label={contextAccessible()} aria-controls="session-companion-panel" aria-expanded={props.companionContextOpen === true} onMouseEnter={() => { if (window.matchMedia("(hover: hover)").matches) showContext() }} onMouseLeave={queueContextClose} onFocus={showContext} onBlur={() => { if (!contextPinned()) queueContextClose() }} onClick={() => { closeContext(); props.onOpenContext?.() }} onKeyDown={(event) => { if (event.key === "Escape" && contextOpen() && !contextLeaving()) { event.preventDefault(); event.stopPropagation(); closeContext() } }}><span>ctx </span>{contextWindow()?.usedPercent}%</button><Show when={contextOpen()}><div class="composer__context-popover" classList={{ "composer__context-popover--leaving": contextLeaving() }} role="tooltip" aria-hidden={contextLeaving()} inert={contextLeaving()} onMouseEnter={contextClose.cancel} onMouseLeave={queueContextClose} onAnimationEnd={finishContext} onAnimationCancel={finishContext}><strong>Context window</strong><span>{contextLabel()}</span><span>{contextWindow()?.tokens}</span></div></Show></div></Show>
         <Show when={speed()}>{(value) => <span class="composer__speed" aria-label={`Generation speed ${value().label}: ${value().description}`}>{value().label}<Show when={value().trend}><span class="composer__speed-trend" aria-hidden="true"> {value().trend}</span></Show></span>}</Show>
         </div>
-        <Show when={!collapsed() && props.phoneSummary && phone()}><div class="composer__summary"><button ref={mobileTrigger} type="button" class="composer__mobile-trigger" classList={{ "composer__mobile-trigger--pending": agentPending() || modelPending() }} aria-label={`Agent and model: ${mobileLabel()}${contextWindow() ? `; ${contextAccessible()}` : ""}${speed() ? `; generation speed ${speed()!.label}; ${speed()!.description}` : ""}`} aria-description={agentPending() || modelPending() ? "applies with your next send" : undefined} aria-haspopup="dialog" aria-expanded={mobileOpen()} disabled={props.disabled || catalog()?.status !== "ready"} onClick={() => setMobileOpen(true)}><span class="composer__mobile-label" aria-hidden="true"><strong>{agentName()}</strong><span class="status-footer__bolt" data-tier={speedTier()}>ϟ</span>{modelText()}</span></button></div></Show>
         <Show when={props.footer}><div class="composer__footer-tail">{props.footer}</div></Show>
       </ComposerToolbar>} status={<Show when={sessionTarget()}><div class="composer__dock" aria-label="Composer dock">
-      <span class="composer__prediction-slot"><Show when={prediction() && !collapsed()}><button type="button" class="button button--ghost composer__use-prediction" onClick={usePrediction}>Use suggestion</button></Show></span>
+      <span class="composer__prediction-slot">{predictionAction()}</span>
       <Show when={collapsed() && props.onCycleApproval}>{(cycle) => <ComposerStatus onCycleApproval={cycle()} />}</Show>
       <button ref={dockToggle} type="button" class="button button--ghost composer__dock-toggle" aria-label={collapsed() ? "Show composer" : "Hide composer"} aria-expanded={!collapsed()} onClick={() => {
       const next = !collapsed()
@@ -1083,10 +1164,13 @@ const submitLabels = { send: "Send prompt", new: "New chat", interrupt: "Interru
 
 export function ComposerSubmit(props: { readonly kind: keyof typeof submitLabels; readonly disabled?: boolean; readonly busy?: boolean; readonly description?: string; readonly onClick: () => void }): JSX.Element {
   const label = () => props.kind === "interrupt" && props.busy ? "Interrupting the running step…" : submitLabels[props.kind]
-  return <button type="button" class={props.kind === "interrupt" ? "mini-composer__interrupt" : "mini-composer__send"} aria-label={label()} data-tooltip={props.kind === "interrupt" && props.busy ? "Interrupting…" : submitLabels[props.kind]} aria-busy={props.busy} aria-description={props.description} disabled={props.disabled} onClick={() => props.onClick()}><Icon name={props.kind === "interrupt" ? "stop" : "arrow-up"} size={16} /></button>
+  return <button type="button" class={props.kind === "interrupt" ? "mini-composer__interrupt" : "mini-composer__send"} aria-label={label()} data-tooltip={props.kind === "interrupt" && props.busy ? "Interrupting…" : submitLabels[props.kind]} aria-busy={props.busy} aria-description={props.description} disabled={props.disabled}
+    onPointerDown={event => {
+      if (props.kind === "send" && event.isPrimary && event.button === 0 && event.currentTarget.form?.querySelector(".composer__input:focus")) event.preventDefault()
+    }} onClick={() => props.onClick()}><Icon name={props.kind === "interrupt" ? "stop" : "arrow-up"} size={16} /></button>
 }
 
-export function Composer(props: { readonly footer?: JSX.Element; readonly glow?: boolean; readonly sessionID?: string; readonly activeWorkspaceTool?: number; readonly meetingActive?: boolean; readonly voiceScope?: string; readonly running: boolean; readonly canSend: boolean; readonly sendDisabled?: boolean; readonly metadataMount?: HTMLElement; readonly companionContextOpen?: boolean; readonly onOpenContext?: () => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void; readonly registerPaletteApproval?: (approve: ComposerApproval) => () => void }): JSX.Element {
+export function Composer(props: { readonly phone?: PhoneComposerOptions; readonly footer?: JSX.Element; readonly glow?: boolean; readonly sessionID?: string; readonly activeWorkspaceTool?: number; readonly meetingActive?: boolean; readonly voiceScope?: string; readonly running: boolean; readonly canSend: boolean; readonly sendDisabled?: boolean; readonly metadataMount?: HTMLElement; readonly companionContextOpen?: boolean; readonly onOpenContext?: () => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void; readonly registerPaletteApproval?: (approve: ComposerApproval) => () => void }): JSX.Element {
   const remote = useRemote()
   const [suggestion, setSuggestion] = createSignal<{ readonly hint?: string; readonly returnFocus: HTMLElement }>()
   const reachable = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
@@ -1099,7 +1183,7 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
   const evidence = useContext(EvidenceContext)
   let composerMount: HTMLDivElement | undefined
   const text = () => props.sessionID ? remote.state().drafts[props.sessionID] ?? "" : ""
-  const draftRevisions = createDraftRevisions()
+  const draftRevisions = useComposerMemory().revisions
   const toggleKeepAwake = async () => {
     const scope = remote.scope()
     if (!scope) throw new Error("Connect to a machine to keep it awake.")
@@ -1112,7 +1196,7 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
     if (release) onCleanup(release)
   })
   return <div class="mini-composer__mount" ref={composerMount}>
-    <MiniComposer phoneSummary activeWorkspaceTool={props.activeWorkspaceTool} meetingActive={props.meetingActive} footer={props.footer} glow={props.glow} voiceScope={props.voiceScope} registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) { draftRevisions.edit(props.sessionID); remote.store.setDraft(props.sessionID, value) } }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} onCycleApproval={() => { const sessionID = props.sessionID; const view = remote.state().view; if (sessionID && view?.autonomy) void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID) }} interruptPending={remote.state().mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === props.sessionID && entry.state === "sending")} onInterrupt={() => { if (props.sessionID) void remote.store.interrupt(props.sessionID) }} justSent={!!props.sessionID && remote.state().justSent?.[props.sessionID] !== undefined} stopping={!!props.sessionID && remote.state().justSent?.[props.sessionID]?.stop === true} onStopJustSent={() => remote.store.stopJustSent()} onSubmit={async (value) => {
+    <MiniComposer phone={props.phone} activeWorkspaceTool={props.activeWorkspaceTool} meetingActive={props.meetingActive} footer={props.footer} glow={props.glow} voiceScope={props.voiceScope} registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) { draftRevisions.edit(props.sessionID); remote.store.setDraft(props.sessionID, value) } }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} onCycleApproval={() => { const sessionID = props.sessionID; const view = remote.state().view; if (sessionID && view?.autonomy) void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID) }} interruptPending={remote.state().mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === props.sessionID && entry.state === "sending")} onInterrupt={() => { if (props.sessionID) void remote.store.interrupt(props.sessionID) }} justSent={!!props.sessionID && remote.state().justSent?.[props.sessionID] !== undefined} stopping={!!props.sessionID && remote.state().justSent?.[props.sessionID]?.stop === true} onStopJustSent={() => remote.store.stopJustSent()} onSubmit={async (value) => {
       const sessionID = props.sessionID
       const draft = text()
       if (!sessionID) return false
@@ -1129,8 +1213,11 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
       const sentChips = value.kind === "prompt" ? answerChips(submittedView) : []
       const promptID = sentChips.length > 0 ? `msg_${crypto.randomUUID().replaceAll("-", "")}` : undefined
       const submittedText = value.kind === "prompt" ? answerPrompt(submittedView, value.input.text) : ""
-      const dispatchGuard = (evidenceCurrent?: () => boolean) => sentChips.length === 0 ? evidenceCurrent
-        : () => (evidenceCurrent?.() ?? true) && answerTargetsCurrent(remote.state().view, sentChips)
+      const generated = value.kind === "prompt" && value.input.files?.some(file => file.uri.startsWith("ycoding-attachment://"))
+      const imageScope = generated ? imageDraftScope(remote.state()) : undefined
+      if (generated && !imageScope) return false
+      const dispatchGuard = (evidenceCurrent?: () => boolean) => sentChips.length === 0 && !generated ? evidenceCurrent
+        : () => (evidenceCurrent?.() ?? true) && (!generated || imageScope === imageDraftScope(remote.state())) && answerTargetsCurrent(remote.state().view, sentChips)
       if (promptID) holdReplySources(captureReplySources(promptID, submittedView, sentChips))
       const result = value.kind === "command" ? await remote.store.runCommand(value.input)
         : value.kind === "prompt" ? evidence?.attached().length

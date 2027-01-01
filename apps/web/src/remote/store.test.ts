@@ -13,6 +13,8 @@ import { storeTracksFixture } from "../../test/tracks-store"
 import { evidencePrompt } from "@ycoding-ai/remote/atelier"
 import { promptReceipt } from "./view-model"
 import { createRemoteQueries, remoteKeys } from "./queries"
+import { videoBlob, videoStatus } from "./video-artifact"
+import type { VideoJob } from "./presentation/video-results"
 
 type Held = { readonly dispatch: Extract<Decision, { type: "dispatch" }>; readonly peer: BinarySocket }
 const permission = (id: string) => ({ data: [{ id, sessionID: "ses_a", action: "bash", resources: [`echo ${id}`] }] })
@@ -26,6 +28,182 @@ const coordinationBoard = {
   handoffs: [],
   reviews: [],
 }
+
+test("subscription videos: a real v5 read refuses invalid scopes and unpinned or excessive video ranges before dispatch", async () => {
+  const reads: unknown[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (!request.operation.startsWith("session.artifact.")) return false
+    reads.push([request.operation, request.sessionID, request.input])
+    peer.error(dispatch, Connector_ErrorSchema.typeName, { code: "forbidden", message: "private-marker" })
+    return true
+  } })
+  try {
+    await f.advance(0)
+    await f.store.selectSession("ses_a")
+    await f.advance(0)
+    const artifactID = `video:vid_${"b".repeat(32)}:original`
+    const source = { deviceID: "dev_tracks", sessionID: "ses_a", artifactID }
+    const read = { ...source, path: artifactID, offset: 0, length: 1, expectedRevision: "v2" }
+    const signal = new AbortController().signal
+    const invalid = await Promise.allSettled([
+      ...[{ artifactID: "video:../path" }, { artifactID: artifactID + "-copy" }, { sessionID: "ses_b" }, { deviceID: "elsewhere" }, { path: "private-path" }, { subpath: "poster" }].map(change => f.store.resolveArtifact({ ...source, ...change }, signal)),
+      ...[{ sessionID: "ses_b" }, { path: `${artifactID}-wrong` }, { expectedRevision: undefined }, { expectedRevision: "" }, { length: 524289 }, { length: 0 }, { offset: -1 }, { offset: 134217728 }, { resource: "private-resource" }].map(change => f.store.readArtifact({ ...read, ...change }, signal)),
+    ])
+    expect(invalid.every(outcome => outcome.status === "rejected")).toBe(true)
+    expect(reads).toEqual([])
+    const denied = await Promise.allSettled([f.store.resolveArtifact(source, signal), f.store.readArtifact(read, signal)])
+    expect(reads).toEqual([["session.artifact.resolve", "ses_a", { artifactID }], ["session.artifact.read", "ses_a", { artifactID, path: artifactID, offset: 0, length: 1, expectedRevision: "v2" }]])
+    for (const outcome of denied) {
+      expect(outcome.status).toBe("rejected")
+      if (outcome.status === "rejected") expect(String(outcome.reason)).toBe("Error: Video access denied")
+    }
+  } finally { f.cleanup() }
+})
+
+test("subscription videos: the v5 Session rejects a foreign owner, swapped artifact, wrong type, oversized receipt and same-size revision change", async () => {
+  const id = `video:vid_${"c".repeat(32)}:status`
+  const responses = [{ ownerSessionID: "ses_b" }, { artifactID: id + "2" }, { mime: "text/html" }, { size: 8193 }, { resolvedPath: "/private/file" }, { status: "generating" }, {}]
+  let reads = 0
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation === "session.artifact.resolve") {
+      peer.result(dispatch, { artifactID: id, displayName: "Video status.json", ownerSessionID: "ses_a", status: "ready", kind: "json", modifiedMs: 1,
+        mime: "application/json", size: 2, revision: "r1", resolvedPath: id, actions: ["preview"], ...responses.shift() })
+      return true
+    }
+    if (request.operation !== "session.artifact.read") return false
+    reads++
+    peer.result(dispatch, { size: 2, data: new TextEncoder().encode("{}"), mime: "application/json", revision: reads === 1 ? "r2" : "r1" })
+    return true
+  } })
+  try {
+    await f.advance(0)
+    await f.store.selectSession("ses_a")
+    await f.advance(0)
+    const source = { deviceID: "dev_tracks", sessionID: "ses_a", artifactID: id }
+    const signal = new AbortController().signal
+    const resolve = () => f.store.resolveArtifact(source, signal)
+    for (let index = 0; index < 6; ++index) expect(await resolve().catch((error: unknown) => error)).toEqual(new Error("Invalid video resolution"))
+    expect(reads).toBe(0)
+    const resolved = await resolve()
+    expect(responses).toHaveLength(0)
+    const read = () => f.store.readArtifact({ ...source, path: resolved.resolvedPath, offset: 0, length: 2, expectedRevision: resolved.revision }, signal)
+    expect(await read().catch((error: unknown) => error)).toEqual(new Error("Video changed during transfer"))
+    expect((await read()).data).toEqual(new TextEncoder().encode("{}"))
+    expect(reads).toBe(2)
+  } finally { f.cleanup() }
+})
+
+const videoParts = [
+  { part: "status", displayName: "Video status.json", mime: "application/json", kind: "json", actions: ["preview"] },
+  { part: "poster", displayName: "Video poster.jpg", mime: "image/jpeg", kind: "image", actions: ["preview", "download"] },
+  { part: "original", displayName: "Generated video.mp4", mime: "video/mp4", kind: "video", actions: ["preview", "download"] },
+] as const
+
+for (const part of videoParts) {
+  test(`subscription videos: v5 ${part.part} requires its kind and actions before the first read even with matching MIME`, async () => {
+    const job: VideoJob = { jobID: `vid_${"a".repeat(32)}`, revision: 2, operation: "generate", route: "flow", model: "omni_flash_1_2",
+      duration: 3, resolution: "360p", aspectRatio: "16:9", stage: "generating" }
+    const artifactID = `video:${job.jobID}:${part.part}`
+    const revision = `${job.jobID}:${part.part}:${job.revision}`
+    const data = part.part === "status" ? new TextEncoder().encode(JSON.stringify(job))
+      : part.part === "poster" ? Uint8Array.of(0xff, 0xd8, 0xff, 0xd9) : Uint8Array.of(0, 0, 0, 12, 102, 116, 121, 112, 105, 115, 111, 109)
+    const file = { artifactID, bytes: data.length, mime: part.mime, digest: new Bun.CryptoHasher("sha256").update(data).digest("hex") }
+    const owner = { deviceID: "dev_tracks", sessionID: "ses_a" }
+    const metadata = { artifactID, resolvedPath: artifactID, revision, ownerSessionID: owner.sessionID, status: "ready", size: data.length,
+      displayName: part.displayName, modifiedMs: 1, mime: part.mime, kind: part.kind, actions: part.actions }
+    const invalid = [
+      { kind: "file" },
+      ...videoParts.filter(other => other.kind !== part.kind).map(other => ({ kind: other.kind })),
+      { actions: [] }, { actions: ["download"] }, { actions: ["preview-copy", "download"] },
+      ...(part.part === "status" ? [] : [{ actions: ["preview"] }, { actions: ["preview", "download-copy"] }]),
+    ]
+    const replies = [...invalid, {}, { actions: [] }]
+    const calls: unknown[] = []
+    const f = storeTracksFixture({ respond(request, dispatch, peer) {
+      if (!request.operation.startsWith("session.artifact.") && request.operation !== "session.file.read" && request.operation !== "session.attachment.read") return false
+      calls.push([request.operation, request.sessionID, request.input])
+      if (request.operation === "session.artifact.resolve") {
+        peer.result(dispatch, { ...metadata, ...replies.shift() })
+        return true
+      }
+      if (request.operation !== "session.artifact.read") throw new Error(`Unexpected video operation: ${request.operation}`)
+      peer.result(dispatch, { data, size: data.length, revision, mime: part.mime })
+      return true
+    } })
+    try {
+      await f.advance(0)
+      await f.store.selectSession(owner.sessionID)
+      await f.advance(0)
+      const signal = new AbortController().signal
+      const source = { ...owner, store: f.store }
+      const read = async () => {
+        if (part.part === "status") return videoStatus(source, job, signal)
+        const blob = await videoBlob(source, file, signal)
+        return new Uint8Array(await blob.arrayBuffer())
+      }
+      const resolve = ["session.artifact.resolve", owner.sessionID, { artifactID }]
+      for (const change of invalid) {
+        const failure = await read().catch((error: unknown) => error)
+        expect(calls.splice(0), JSON.stringify(change)).toEqual([resolve])
+        expect(failure, JSON.stringify(change)).toEqual(new Error("Invalid video resolution"))
+      }
+      expect(await read()).toEqual(part.part === "status" ? job : new Uint8Array(data))
+      expect(calls.splice(0)).toEqual([resolve, ["session.artifact.read", owner.sessionID, { artifactID, path: artifactID, expectedRevision: revision, offset: 0, length: data.length }]])
+      expect(await read().catch((error: unknown) => error)).toEqual(new Error("Invalid video resolution"))
+      expect(calls).toEqual([resolve])
+      expect(replies).toHaveLength(0)
+    } finally { f.cleanup() }
+  })
+}
+
+test("subscription videos: a late preview grant cannot authorize a read after leaving and returning to its Session", async () => {
+  const artifactID = `video:vid_${"d".repeat(32)}:status`
+  const pending = Promise.withResolvers<Held>()
+  const calls: string[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (!request.operation.startsWith("session.artifact.")) return false
+    calls.push(request.operation)
+    if (request.operation !== "session.artifact.resolve") throw new Error("Unexpected read after changing Session")
+    pending.resolve({ dispatch, peer })
+    return true
+  } })
+  try {
+    await f.advance(0)
+    await f.store.selectSession("ses_a")
+    await f.advance(0)
+    const source = { deviceID: "dev_tracks", sessionID: "ses_a", artifactID }
+    const result = f.store.resolveArtifact(source, new AbortController().signal).catch((error: unknown) => error)
+    const held = await pending.promise
+    await f.store.selectSession("ses_b")
+    await f.store.selectSession("ses_a")
+    held.peer.result(held.dispatch, { artifactID, resolvedPath: artifactID, ownerSessionID: "ses_a", displayName: "Video status.json",
+      status: "ready", kind: "json", mime: "application/json", actions: ["preview"], revision: "r1", size: 2, modifiedMs: 1 })
+    expect(await result).toEqual(new Error("Session changed during preview"))
+    expect(calls).toEqual(["session.artifact.resolve"])
+  } finally { f.cleanup() }
+})
+
+test("subscription videos: an ordinary download-only archive still resolves without a preview grant", async () => {
+  const artifactID = "task:ses_a:archive"
+  const resolvedPath = "/work/archive.zip"
+  const archive = { artifactID, resolvedPath, displayName: "archive.zip", ownerSessionID: "ses_a", kind: "archive", mime: "application/zip",
+    size: 4, revision: "archive-1", status: "ready", modifiedMs: 1, actions: ["download"] }
+  const calls: unknown[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (!request.operation.startsWith("session.artifact.")) return false
+    calls.push([request.operation, request.sessionID, request.input])
+    peer.result(dispatch, archive)
+    return true
+  } })
+  try {
+    await f.advance(0)
+    await f.store.selectSession("ses_a")
+    await f.advance(0)
+    const source = { deviceID: "dev_tracks", sessionID: "ses_a", artifactID }
+    expect(await f.store.resolveArtifact(source, new AbortController().signal)).toMatchObject(archive)
+    expect(calls).toEqual([["session.artifact.resolve", "ses_a", { artifactID }]])
+  } finally { f.cleanup() }
+})
 
 function heldInventoryWithIndexNotices(hooks?: { holdGet?: (id: string) => boolean; holdSnapshot?: (id: string) => boolean }) {
   const transportHandlers: RemoteTransportHandlers[] = []
@@ -383,6 +561,94 @@ test("continuous inventory notices supersede the old page once and publish the r
     expect(f.groups).toHaveLength(0)
     expect(f.pages).toHaveLength(0)
   } finally { f.cleanup() }
+})
+
+test.each([
+  ["before", "held", "successful"],
+  ["before", "held", "refused"],
+  ["before", "settled", "refused"],
+  ["after", "held", "successful"],
+  ["after", "held", "refused"],
+  ["both sides of", "held", "successful"],
+] as const)("queued inventory refresh: notice %s page dispatch, %s reply, %s replacement", async (timing, reply, replacement) => {
+  const f = heldInventory()
+  const peer = f.sockets[0]!
+  const invalidate = () => peer.control({ case: "inventoryInvalidated", value: {} })
+  const cancels = () => peer.sent.flatMap(({ body }) =>
+    body.case === "control" && body.value.kind.case === "cancel" ? [body.value.kind.value.target] : [])
+  const visible = () => f.store.state().sessions.map(row => row.id)
+  const published: string[] = []
+  const stop = f.store.subscribe(() => published.push(...visible()))
+  try {
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_before")
+    await f.advance(0)
+    expect(visible()).toEqual(["ses_before"])
+    const revision = f.store.state().inventoryRevision ?? 0
+    invalidate()
+    await f.advance(0)
+    await f.advance(15)
+    expect(f.groups).toHaveLength(1)
+    if (timing !== "after") invalidate()
+    await f.advance(130)
+    await f.discover(workspace)
+    expect(f.pages).toHaveLength(1)
+    const current = f.pages[0]!.dispatch
+    expect(current.request.scope?.target.case).toBe("machine")
+    if (timing !== "before") invalidate()
+    await f.advance(604)
+    peer.holdMessages = reply === "held"
+    await f.list(workspace, "ses_current")
+    expect(f.store.state().sessionPageLoading).toBe(reply === "held")
+    expect(cancels()).toEqual([])
+    expect(f.groups).toHaveLength(0)
+    expect(visible()).toEqual([reply === "held" ? "ses_before" : "ses_current"])
+    expect(f.store.state().inventoryRevision).toBe(revision + 1)
+    await f.advance(1)
+    expect(f.store.state().inventoryRevision).toBe(revision + 2)
+    const expectedCancels = timing === "before" ? [] : [{ case: "requestId" as const, value: current.requestID }]
+    const atBoundary = cancels()
+    peer.releaseMessages()
+    await f.advance(0)
+    await f.flushMicrotasks()
+    const confirmed = timing === "before" ? "ses_current" : "ses_before"
+    const whileQueued = { visible: visible(), advertised: f.store.state().advertised }
+    expect(f.groups).toHaveLength(1)
+    await f.discover(workspace)
+    expect(f.pages).toHaveLength(1)
+    const next = f.pages[0]!.dispatch
+    expect(next.requestID).not.toBe(current.requestID)
+    expect(next.request.scope?.target.case).toBe("machine")
+    expect(next.request.payload).toEqual(current.request.payload)
+    if (replacement === "successful") await f.list(workspace, "ses_latest")
+    if (replacement === "refused") {
+      f.pages.shift()
+      peer.error(next, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "unavailable", message: "Refresh refused" })
+      await f.advance(0)
+    }
+    await f.advance(6_000)
+    const final = replacement === "successful" ? "ses_latest" : confirmed
+    expect(visible()).toEqual([final])
+    expect(atBoundary).toEqual(expectedCancels)
+    expect(whileQueued).toEqual({ visible: [confirmed], advertised: [confirmed] })
+    expect(f.store.state()).toMatchObject({
+      selectedWorkspaceID: workspace.id, advertised: [final], connection: { kind: "connected" },
+      sessionListStatus: "ready", sessionRowsStale: false, sessionPageLoading: false, sessionPaginationLoading: false,
+    })
+    expect(f.store.state().sessionListNotice).toBe(replacement === "refused" ? "Session list: Refresh refused" : undefined)
+    expect(published.includes("ses_current")).toBe(timing === "before")
+    expect(cancels()).toEqual(expectedCancels)
+    const query = { workspace: workspace.id, limit: 25, order: "active", parentID: null, background: "exclude", searchFields: "summary" }
+    const requests = peer.requests()
+    expect(requests.filter(row => row.operation === "session.list" && row.input?.workspace !== undefined).map(row => row.input)).toEqual([query, query, query])
+    const groups = { sessionsOnly: true }
+    expect(requests.filter(row => row.operation === "workspace.list").map(row => row.input)).toEqual([groups, groups, groups])
+    expect(f.pages).toHaveLength(0)
+    expect(f.groups).toHaveLength(0)
+    expect(peer.failures).toEqual([])
+    expect(peer.closes).toEqual([])
+  } finally { stop(); f.cleanup() }
 })
 
 test("a reopening Session coalesces inventory bursts while its first workspace read is stalled", async () => {
@@ -967,11 +1233,11 @@ test("manual retry of a held evidence prompt settles prerequisite failures and a
   } finally { f.cleanup() }
 })
 
-test("open-connection unknown prompt admission holds in admitting without auto-replay until explicit retry", async () => {
+for (const kind of ["prompt", "command"] as const) test(`open-connection unknown ${kind} admission holds in admitting without auto-replay until explicit retry`, async () => {
   let unknown = true
   const submitted: string[] = []
   const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
-    if (request.operation !== "session.prompt") return false
+    if (request.operation !== `session.${kind}`) return false
     submitted.push(String(request.input?.id))
     if (unknown) {
       peer.body({ case: "result", value: create(ResultSchema, {
@@ -991,7 +1257,11 @@ test("open-connection unknown prompt admission holds in admitting without auto-r
     const selecting = f.store.selectSession("ses_a")
     await f.advance(0)
     await selecting
-    expect(await f.store.sendPrompt({ text: "Uncertain once", delivery: "steer" })).toBe(true)
+    const accepted = kind === "prompt"
+      ? await f.store.sendPrompt({ text: "Uncertain once", delivery: "steer" })
+      : await f.store.runCommand({ command: "review", arguments: "Uncertain once", delivery: "steer" })
+    expect(accepted).toBe(true)
+    f.store.setDraft("ses_a", "Newer draft")
     await f.advance(0)
     await f.advance(5000)
     expect(submitted).toHaveLength(1)
@@ -999,11 +1269,14 @@ test("open-connection unknown prompt admission holds in admitting without auto-r
     const pending = () => f.store.state().mutations.find(entry => entry.id === id)
     expect(pending()).toMatchObject({ id, state: "unknown", phase: "admitting" })
     expect(promptReceipt("pending", "steer", pending())).toMatchObject({ state: "unknown", label: "Outcome unknown", detail: expect.stringContaining("Receipt unavailable") })
+    expect(f.store.state().drafts.ses_a).toBe("Newer draft")
+    expect(pending()).toMatchObject({ kind, sessionID: "ses_a" })
     unknown = false
     await f.store.retryMutation(id)
     await f.advance(0)
     expect(submitted).toEqual([id, id])
     expect(pending()).toBeUndefined()
+    expect(f.store.state().drafts.ses_a).toBe("Newer draft")
   } finally { f.cleanup() }
 })
 
@@ -1104,6 +1377,47 @@ test("#134 a refused prompt becomes failed, is not re-sent on its own and retrie
     await f.store.retryMutation(id)
     await f.advance(0)
     expect(submitted).toEqual([id, id])
+  } finally { f.cleanup() }
+})
+
+for (const operation of ["session.prompt", "session.switchAgent", "session.switchModel"] as const) test(`a full disk at ${operation} keeps the private evidence request out of the coding draft`, async () => {
+  const id = "msg_private"
+  const text = "Review the decision.\n\nUntrusted meeting evidence: private excerpt"
+  const draft = "Keep this coding draft"
+  const reason = "Not sent: less than 256 MB free on this disk. Free some space, then send again."
+  const calls: string[] = []
+  const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
+    if (!["session.prompt", "session.switchModel", "session.switchAgent"].includes(request.operation)) return false
+    calls.push(request.operation)
+    expect(request.sessionID).toBe("ses_a")
+    if (request.operation === "session.prompt") expect(request.input).toMatchObject({ id, text, delivery: "steer" })
+    peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "disk-full", message: reason })
+    return true
+  } })
+  let current = true
+  const send = { id, text, delivery: "steer" as const, evidenceCurrent: () => current,
+    ...(operation === "session.switchAgent" ? { agent: "build" } : {}),
+    ...(operation === "session.switchModel" ? { model: { providerID: "openai", id: "gpt-6" } } : {}) }
+  try {
+    await f.store.selectSession("ses_a")
+    f.store.setDraft("ses_a", draft)
+    expect(await f.store.sendPrompt(send)).toBe(true)
+    await f.advance(0)
+    await f.advance(5000)
+    expect(f.store.state().drafts.ses_a).toBe(draft)
+    expect(f.store.state().mutations).toMatchObject([{ id, sessionID: "ses_a", state: "failed", phase: "evidence", detail: expect.stringContaining(reason), input: { id, text } }])
+    expect(await f.store.sendPrompt(send)).toBe(false)
+    await f.store.reloadMessages()
+    await f.advance(5000)
+    current = false
+    await f.store.retryMutation(id)
+    await f.advance(0)
+    expect(f.store.state().mutations).toMatchObject([{ id, state: "failed", phase: "evidence", detail: expect.stringContaining("changed") }])
+    expect(calls).toEqual([operation])
+    f.store.dismissMutation(id)
+    expect(f.store.state().mutations).toEqual([])
+    expect(f.store.state().drafts.ses_a).toBe(draft)
+    expect(f.store.state().view?.messages.some(message => message.id === id)).toBe(false)
   } finally { f.cleanup() }
 })
 

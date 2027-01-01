@@ -118,11 +118,10 @@ impl ProviderConfiguration {
     pub fn validate(&self) -> Result<(), WriteError> {
         self.family()?;
         identifier(&self.provider_id, 128)?;
-        if self
-            .provider_id
-            .as_str()
-            .is_some_and(ycoding_schema::provider::is_retired)
-        {
+        if self.provider_id.as_str().is_some_and(|id| {
+            ycoding_schema::provider::is_retired(id)
+                || id == crate::tools::builtin::antigravity::PROVIDER_ID
+        }) {
             return Err(WriteError::InvalidConfig);
         }
         let Endpoint::OpenAi { base_url: base, .. } = &self.endpoint;

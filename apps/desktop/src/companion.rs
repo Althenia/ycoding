@@ -1414,6 +1414,7 @@ mod tests {
         };
         let mut snapshot = Snapshot::new(owner.clone());
         let child = |id: &str| crate::workspace::Child {
+            run: None,
             session_id: id.into(),
             title: "Same name".into(),
             status: "running".into(),
@@ -1576,6 +1577,7 @@ mod tests {
         let mut snapshot = Snapshot::new(owner.clone());
         snapshot.activity = Read::Ready(Activity {
             children: vec![crate::workspace::Child {
+                run: None,
                 session_id: "ses_active".into(),
                 title: "Active child".into(),
                 status: "running".into(),

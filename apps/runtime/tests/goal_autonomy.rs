@@ -480,6 +480,11 @@ fn desktop_generated_goal_replaces_the_retained_goal_without_chat() {
         Ok("goal-journey"),
         "manual only: set YCODING_TEST_FOREGROUND=goal-journey to allow foreground AppKit sheets"
     );
+    assert_eq!(
+        std::env::var("YCODING_TEST_ISOLATED_MACOS").as_deref(),
+        Ok("1"),
+        "Native sheets require an isolated Mac test session"
+    );
     let binary = std::env::var_os("YCODING_TEST_GOAL_DESKTOP").expect("visual_scene binary");
     production_owner::run(move |host| {
         Box::pin(async move {

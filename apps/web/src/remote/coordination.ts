@@ -513,7 +513,11 @@ export function projectDelivery(input: {
   readonly sessionID: string | undefined
   readonly kind: ExternalKind | undefined
 }) {
-  const masters = input.groups === undefined ? undefined : new Set(input.groups.map((group) => group.detail.master.sessionID))
+  if (input.groups === undefined) {
+    const allowed = (filter: NotificationFilter) => externalDelivery(filter, undefined, input.sessionID, input.kind)
+    return allowed(input.fallback) && Object.values(input.projects).every(allowed)
+  }
+  const masters = new Set(input.groups.map((group) => group.detail.master.sessionID))
   const lineage = input.sessionID === undefined ? [] : [input.sessionID]
   while (lineage.length > 0 && lineage.length < 16 && !projectOf(input.groups, lineage[lineage.length - 1]!)) {
     const parent = input.parentOf(lineage[lineage.length - 1]!)
@@ -580,6 +584,7 @@ export const emptySwarmLedger: SwarmLedger = { sessions: {}, executing: [], fail
 
 const swarmTaskState: Readonly<Record<string, SwarmState | undefined>> = {
   launched: "starting", started: "running", supervising: "supervising", question_asked: "waiting", question_answered: "running", question_timed_out: "running",
+  paused: "paused", unpaused: "running",
   cancel_requested: "cancelling", cancelled: "cancelled", completed: "completed", failed: "failed", lost: "lost", resumed: "running",
 }
 
@@ -644,6 +649,8 @@ function reduceSwarm(ledger: SwarmLedger, event: unknown): SwarmLedger {
     case "session.task.updated": {
       if (session === undefined || !record(data.change) || typeof data.change.type !== "string") return ledger
       const change = data.change
+      if ((change.type === "paused" || change.type === "unpaused") && event.durable !== undefined &&
+        (!record(event.durable) || event.durable.version !== 2)) return ledger
       const previous = ledger.tasks[session]
       if (change.type === "launched") {
         if (typeof change.parentID !== "string" || typeof change.description !== "string") return ledger
@@ -702,7 +709,9 @@ export function swarmExecution(ledger: SwarmLedger, masterSessionID: string, boa
     const members: SwarmMember[] = board.nodes.map((node) => {
       const task = ledger.tasks[node.sessionID]
       const pending = (ledger.pending[node.sessionID]?.length ?? 0) > 0
-      const state = pending ? "waiting" : ledger.taskEvents[node.sessionID] ?? task?.state ?? (ledger.stateEvents.includes(node.sessionID) ? sessionStateFromLedger(ledger, node.sessionID) : ledger.pendingEvents.includes(node.sessionID) && node.state === "waiting" ? "idle" : node.state)
+      const reported = ledger.taskEvents[node.sessionID] ?? task?.state
+      const state = (reported ?? node.state) === "paused" ? "paused" : pending ? "waiting" : reported ??
+        (ledger.stateEvents.includes(node.sessionID) ? sessionStateFromLedger(ledger, node.sessionID) : ledger.pendingEvents.includes(node.sessionID) && node.state === "waiting" ? "idle" : node.state)
       const parentID = node.role === "member" && node.sessionID in owners ? owners[node.sessionID] ?? masterSessionID : node.parentSessionID
       return { id: node.sessionID, ...(parentID === undefined ? {} : { parentID }), role: node.role, title: ledger.sessions[node.sessionID]?.title ?? node.title, state, ...(node.agentID === undefined ? {} : { agent: node.agentID }) }
     })

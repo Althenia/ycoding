@@ -316,6 +316,7 @@ describe("meeting experience model (23–27, 42, 47)", () => {
 
     const emptyWithNotes = renderToString(() => (
       <MeetingEmptyState
+        ended
         elapsedMs={4000}
         notes={writeWireMessage(MeetingIntelligenceSchema, {
           meeting_id: "meeting_quiet",

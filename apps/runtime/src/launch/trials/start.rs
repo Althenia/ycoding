@@ -1,5 +1,6 @@
 use super::super::{
-    BUNDLED_MODELS, PoolGuard, Storage, select_storage, shutdown_signals, validate_target,
+    BUNDLED_MODELS, PoolGuard, StopReason, Storage, select_storage, shutdown_signals,
+    validate_target,
 };
 use crate::{
     ids,
@@ -199,7 +200,7 @@ fn execute(
     let cancellation = Cancellation::default();
     let token = cancellation.clone();
     runtime.block_on(async {
-        let mut signals = shutdown_signals().map_err(|_| Stop::Storage)?;
+        let mut signals = shutdown_signals(StopReason::new()).map_err(|_| Stop::Storage)?;
         let job = composed.clone();
         let queued = Instant::now();
         let work = pool

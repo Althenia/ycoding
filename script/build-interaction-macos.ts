@@ -20,7 +20,7 @@ function run(command: string[]) {
   throw new Error(`${path.basename(command[0])} exited ${result.exitCode}`)
 }
 
-export async function buildInteractionMacOS(application: string, arch = process.arch, testApproval = false) {
+export async function compileInteractionMacOS(application: string, arch = process.arch, testApproval = false) {
   if (process.platform !== "darwin" || (arch !== "arm64" && arch !== "x64")) throw new Error("A supported macOS host is required")
   if (!path.isAbsolute(application) || path.basename(application) !== interactionApplication.name) {
     throw new Error(`Supply a new absolute ${interactionApplication.name} path`)
@@ -62,6 +62,10 @@ export async function buildInteractionMacOS(application: string, arch = process.
 <key>ProcessType</key><string>Interactive</string>
 </dict></plist>
 `)
+}
+
+export async function buildInteractionMacOS(application: string, arch = process.arch, testApproval = false) {
+  await compileInteractionMacOS(application, arch, testApproval)
   run(["/bin/sh", signing, "sign", "interaction", application])
   return application
 }

@@ -1286,8 +1286,7 @@ async fn coordination_instruction_source_retains_initial_system_when_project_cei
     store.shutdown().unwrap();
 }
 
-const NATIVE_SNAPSHOT_PROVIDERS: &[&str] =
-    &["antigravity:Antigravity", "google:Google", "grok:Grok"];
+const NATIVE_SNAPSHOT_PROVIDERS: &[&str] = &["google:Google", "grok:Grok"];
 
 const NATIVE_ENTRYPOINTS: &[&str] = &["@ai-sdk/google", "@ycoding-ai/ai/providers/google"];
 
@@ -1369,7 +1368,6 @@ fn tool() -> ToolDefinition {
 
 #[test]
 fn every_enabled_catalog_variant_preserves_ordered_context_through_a_recovery_and_followup() {
-    use ycoding_ai::{auth::Credential, google_interactions};
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -1395,21 +1393,8 @@ fn every_enabled_catalog_variant_preserves_ordered_context_through_a_recovery_an
                 std::iter::once(None).chain(info.variants.iter().map(|item| Some(&item.id)))
             {
                 let resolved = model::with_variant(projected.clone(), variant).unwrap();
-                let mut models = if provider.0.as_str() == Some("antigravity") {
-                    vec![
-                        google_interactions::route(google_interactions::Config {
-                            access_token: Credential::value("synthetic"),
-                            identity: google_interactions::Identity {
-                                user_agent: "test".into(),
-                                google_api_client: "test".into(),
-                            },
-                            defaults: Default::default(),
-                        })
-                        .model(resolved.model_id.clone()),
-                    ]
-                } else {
-                    vec![model::from_catalog_model(&resolved, Some(&api_key)).unwrap()]
-                };
+                let mut models =
+                    vec![model::from_catalog_model(&resolved, Some(&api_key)).unwrap()];
                 if provider.0.as_str() == Some("openai") {
                     models.push(model::from_catalog_model(&resolved, Some(&oauth)).unwrap());
                 }
@@ -1551,6 +1536,12 @@ async fn test_039_derived_catalog_manifest_covers_entrypoints_variants_and_profi
     let mut metadata_only = BTreeSet::new();
     for record in &catalog.providers {
         let id = record.provider.id.0.to_utf8().unwrap();
+        if id == "antigravity" {
+            assert_eq!(record.provider.package.as_str(), Some("antigravity-acp"));
+            assert!(record.models.is_empty());
+            assert!(record.provider.integration_id.is_none());
+            continue;
+        }
         let family = match model::family(&record.provider.package) {
             Ok(family) => family,
             Err(model::Error::UnsupportedPackage) => {

@@ -66,14 +66,17 @@ test("the Side chats page lists the parent, each thread's reply field and Open t
   for (const text of ["Release planning", "Parent conversation", "Why this order?", 'name="reply"', "Open thread"]) expect(html).toContain(text)
 })
 
-test("screens 73, 74 and 112 are drawn as pages of their own", async () => {
+test("screens 73, 74 and 112 and missing prerequisites for 79 and 116 have their own pages", async () => {
   const source = await shell()
   expect(source).toContain('if (screen === 73) return { screen: 73, group: "Session tools" }')
   expect(source).toContain('if (screen === 74) return { screen: 74, group: "Session tools" }')
-  expect(source).toContain('if (screen === 112) return { screen: 112, group: "Audio & access" }')
+  expect(source).toContain('if (screen === 112 || screen === 116) return { screen, group: "Audio & access" }')
+  expect(source).toContain('if (screen === 78 || screen === 79) return { screen, group: "Session tools" }')
   expect(source).toMatch(/<Show when=\{spec\(\)\.screen === 73\}>\s*<ManageSessionScreen/)
   expect(source).toMatch(/<Show when=\{spec\(\)\.screen === 74\}>\s*<SideChatsPage/)
   expect(source).toMatch(/<Show when=\{spec\(\)\.screen === 112\}>\s*<VoiceConversationHost/)
+  expect(source).toMatch(/<Show when=\{spec\(\)\.screen === 116\}>\s*<ManualTakeoverPage/)
+  expect(source).toMatch(/<Show when=\{spec\(\)\.screen === 79\}>\s*<ToolDetailsPage/)
   expect(source).not.toContain("if (screen === 112) { openVoiceConversation(); return }")
   expect(source).not.toContain("if (event.detail === 112) openVoiceConversation()")
   expect(source).toContain('if (screen === 4 || screen === 71) return "/remote/sessions"')

@@ -150,7 +150,7 @@ test("worker follows the paired service on reconnect and never restores a reject
       const socket = sockets.at(-1)
       if (opened) socket.dispatchEvent(new Event("open"))
       socket.close(code)
-      expect(await local("status", "popup.html")).toEqual({ ok: true, status, authorized: false, active: [] })
+      expect(await local("status", "popup.html")).toEqual({ ok: true, status, authorized: false, downloadsGranted: false, active: [] })
       expect(scheduled.size).toBe(0)
     }
     expect(await connect("popup.html")).toEqual({ ok: true, status: "enrolling" })
@@ -162,7 +162,7 @@ test("worker follows the paired service on reconnect and never restores a reject
     socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "authenticated", version: 3, credential }) }))
     await tick()
     expect(stored.connection).toEqual({ address: service.address, serviceChannel: service.channel, profileID: service.profileID, credential })
-    expect(await local("status", "popup.html")).toEqual({ ok: true, status: "connected", authorized: true, active: [] })
+    expect(await local("status", "popup.html")).toEqual({ ok: true, status: "connected", authorized: true, downloadsGranted: false, active: [] })
     expect(await connect("popup.html")).toEqual({ ok: false, code: "invalid" })
   } finally {
     sockets.at(-1)?.close(4401)

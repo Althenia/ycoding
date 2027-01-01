@@ -63,7 +63,8 @@ describe("public docs allowlist", () => {
   test("documents selectable providers without advertising retired providers for new work", () => {
     const section = findDocPage("configuration/providers")?.sections.find((section) => section.heading === "Provider choices")
     const text = section?.blocks.flatMap((block) => block.kind === "paragraph" ? [block.text] : []).join(" ") ?? ""
-    expect(text).toContain("OpenAI, Claude, OpenRouter, and Custom OpenAI-compatible Endpoint in that order")
+    expect(text).toContain("OpenAI, Claude, OpenRouter, Grok, and Custom OpenAI-compatible Endpoint in that order")
+    for (const term of ["Subscription (OAuth)", "ycoding api model.list", "grok-4.7", "low", "medium", "high", "xhigh"]) expect(text).toContain(term)
     expect(text).toContain("can no longer be selected for new work remain in stored credentials and Session history")
     expect(JSON.stringify(findDocPage("configuration/providers"))).not.toMatch(/antigravity|\bmuse\b/i)
   })

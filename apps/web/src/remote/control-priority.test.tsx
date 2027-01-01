@@ -231,9 +231,14 @@ describe("recovery review and control priority parity", () => {
       expect(f.store.state().sessions.some((s) => s.id === "ses_b")).toBe(false)
 
       failMode = "failed"
+      const listedBefore = f.store.state().sessions.map(row => row.id)
       const failedDelete = f.store.deleteSession("ses_a")
+      const pending = f.store.state().hiddenSessionIDs
       await f.advance(0)
       expect(await failedDelete).toEqual({ status: "failed", message: "Delete Session: Session store unavailable" })
+      expect(pending).toContain("ses_a")
+      expect(f.store.state().hiddenSessionIDs).not.toContain("ses_a")
+      expect(f.store.state().sessions.map(row => row.id)).toEqual(listedBefore)
       expect(f.store.state().mutationToasts?.some((toast) => toast.label === "Delete Session" && toast.state === "failed" && toast.detail?.includes("Session store unavailable"))).toBe(true)
     } finally {
       f.cleanup()

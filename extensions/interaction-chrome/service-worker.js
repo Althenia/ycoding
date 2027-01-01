@@ -1,5 +1,6 @@
 import { ChromeFault, createChromeController, storedLink } from "./controller.js"
 import { createDiscovery, pair } from "./discovery.js"
+import { hasDownloadsPermission } from "./flow-download.js"
 import { createChromeKernel } from "./kernel.js"
 
 const handshakeVersion = 3
@@ -20,7 +21,7 @@ const controller = createChromeController(kernel, {
   paused: (event) => send(channel, { type: "paused", ...event }),
   resumed: (event) => send(channel, { type: "resumed", ...event }),
 })
-const operations = new Set(["inventory", "attach", "observe", "perform", "preview", "resume", "run", "cancelRun", "detach", "present"])
+const operations = new Set(["inventory", "attach", "observe", "perform", "preview", "resume", "run", "cancelRun", "detach", "present", "flow"])
 const safeCodes = new Set(["consent", "ownership", "stale", "stopped", "busy", "invalid", "unavailable", "cleanup", "marker",
   "unsupported", "sensitive", "captcha", "policy", "permission", "target_lost", "confirmation_required", "paused"])
 const pages = new Set(["/popup.html", "/panel.html"])
@@ -30,6 +31,7 @@ let attempt = 0
 let retryTimer
 let pairing = false
 let forgetting = false
+let downloadsGranted = false
 let linkRevision = 0
 
 function code(error) {
@@ -80,7 +82,9 @@ function open(service, first) {
   current.timer = setTimeout(() => socket.close(), 10_000)
   socket.addEventListener("open", () => {
     current.opened = true
-    send(current, { ...first, version: handshakeVersion })
+    const advert = first.type !== "forget" && downloadsGranted
+    current.flowAvailable = advert
+    send(current, { ...first, version: handshakeVersion, ...(advert ? { flowVersion: 1 } : {}) })
   }, { once: true })
   socket.addEventListener("message", ({ data }) => { void receive(current, data) })
   socket.addEventListener("close", ({ code: closeCode }) => { void closed(current, closeCode) }, { once: true })
@@ -138,6 +142,8 @@ async function resume() {
     return retry()
   }
   if (saved.forget) return open(service, { type: "forget", extensionID: api.runtime.id, ...saved.forget })
+  downloadsGranted = await hasDownloadsPermission(api)
+  if (channel || forgetting || revision !== linkRevision) return
   open(service, { type: "authenticate", extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential })
 }
 
@@ -195,6 +201,8 @@ async function receive(current, raw) {
   current.seen.add(frame.id)
   try {
     if (Date.now() >= frame.deadline && frame.op !== "detach" && frame.op !== "cancelRun") throw new ChromeFault("stopped")
+    if ((frame.op === "flow" || frame.op === "observe" && frame.input.flowJobID !== undefined) &&
+      (!current.flow || !await hasDownloadsPermission(api))) throw new ChromeFault("unsupported")
     if (frame.op === "inventory" && current.unsupported.has(frame.input.candidateID)) throw new ChromeFault("unsupported")
     const input = { ...frame.input, deadline: frame.deadline }
     const result = await controller[frame.op](input)
@@ -221,6 +229,9 @@ async function authenticated(current, frame) {
     await save({ ...current.service, profileID: current.first.profileID, credential: enrolling ? frame.credential : current.first.credential })
   }
   if (channel !== current) return
+  const flowGranted = current.flowAvailable === true && frame.version === handshakeVersion && await hasDownloadsPermission(api)
+  if (channel !== current) return
+  current.flow = flowGranted
   if (frame.version === handshakeVersion && Array.isArray(frame.capabilities?.modes))
     current.controls = new Set(frame.capabilities.modes.filter((control) => controlModes.has(control)))
   current.ready = true
@@ -246,6 +257,8 @@ async function connect() {
       status = service.error
       return
     }
+    downloadsGranted = await hasDownloadsPermission(api)
+    if (channel || revision !== linkRevision) return
     clearTimeout(retryTimer)
     attempt = 0
     open(service, { type: "enroll", profileID: service.profileID, profileLabel: profileLabel() })
@@ -326,9 +339,9 @@ async function onLocal(message, page) {
   if (message?.type !== "status") throw new ChromeFault("invalid")
   const windowId = page === "/popup.html" && Number.isSafeInteger(message.windowId) ? message.windowId : undefined
   const [tab] = windowId === undefined ? [] : await api.tabs.query({ active: true, windowId })
-  const saved = await load()
+  const [saved, downloads] = await Promise.all([load(), hasDownloadsPermission(api)])
   if (!tab || current !== channel) throw new ChromeFault("unavailable")
-  return { status, authorized: !!saved.credential, ...controller.localState({ tabId: tab.id, windowId: tab.windowId }) }
+  return { status, authorized: !!saved.credential, downloadsGranted: downloads, ...controller.localState({ tabId: tab.id, windowId: tab.windowId }) }
 }
 
 api.runtime.onMessage.addListener((message, sender, reply) => {
@@ -374,6 +387,29 @@ api.debugger.onDetach.addListener(({ tabId }, reason) => {
 })
 api.tabGroups.onUpdated.addListener((group) => groupChanged(group))
 api.tabGroups.onRemoved.addListener((group) => groupChanged(group, true))
+function touchesDownloads(change) {
+  return Array.isArray(change?.permissions) && change.permissions.includes("downloads")
+}
+
+async function refreshDownloadsPermission() {
+  const granted = await hasDownloadsPermission(api)
+  downloadsGranted = granted
+  const current = channel
+  if (!current?.ready) return
+  if (!granted) {
+    current.flow = false
+    current.flowAvailable = false
+    controller.revokeDownloads()
+    return
+  }
+  if (!current.flow && !controller.hasActive()) {
+    current.socket.close()
+    void resume()
+  }
+}
+
+api.permissions?.onAdded?.addListener((added) => { if (touchesDownloads(added)) void refreshDownloadsPermission() })
+api.permissions?.onRemoved?.addListener((removed) => { if (touchesDownloads(removed)) void refreshDownloadsPermission() })
 api.runtime.onStartup.addListener(() => { void resume() })
 api.runtime.onInstalled.addListener(() => { void resume() })
 api.alarms.onAlarm.addListener((alarm) => { if (alarm.name === reconnectAlarm) void resume() })

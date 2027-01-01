@@ -62,7 +62,7 @@ Generation fails on any of these conditions:
 | `embedded` | License files kept in this repository for ported code. |
 | `vendored` | Upstream files compiled into a binary from one repository directory (the TUI highlight queries), each listed with its pinned source URL under the license file of that upstream repository at the same revision. |
 | `models` | License of the bundled models.dev snapshot. |
-| `embeddingModel` | License of the BGE embedding model that retrieval downloads on request. |
+| `embeddingModels` | License evidence for the optional BGE and multilingual E5 retrieval profiles. Neither model is bundled. |
 
 Entries exist only for evidence that was read and hashed. When a crate version changes, the pinned entries fail
 until their evidence is re-read; update `sources.json` and `texts/` together with the version, then regenerate.

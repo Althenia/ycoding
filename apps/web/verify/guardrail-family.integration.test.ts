@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { startRelayDouble } from "../test/relay-double"
 import { launchBrowser } from "./cdp"
+import { element, idle, named, tap } from "./phone-connected-actions"
 
 const port = 4491
 const chrome = process.env.YCODING_WEB_CHROME
@@ -219,48 +220,100 @@ for (const width of [390, 1280]) test(`Session activity order and background-she
     await page.setViewport(width, 844); await page.setCoarsePointer(width === 390)
     await page.injectOnNewDocument(`window.fixtureErrors=[]; window.addEventListener('error',(event)=>window.fixtureErrors.push(event.message)); window.addEventListener('unhandledrejection',(event)=>window.fixtureErrors.push(String(event.reason?.stack ?? event.reason)))`)
     await page.navigate(`http://127.0.0.1:${port}/verify/activity-order-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}`)
-    await wait(page, `document.querySelectorAll('.sessions-results .sessions-table__row').length === 5 && window.activityStore.state().carouselSessions?.length === 5`)
-    expect(await page.evaluate(`[...document.querySelectorAll('.sessions-results .sessions-table__row')].map((row)=>row.querySelector('.sessions-table__name').textContent.trim())`)).toEqual(["Background shell", "Recently active", "Activity unreported", "Metadata edit", "Pinned old"])
-    expect(await page.evaluate(`(window.activityStore.state().carouselSessions ?? []).map((row)=>row.title)`)).toEqual(["Background shell", "Recently active", "Activity unreported", "Metadata edit", "Pinned old"])
+    const phone = width === 390
+    const list = phone ? 'ul[aria-label="Chats"] .phone-chat' : '.sessions-results .sessions-table__row'
+    const name = phone ? '.phone-row__text strong' : '.sessions-table__name'
+    const order = ["Background shell", "Recently active", "Activity unreported", "Metadata edit", "Pinned old"]
+    await wait(page, `document.querySelectorAll('${list}').length === 5 && window.activityStore.state().carouselSessions?.length === 5`)
+    expect(await page.evaluate(`[...document.querySelectorAll('${list}')].map(row => row.querySelector('${name}').textContent.trim())`)).toEqual(order)
+    expect(await page.evaluate(`(window.activityStore.state().carouselSessions ?? []).map((row)=>row.title)`)).toEqual(order)
     expect(await page.evaluate(`(window.activityStore.state().carouselSessions ?? []).find((row)=>row.title==='Activity unreported')?.activeAt === undefined`)).toBe(true)
-    await page.evaluate(`window.activityOpen('ses_running')`)
-    const team = `document.querySelector('[aria-label="Open Team"]')`
+    if (phone) {
+      await idle(page)
+      await tap(page, named("Background shell", list))
+    }
+    if (!phone) await page.evaluate(`window.activityOpen('ses_running')`)
+    const trigger = phone ? '.phone-compose__run[aria-label="Run details"]' : '[aria-label="Open Team"]'
+    const team = element(trigger)
+    const sheet = 'dialog.phone-sheet[open][aria-label="Run details"]'
+    const details = `${sheet} [aria-label="Team & processes"]`
+    const openDetails = async () => {
+      await tap(page, team)
+      await wait(page, `!!${element(details)} && document.activeElement?.ariaLabel === 'Close Run details'`)
+      await idle(page)
+    }
+    const description = (shells: string) => `Activity · Active direct subagents: 0 · Running shells: ${shells}`
+    const phoneActivity = async (shells: string, caption: string, inventory: string | null) => {
+      expect(await page.evaluate(`${element(details)}.ariaDescription`)).toBe(description(shells))
+      expect(await page.evaluate(`${element(details)}.querySelector('small').textContent`)).toBe(caption)
+      expect(await page.evaluate(`['Subagents', 'Shells'].map(label => {
+        const row = document.querySelector('${sheet} [aria-label="' + label + '"]')
+        return row.querySelector('.phone-row__value')?.textContent ?? null
+      })`)).toEqual(["0", inventory])
+    }
     const activity = async (shells: string, count: string | null) => {
-      await wait(page, `${team}?.getAttribute('aria-description') === 'Activity · Active direct subagents: 0 · Running shells: ${shells}'`)
+      await wait(page, `${team}?.getAttribute('aria-description') === '${description(shells)}'`)
+      if (phone) return
       expect(await page.evaluate(`${team}.querySelector('[data-key="subagents"]').textContent`)).toBe("subagents 0")
       expect(await page.evaluate(`${team}.querySelector('[data-key="shells"]')?.textContent ?? null`)).toBe(count)
     }
-    const geometry = () => page.evaluate(`['[aria-label="Open Team"]', '.composer-toolbar__more', '[data-key="commands"]', '.composer__input'].map(selector => {
+    const controls = phone
+      ? [trigger, '.phone-compose [aria-label="Attach"]', '.phone-compose [aria-label="Voice"]', '.phone-compose textarea']
+      : [trigger, '.composer-toolbar__more', '[data-key="commands"]', '.composer__input']
+    const geometry = () => page.evaluate(`${JSON.stringify(controls)}.map(selector => {
       const rect = document.querySelector(selector).getBoundingClientRect()
       return [rect.x, rect.y, rect.width, rect.height].map(Math.round)
     })`)
     await activity("not received", null)
     await page.evaluate(`document.fonts.ready.then(() => { window.activityTrigger = ${team}; window.activityTrigger.focus({preventScroll:true}) })`)
+    if (phone) {
+      await openDetails()
+      await phoneActivity("not received", "subagents 0", null)
+      await page.pressEscape()
+      await wait(page, `!document.querySelector('dialog[open]') && document.activeElement === window.activityTrigger`)
+      await idle(page)
+    }
     const loading = await geometry()
     holdShells = false; shellPage.resolve({ ok: true, value: { data: [{ id: "sh_fixture", ownerID: "ses_running", command: "fixture", status: "running", startedAt: 1 }] } })
     await activity("1", "shells 1")
     expect(await geometry()).toEqual(loading)
     expect(await page.evaluate(`document.activeElement === window.activityTrigger && window.activityTrigger === ${team}`)).toBe(true)
     expect(await page.evaluate(`({status:window.activityStore.state().view.status,started:window.activityStore.state().view.executionStarted ?? null})`)).toEqual({ status: "running", started: null })
-    await page.evaluate(`${team}.click()`)
-    await wait(page, `document.activeElement?.id === 'companion-tab-activity' && !!document.querySelector('#companion-activity:not([hidden]) [data-tab="shell"]')`)
-    expect(await page.evaluate(`document.querySelector('[data-tab="subagents"] .team-view__count').textContent`)).toBe("0")
-    expect(await page.evaluate(`document.querySelector('[data-tab="shell"] .team-view__count').textContent`)).toBe("1")
+    if (phone) {
+      await openDetails()
+      await phoneActivity("1", "subagents 0 · shells 1", "1")
+      controls.push(details, `${sheet} [aria-label="Close Run details"]`)
+      await page.evaluate(`window.activityPanel = ${element(details)}; window.activityPanel.focus({preventScroll:true})`)
+    }
+    if (!phone) {
+      await page.evaluate(`${team}.click()`)
+      await wait(page, `document.activeElement?.id === 'companion-tab-activity' && !!document.querySelector('#companion-activity:not([hidden]) [data-tab="shell"]')`)
+      expect(await page.evaluate(`document.querySelector('[data-tab="subagents"] .team-view__count').textContent`)).toBe("0")
+      expect(await page.evaluate(`document.querySelector('[data-tab="shell"] .team-view__count').textContent`)).toBe("1")
+    }
     const opened = await geometry()
     truncated = true
     relay.pushEvent("ses_running", { type: "session.execution.succeeded", created: 700, data: {} })
     await activity("at least 1", "shells 1+")
-    expect(await page.evaluate(`document.querySelector('[data-tab="shell"] .team-view__count').textContent`)).toBe("1+")
+    if (phone) await phoneActivity("at least 1", "subagents 0 · shells 1+", "1+")
+    if (!phone) expect(await page.evaluate(`document.querySelector('[data-tab="shell"] .team-view__count').textContent`)).toBe("1+")
     expect(await geometry()).toEqual(opened)
     const dir = process.env.YCODING_EVIDENCE_CAPTURE_DIR
     if (dir) await Bun.write(`${dir}/web-background-shell-team-${width}.png`, Buffer.from(await page.screenshot(), "base64"))
     truncated = false
     exited = true; relay.pushStatus([], [])
     await activity("0", "shells 0")
-    expect(await page.evaluate(`document.querySelector('[data-tab="shell"] .team-view__count').textContent`)).toBe("1")
+    if (phone) await phoneActivity("0", "subagents 0 · shells 0", "1")
+    if (!phone) expect(await page.evaluate(`document.querySelector('[data-tab="shell"] .team-view__count').textContent`)).toBe("1")
     expect(await geometry()).toEqual(opened)
-    expect(await page.evaluate(`document.activeElement?.id`)).toBe("companion-tab-activity")
+    if (!phone) expect(await page.evaluate(`document.activeElement?.id`)).toBe("companion-tab-activity")
     expect(await page.evaluate(`window.activityStore.state().view.status`)).toBe("idle")
+    if (phone) {
+      expect(await page.evaluate(`document.activeElement === window.activityPanel && window.activityPanel === ${element(details)}`)).toBe(true)
+      await tap(page, element(details))
+      await wait(page, `!!document.querySelector('.phone[data-phone-screen="team"] [data-shell-id="sh_fixture"]')`)
+      expect(await page.evaluate(`document.querySelector('[data-shell-id="sh_fixture"] .phone-row__value').textContent`)).toBe("Exited")
+    }
     expect(await page.evaluate(`window.fixtureErrors`)).toEqual([])
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
   } finally { shellPage.resolve({ ok: true, value: { data: [] } }); await page.close(); await relay.stop() }

@@ -47,6 +47,7 @@ import {
 } from "../meeting"
 import type { MeetingIntelligence, MeetingSnapshot } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
 import { onScreenEvent } from "./intelligent/screen-events"
+import { createJoinTarget } from "./meeting-target"
 import { MeetingRibbon } from "./meeting-ribbon"
 import { MeetingSettingsPanel } from "./meeting-settings"
 import {
@@ -124,7 +125,7 @@ export type MeetingSurfaceProps = {
   readonly recentLoading?: boolean
   readonly initialScreen?: MeetingScreen
   readonly onScreenChange?: (next: MeetingScreen) => void
-  readonly onStart?: (source: MeetingSource, mic: boolean, join?: Join) => void
+  readonly onStart?: (source: MeetingSource, mic: boolean, join?: Join, stillReviewed?: (snapshot: MeetingSnapshot) => boolean) => void
   readonly onOpenRecent?: (id: string) => void
   readonly onOpenImport?: (id: string) => Promise<boolean>
   readonly onSearchRecent?: (query: string) => void
@@ -520,8 +521,9 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     return "No active meeting"
   }
   const canStop = () => live() || phase() === "ready"
-  const interrupted = () => phase() === "failed" || phase() === "denied" || /interrupt|fail|denied|disconnect/i.test(props.historyStatus ?? "")
+  const interrupted = () => phase() === "failed" || phase() === "denied" || phase() === "interrupted" || /interrupt|fail|denied|disconnect/i.test(props.historyStatus ?? "")
   const notesUnavailable = () => interrupted() || Boolean(props.meeting.readError() && matchesActiveRoom())
+  const completed = () => !!activeMeetingID() && (activeSnapshot() ? phase() === "left" : props.historyStatus === "stopped")
   const recapSaved = () => !notesUnavailable() && !live() && hasRecapContent(activeNotes())
 
   const sendControl = (action: MeetingControlAction) => {
@@ -706,6 +708,10 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   const route = () => ready() || live() ? activeSnapshot() : undefined
   const translate = () => liveTranslate(textOf(route()?.liveModel) ?? currentReadiness()?.model)
   const incompatible = () => meetAttached() && translate() && mode() !== "private"
+  const joinTarget = createJoinTarget(
+    () => ({ meet: meetLink().trim(), mode: mode(), speaking_enabled: false, source: source(), include_mic: micEnabled() }),
+    currentReadiness, route, () => [props.deviceID, props.generation, props.workspaceID, props.sessionID, prefs().language, screen()],
+  )
   const participant = () => {
     const snapshot = route()
     const defaults = currentReadiness()
@@ -882,7 +888,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
       return
     }
     setStartStatus("")
-    const joinPayload: Join | undefined = trimmed ? { meet: trimmed, mode: mode(), speaking_enabled: false, source: source(), include_mic: micEnabled() } : undefined
+    const joinPayload = trimmed ? joinTarget.input() : undefined
     if (ready()) {
       const current = readyRoom()
       if (!current) return
@@ -897,7 +903,9 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
       return
     }
     if (props.onStart) {
-      props.onStart(source(), micEnabled(), joinPayload)
+      const reviewed = joinPayload && joinTarget.take()
+      if (joinPayload && !reviewed) return
+      props.onStart(source(), micEnabled(), joinPayload, reviewed)
       return
     }
     setStartStatus(
@@ -1191,7 +1199,8 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
       </section>
     }>
       <MeetingEmptyState
-        ended={!live()}
+        ended={completed() ? true : live() ? false : undefined}
+        selected={!!activeMeetingID()}
         interrupted={interrupted()}
         elapsedMs={displayElapsedMs()}
         notes={activeNotes()}
@@ -1537,6 +1546,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
       <Show when={screen() === "recap"}>
         <div class="meeting-page meeting-recap">
           <Show when={!props.meeting.revoked()} fallback={<div class="meeting-alert meeting-alert--row" role="alert">{props.meeting.revoked()}<button type="button" class="button button--secondary" onClick={() => setScreen("home")}>Back to meetings</button></div>}>
+          <Show when={activeMeetingID()}>
           {headBar(true)}
           {renameEditor()}
           <div class="meeting-meta-row">
@@ -1553,6 +1563,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
               <button type="button" class="button button--ghost meeting-recap-switch" aria-label={recapSwitchLabel()} onClick={() => setRecapView(reviewOpen() ? "transcript" : "evidence")}>{recapSwitchLabel()}</button>
             </Show>
           </div>
+          </Show>
           <Show when={props.meeting.error()}>
             <p class="meeting-alert" role="alert">{props.meeting.error()}</p>
           </Show>
@@ -1693,7 +1704,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
             language={prefs().language}
             liveProvider={activeSnapshot() ? textOf(activeSnapshot()!.liveProvider) : undefined}
             liveModel={activeSnapshot() ? textOf(activeSnapshot()!.liveModel) : undefined}
-            ended={phase() === "left" || (!live() && Boolean(activeNotes()) && !activeSnapshot())}
+            ended={completed()}
             paused={paused()}
             disconnected={disconnected()}
             error={props.meeting.error() || undefined}

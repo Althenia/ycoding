@@ -1389,7 +1389,7 @@ fn dots_follow_the_trusted_global_file_across_reloads_and_ignore_project_layers(
 }
 
 #[test]
-fn cap_context_window_also_caps_limit_input_and_builtin_antigravity_models() {
+fn cap_context_window_also_caps_limit_input_and_reported_antigravity_models() {
     let source = parse_json(
         r#"{"openai":{"id":"openai","name":"OpenAI","env":[],"npm":"@ai-sdk/openai","models":{"wide":{"id":"wide","name":"Wide","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"limit":{"context":1000000,"input":936000,"output":64000}}}}}"#,
     )
@@ -1413,20 +1413,26 @@ fn cap_context_window_also_caps_limit_input_and_builtin_antigravity_models() {
         Some(500_000)
     );
 
-    let antigravity = catalog
+    let antigravity = ycoding_schema::provider::Id("antigravity".into());
+    assert!(catalog.provider(&antigravity).is_none());
+    assert!(!catalog.provider_runnable(&antigravity));
+    let mut entries = catalog
         .providers
         .iter()
-        .find(|record| record.provider.id.0.as_str() == Some("antigravity"))
-        .unwrap();
-    assert!(!antigravity.models.is_empty());
-    for model in &antigravity.models {
-        assert!(
-            model.limit.context.get() <= 500_000,
-            "builtin antigravity model {:?} exceeded context cap: {}",
-            model.id,
-            model.limit.context.get()
-        );
-    }
+        .filter(|p| p.provider.id == antigravity);
+    let acp = entries.next().unwrap();
+    assert!(entries.next().is_none());
+    assert_eq!(acp.provider.package.as_str(), Some("antigravity-acp"));
+    assert!(acp.provider.integration_id.is_none());
+    assert!(acp.models.is_empty());
+    assert_eq!(
+        catalog.effective_context_window(&antigravity, &"gemini-4-neon".into(), 1_048_576),
+        500_000
+    );
+    assert_eq!(
+        catalog.effective_context_window(&antigravity, &"gemini-4-neon".into(), 200_000),
+        200_000
+    );
 }
 
 #[test]

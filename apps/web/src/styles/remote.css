@@ -2348,7 +2348,7 @@ form .request__actions .button--secondary {
       scrollbar-gutter: auto;
     }
 
-    .app--conversation.app--selected .workspace__main > :not(.reader-panel, .workspace__scroll) {
+    .app--conversation.app--selected .workspace__main > :not(.reader-panel, .workspace__scroll, .component-state) {
       margin-inline-end: var(--yc-scrollbar-size);
     }
 

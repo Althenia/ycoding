@@ -297,7 +297,7 @@
   color: var(--yc-accent-ink);
 }
 
-.team-ops__lead-link { border:0; background:transparent; padding:0; color:inherit; font:inherit; letter-spacing:inherit; overflow-wrap:anywhere; }
+.team-ops__lead-link { display: inline-flex; align-items: center; position: relative; z-index: 1; min-inline-size: var(--yc-space-6); min-block-size: var(--yc-space-6); border:0; background:transparent; padding:0; color:inherit; font:inherit; letter-spacing:inherit; text-align:start; overflow-wrap:anywhere; }
 .team-ops__lead-link:hover { color:var(--yc-accent-ink); }
 
 .team-ops__lead h2,

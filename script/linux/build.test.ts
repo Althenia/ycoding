@@ -199,9 +199,10 @@ async function building(change: (state: State) => void = () => {}) {
   const output = path.join(root, "output")
   const data = path.join(root, "home/.ycoding/data")
   await fs.mkdir(data, { recursive: true })
+  const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("YCODING_ANTIGRAVITY_")))
   const identity = Object.fromEntries(["CLIENT_ID", "CLIENT_SECRET", "USER_AGENT", "X_GOOG_API_CLIENT"].map((name) => [`YCODING_ANTIGRAVITY_${name}`, "compile-secret"]))
   const options = {
-    env: { ...process.env, ...identity, HOST_SENTINEL: "host-secret", HOME: path.join(root, "home"), FAKE_ROOT: root, PATH: `${path.join(root, "bin")}:${process.env.PATH}` },
+    env: { ...environment, HOST_SENTINEL: "host-secret", HOME: path.join(root, "home"), FAKE_ROOT: root, PATH: `${path.join(root, "bin")}:${process.env.PATH}` },
     stdout: "pipe",
     stderr: "pipe",
   } as const
@@ -215,6 +216,7 @@ async function building(change: (state: State) => void = () => {}) {
     output,
     data,
     build: () => Bun.spawnSync(command, options),
+    buildWithRetiredInputs: () => Bun.spawnSync(command, { ...options, env: { ...options.env, ...identity } }),
     buildVersion: (version: string) => Bun.spawnSync([...command.slice(0, 2), version, frozen, output], options),
     start: () => Bun.spawn(command, options),
     state: async () => await Bun.file(path.join(root, "state.json")).json() as State,
@@ -264,7 +266,8 @@ darwin("stable 0.5.0 proves all 19 checks and keeps the update package private",
   const seen = (await Bun.file(path.join(fixture.root, "seen.log")).text()).split("\n")
   const packages = seen.filter((line) => line.includes("cargo build") && line.includes("ycoding-runtime"))
   expect(packages).toHaveLength(2)
-  expect(packages[0]).toStartWith("podman True ")
+  expect(packages[0]).toStartWith("podman False ")
+  expect(packages[0]).not.toContain("YCODING_ANTIGRAVITY_")
   expect(packages[0]).toContain("YCODING_CHANNEL=latest ")
   expect(packages[0]).toContain("YCODING_VERSION=0.5.0 ")
   expect(packages[1]).toStartWith("podman False ")
@@ -341,8 +344,8 @@ darwin("a package an old glibc does not refuse gives no proof, and the refusal r
   expect((await fixture.calls()).some((call) => call.includes("test -e /var/swapfile"))).toBe(true)
 }))
 
-darwin("the release-only compile inputs reach the compiler only, and no Bun step sees a host value or the host home", () => using(() => {}, async (fixture) => {
-  const built = fixture.build()
+darwin("no build step sees retired inputs and no Bun step sees a host value or the host home", () => using(() => {}, async (fixture) => {
+  const built = fixture.buildWithRetiredInputs()
   expect(built.exitCode, text(built)).toBe(0)
   const seen = (await Bun.file(path.join(fixture.root, "seen.log")).text()).split("\n").filter(Boolean)
   const bun = seen.filter((line) => line.startsWith("bun "))
@@ -354,14 +357,16 @@ darwin("the release-only compile inputs reach the compiler only, and no Bun step
   const podman = seen.filter((line) => line.startsWith("podman "))
   const cargo = (line: string) => / cargo (build|test) /.test(line)
   const suites = (line: string) => line.includes("/suites.py link sh -ec python3 -B /src/script/linux/suites.py compile ")
-  const compiles = (line: string) => cargo(line) || suites(line)
   expect(podman.filter((line) => line.includes("suites.py link") && cargo(line)).length).toBeGreaterThan(0)
   expect(podman.filter(suites).length).toBeGreaterThan(0)
   expect(podman.filter((line) => line.includes("cargo build") && line.includes("ycoding-runtime")).length).toBeGreaterThan(0)
   const fixtures = podman.filter((line) => line.includes("YCODING_VERSION=0.4.8 "))
   expect(fixtures).toHaveLength(1)
-  expect(fixtures[0]).not.toContain("YCODING_ANTIGRAVITY_")
-  for (const line of podman) expect([line, line.split(" ")[1]]).toEqual([line, compiles(line) && !fixtures.includes(line) ? "True" : "False"])
+  for (const line of podman) {
+    expect(line).toStartWith("podman False ")
+    expect(line).not.toContain("YCODING_ANTIGRAVITY_")
+    if (cargo(line) || suites(line)) expect(line).toContain("YCODING_CHANNEL=latest ")
+  }
 }))
 
 const mine = "11111111-2222-4333-8444-555555555555"

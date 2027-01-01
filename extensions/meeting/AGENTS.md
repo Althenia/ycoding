@@ -5,7 +5,7 @@
 ## Owns
 
 - `view/`: the page-owned capture and review UI served at `/view` ([`view/AGENTS.md`](./view/AGENTS.md), [`view/DESIGN.md`](./view/DESIGN.md)).
-- `python/worker.py` and `python/test_worker.py`: the transcription worker the runtime starts with `python3 -c` and the embedded source.
+- `python/worker.py`, `python/test_worker.py` and `python/requirements.txt`: the transcription worker the runtime starts with `python3 -c` and the embedded source, plus its hash-pinned dependency lock.
 
 It does not own the bridge contract, routes, limits, settings or persistence ([Meeting intelligence](../../docs/meeting-intelligence.md), `apps/core/src/meeting`), nor how Meeting starts (`ycoding-runtime serve --meeting`, `apps/runtime/src/production/meeting.rs`).
 
@@ -14,7 +14,8 @@ It does not own the bridge contract, routes, limits, settings or persistence ([M
 | Path | Responsibility |
 | --- | --- |
 | `view/` | Static page assets embedded by `apps/core/src/meeting/assets.rs`. |
-| `python/worker.py` | Embedded by `apps/core/src/meeting/transcription.rs` (`include_str!`); decodes float32 PCM, resamples, runs Whisper. |
+| `python/worker.py` | Embedded by `apps/core/src/meeting/transcription.rs` (`include_str!`); decodes float32 PCM, resamples, runs Whisper, and reports missing modules with `requirements.txt` and `transcription.pythonExecutable`. |
+| `python/requirements.txt` | Hash-pinned dependency lock (`huggingface-hub`, `numpy`, `torch`, `transformers`, `safetensors`, `tokenizers`, etc.) for an isolated worker environment. |
 | `python/test_worker.py` | `unittest` cases for the worker; it imports `worker` from its own directory. |
 | `src/` | TypeScript plugin, TUI and bridge client from the earlier edition (`plugin.ts`, `tui.tsx`, `bridge.ts`, `runtime.ts`, `store.ts`, ...). Not compiled into the runtime. |
 | `test/` | Bun tests for `src/` and `view/`, plus `test/fixture/stable-meeting`. |

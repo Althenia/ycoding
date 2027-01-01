@@ -4,7 +4,7 @@ import { useRemote } from "../context"
 import { LoadingPlaceholder } from "./loading"
 import "./image.css"
 
-export function ImagePreview(props: { readonly src: string; readonly name: string }) {
+export function ImagePreview(props: { readonly src: string; readonly name: string; readonly original?: string; readonly onOpenChange?: (open: boolean) => void }) {
   const [failed, setFailed] = createSignal(false)
   const [open, setOpen] = createSignal(false)
   const source = createMemo(() => props.src)
@@ -12,11 +12,11 @@ export function ImagePreview(props: { readonly src: string; readonly name: strin
   createEffect(() => { source(); setFailed(false) })
   return <>
     <Show when={!failed()} fallback={<div class="transcript-image__unavailable" role="status">Image unavailable <button type="button" onClick={() => setFailed(false)}>Retry {props.name}</button></div>}>
-      <button ref={trigger} type="button" class="transcript-image" data-cursor="zoom-in" aria-label={`Open image ${props.name}`} onClick={() => setOpen(true)}>
+      <button ref={trigger} type="button" class="transcript-image" data-cursor="zoom-in" aria-label={`Open image ${props.name}`} onClick={() => { setOpen(true); props.onOpenChange?.(true) }}>
         <img src={props.src} alt={props.name} loading="lazy" onError={() => setFailed(true)} />
       </button>
     </Show>
-    <Show when={open()}><ImageLightbox src={props.src} name={props.name} opener={trigger} onClose={() => setOpen(false)} /></Show>
+    <Show when={open()}><ImageLightbox src={props.original ?? props.src} name={props.name} opener={trigger} onClose={() => { setOpen(false); props.onOpenChange?.(false) }} /></Show>
   </>
 }
 

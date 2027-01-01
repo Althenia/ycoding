@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
+import { storeTracksFixture } from "../../test/tracks-store"
 import { createRemoteHttp } from "./http"
 import { createRemoteStore } from "./store"
-import type { RemoteRequestOutcome } from "./transport"
+import type { RemoteRequestOutcome, RemoteTransportHandlers } from "./transport"
 
 const autonomy = {
   mode: "normal",
@@ -18,7 +19,7 @@ const autonomy = {
   },
 }
 
-const okUsage = (cost: number, logical = 2): RemoteRequestOutcome => ({
+const okUsage = (cost: number, logical = 2): Extract<RemoteRequestOutcome, { status: "ok" }> => ({
   status: "ok",
   value: {
     data: {
@@ -39,6 +40,104 @@ const okUsage = (cost: number, logical = 2): RemoteRequestOutcome => ({
       },
     },
   },
+})
+
+const queued = "This Usage report is queued for preparation"
+
+test.each(["ready", "unavailable"])("cold Session usage becomes %s after one scoped read at five seconds", async result => {
+  const handlers: RemoteTransportHandlers[] = []
+  const replies: (() => void)[] = []
+  const f = storeTracksFixture({
+    onHandlers: owner => { handlers.push(owner) },
+    respond(request, dispatch, peer) {
+      if (request.operation !== "session.usageReport") return false
+      const reject = (message: string) => peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "unavailable", message })
+      replies.push(!replies.length ? () => reject(queued)
+        : () => result === "ready" ? peer.result(dispatch, okUsage(0.42).value) : reject("Usage store is unavailable"))
+      return true
+    },
+  })
+  try {
+    await f.advance(0)
+    const socket = f.sockets[0]!
+    const reads = () => socket.requests().filter(request => request.operation === "session.usageReport")
+    expect(reads()).toHaveLength(0)
+    await f.store.selectSession("ses_a")
+    expect(f.store.state().live).toMatchObject({ sessionID: "ses_a", status: "live", verified: true })
+    expect(reads()).toHaveLength(1)
+    await f.advance(500)
+    replies[0]!()
+    await f.advance(0)
+    const initial = f.store.state().sessionUsage
+    expect(initial?.failure).toEqual({ code: "service_unavailable", message: queued })
+    expect(initial?.recovering).toBe(true)
+    expect(initial?.total).toBeUndefined()
+    if (result === "unavailable") {
+      const notice = { kind: "INDEX_NOTICE_USAGE_UPDATED", session_id: "ses_a" }
+      handlers[0]!.onIndexNotices!([notice])
+      handlers[0]!.onIndexNotices!([notice])
+    }
+    await f.advance(4_999)
+    expect(reads()).toHaveLength(1)
+    expect(f.store.state().carouselStatus).toBe("ready")
+    const mark = socket.requests().length
+    expect(socket.requests().filter(row => /^(usage\.|providerUsage\.)/.test(row.operation) || row.input?.refresh)).toEqual([])
+    await f.advance(1)
+    const scope = { sessionID: "ses_a", input: { group: "model", scope: "session", limit: 1, additions: true } }
+    expect(reads().map(row => ({ sessionID: row.sessionID, input: row.input }))).toEqual([scope, scope])
+    expect(new Set(reads().map(row => row.id)).size).toBe(2)
+    await f.advance(5_000)
+    expect(f.store.state().sessionUsage).toEqual({ sessionID: "ses_a", unavailable: true, recovering: true, failure: { code: "service_unavailable", message: queued } })
+    replies[1]!()
+    await f.advance(0)
+    expect(f.store.state().sessionUsage).toEqual(result === "ready"
+      ? { sessionID: "ses_a", total: { cost: 0.42, costCoverage: { pricedRequests: 1, unpricedRequests: 0 }, tokens: 15, logical: 2 } }
+      : { sessionID: "ses_a", unavailable: true, failure: { code: "service_unavailable", message: "Usage store is unavailable" } })
+    await f.advance(60_000)
+    expect(socket.requests().slice(mark).map(row => row.operation)).toEqual(["session.usageReport"])
+    expect(f.sockets).toHaveLength(1)
+    expect(socket.failures).toEqual([])
+  } finally { f.cleanup() }
+})
+
+test.each(["invalid", "stale", "selection", "socket"])("Session usage recovery is fenced by the %s boundary", async boundary => {
+  const reads: string[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation !== "session.usageReport") return false
+    reads.push(request.sessionID!)
+    if (request.sessionID === "ses_b" || boundary === "stale" && reads.length === 1 || boundary === "socket" && reads.length === 2) {
+      peer.result(dispatch, okUsage(0.42).value)
+      return true
+    }
+    peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: boundary === "invalid" ? "payload" : "unavailable", message: queued })
+    return true
+  } })
+  try {
+    await f.advance(0)
+    await f.store.selectSession("ses_a")
+    await f.advance(0)
+    if (boundary === "stale") {
+      await f.store.reloadMessages()
+      await f.advance(5_000)
+      expect(f.store.state().sessionUsage).toMatchObject({ total: { cost: 0.42 }, unavailable: true, failure: { code: "service_unavailable", message: queued } })
+    }
+    if (boundary === "invalid") expect(f.store.state().sessionUsage?.failure).toEqual({ code: "invalid_message", message: queued })
+    if (boundary === "selection") await f.store.selectSession("ses_b")
+    if (boundary === "socket") {
+      f.sockets[0]!.drop()
+      await f.advance(50)
+      expect(f.store.state().sessionUsage?.recovering).toBeUndefined()
+      expect(f.store.state().sessionUsage?.failure).toEqual({ code: "service_unavailable", message: queued })
+      f.sockets[1]!.open()
+      await f.advance(10)
+      expect(f.store.state().sessionUsage?.total?.cost).toBe(0.42)
+      expect(f.sockets.map(peer => peer.requests().filter(row => row.operation === "session.usageReport").map(row => row.sessionID))).toEqual([["ses_a"], ["ses_a"]])
+    }
+    await f.advance(60_000)
+    expect(f.store.state().sessionUsage?.recovering).toBeUndefined()
+    expect(reads).toEqual(boundary === "invalid" ? ["ses_a"] : ["ses_a", boundary === "selection" ? "ses_b" : "ses_a"])
+    if (boundary === "selection") expect(f.store.state().sessionUsage).toMatchObject({ sessionID: "ses_b", total: { cost: 0.42 } })
+  } finally { f.cleanup() }
 })
 
 function fixture(queue: RemoteRequestOutcome[]) {
@@ -107,6 +206,7 @@ test("startSessionUsageRead maps failed, unknown, and unavailable outcomes to ty
     expect(f.store.state().sessionUsage).toEqual({
       sessionID: "ses_a",
       unavailable: true,
+      recovering: true,
       failure: { code: "service_unavailable", message: "Usage preparation failed and is retrying" },
     })
 
@@ -238,6 +338,7 @@ test("startSessionUsageRead does not carry stale total across different sessions
     expect(f.store.state().sessionUsage).toEqual({
       sessionID: "ses_b",
       unavailable: true,
+      recovering: true,
       failure: { code: "service_unavailable", message: "Usage preparation failed and is retrying" },
     })
   } finally {

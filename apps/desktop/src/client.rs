@@ -1657,6 +1657,8 @@ fn workspace_outcome(
         }
         Err(SharedError::Server { type_name, payload })
             if operation.diagnostic_name == "session.snapshot"
+                || (operation.diagnostic_name == "session.get"
+                    && type_name == "ycoding.v5.SessionNotFoundError")
                 || operation.diagnostic_name.starts_with("meeting.")
                 || operation.diagnostic_name == "session.switchAgent"
                 || operation.diagnostic_name.starts_with("session.artifact.") =>

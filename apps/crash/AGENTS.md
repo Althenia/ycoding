@@ -8,7 +8,7 @@
 - `correlate(run)`: replaces the random run identity with the runtime's diagnostic run ID.
 - `Recorder`, `retain`, `log_directory`, `timestamp`: the record format, 16 KiB retention and the per-channel `log/crash.log` location.
 - `ensure_private_directory`: the owner-only log directory check that Core's diagnostic logger shares.
-- `signals::install(signals, notify)` (Unix): self-pipe delivery of termination signals for the runtime, TUI, `ycoding decision` and `native-executor`. The handler only calls `write(2)`; a dedicated thread runs `notify` once. Dropping the returned `Handlers` restores default delivery. Callers never use `compio::signal`, whose handler wakes a task from signal context and can abort the process while `std` is spawning a thread.
+- `signals::install(signals, notify)` and `signals::install_with_signal(signals, notify)` (Unix): self-pipe delivery of termination signals for the runtime, TUI, `ycoding decision` and `native-executor`. The handler only calls `write(2)` with the signal byte; a dedicated thread runs `notify` once. Dropping the returned `Handlers` restores default delivery. Callers never use `compio::signal`, whose handler wakes a task from signal context and can abort the process while `std` is spawning a thread.
 
 Where each record lives and what it omits is specified in [Crash records](../../docs/runtime.md#crash-records).
 

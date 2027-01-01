@@ -22,16 +22,11 @@ next=$(python3 -B "$(dirname "$0")/proof.py" fixture "$version") || fail "$usage
 frozen=$(cd "$frozen" && pwd -P)
 list="$frozen.sha256"
 [ -f "$list" ] || fail "$list is missing"
-is_linux_alpha() {
-  [[ $version == *-alpha.* ]]
-}
 if [ -e "$frozen/.env" ] || [ -L "$frozen/.env" ]; then
   fail "The frozen Linux source must not contain .env"
 fi
 for name in CLIENT_ID CLIENT_SECRET USER_AGENT X_GOOG_API_CLIENT; do
-  variable="YCODING_ANTIGRAVITY_$name"
-  is_linux_alpha || [ -n "${!variable:-}" ] || fail "$variable is not set"
-  export -n "${variable?}"
+  unset "YCODING_ANTIGRAVITY_$name"
 done
 command -v bun >/dev/null || fail "bun is required"
 export PATH="$PATH:/opt/podman/bin"
@@ -206,17 +201,6 @@ builder() {
   run -i -v "$volume-src:/src" -v "$volume-registry:/usr/local/cargo/registry" -v "$volume-git:/usr/local/cargo/git" -v "$volume-cache:/root/.cache" -v "$output:/out" \
     -e CARGO_BUILD_JOBS=10 -e CARGO_INCREMENTAL=0 "$@"
 }
-compiler() (
-  local role=$1
-  shift
-  if is_linux_alpha || [ "$role" = fixture ]; then
-    builder -e YCODING_CHANNEL=latest "$@"
-    return
-  fi
-  export YCODING_ANTIGRAVITY_CLIENT_ID YCODING_ANTIGRAVITY_CLIENT_SECRET YCODING_ANTIGRAVITY_USER_AGENT YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT
-  builder -e YCODING_CHANNEL=latest -e YCODING_ANTIGRAVITY_CLIENT_ID -e YCODING_ANTIGRAVITY_CLIENT_SECRET \
-    -e YCODING_ANTIGRAVITY_USER_AGENT -e YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT "$@"
-)
 
 copy() {
   COPYFILE_DISABLE=1 /usr/bin/tar --no-xattrs --no-mac-metadata -C "$source" -cf - . |
@@ -232,7 +216,7 @@ package_release() {
   local release=$1 staging="$output/stage-$1" package="$output/$2-$1"
   rm -rf "$staging" "$package"
   mkdir -p "$staging"
-  compiler "$2" -e "YCODING_VERSION=$release" -e CARGO_TARGET_DIR=/src/package-target ycoding-builder sh -ec "
+  builder -e YCODING_CHANNEL=latest -e "YCODING_VERSION=$release" -e CARGO_TARGET_DIR=/src/package-target ycoding-builder sh -ec "
     cargo build --locked --release --target $target -p ycoding-runtime --bin ycoding-runtime --bin ycoding-chrome-host
     cargo build --locked --release --target $target -p ycoding-tui --bin ycoding-tui
     cd package-target/$target/release
@@ -304,7 +288,7 @@ done
 
 suite_folder="suites-${digest:0:12}"
 compile() {
-  compiler suite -e CARGO_BUILD_JOBS=4 ycoding-builder python3 -B /src/script/linux/suites.py link sh -ec "$1" </dev/null
+  builder -e YCODING_CHANNEL=latest -e CARGO_BUILD_JOBS=4 ycoding-builder python3 -B /src/script/linux/suites.py link sh -ec "$1" </dev/null
 }
 suites() {
   local batch image system folder="$output/$suite_folder" running failed=0 prepared= noise=apps/core/tests/fixtures/cca-noise-reference

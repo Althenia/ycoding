@@ -1,3 +1,4 @@
+import { transcriptPartVisible, type RemoteMessageView } from "../projection"
 import { onScreenEvent } from "./intelligent/screen-events"
 import { claimScreenJump } from "./intelligent/screen-nav"
 import { emptyRecall, recallReading, type RecallState } from "../presentation/cue-recall"
@@ -26,8 +27,12 @@ export function sessionToolPrerequisite(screen: SessionToolScreen, recall: Recal
   if (screen === 75) return "No pending messages in this Session. Queue a message while a turn is running to promote it, copy its text or withdraw it."
   if (screen === 76) return "Goal controls require an open Session with autonomy state."
   if (screen === 78) return "No user prompts in this Session yet. Send a prompt to use the prompt map."
-  if (screen === 79) return "No tool calls are rendered in this Session yet. Run a turn that invokes a tool to inspect its details."
+  if (screen === 79) return "No tool calls in the loaded conversation. Choose a Session that used a tool to inspect its input and output."
   return recallReading(recall) ?? "No recall sources are recorded in this Session yet. Recall entries appear after Cue & Recall runs."
+}
+
+export function hasTranscriptTool(message: RemoteMessageView) {
+  return message.kind === "assistant" && message.parts.some(part => part.kind === "tool" && transcriptPartVisible(part))
 }
 
 type QueryableNode = {

@@ -48,6 +48,40 @@ impl Lookup {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Continuation {
+    Exhausted,
+    Paused,
+}
+
+impl Continuation {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Exhausted => "exhausted",
+            Self::Paused => "paused",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Constraints {
+    room: usize,
+    pressure: PressureBand,
+    read_stalled: bool,
+    blocking_stalled: bool,
+}
+
+impl Constraints {
+    pub(super) fn capture(room: usize) -> Self {
+        Self {
+            room,
+            pressure: Governor::global().current().pressure,
+            read_stalled: exec::read_blocking_pool_stalled(STARVATION_FLOOR_IDLE),
+            blocking_stalled: exec::blocking_pool_stalled(STARVATION_FLOOR_IDLE),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Access {
     room: Option<usize>,
@@ -66,6 +100,10 @@ impl Access {
 
     pub(super) fn managed(&self) -> bool {
         self.room.is_some()
+    }
+
+    pub(super) fn room(&self) -> usize {
+        self.room.unwrap_or(usize::MAX)
     }
 
     pub(crate) fn set_output(&mut self, limits: Limits) {
@@ -233,37 +271,62 @@ impl Spend {
             && !blocking_stalled
     }
 
+    #[cfg(test)]
     pub(super) fn guidance(&self, scope: &Scope, next: Next) -> Next {
-        self.guidance_with(
-            scope,
-            next,
-            Governor::global().current().pressure,
-            exec::read_blocking_pool_stalled(STARVATION_FLOOR_IDLE),
-            exec::blocking_pool_stalled(STARVATION_FLOOR_IDLE),
-        )
+        self.guidance_with(scope, next, Constraints::capture(usize::MAX))
     }
 
-    fn guidance_with(
+    pub(super) fn continuation_with(
         &self,
         scope: &Scope,
         next: Next,
-        pressure: PressureBand,
-        read_stalled: bool,
-        blocking_stalled: bool,
-    ) -> Next {
+        limits: Constraints,
+    ) -> Option<Continuation> {
         let follow = match next {
             Next::MissingRange => Lookup::MissingRange,
             Next::ContinueSearch => Lookup::OlderPage,
-            _ => return next,
+            _ => return None,
         };
-        let stop = if scope.research {
-            self.reads >= RESEARCH_PAGES
+        if scope.research {
+            if self.reads >= RESEARCH_PAGES
+                || (RESEARCH_PAGES * PAGE_BYTES).saturating_sub(self.bytes) < MIN_RESPONSE
+            {
+                return Some(Continuation::Exhausted);
+            }
+            return (limits
+                .room
+                .saturating_sub(self.step_bytes)
+                .saturating_sub(scope.framing)
+                < MIN_RESPONSE)
+                .then_some(Continuation::Paused);
+        }
+        if AUTOMATIC_BYTES.saturating_sub(self.bytes) < MIN_RESPONSE
+            || (self.reads >= ORDINARY
+                && (!self.allows_extra(follow) || (scope.request == 0 && scope.local.is_none())))
+        {
+            return Some(Continuation::Exhausted);
+        }
+        if limits
+            .room
+            .saturating_sub(self.step_bytes)
+            .saturating_sub(scope.framing)
+            < MIN_RESPONSE
+            || (self.reads >= ORDINARY
+                && (limits.pressure != PressureBand::Normal
+                    || limits.read_stalled
+                    || limits.blocking_stalled))
+        {
+            return Some(Continuation::Paused);
+        }
+        None
+    }
+
+    pub(super) fn guidance_with(&self, scope: &Scope, next: Next, limits: Constraints) -> Next {
+        if self.continuation_with(scope, next, limits).is_some() {
+            Next::Stop
         } else {
-            AUTOMATIC_BYTES.saturating_sub(self.bytes) < MIN_RESPONSE
-                || (self.reads >= ORDINARY
-                    && !self.permits_extra(scope, follow, pressure, read_stalled, blocking_stalled))
-        };
-        if stop { Next::Stop } else { next }
+            next
+        }
     }
 
     fn claim(&mut self, scope: &Scope, lookup: Lookup, room: usize) -> Result<Claim, Error> {
@@ -345,6 +408,85 @@ pub(in crate::session) fn budget_key(session: &LosslessString) -> LosslessString
 mod tests {
     use super::*;
     use ycoding_schema::{session, session_message};
+
+    #[test]
+    #[ignore = "requires a private Session snapshot containing a completed long Markdown shell read"]
+    fn four_real_shell_ranges_keep_source_offsets_and_stop_before_a_fifth_read() {
+        use crate::session::history::excerpt::{Limit, fit};
+        use ycoding_schema::DomainDecode;
+
+        let path = std::env::var_os("YCODING_TEST_SHELL_HISTORY").unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let id = ycoding_schema::session::Id::new(raw["session"].as_str().unwrap()).unwrap();
+        let message =
+            session_message::Info::decode(&parse_json(&raw["message"].to_string()).unwrap())
+                .unwrap();
+        let session_message::Info::Shell(shell) = &message else {
+            panic!("expected a recorded shell command");
+        };
+        assert_eq!(shell.exit, Some(0.0));
+        let mut spend = Spend::default();
+        let mut covered = Vec::new();
+        let mut offset = 0;
+        let mut bytes = 0;
+        for step in 1..=5 {
+            let scope = Scope::for_test(id.clone(), message.id().clone(), step, 1, false);
+            let limits = Constraints::capture(1800);
+            let lookup = if step == 1 {
+                Lookup::Detail
+            } else {
+                Lookup::MissingRange
+            };
+            let claim = spend.claim(&scope, lookup, limits.room).unwrap();
+            if step == 5 {
+                assert!(matches!(claim, Claim::Stop(true)));
+                assert_eq!(spend.reads, 4);
+                break;
+            }
+            let Claim::Read(envelope, charged) = claim else {
+                panic!("missing permitted range {step}");
+            };
+            let limit = Limit {
+                envelope,
+                compact: PAGE_BYTES,
+            };
+            let (answer, value) = fit(
+                &id,
+                covered.clone(),
+                &message,
+                offset,
+                None,
+                limit,
+                charged.continuation_with(&scope, Next::MissingRange, limits),
+            )
+            .unwrap();
+            bytes += limit.measure(&value).unwrap();
+            let page: serde_json::Value = serde_json::from_str(&stringify_json(&value)).unwrap();
+            let range = answer.range(message.id()).unwrap();
+            assert_eq!(range.start, offset);
+            assert_eq!(page["next"].as_u64(), Some(range.end));
+            assert_eq!(
+                page["text"].as_str().unwrap().len() as u64,
+                range.end - offset
+            );
+            assert_eq!(
+                page["continuation"],
+                if step == 4 { "exhausted" } else { "paused" }
+            );
+            assert!(page.get("stop").is_none());
+            assert_eq!(
+                charged.guidance_with(&scope, answer.next(), limits),
+                Next::Stop
+            );
+            offset = range.end;
+            covered.push(range);
+        }
+        assert!(bytes <= AUTOMATIC_BYTES);
+        eprintln!(
+            "delivered={bytes} text={offset} scans={} attempts=5",
+            spend.reads
+        );
+    }
 
     fn scope(request: i64, research: bool) -> Scope {
         Scope::for_test(
@@ -452,7 +594,29 @@ mod tests {
                     extra_search: None,
                 };
                 assert_eq!(
-                    spend.guidance_with(&s, next, pressure, read_stalled, blocking_stalled),
+                    spend.continuation_with(
+                        &s,
+                        next,
+                        Constraints {
+                            room: usize::MAX,
+                            pressure,
+                            read_stalled,
+                            blocking_stalled,
+                        },
+                    ),
+                    Some(Continuation::Paused)
+                );
+                assert_eq!(
+                    spend.guidance_with(
+                        &s,
+                        next,
+                        Constraints {
+                            room: usize::MAX,
+                            pressure,
+                            read_stalled,
+                            blocking_stalled,
+                        },
+                    ),
                     Next::Stop
                 );
                 assert!(matches!(
@@ -496,7 +660,16 @@ mod tests {
             extra_search: None,
         };
         assert_eq!(
-            recovered.guidance_with(&s, Next::MissingRange, PressureBand::Normal, false, false),
+            recovered.guidance_with(
+                &s,
+                Next::MissingRange,
+                Constraints {
+                    room: usize::MAX,
+                    pressure: PressureBand::Normal,
+                    read_stalled: false,
+                    blocking_stalled: false,
+                },
+            ),
             Next::MissingRange
         );
         assert!(matches!(
@@ -576,5 +749,141 @@ mod tests {
             boundary.claim(&step2, Lookup::MissingRange, wide).unwrap(),
             Claim::Stop(true)
         ));
+    }
+
+    #[test]
+    fn continuation_distinguishes_available_paused_and_exhausted_states() {
+        let normal = |room| Constraints {
+            room,
+            pressure: PressureBand::Normal,
+            read_stalled: false,
+            blocking_stalled: false,
+        };
+        let s = scope(1, false);
+
+        // Non-continuable outcomes never report exhausted or paused.
+        let max_spent = Spend {
+            request: 1,
+            reads: MAX_AUTOMATIC,
+            bytes: AUTOMATIC_BYTES,
+            step: 10,
+            step_bytes: 0,
+            explained: false,
+            extra_search: Some(true),
+        };
+        assert_eq!(
+            max_spent.continuation_with(&s, Next::UseEvidence, normal(usize::MAX)),
+            None
+        );
+        assert_eq!(
+            max_spent.continuation_with(&s, Next::Stop, normal(usize::MAX)),
+            None
+        );
+        // Terminal exhaustion: max automatic reads reached, or byte budget depleted.
+        assert_eq!(
+            max_spent.continuation_with(&s, Next::MissingRange, normal(usize::MAX)),
+            Some(Continuation::Exhausted)
+        );
+        let byte_spent = Spend {
+            request: 1,
+            reads: ORDINARY,
+            bytes: AUTOMATIC_BYTES - MIN_RESPONSE + 1,
+            step: 10,
+            step_bytes: 0,
+            explained: false,
+            extra_search: None,
+        };
+        assert_eq!(
+            byte_spent.continuation_with(&s, Next::MissingRange, normal(usize::MAX)),
+            Some(Continuation::Exhausted)
+        );
+        // Terminal exhaustion: extra broad search already used at read 3, but missing range remains open.
+        let extra_search_spent = Spend {
+            request: 1,
+            reads: 3,
+            bytes: SEARCH_BYTES * 3,
+            step: 10,
+            step_bytes: 0,
+            explained: false,
+            extra_search: Some(true),
+        };
+        assert_eq!(
+            extra_search_spent.continuation_with(&s, Next::ContinueSearch, normal(usize::MAX)),
+            Some(Continuation::Exhausted)
+        );
+        assert_eq!(
+            extra_search_spent.continuation_with(&s, Next::MissingRange, normal(usize::MAX)),
+            None
+        );
+        // Terminal exhaustion: no request ID at ordinary limit.
+        let no_req_scope = scope(0, false);
+        let at_ordinary = Spend {
+            request: 0,
+            reads: ORDINARY,
+            bytes: SEARCH_BYTES * 2,
+            step: 10,
+            step_bytes: 0,
+            explained: false,
+            extra_search: None,
+        };
+        assert_eq!(
+            at_ordinary.continuation_with(&no_req_scope, Next::MissingRange, normal(usize::MAX)),
+            Some(Continuation::Exhausted)
+        );
+        // Temporary pause: low per-step headroom while request budget remains.
+        let tight = Access::for_step(1256).room.unwrap();
+        let step_full = Spend {
+            request: 1,
+            reads: ORDINARY,
+            bytes: SEARCH_BYTES * 2,
+            step: 10,
+            step_bytes: (SEARCH_BYTES + 140) * 2,
+            explained: false,
+            extra_search: None,
+        };
+        assert_eq!(
+            step_full.continuation_with(&s, Next::MissingRange, normal(tight)),
+            Some(Continuation::Paused)
+        );
+        assert_eq!(
+            step_full.guidance_with(&s, Next::MissingRange, normal(tight)),
+            Next::Stop
+        );
+        assert_eq!(
+            step_full.continuation_with(&s, Next::MissingRange, normal(usize::MAX)),
+            None
+        );
+        // Research mode: exhausted at RESEARCH_PAGES, paused when step room < MIN_RESPONSE.
+        let r = scope(1, true);
+        let research_full = Spend {
+            request: 1,
+            reads: RESEARCH_PAGES,
+            bytes: RESEARCH_PAGES * PAGE_BYTES,
+            step: 10,
+            step_bytes: 0,
+            explained: false,
+            extra_search: None,
+        };
+        assert_eq!(
+            research_full.continuation_with(&r, Next::MissingRange, normal(usize::MAX)),
+            Some(Continuation::Exhausted)
+        );
+        let research_open = Spend {
+            request: 1,
+            reads: 1,
+            bytes: PAGE_BYTES,
+            step: 10,
+            step_bytes: 0,
+            explained: false,
+            extra_search: None,
+        };
+        assert_eq!(
+            research_open.continuation_with(&r, Next::MissingRange, normal(100)),
+            Some(Continuation::Paused)
+        );
+        assert_eq!(
+            research_open.continuation_with(&r, Next::MissingRange, normal(usize::MAX)),
+            None
+        );
     }
 }

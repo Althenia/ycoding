@@ -10,7 +10,8 @@ import { createRemoteQueries, createRemoteQueryClient, type QueryScope, type Rem
 import { createRemoteStore, type RemoteStore, type RemoteStoreState } from "./store"
 import { createRemoteTransport } from "./transport"
 import { parseScreenHash } from "./ui/screen-index-model"
-import { settingsPages } from "./ui/settings-navigation"
+import { allSettingsPages } from "./ui/settings-navigation"
+import { phoneDestination } from "./ui/phone/contract"
 import { heldSend } from "./view-model"
 
 export type RemoteContextValue = {
@@ -85,7 +86,7 @@ export function RemoteProvider(props: { readonly children: JSX.Element; readonly
     signIn: (provider) => {
       const target = new URL(window.location.href)
       if (target.searchParams.get("auth") === "error") target.searchParams.delete("auth")
-      const known = parseScreenHash(target.hash) !== undefined || settingsPages.some((page) => target.hash === `#settings/${page.slug}`)
+      const known = parseScreenHash(target.hash) !== undefined || phoneDestination(target.hash) !== undefined || allSettingsPages.some((page) => target.hash === `#settings/${page.slug}`)
       window.location.assign(store.signInURL(provider, target.pathname + target.search + (known ? target.hash : "")))
     },
     authError,

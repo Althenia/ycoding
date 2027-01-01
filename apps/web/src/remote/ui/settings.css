@@ -252,7 +252,8 @@
   opacity: 0.55;
 }
 
-.settings .machine-awake {
+.settings .defs__row.machine-awake {
+  display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-items: center;
   row-gap: var(--yc-space-1);

@@ -2,7 +2,7 @@ import { browserVersion } from "../../../script/chrome-for-testing"
 import { spawn } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, isAbsolute, join } from "node:path"
 
 type Pending = { readonly method: string; readonly resolve: (value: unknown) => void; readonly reject: (error: Error) => void }
 
@@ -142,10 +142,17 @@ export const until = (page: { readonly evaluate: (expression: string) => Promise
 export const serving = (url: string) =>
   settled(() => fetch(url).then((response) => response.ok, () => false), () => `Vite did not start within ${settleLimit}ms: ${url}`)
 
+export function requireHeadlessShell(executable: string) {
+  if (!isAbsolute(executable) || basename(executable) !== "chrome-headless-shell" || executable.includes(".app/"))
+    throw new Error("Expected an isolated chrome-headless-shell executable (not a desktop browser or wrapper).")
+}
+
 export async function launchBrowser(executable: string, width: number, height: number, options: { readonly scrollbars?: boolean; readonly profile?: string; readonly replyDeadline?: number; readonly env?: Record<string, string>; readonly startDeadline?: number } = {}) {
-  browserVersion(executable, options.env)
+  requireHeadlessShell(executable)
   const profile = options.profile ?? mkdtempSync(join(tmpdir(), "ycoding-web-verify-"))
-  const child = spawn(executable, ["--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--use-mock-keychain", "--disable-gpu", "--enable-unsafe-swiftshader", ...(options.scrollbars ? [] : ["--hide-scrollbars"]), "about:blank"], { stdio: ["ignore", "pipe", "pipe"], env: options.env })
+  const env = options.env ?? { HOME: profile, CFFIXED_USER_HOME: profile, TMPDIR: tmpdir(), ...(process.env.PATH ? { PATH: process.env.PATH } : {}) }
+  browserVersion(executable, env)
+  const child = spawn(executable, ["--headless", "--remote-debugging-port=0", "--disable-background-networking", "--disable-sync", "--disable-component-update", "--no-default-browser-check", "--disable-extensions", "--disable-default-apps", "--disable-breakpad", "--disable-crash-reporter", `--crash-dumps-dir=${profile}`, "--password-store=basic", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE [::1]", `--user-data-dir=${profile}`, "--no-first-run", "--use-mock-keychain", "--disable-gpu", "--enable-unsafe-swiftshader", ...(options.scrollbars ? [] : ["--hide-scrollbars"]), "about:blank"], { stdio: ["ignore", "pipe", "pipe"], env })
   const ended = new Promise<boolean>((resolve) => {
     child.once("exit", () => resolve(true))
     child.once("error", () => { if (child.pid === undefined) resolve(true) })
@@ -222,6 +229,7 @@ export async function launchBrowser(executable: string, width: number, height: n
       socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
     })
   return {
+    allowDownloads: (directory: string) => send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: directory }),
     async openPage() {
       const target = cdpResponses["Target.createTarget"](await send("Target.createTarget", { url: "about:blank" }))
       const attached = cdpResponses["Target.attachToTarget"](await send("Target.attachToTarget", { targetId: target.targetId, flatten: true }))
@@ -306,8 +314,23 @@ export async function launchBrowser(executable: string, width: number, height: n
         },
         screenshot: async () => cdpResponses["Page.captureScreenshot"](await call("Page.captureScreenshot", { format: "png" })).data,
         allowServiceWorker: () => call("Network.setBlockedURLs", { urls: [] }),
+        async onlyLocalOrigin(origin: string) {
+          if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin) || new URL(origin).origin !== origin)
+            throw new Error("Isolated loopback origin required")
+          await call("Network.setBlockedURLs", { urlPatterns: [
+            { urlPattern: `${origin}/*`, block: false },
+            { urlPattern: `${origin.replace("http:", "ws:")}/*`, block: false },
+            { urlPattern: "*://*:*/*", block: true },
+          ] })
+        },
         blockURLs: (patterns: readonly string[]) => call("Network.setBlockedURLs", { urls: ["*sw.js*", ...patterns] }),
         installabilityErrors: async () => cdpResponses["Page.getInstallabilityErrors"](await call("Page.getInstallabilityErrors")).installabilityErrors,
+        notifyOffline: () => call("Network.overrideNetworkState", {
+          offline: true,
+          latency: 0,
+          downloadThroughput: -1,
+          uploadThroughput: -1,
+        }),
         setOffline: (offline: boolean) => call("Network.emulateNetworkConditions", {
           offline,
           latency: 0,

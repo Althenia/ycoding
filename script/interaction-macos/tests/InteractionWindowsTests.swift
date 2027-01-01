@@ -28,6 +28,7 @@ private final class Interruption: NSObject {
 struct InteractionWindowsTests {
     @MainActor
     static func main() throws {
+        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else { exit(77) }
         var failures = 0
         func check(_ condition: Bool, _ message: String) {
             if !condition { failures += 1; print(message) }

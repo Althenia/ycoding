@@ -125,6 +125,15 @@ test("landingFocusSummary reflects connection, repositories, sessions and active
   expect(landingFocusSummary({ connected: true, repositoryCount: 1, sessionCount: 1, activeCount: 1 }).headline).toBe("1 active task")
 })
 
+test("a paused task remains in the active inventory without a running clock", () => {
+  const rows = landingActiveRows({
+    tasks: [{ sessionID: "ses_paused", description: "Audit routes", state: "paused", startedAt: now - 30_000, updatedAt: now }],
+    sessions: [], workspaceLabel: () => "Workspace",
+  })
+  expect(rows).toMatchObject([{ id: "ses_paused", running: false, statusLabel: "Paused" }])
+  expect(formatLiveElapsed(rows[0]!, now + 60_000)).toBe("Paused")
+})
+
 test("landingActiveRows keeps only factual nonterminal subagents, running shells and running root sessions", () => {
   const rows = landingActiveRows({
     tasks: [

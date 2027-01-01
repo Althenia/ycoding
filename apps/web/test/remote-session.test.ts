@@ -131,6 +131,7 @@ async function harness(options: {
     const pending = timers.splice(0)
     for (const callback of pending) callback()
   }
+  let nextMessage = 0
   const store = createRemoteStore({
     http: createRemoteHttp({ baseURL: relay.httpURL }),
     createTransport: (deviceID, handlers) =>
@@ -143,7 +144,7 @@ async function harness(options: {
     batchMs: 20,
     now: options.now ?? (() => 1_000),
     ...(clock === undefined ? {} : { monotonicNow: () => clock.now }),
-    createMessageID: () => "msg_local_1",
+    createMessageID: () => `msg_local_${++nextMessage}`,
     ...(options.latencyUploadIntervalMs === undefined ? {} : { latencyUploadIntervalMs: options.latencyUploadIntervalMs }),
   })
   const runUntil = async (predicate: () => boolean, attempts = 100) => {
@@ -457,18 +458,19 @@ describe("remote store integration", () => {
     const test = await harness({ handler: (request) => {
       if (request.operation !== "telemetry.list") return "default"
       lists += 1
-      return lists === 1 ? { ok: true, value: { data: [row], cursor: { next: "opaque_1" } } } : gate.then((value) => ({ ok: true, value }))
+      return lists <= 2 ? { ok: true, value: { data: [row], cursor: { next: "opaque_1" } } } : gate.then((value) => ({ ok: true, value }))
     } })
     try {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
       expect(await test.store.readStoredLatency()).toEqual({ status: "ok", data: [row], next: "opaque_1" })
+      expect(await test.store.readStoredLatency("opaque_1")).toEqual({ status: "failed" })
       const pending = test.store.readStoredLatency("opaque_1")
-      await test.runUntil(() => lists === 2)
+      await test.runUntil(() => lists === 3)
       test.store.connect("dev_2")
       release({ data: [row], cursor: {} })
       expect((await pending).status).toBe("unavailable")
-      expect(test.relay.requests.filter((request) => request.operation === "telemetry.list").map((request) => request.input)).toEqual([undefined, { before: "opaque_1" }])
+      expect(test.relay.requests.filter((request) => request.operation === "telemetry.list").map((request) => request.input)).toEqual([undefined, { before: "opaque_1" }, { before: "opaque_1" }])
     } finally { await test.stop() }
   })
 
@@ -2911,6 +2913,13 @@ describe("remote store integration", () => {
       expect(await test.store.sendPrompt({ text: "Continue", delivery: "queue" })).toBe(true)
       expect(await test.store.runCommand({ command: "build", delivery: "queue" })).toBe(true)
       expect(test.store.state().view?.autonomy?.defer).toEqual({})
+      await test.runUntil(() => test.store.state().mutations.length === 0)
+      const admissions = test.relay.requests.filter(request => request.operation === "session.prompt" || request.operation === "session.command")
+      expect(admissions).toMatchObject([
+        { operation: "session.prompt", sessionID: "ses_a", input: { id: "msg_local_1", text: "Continue", delivery: "queue" } },
+        { operation: "session.command", sessionID: "ses_a", input: { id: "msg_local_2", command: "build", delivery: "queue" } },
+      ])
+      expect(test.store.state().view?.autonomy?.defer).toEqual({})
       expect(await test.store.setDefer(false)).toBe(true)
       expect(test.store.state().view?.autonomy?.defer).toBeUndefined()
       expect(sets()).toEqual([
@@ -3524,6 +3533,76 @@ describe("remote store integration", () => {
     } finally {
       await test.stop()
     }
+  })
+
+  test("request readiness survives permission and Form lists arriving before the first snapshot", async () => {
+    const release = Promise.withResolvers<void>()
+    const h = await harness({
+      permissions: [{ id: "per_early", action: "read", resources: ["src"] }],
+      forms: [{ id: "frm_early", sessionID: "ses_a", title: "Deployment", fields: [{ key: "q0", type: "string", title: "Which?" }] }],
+      handler: async request => {
+        if (request.operation === "session.snapshot") await release.promise
+        return "default" as const
+      },
+    })
+    try {
+      await h.store.load()
+      await waitFor(() => h.store.state().sessions.length > 0)
+      const selected = h.store.selectSession("ses_a")
+      await h.runUntil(() => h.store.state().view?.requests.length === 2)
+      expect(h.store.state().view?.requestsStatus).toBe("ready")
+      release.resolve()
+      await selected
+      expect(h.store.state().view?.requests.map(row => row.id)).toEqual(["per_early", "frm_early"])
+      expect(h.store.state().view?.requestsStatus).toBe("ready")
+      expect(h.store.state().view?.requestReadiness).toEqual({ permission: true, guardrail: true, form: true })
+      expect(h.relay.requests.filter(row => row.operation.endsWith(".reply"))).toEqual([])
+    } finally { release.resolve(); await h.stop() }
+  })
+
+  test("request readiness recovers after a pending Form retry without replaying any answer", async () => {
+    let forms = 0
+    const form = { id: "frm_retry", sessionID: "ses_a", title: "Deployment", fields: [{ key: "q0", type: "string", title: "Which?" }] }
+    const h = await harness({ forms: [form], handler: request => request.operation === "session.form.list" && ++forms === 1
+      ? { ok: false, code: "internal_error", message: "Temporarily unavailable" } : "default" })
+    try {
+      await h.store.load()
+      await waitFor(() => h.store.state().sessions.length > 0)
+      await h.store.selectSession("ses_a")
+      await h.runUntil(() => h.store.state().view?.requests.some(row => row.id === form.id) === true)
+      expect(forms).toBe(2)
+      expect(h.store.state().view?.requestsStatus).toBe("ready")
+      expect(h.relay.requests.filter(row => row.operation.endsWith(".reply"))).toEqual([])
+    } finally { await h.stop() }
+  })
+
+  test("request readiness requires a successful form read as well as the family read on explicit refresh", async () => {
+    let forms = 0
+    let permissions = 0
+    const h = await harness({ handler: request => {
+      if (request.operation === "session.form.list" && ++forms < 3) return { ok: false, code: "forbidden", message: "Form read denied" }
+      if (request.operation === "session.permission.list" && ++permissions === 3) return { ok: false, code: "forbidden", message: "Permission read denied" }
+      return "default"
+    } })
+    try {
+      await h.store.load()
+      await waitFor(() => h.store.state().sessions.length > 0)
+      await h.store.selectSession("ses_a")
+      await h.runUntil(() => h.store.state().view?.requestsStatus === "error")
+      await flushUntilQuiet(h)
+      expect(forms).toBe(1)
+      await h.store.reloadReview()
+      expect(h.store.state().view?.requestsStatus).toBe("error")
+      expect(forms).toBe(2)
+      await h.store.reloadReview()
+      expect(h.store.state().view?.requestsStatus).toBe("error")
+      expect(forms).toBe(3)
+      await h.store.reloadReview()
+      expect(h.store.state().view?.requestsStatus).toBe("ready")
+      expect(permissions).toBe(4)
+      expect(forms).toBe(4)
+      expect(h.relay.requests.filter(row => row.operation.endsWith(".reply"))).toEqual([])
+    } finally { await h.stop() }
   })
 
   test("reconciles live permission, guardrail review, and Form changes over pending list reads", async () => {

@@ -474,6 +474,33 @@ async fn an_unresponsive_worker_times_out_within_its_bound_and_is_reaped() {
 }
 
 #[compio::test]
+#[ignore = "requires an isolated HOME with the pinned Meeting Python environment"]
+async fn isolated_whisper_worker_lists_an_empty_cache_without_downloading() {
+    let scratch = Scratch::new();
+    let config = TranscriptionConfig::parse(&json!({
+        "provider": "huggingface",
+        "cacheDir": scratch.0,
+        "device": "cpu",
+    }))
+    .unwrap();
+    let inventory = list_models(&config).await.unwrap();
+    assert_eq!(inventory.len(), MODELS.len());
+    for (item, registered) in inventory.iter().zip(MODELS.iter()) {
+        assert_eq!(item["id"], registered.id);
+        assert_eq!(item["installed"], false);
+        assert_eq!(item["reason"], "Model configuration is not cached");
+    }
+    let provider = create_provider(&config).unwrap();
+    let error = provider.initialize(&config).await.unwrap_err();
+    assert!(
+        error.message.contains("not present in the local"),
+        "{error}"
+    );
+    provider.dispose().await;
+    assert!(scratch.0.read_dir().unwrap().next().is_none());
+}
+
+#[compio::test]
 async fn a_missing_worker_executable_is_a_visible_start_failure_without_child_state() {
     timed(async {
         let config = TranscriptionConfig::parse(&json!({

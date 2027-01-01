@@ -92,6 +92,7 @@ fn fixture_state() -> ui::State {
                     families: vec![FamilyWork {
                         root_id: "ses_a".into(),
                         tasks: vec![ProjectSubagent {
+                            run: 1,
                             root_id: "ses_a".into(),
                             session_id: "ses_sub_a".into(),
                             title: "Worker".into(),

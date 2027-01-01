@@ -8,7 +8,7 @@
   max-block-size: none;
   overflow: hidden;
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-columns: clamp(240px, 22vw, 304px) minmax(0, 1fr);
   background: var(--yc-plane-canvas);
   color: var(--yc-ink);
   font-family: var(--yc-font-sans);
@@ -50,7 +50,7 @@
   flex-direction: column;
   gap: var(--yc-space-2);
   min-block-size: 0;
-  overflow-y: auto;
+  overflow: hidden;
   padding: var(--yc-space-4) var(--yc-space-3);
   background: var(--yc-plane-sidebar);
   border-inline-end: 1px solid var(--yc-line-subtle);
@@ -81,11 +81,14 @@
 .component-state__rail-nav {
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   gap: var(--yc-space-2);
 }
 
 .component-state__rail-group {
   display: flex;
+  flex: none;
   flex-direction: column;
   gap: 2px;
 }
@@ -537,6 +540,36 @@
   justify-content: flex-end;
   gap: var(--yc-space-2);
   margin-block-start: var(--yc-space-4);
+}
+
+@media (min-width: 761px) {
+  .component-state__inner {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: var(--yc-space-4);
+  }
+
+  .component-state__inner > * {
+    grid-column: 1 / -1;
+  }
+
+  .component-state__inner > .component-state__head {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .component-state__inner > .component-state__topbar {
+    grid-column: 2;
+    grid-row: 1;
+    justify-content: flex-end;
+    align-self: start;
+  }
+}
+
+@media (min-width: 761px) and (max-width: 1199px) {
+  .component-state__body {
+    padding-block-start: 40px;
+  }
 }
 
 @media (max-width: 760px) {

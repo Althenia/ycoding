@@ -18,7 +18,7 @@ import { promptUnits } from "./prompt-units"
 import type { ReadingRoom } from "./reading-room"
 import { ReviewChangesPanel, type ReviewableChangeFile } from "./review-changes-panel"
 import { SessionFiles, createSessionFiles } from "./session-files"
-import type { ChangesSection, ChangesView } from "./focus-changes-view"
+import { changesIdentity, type ChangesSection, type ChangesView } from "./focus-changes-view"
 import "./focus-changes.css"
 
 type Files = RemoteCapturedChangesPage["data"]
@@ -65,7 +65,11 @@ export function computePatchHash(file: Files[number]): string {
   return (hash >>> 0).toString(16).padStart(8, "0")
 }
 
-export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element {
+export function FocusChanges(props: {
+  readonly room: ReadingRoom
+  readonly page?: 97 | 98
+  readonly onNavigate?: (screen: 21 | 22 | 97 | 98) => void
+}): JSX.Element {
   const remote = useRemote()
   const state = remote.state
   const scopedView = createMemo(() => scopedChangesView(state().activeSessionID, state().view))
@@ -79,10 +83,16 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
   const navRefs = new Map<string, HTMLButtonElement>()
   const sectionRefs = new Map<ChangesSection, HTMLButtonElement>()
   const resident = createMemo(() => scopedView()?.capturedChanges)
-  const scopeIdentity = createMemo(() => JSON.stringify([state().generation, state().activeDeviceID, state().activeSessionID]))
+  const scopeIdentity = createMemo(() => changesIdentity(state()))
   const chosen = createMemo(() => props.room.changesView(scopeIdentity()))
   const held = <T,>(signal: (view: ChangesView) => Signal<T>) => [() => signal(chosen())[0](), ((value: Parameters<Setter<T>>[0]) => signal(chosen())[1](value)) as Setter<T>] as const
-  const [section, setSection] = held((view) => view.section)
+  const [panelSection, setSection] = held((view) => view.section)
+  const section = () => props.page === 97 ? "compare" : props.page === 98 ? "restore" : panelSection()
+  const navigateSection = (next: ChangesSection) => {
+    if (!props.onNavigate) return setSection(next)
+    const screens = { changes: 21, review: 22, compare: 97, restore: 98 } as const
+    props.onNavigate(screens[next])
+  }
   const [scope, setScope] = held((view) => view.scope)
   const [mode, setMode] = held((view) => view.mode)
   const [selected, select] = held((view) => view.selected)
@@ -346,14 +356,14 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
   }
   const openReview = () => {
     setFull(undefined)
-    setSection("review")
+    navigateSection("review")
   }
   const inspectFileByPath = (path: string) => {
     setFull(undefined)
     const root = sessionDirectory()?.replaceAll("\\", "/").replace(/\/+$/, "")
     const target = path.replaceAll("\\", "/")
     setInspectPath(root && target.startsWith(`${root}/`) ? target.slice(root.length + 1) : target)
-    setSection("changes")
+    navigateSection("changes")
     setFilesOpen(true)
   }
   const inspectSelectedFile = () => {
@@ -371,7 +381,7 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
     event.preventDefault()
     const next = sections[targetIndex]
     if (!next) return
-    setSection(next.id)
+    navigateSection(next.id)
     sectionRefs.get(next.id)?.focus()
   }
   const handleNavKeyDown = (event: KeyboardEvent, index: number) => {
@@ -430,7 +440,7 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
           defaultLayout={mode() === "Unified" ? "Unified" : "Split"}
           onOpenFile={inspectFileByPath}
           onOpenReview={openReview}
-          onOpenRestore={() => setSection("restore")}
+          onOpenRestore={() => navigateSection("restore")}
         />
       </Match>
       <Match when={section() === "review"}>
@@ -456,7 +466,7 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
           unavailableReason={restoreRefusal()}
           onUndo={boundary => changeRevert("session.revert.stage", { messageID: boundary.messageID, staged: scopedView()?.revert?.messageID ?? "" })}
           onRedo={staged => changeRevert("session.revert.clear", { staged: staged.messageID })}
-          onBack={() => setSection("changes")}
+          onBack={() => navigateSection("changes")}
         >
           <Show when={!stagedRestore() && restorableTurns().length > 1}>
             <CustomSelect label="Undo from" value={restoreTarget()?.unit.id ?? ""} placeholder="Latest turn" options={restorableTurns().map(item => ({ value: item.unit.id, label: item.label })).reverse()} surfaceClass="focus-options" onChange={setRestoreTurn} />
@@ -504,7 +514,7 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
           data-changes-section={item.id}
           aria-pressed={section() === item.id}
           onKeyDown={event => handleSectionKeyDown(event, index())}
-          onClick={() => setSection(item.id)}
+          onClick={() => navigateSection(item.id)}
         >
           {item.label}
         </button>

@@ -67,6 +67,69 @@ test("a memory brought in by a tool error or a path says so in plain words", () 
   }
 })
 
+const passage = { startByte: 0, endByte: 13, chunk: "8c".repeat(32), digest: "a5".repeat(32) }
+const fused = { ...passage, rank: 3, bm25: 1.8, semantic: 0, rrf: 0.04, bm25Rank: 1, semanticRank: 8, exactRank: 2, decision: "fused" } as const
+const recorded = (...items: ReturnType<typeof injected>[]) => foldRecallEvents([{
+  type: "session.recall.recorded", id: "recall_passage", created: 42,
+  data: { sessionID: "ses_a", key: "passage", trigger: "prompt", methods: ["bm25", "semantic", "exact", "rrf"], outcome: "injected", elapsedMs: 8, injectedTokens: 9, items },
+}]).entries[0]!
+
+test("recorded source ranks stay one-based and distinct from the final rank, including the zero byte boundary", () => {
+  const scores = fused
+  const receipt = recorded(injected("first", { scores }), injected("second", { scores: { rank: 0, exactRank: 1 } }),
+    injected("ignored", { stage: "rejected", rejection: "stale", scores: { semantic: -0.5, semanticRank: 32, decision: "below_threshold" } }))
+  expect(receipt.items[0]!.scores).toEqual(scores)
+  const details = recallDetails(receipt)
+  expect(details.items.map(item => item.title)).toEqual(["memory first", "memory second"])
+  expect(details.items[0]!.target).toEqual({ kind: "memory", id: "first", sourceID: "memory:repository/first", revision: "sha256:abc" })
+  expect(details.items[0]!.rows).toContainEqual({ label: "relevance", value: "bm25 1.8 · semantic 0 · rrf 0.04 · rank 4" })
+  expect(details.items[0]!.rows).toContainEqual({ label: "source ranks", value: "BM25 1 · semantic 8 · exact 2" })
+  expect(details.items[0]!.rows).toContainEqual({ label: "UTF-8 bytes", value: "[0, 13)" })
+  expect(details.items[1]!.rows).toContainEqual({ label: "source ranks", value: "exact 1" })
+  expect(details.withheld[0]!.rows).toContainEqual({ label: "source ranks", value: "semantic 32" })
+  expect(details.withheld[0]!.rows).toContainEqual({ label: "route", value: "below threshold" })
+  expect(details.items[0]!.rows).toContainEqual({ label: "route", value: "fused" })
+  expect(details.items[0]!.rows).toContainEqual({ label: "chunk", value: passage.chunk })
+  expect(details.items[0]!.rows).toContainEqual({ label: "digest", value: passage.digest })
+  const html = renderToString(() => <RecallBody entry={receipt} />)
+  for (const text of ["BM25 1 · semantic 8 · exact 2", "UTF-8 bytes", "[0, 13)", passage.chunk, passage.digest, "1 not injected · 3 candidates · 2 selected · 2 injected"]) expect(html).toContain(text)
+  expect(renderToString(() => <RecallEntryView entry={receipt} />)).toContain('aria-label="Recalled 2 memories: first, second · 8 ms · ~9 tokens"')
+})
+
+test("a chunk on its own and every recorded semantic decision carry no invented passage or score", () => {
+  const item = (scores: Record<string, unknown>) => recallDetails(recorded(injected("sample", { scores }))).items[0]!
+  for (const decision of ["exact", "skipped", "unavailable", "pending", "missing", "failed", "evicted", "below_threshold", "measured", "semantic", "fused", "excluded"]) {
+    const evidence = decision === "semantic" ? { semantic: 0.6, semanticRank: 1 } : decision === "fused" ? fused : {}
+    const rows = item({ ...evidence, decision }).rows
+    expect(rows).toContainEqual({ label: "route", value: decision.replaceAll("_", " ") })
+  }
+  const standalone = item({ chunk: passage.chunk })
+  expect(standalone.rows).toContainEqual({ label: "chunk", value: passage.chunk })
+  expect(standalone.rows.map(row => row.label)).toEqual(["method", "reason", "source", "chunk", "type", "trust", "freshness", "lifecycle"])
+  for (const damage of [{ startByte: 13 }, { endByte: 0 }, { endByte: undefined }, { startByte: undefined }, { chunk: undefined }, { digest: undefined },
+    { digest: "a".repeat(63) }, { digest: "a".repeat(65) }, { digest: "g".repeat(64) }, { chunk: "C".repeat(64) }, { digest: "sha256:" + passage.digest }]) {
+    const labels = item({ ...passage, ...damage }).rows.map(row => row.label)
+    expect(labels).not.toContain("UTF-8 bytes")
+    expect(labels).not.toContain("digest")
+  }
+  for (const decision of ["fused", "semantic", "untrusted", "\u202e", "private note", "__proto__", "EXACT", "", null]) {
+    const labels = item({ decision, semanticRank: 3, bm25Rank: 1 }).rows.map(row => row.label)
+    expect(labels).not.toContain("route")
+    expect(labels).not.toContain("source ranks")
+  }
+})
+
+test("unreported or malformed score fields do not add a source rank, passage, or score to historical receipts", () => {
+  const legacy = recallDetails(entry).items[0]!.rows
+  expect(legacy.map(row => row.label)).toEqual(["method", "relevance", "reason", "source", "type", "trust", "freshness", "lifecycle"])
+  for (const scores of [{}, { bm25Rank: 0, semanticRank: -1, exactRank: 0.5 }, { exactRank: "2", bm25Rank: 2 ** 53, semanticRank: Number.POSITIVE_INFINITY },
+    { startByte: -1, endByte: 14 }, { startByte: 4, endByte: 3 }, { startByte: 1.5, endByte: 10 }, { startByte: 0, endByte: 2 ** 53 }]) {
+    const receipt = recorded(injected("legacy", { scores }))
+    expect(receipt.items[0]!.scores).toBeUndefined()
+    expect(recallDetails(receipt).items[0]!.rows.map(row => row.label)).toEqual(["method", "reason", "source", "type", "trust", "freshness", "lifecycle"])
+  }
+})
+
 const lifecycle = foldLifecycleEvents([{ type: "session.lifecycle.recorded", id: "lc_1", created: 5, data: { sessionID: "ses_a", step: 3, decision: "recover", basis: "silent", recovery: true, recalled: false } }]).entries[0]!
 
 test("lifecycle entry renders collapsed from the record and lists its details", () => {

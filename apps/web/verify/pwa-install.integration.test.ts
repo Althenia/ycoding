@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { launchBrowser, decodeBoolean } from "./cdp"
+import { launchBrowser, decodeBoolean, until, type Page } from "./cdp"
+import { current, named, screen, tab, tap } from "./phone-connected-actions"
 
 const port = 4673
 const origin = `http://127.0.0.1:${port}`
@@ -39,59 +40,77 @@ const safariPhone = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Appl
 
 async function open(width: 390 | 1440, theme: "light" | "dark", setup = "") {
   const page = await browser!.openPage()
-  await page.setViewport(width, width === 390 ? 844 : 900)
-  if (width === 390) await page.setCoarsePointer(true)
+  if (width === 390) await page.setMobileViewport(width, 844)
+  else await page.setViewport(width, 900)
   await page.injectOnNewDocument(`localStorage.setItem('ycoding.theme', ${JSON.stringify(theme)}); ${setup}`)
   await page.navigate(`${origin}/verify/remote.html?view=settings`)
-  await openAppSettings(page)
+  await openAppSettings(page, width)
   expect(await page.evaluate(`document.querySelector('${application}') !== null`)).toBe(true)
   expect(await page.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
   expect(await page.evaluate(`document.documentElement.dataset.theme ?? ''`)).toBe(theme)
   return page
 }
 
-async function openMore(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>) {
-  await page.evaluate(`[...document.querySelectorAll('.route-panel--active details > summary')].find(item => item.textContent.trim() === 'More')?.click()`)
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.route-panel--active details')?.textContent?.includes('Closing browser') === true`); attempt += 1) await Bun.sleep(50)
-  expect(await page.evaluate(`document.querySelector('.route-panel--active details')?.textContent?.includes('Managed on machine') === true`)).toBe(true)
-}
-
-async function openAppSettings(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>) {
-  const preferences = `document.querySelector('.route-panel--active > .preferences')`
-  for (let attempt = 0; attempt < 600 && !await page.evaluate(`${preferences} !== null`); attempt += 1) await Bun.sleep(50)
-  await page.evaluate(`${preferences}?.querySelector('.preferences__back')?.click()`)
-  const entry = `[...document.querySelectorAll('.route-panel--active .preferences__rail nav button')].find(item => item.textContent.trim() === 'App & diagnostics' && item.getClientRects().length > 0)`
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`${entry} !== undefined`); attempt += 1) await Bun.sleep(50)
-  await page.evaluate(`${entry}?.click()`)
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('${application}') !== null`); attempt += 1) await Bun.sleep(50)
-}
-
 const application = `[aria-labelledby="system-application-heading"]`
-const button = `${application} .preferences__value button`
+const button = `${application} :is(.preferences__value,.phone-install) button`
 const mode = `${application} [role="status"]`
 const label = `dialog[aria-label="Install YCoding"]`
-const modes = `[...document.querySelectorAll('.route-panel--active .preferences__row, .route-panel--active .defs__row')].filter(row => /^(App mode|Mode)/.test(row.textContent.trim())).length`
+const settings = `:is(.route-panel--active,.phone[data-phone-screen="setapp"])`
+const modes = `[...document.querySelectorAll('${settings} :is(.preferences__row,.defs__row,.phone-app-mode)')].filter(row => /^(App mode|Mode)/.test(row.textContent.trim())).length`
+
+async function openMore(page: Page) {
+  const more = `[...document.querySelectorAll('${settings} details > summary')].find(item => item.textContent.trim() === 'More')`
+  await until(page, `!!${more}`)
+  await page.evaluate(`${more}.click()`)
+  const notes = `${more}.parentElement`
+  await until(page, `${notes}.open && ${notes}.innerText.includes('Closing browser')`)
+  expect(await page.evaluate(`${notes}.innerText.includes('Managed on machine')`)).toBe(true)
+  expect(await page.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
+}
+
+async function openAppSettings(page: Page, width: 390 | 1440) {
+  if (width === 390) {
+    const entry = named("App & diagnostics", ".phone__page")
+    await until(page, `${screen}==='settings' && !!${entry}`)
+    await current(page, "settings")
+    await tap(page, entry)
+    await current(page, "setapp")
+    expect(await page.evaluate(`!!document.querySelector('.phone ${application}')`)).toBe(true)
+    expect(await page.evaluate(`document.querySelectorAll('.top-bar,.route-panel--active').length`)).toBe(0)
+    return
+  }
+  const preferences = `document.querySelector('.route-panel--active > .preferences')`
+  await until(page, `${preferences} !== null`)
+  await page.evaluate(`${preferences}.querySelector('.preferences__back')?.click()`)
+  const entry = `[...document.querySelectorAll('.route-panel--active .preferences__rail nav button')].find(item => item.textContent.trim() === 'App & diagnostics' && item.getClientRects().length > 0)`
+  await until(page, `${entry} !== undefined`)
+  await page.evaluate(`${entry}.click()`)
+  await until(page, `document.querySelector('${application}') !== null`)
+}
 
 describe("Settings installation in a real Chrome render", () => {
   test("captures the install prompt before Settings mounts", async () => {
     const page = await browser!.openPage()
     try {
+      await page.setMobileViewport(390, 844)
       await page.navigate(`${origin}/verify/remote.html?view=sessions`)
-      for (let attempt = 0; attempt < 600 && !await page.evaluate(`document.querySelector('.top-bar') !== null`); attempt += 1) await Bun.sleep(50)
+      await until(page, `${screen}==='sessions' && !!document.querySelector('.phone__tabs')`)
       expect(await page.evaluate(`document.querySelector('${application}') !== null`)).toBe(false)
       expect(await page.evaluate(`(() => {
         const event = Object.assign(new Event('beforeinstallprompt', { cancelable: true }), {
-          prompt: async () => {}, userChoice: Promise.resolve({ outcome: 'accepted' })
+          prompt: async () => { window.earlyPromptCalls = (window.earlyPromptCalls ?? 0) + 1 }, userChoice: Promise.resolve({ outcome: 'accepted' })
         });
         window.dispatchEvent(event);
         return event.defaultPrevented;
       })()`)).toBe(true)
-      await page.evaluate(`document.querySelector('.top-bar__switcher')?.click()`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('a[href="/remote/settings"]').click()`)
-      await openAppSettings(page)
+      await tab(page, "Explore", "explore")
+      await tap(page, named("Settings", ".phone__header"))
+      await openAppSettings(page, 390)
       for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('${button}') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`document.querySelector('${button}') !== null`)).toBe(true)
+      await tap(page, named("Install App", application))
+      await until(page, `!document.querySelector('${button}')`)
+      expect(await page.evaluate("window.earlyPromptCalls")).toBe(1)
     } finally { await page.close() }
   }, 120_000)
 
@@ -159,6 +178,7 @@ describe("Settings installation in a real Chrome render", () => {
         await page.pressKey("Tab", "Tab", 9)
         expect(await page.evaluate(`document.querySelector('${label}')?.contains(document.activeElement) === true`)).toBe(true)
         await page.pressEscape()
+        await until(page, `!document.querySelector('${label}')`)
         expect(await page.evaluate(`document.activeElement === document.querySelector('${button}')`)).toBe(true)
         expect(await page.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
       } finally { await page.close() }

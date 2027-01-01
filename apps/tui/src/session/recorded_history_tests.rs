@@ -33,7 +33,7 @@ fn call(index: usize, term: &str) -> Value {
 }
 
 mod reader_grid {
-    use super::{Action, App, Key, SIZE, Value, json, start, testing, view};
+    use super::{Action, App, Key, SIZE, json, start, testing, view};
     use crate::{chrome, settings::Settings, terminal, theme, ui};
 
     type Size = (usize, usize);
@@ -254,24 +254,7 @@ mod reader_grid {
     }
 
     fn recorded() -> App {
-        let path =
-            std::env::var_os("YCODING_TEST_HISTORY_SNAPSHOT").expect("real snapshot required");
-        let bytes = std::fs::read(path).expect("read recorded snapshot");
-        let snapshot: Value = serde_json::from_slice(&bytes).expect("decode recorded snapshot");
-        let id = snapshot["session"]["id"]
-            .as_str()
-            .expect("missing session")
-            .to_owned();
-        let epoch = snapshot["sourceEpoch"]
-            .as_str()
-            .expect("missing epoch")
-            .to_owned();
-        let mut app = start(Vec::new());
-        app.id = Some(id.clone());
-        app.epoch = epoch.clone();
-        app.transcript
-            .latest(&id, &epoch, snapshot)
-            .expect("load recorded snapshot");
+        let mut app = super::recorded_session("YCODING_TEST_HISTORY_SNAPSHOT");
         app.transcript.still = true;
         app
     }
@@ -925,5 +908,153 @@ fn history_cache_reuses_invalidates_clears_on_session_change_and_enforces_bound(
         oversized.history_cache_state(),
         Some((2, false, false)),
         "oversized snapshot remains uncached across renders"
+    );
+}
+
+#[test]
+fn mixed_read_and_stopped_search_uses_neutral_heading_in_both_orders_and_nested() {
+    let read_call = |id: &str| {
+        json!({
+            "type": "tool",
+            "name": "session_control",
+            "id": id,
+            "state": {
+                "status": "completed",
+                "input": {"action": "history", "messageID": "msg_target", "offset": 0},
+                "structured": {"found": true, "lookup": "scan", "messageID": "msg_target"}
+            }
+        })
+    };
+    let reused_read = |id: &str| {
+        json!({
+            "type": "tool",
+            "name": "session_control",
+            "id": id,
+            "state": {
+                "status": "completed",
+                "input": {"action": "history", "messageID": "msg_target", "offset": 0},
+                "structured": {"found": true, "lookup": "reused", "messageID": "msg_target"}
+            }
+        })
+    };
+    let stopped_search = |id: &str| {
+        json!({
+            "type": "tool",
+            "name": "session_control",
+            "id": id,
+            "state": {
+                "status": "completed",
+                "input": {"action": "history", "search": "deploy"},
+                "structured": {"stop": "budget", "reason": "History allowance reached."}
+            }
+        })
+    };
+    let stopped_read = |id: &str| {
+        json!({
+            "type": "tool",
+            "name": "session_control",
+            "id": id,
+            "state": {
+                "status": "completed",
+                "input": {"action": "history", "messageID": "msg_other", "offset": 0},
+                "structured": {"stop": "budget"}
+            }
+        })
+    };
+
+    // Direct: read then stopped search (and reverse order).
+    for parts in [
+        vec![read_call("part_read"), stopped_search("part_stop")],
+        vec![stopped_search("part_stop"), read_call("part_read")],
+    ] {
+        let mut app = start(parts);
+        let text = read(&app);
+        assert!(
+            text.contains("Session history · 2 calls") && text.contains("1 limited"),
+            "mixed read + stopped search must use neutral heading, got:\n{text}"
+        );
+        assert!(
+            !text.contains("Searched session history"),
+            "no search executed, got:\n{text}"
+        );
+        local(&mut app, Key::Char('h'));
+        let root = read(&app);
+        assert!(root.contains("Selected group · 2 calls · 1 search term · 1 message read"));
+        assert!(root.contains("Limit reached") && root.contains("Message read"));
+        assert!(!root.contains("msg_target"));
+        local(&mut app, Key::Escape);
+
+        // Grouping off splits them into separate single-call rows.
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "session": {"grouping": "none"}
+        })));
+        let ungrouped = read(&app);
+        assert!(ungrouped.contains("Read session history · 1 call"));
+        assert!(
+            ungrouped.contains("History search · 1 call") && ungrouped.contains("Limit reached")
+        );
+        for narrow in [(80, 24), (36, 12)] {
+            let grid = testing::grid(&view::frame(&app, narrow));
+            assert_eq!((grid.width, grid.height), narrow);
+        }
+    }
+
+    // Reused read + stopped search.
+    let reused_app = start(vec![reused_read("part_reuse"), stopped_search("part_stop")]);
+    let reused_text = read(&reused_app);
+    assert!(
+        reused_text.contains("Session history · 2 calls")
+            && reused_text.contains("1 limited · 1 reused"),
+        "reused read + stopped search got:\n{reused_text}"
+    );
+    assert!(!reused_text.contains("Searched session history"));
+
+    // Nested execute combining read + stopped search.
+    let nested_app = start(vec![json!({
+        "type": "tool",
+        "name": "execute",
+        "id": "part_exec",
+        "state": {
+            "status": "completed",
+            "structured": {
+                "toolCalls": [
+                    {
+                        "tool": "session_control",
+                        "status": "completed",
+                        "input": {"action": "history", "messageID": "msg_target", "offset": 0},
+                        "structured": {"found": true, "lookup": "scan", "messageID": "msg_target"}
+                    },
+                    {
+                        "tool": "session_control",
+                        "status": "completed",
+                        "input": {"action": "history", "search": "deploy"},
+                        "structured": {"stop": "budget", "reason": "History allowance reached."}
+                    }
+                ]
+            }
+        }
+    })]);
+    let nested_text = read(&nested_app);
+    assert!(
+        nested_text.contains("Session history · 2 calls") && nested_text.contains("1 limited"),
+        "nested mixed group got:\n{nested_text}"
+    );
+    assert!(!nested_text.contains("Searched session history"));
+
+    // Mixed stopped read + stopped search.
+    let both_stopped = start(vec![stopped_read("part_sr"), stopped_search("part_ss")]);
+    let both_text = read(&both_stopped);
+    assert!(
+        both_text.contains("History lookup · 2 calls") && both_text.contains("2 limited"),
+        "mixed stopped read + stopped search got:\n{both_text}"
+    );
+    assert!(!both_text.contains("History search"));
+
+    // Executed search + executed read.
+    let mixed_exec = start(vec![read_call("part_r"), call(1, "alpha")]);
+    let mixed_exec_text = read(&mixed_exec);
+    assert!(
+        mixed_exec_text.contains("Session history · 2 calls"),
+        "mixed executed group got:\n{mixed_exec_text}"
     );
 }

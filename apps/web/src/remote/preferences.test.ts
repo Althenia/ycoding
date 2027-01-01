@@ -52,6 +52,18 @@ describe("notification categories", () => {
   })
 })
 
+test("a saved named profile is never dropped because its effort is absent from the provider default", () => {
+  const target = storage()
+  const model = { providerID: "openai", id: "gpt", profile: "work", variant: "high" }
+  const catalog: CatalogView = { status: "ready", agents: [], commands: [], skills: [], references: [], resources: [], models: [
+    { providerID: "openai", id: "gpt", name: "GPT", variants: ["medium"], profiles: [{ name: "work", active: false, variants: ["high"] }] },
+  ] }
+  expect(writePreferredModel(target, model)).toBe(true)
+  expect(preferredComposerModel(catalog, readPreferredModel(target))).toEqual(model)
+  expect(preferredComposerModel({ ...catalog, models: [{ ...catalog.models[0]!, profiles: [] }] }, readPreferredModel(target))).toEqual(model)
+  expect(preferredComposerModel(catalog, { providerID: "openai", id: "gpt", variant: "high" })).toBeUndefined()
+})
+
 test("new sessions use a valid remembered model and variant, otherwise Auto", () => {
   const catalog: CatalogView = { status: "ready", agents: [], commands: [], skills: [], references: [], resources: [], models: [{ providerID: "openai", id: "gpt", name: "GPT", variants: ["high", "medium"], profiles: [{ name: "work", active: true }] }], defaultModel: { providerID: "openai", id: "gpt", variant: "high", profile: "work" } }
   const target = storage()

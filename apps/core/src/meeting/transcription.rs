@@ -317,7 +317,7 @@ pub fn create_provider(
     }
     Ok(Arc::new(HuggingFaceProvider {
         config: config.clone(),
-        worker: Worker::new(config.clone()),
+        worker: Worker::new(config.clone(), true),
         state: Mutex::new(ProviderState {
             initialized: false,
             disposed: false,
@@ -440,7 +440,7 @@ pub async fn list_models(config: &TranscriptionConfig) -> Result<Vec<Value>, Tra
             })
             .collect());
     }
-    let worker = Worker::new(config.clone());
+    let worker = Worker::new(config.clone(), true);
     let response = worker
         .request(
             request(
@@ -501,7 +501,7 @@ pub async fn install_model(
     {
         return Err(TranscriptionError::failure("Unsupported model"));
     }
-    let worker = Worker::new(config.with_model(model));
+    let worker = Worker::new(config.with_model(model), false);
     let response = worker
         .request(
             request(
@@ -1500,14 +1500,16 @@ struct Live {
 
 struct Worker {
     config: TranscriptionConfig,
+    offline: bool,
     shared: Arc<Shared>,
     live: maitake_sync::Mutex<Option<Live>>,
 }
 
 impl Worker {
-    fn new(config: TranscriptionConfig) -> Self {
+    fn new(config: TranscriptionConfig, offline: bool) -> Self {
         Self {
             config,
+            offline,
             shared: Arc::new(Shared {
                 next_id: AtomicU64::new(0),
                 dead: AtomicBool::new(false),
@@ -1532,6 +1534,15 @@ impl Worker {
         command
             .env
             .insert("HF_HUB_CACHE".into(), self.config.cache_dir.clone());
+        if self.offline {
+            command.env.insert("HF_HUB_OFFLINE".into(), "1".into());
+            command
+                .env
+                .insert("TRANSFORMERS_OFFLINE".into(), "1".into());
+            command
+                .env
+                .insert("HF_HUB_DISABLE_TELEMETRY".into(), "1".into());
+        }
         let mut child = process::spawn(command).await.map_err(|_| {
             self.shared.fail_all(TranscriptionError::failure(
                 "Transcription worker failed to start",

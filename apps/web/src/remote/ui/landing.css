@@ -5,11 +5,32 @@
   position: relative;
   isolation: isolate;
   justify-content: space-between;
-  gap: var(--yc-space-4);
+  gap: var(--yc-space-2);
   inline-size: min(91%, 850px);
   min-block-size: 100%;
   margin-inline: auto;
-  padding: clamp(17px, 3.4vh, 42px) 0 0;
+  padding: 0;
+}
+
+.app--new-session .workspace__scroll:has(> .route-panel:not([inert]) > .new-session-composer) {
+  display: flex;
+  flex-direction: column;
+  padding-block: var(--yc-space-4) 0;
+}
+
+.workspace__scroll > .route-panel:has(> .new-session-composer) {
+  flex: 1;
+  min-block-size: 0;
+}
+
+.new-session-composer > .landing__body {
+  flex: 1;
+  min-block-size: calc(var(--yc-hit-min) + 2 * var(--yc-space-2));
+  overflow-y: auto;
+  gap: var(--yc-space-3);
+  scroll-padding-block: var(--yc-space-1);
+  padding: var(--yc-space-1);
+  margin-inline: calc(-1 * var(--yc-space-1));
 }
 
 .session-overview {
@@ -292,14 +313,19 @@
 
 .landing-workspaces { display: none; min-inline-size: 0; }
 
-.landing .landing-recent { display: grid; gap: var(--yc-space-1); }
+.landing .landing-recent { container: recent / inline-size; display: grid; gap: var(--yc-space-1); min-inline-size: 0; margin-block-start: 0; }
 .landing-recent__head { display: flex; align-items: baseline; gap: var(--yc-space-3); padding-inline: var(--yc-space-1); }
 .landing-recent__all { display: inline-flex; align-items: center; gap: var(--yc-space-1); margin-inline-start: auto; min-block-size: var(--yc-hit-min); color: var(--yc-accent-ink); font: var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
 .landing-recent__count { color: var(--yc-ink-tertiary); font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
 .landing .landing-recent__list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; padding: 0; border: var(--yc-border-width) solid var(--yc-line-divider); border-radius: var(--yc-radius-card); background: var(--yc-plane-chrome); }
-.landing .landing-card { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: var(--yc-space-6); min-block-size: var(--yc-hit-min); padding: var(--yc-space-3) var(--yc-space-4); border: 0; border-block-end: var(--yc-border-width) solid var(--yc-line-divider); border-radius: 0; background: transparent; box-shadow: none; }
-.landing .landing-card__title { display: block; overflow: hidden; font: var(--yc-weight-medium) var(--yc-size-md)/var(--yc-leading-md) var(--yc-font-serif); white-space: nowrap; text-overflow: ellipsis; -webkit-line-clamp: none; }
-.landing .landing-card__meta { grid-column: 3; grid-row: 1; flex-wrap: nowrap; gap: var(--yc-space-6); }
+.landing .landing-card { display: grid; grid-template-columns: minmax(0, 1fr) auto fit-content(36%); align-items: center; column-gap: var(--yc-space-4); min-block-size: var(--yc-hit-min); padding: var(--yc-space-3) var(--yc-space-4); border: 0; border-block-end: var(--yc-border-width) solid var(--yc-line-divider); border-radius: 0; background: transparent; box-shadow: none; }
+.landing .landing-card__title { display: block; justify-self: stretch; min-inline-size: 0; overflow: hidden; font: var(--yc-weight-medium) var(--yc-size-md)/var(--yc-leading-md) var(--yc-font-serif); white-space: nowrap; text-overflow: ellipsis; -webkit-line-clamp: none; }
+.landing .landing-card__meta { grid-column: 3; grid-row: 1; justify-self: stretch; flex-wrap: nowrap; gap: var(--yc-space-3); }
+.landing .landing-card__time { flex: none; }
+@container recent (max-width: 460px) {
+  .landing .landing-card { grid-template-columns: minmax(0, 1fr) auto; gap: var(--yc-space-1) var(--yc-space-2); }
+  .landing .landing-card__meta { grid-column: 1 / -1; grid-row: 2; justify-content: space-between; }
+}
 .landing .landing-card__workspace { color: var(--yc-accent-ink); }
 .landing .landing-card > .sheet-status { grid-column: 2; grid-row: 1; }
 .landing .landing-card[data-status="running"]::after { content: none; }
@@ -330,10 +356,11 @@
 .landing__dock {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--yc-space-2);
   flex: none;
   margin-block-start: auto;
-  padding-block: var(--yc-space-2) var(--yc-space-3);
+  padding-block-end: var(--yc-space-2);
 }
 
 .landing .landing__dock .composer .composer__input {
@@ -355,6 +382,14 @@
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.landing__dock .landing-starters {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding: var(--yc-space-1);
+  margin-inline: calc(-1 * var(--yc-space-1));
+  scroll-padding-inline: var(--yc-space-1);
 }
 
 .landing-starter {
@@ -390,10 +425,12 @@
 .landing-starter:focus-visible { outline: none; box-shadow: var(--yc-focus-glow); }
 .landing-starter:disabled { opacity: 0.5; }
 
+.new-session-composer > .landing__body > .landing-overview__activity { gap: var(--yc-space-3); }
+.landing .new-session-composer__helper { line-height: var(--yc-leading-xs); }
 .landing .new-session-composer__surface { position: relative; gap: var(--yc-space-2); padding: 0; border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }
 .landing .new-session-composer__repository { display: flex; align-items: center; gap: var(--yc-space-2); flex-wrap: wrap; }
 .landing .new-session-composer__repository .mini-picker__trigger { inline-size: 100%; min-block-size: var(--yc-control-h-dense); padding-inline: var(--yc-space-2); border-color: transparent; border-radius: var(--yc-radius-detail); background: transparent; color: var(--yc-accent-ink); font: var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
-.landing .new-session-composer__repository > :is(.mini-picker, .loading-placeholder--repository) { flex: 0 1 min(18rem, 45%); }
+.landing .new-session-composer__repository > :is(.mini-picker, .loading-placeholder--repository) { flex: 1 1 min(14rem, 70%); max-inline-size: 18rem; }
 .landing .new-session-composer__repository .mini-picker__trigger span { text-align: start; }
 .landing .new-session-composer__refresh,
 .landing .new-session-composer__browse { inline-size: var(--yc-control-h-dense); block-size: var(--yc-control-h-dense); border-color: transparent; border-radius: var(--yc-radius-control); background: transparent; }

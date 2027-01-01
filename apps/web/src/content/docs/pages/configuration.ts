@@ -712,7 +712,11 @@ Report concrete defects with file and symbol evidence.`,
         blocks: [
           {
             kind: "paragraph",
-            text: "Connect providers lists OpenAI, Claude, OpenRouter, and Custom OpenAI-compatible Endpoint in that order. Add a custom endpoint in the connected machine’s configuration or terminal /connect before connecting its profile here. Providers that can no longer be selected for new work remain in stored credentials and Session history.",
+            text: "Connect providers lists OpenAI, Claude, OpenRouter, Grok, and Custom OpenAI-compatible Endpoint in that order. Add a custom endpoint in the connected machine’s configuration or terminal /connect before connecting its profile here. Providers that can no longer be selected for new work remain in stored credentials and Session history.",
+          },
+          {
+            kind: "paragraph",
+            text: "For Grok, choose `Subscription (OAuth)` and sign in. Run `ycoding api model.list` to see which models your profile offers. If `grok-4.7` is listed, choose `low`, `medium`, `high`, or `xhigh` in the model picker.",
           },
         ],
       },

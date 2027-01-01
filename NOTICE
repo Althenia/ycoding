@@ -169,7 +169,7 @@ its comment markers removed. Texts are normalized to LF line endings without lea
 lines or trailing whitespace. When a crate offers a choice of licenses, every text it ships
 is included.
 
-Closure: 690 crates from the union of `cargo tree -p <package> -e normal` for:
+Closure: 695 crates from the union of `cargo tree -p <package> -e normal` for:
   ycoding-runtime: darwin-arm64 (aarch64-apple-darwin), darwin-x64 (x86_64-apple-darwin), linux-x64 (x86_64-unknown-linux-gnu), windows-x64 (x86_64-pc-windows-msvc)
   ycoding-tui: darwin-arm64 (aarch64-apple-darwin), darwin-x64 (x86_64-apple-darwin), linux-x64 (x86_64-unknown-linux-gnu), windows-x64 (x86_64-pc-windows-msvc)
   ycoding-desktop: darwin-arm64 (aarch64-apple-darwin), darwin-x64 (x86_64-apple-darwin)
@@ -358,6 +358,7 @@ Applies to:
   typeid 1.0.3 (LICENSE-MIT)
   typetag 0.2.23 (LICENSE-MIT)
   unicode-id-start 1.5.0 (LICENSE-MIT)
+  utf8-zero 0.8.1 (LICENSE-MIT)
   waker-fn 1.2.0 (LICENSE-MIT)
   zed-font-kit 0.14.1-zed (LICENSE-MIT)
   zmij 1.0.23 (LICENSE-MIT)
@@ -1831,6 +1832,8 @@ Applies to:
   target-features 0.1.6 (LICENSE-APACHE)
   tinyvec 1.13.3 (LICENSE-APACHE.md)
   tokenizers 0.23.2 (LICENSE)
+  ureq 3.6.1 (LICENSE-APACHE)
+  ureq-proto 0.7.3 (LICENSE-APACHE.txt)
   utf16_iter 1.0.5 (LICENSE-APACHE)
   utf8_iter 1.0.4 (LICENSE-APACHE)
   web-transport-proto 0.6.4 (LICENSE-APACHE @ https://github.com/moq-dev/web-transport c878557faabd)
@@ -8951,6 +8954,44 @@ a legal notice, here is a blessing:
 
 --------------------------------------------------------------------------------
 Applies to:
+  YEcho SDK and policy core 2.0.0 (AGPL-3.0-only) (vendor/yecho-v2/NOTICE)
+
+YEcho is licensed under the GNU Affero General Public License, version 3
+only (AGPL-3.0-only). The full license text is in LICENSE.
+
+See THIRD-PARTY.txt for Rust dependencies. The Discord helper includes
+its own third-party notices and Node.js license.
+
+YEcho includes work derived from OpenCode (https://github.com/anomalyco/opencode).
+The portions derived from OpenCode were received under the MIT License below,
+whose copyright and permission notice is retained as that license requires.
+
+--------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2025 opencode
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+Applies to:
   ab_glyph_rasterizer 0.1.10 (LICENSE)
   arboard 3.6.1 (LICENSE-APACHE.txt)
   fdeflate 0.3.7 (LICENSE-APACHE)
@@ -9185,6 +9226,7 @@ Applies to:
   typeid 1.0.3 (LICENSE-APACHE)
   typetag 0.2.23 (LICENSE-APACHE)
   unicode-id-start 1.5.0 (LICENSE-APACHE)
+  utf8-zero 0.8.1 (LICENSE-APACHE)
   utf8parse 0.2.2 (LICENSE-APACHE)
   vte 0.15.0 (LICENSE-APACHE)
 Source:
@@ -9521,7 +9563,7 @@ Applies to:
   rustc-demangle 0.1.28 (LICENSE-APACHE)
   rustix 0.38.44 (LICENSE-APACHE)
   rustix 1.1.5 (LICENSE-APACHE)
-  rustls 0.23.45 (LICENSE-APACHE)
+  rustls 0.23.49 (LICENSE-APACHE)
   rustls-native-certs 0.8.4 (LICENSE-APACHE)
   scoped-tls 1.0.1 (LICENSE-APACHE)
   scopeguard 1.2.0 (LICENSE-APACHE)
@@ -12000,6 +12042,7 @@ Applies to:
   pem-rfc7468 1.0.0 (LICENSE-APACHE)
   sha1 0.10.7 (LICENSE-APACHE)
   sha1 0.11.0 (LICENSE-APACHE)
+  sha2 0.10.9 (LICENSE-APACHE)
   signature 2.2.0 (LICENSE-APACHE)
   spki 0.7.3 (LICENSE-APACHE)
   x509-cert 0.2.5 (LICENSE-APACHE)
@@ -21217,6 +21260,17 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
+Applies to:
+  intfloat/multilingual-e5-small embedding model (MIT per its model card; downloaded on request, not bundled)
+Source:
+  https://huggingface.co/intfloat/multilingual-e5-small/blob/614241f622f53c4eeff9890bdc4f31cfecc418b3/README.md
+
+license: mit
+
+Multilingual E5 Text Embeddings: A Technical Report (https://arxiv.org/abs/2402.05672).
+Liang Wang, Nan Yang, Xiaolong Huang, Linjun Yang, Rangan Majumder, Furu Wei, arXiv 2024
 
 --------------------------------------------------------------------------------
 Applies to:
@@ -31198,7 +31252,7 @@ at your option.
 
 --------------------------------------------------------------------------------
 Applies to:
-  rustls 0.23.45 (LICENSE-ISC)
+  rustls 0.23.49 (LICENSE-ISC)
   rustls-native-certs 0.8.4 (LICENSE-ISC)
 
 ISC License (ISC)
@@ -31219,7 +31273,7 @@ THIS SOFTWARE.
 
 --------------------------------------------------------------------------------
 Applies to:
-  rustls 0.23.45 (LICENSE-MIT)
+  rustls 0.23.49 (LICENSE-MIT)
   rustls-native-certs 0.8.4 (LICENSE-MIT)
 
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -32411,6 +32465,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 Applies to:
   sha1 0.10.7 (LICENSE-MIT)
+  sha2 0.10.9 (LICENSE-MIT)
 
 Copyright (c) 2006-2009 Graydon Hoare
 Copyright (c) 2009-2013 Mozilla Foundation
@@ -35194,6 +35249,44 @@ DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
 Applies to:
+  ureq 3.6.1 (LICENSE-MIT)
+
+MIT License
+
+Copyright (c) 2019 Martin Algesten
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+Applies to:
+  ureq-proto 0.7.3 (LICENSE-MIT.txt)
+
+Copyright 2022 Martin Algesten
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Applies to:
   utf16_iter 1.0.5 (COPYRIGHT)
 
 Copyright Mozilla Foundation
@@ -35755,7 +35848,8 @@ SOFTWARE.
 
 --------------------------------------------------------------------------------
 Applies to:
-  webpki-roots 1.0.9 (LICENSE)
+  webpki-roots 0.26.11 (LICENSE)
+  webpki-roots 1.0.12 (LICENSE)
 
 # Community Data License Agreement - Permissive - Version 2.0
 

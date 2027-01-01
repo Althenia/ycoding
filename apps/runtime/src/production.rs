@@ -134,6 +134,33 @@ fn session_generator(
     })
 }
 
+pub(crate) struct InitialCatalog {
+    start: maitake_sync::WaitQueue,
+    settled: maitake_sync::WaitQueue,
+}
+
+impl InitialCatalog {
+    fn new() -> Self {
+        Self {
+            start: maitake_sync::WaitQueue::new(),
+            settled: maitake_sync::WaitQueue::new(),
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        self.start.wake();
+    }
+
+    pub(crate) async fn wait(&self, limit: Duration) {
+        if ycoding_core::exec::timeout(limit, self.settled.wait())
+            .await
+            .is_err()
+        {
+            self.settled.close();
+        }
+    }
+}
+
 pub struct Composed {
     pub(crate) participant: Option<Arc<ycoding_core::meeting::participant::Coordinator>>,
     pub(crate) meeting: Option<Arc<meeting::LocationMeeting>>,
@@ -164,7 +191,7 @@ pub struct Composed {
     pub plugins: Vec<ycoding_core::ycoding_schema::plugin::Info>,
     launch: ycoding_core::extension::Launch,
     pub(crate) generation: u64,
-    pub(crate) catalog_start: Option<Arc<maitake_sync::WaitQueue>>,
+    pub(crate) catalog_start: Option<Arc<InitialCatalog>>,
     tasks: Mutex<Vec<TaskHandle<()>>>,
     watch_stop: watch::Sender<bool>,
     mcp_tools: maitake_sync::Mutex<Option<ycoding_core::tools::builtin::mcp::McpTools>>,
@@ -1360,6 +1387,8 @@ impl Core {
                 }
             })),
             usage_published: Some(factory.globals.composition.usage_published()),
+            quota_published: Some(factory.globals.composition.quota_published()),
+            usage_analytics_starting: Some(factory.globals.composition.usage_analytics_starting()),
             retention: factory.settings.current.clone(),
             state: factory.options.roots.state.clone(),
             sessions: sessions.clone(),
@@ -2382,7 +2411,7 @@ impl Factory {
             let (watch_stop, stopped) = watch::channel(false);
             let catalog_start = prepared
                 .pending_catalog_discovery
-                .then(|| Arc::new(maitake_sync::WaitQueue::new()));
+                .then(|| Arc::new(InitialCatalog::new()));
             let watcher = self.watch(
                 &prepared,
                 watched,
@@ -3133,7 +3162,7 @@ fn needs_remote_catalog_discovery(
     Ok(saved.iter().any(|selected| {
         matches!(
             selected.integration_id().as_str(),
-            Some("openai" | "anthropic")
+            Some("openai" | "anthropic" | auth::grok::INTEGRATION)
         ) && catalog.provider_permitted(&ycoding_schema::provider::Id(
             selected.integration_id().clone(),
         ))
@@ -3274,7 +3303,7 @@ impl Factory {
         generation: u64,
         info: location::Info,
         stopped: watch::Receiver<bool>,
-        catalog_start: Option<Arc<maitake_sync::WaitQueue>>,
+        catalog_start: Option<Arc<InitialCatalog>>,
     ) -> Result<crate::dispatch::Boxed<()>, Failure> {
         let Watched {
             subscriptions,
@@ -3379,7 +3408,7 @@ impl Factory {
 #[allow(clippy::too_many_arguments)]
 async fn run_watch_loop<F, Fut>(
     stopped: watch::Receiver<bool>,
-    catalog_start: Option<Arc<maitake_sync::WaitQueue>>,
+    mut catalog_start: Option<Arc<InitialCatalog>>,
     mut models: watch::Receiver<u64>,
     mut wellknown: watch::Receiver<u64>,
     events: ycoding_core::event_feed::Feed,
@@ -3411,7 +3440,7 @@ async fn run_watch_loop<F, Fut>(
                 async {
                     match catalog_start.as_deref() {
                         Some(notify) => {
-                            let _ = notify.wait().await;
+                            let _ = notify.start.wait().await;
                         }
                         None => std::future::pending().await,
                     }
@@ -3501,7 +3530,11 @@ async fn run_watch_loop<F, Fut>(
         if *stopped.borrow() {
             break;
         }
-        if on_reload(cause).await {
+        let finished = on_reload(cause).await;
+        if let Some(initial) = catalog_start.take() {
+            initial.settled.close();
+        }
+        if finished {
             break;
         }
         let mut stop = std::pin::pin!(stopped.changed().fuse());
@@ -4956,6 +4989,9 @@ impl Composed {
     }
 
     pub(crate) fn stop_watch(&self) {
+        if let Some(initial) = &self.catalog_start {
+            initial.settled.close();
+        }
         let _ = self.watch_stop.send_replace(true);
     }
 

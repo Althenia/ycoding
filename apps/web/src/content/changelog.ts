@@ -22,6 +22,50 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.5.0-alpha.8",
+    date: "2027-01-01",
+    title: "Pre-release: Grok subscriptions and reasoning controls on Apple Silicon",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Connect a Grok subscription with a device code and choose models available to your account.",
+      },
+      {
+        tag: "Added",
+        text: "Grok 4.7 offers low, medium, high and xhigh reasoning effort in the model picker.",
+      },
+      {
+        tag: "Added",
+        text: "Eligible subscriptions can generate images and videos and reopen saved results.",
+      },
+      {
+        tag: "Changed",
+        text: "Antigravity ACP uses the local agy sign-in. YCoding no longer offers a separate Antigravity OAuth connection.",
+      },
+      {
+        tag: "Changed",
+        text: "The model.list API reports the variants available to each connected profile.",
+      },
+      {
+        tag: "Fixed",
+        text: "Grok handles streaming replies with numeric fields encoded as strings and reasoning updates with different item IDs.",
+      },
+      {
+        tag: "Fixed",
+        text: "Grok request validation errors no longer appear as malformed model replies that trigger repeated attempts.",
+      },
+      {
+        tag: "Fixed",
+        text: "The model list discovers Grok models when Grok is the only connected subscription.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop can permanently delete a Session after confirmation.",
+      },
+    ],
+  },
+  {
     version: "0.5.0-alpha.7",
     date: "2027-01-01",
     title: "Pre-release: Team controls, full-width Chat and history fixes on Apple Silicon",

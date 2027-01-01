@@ -209,8 +209,9 @@ async function pauseLayout(page: Page) {
     const bounds = row.getBoundingClientRect()
     const inside = (r, b) => r.left >= b.left - 0.5 && r.right <= b.right + 0.5 && r.top >= b.top - 0.5 && r.bottom <= b.bottom + 0.5
     const visible = r => r.width > 0 && r.height > 0 && inside(r, bounds) && inside(r, { left: 0, top: 0, right: innerWidth, bottom: innerHeight })
+    const phone = !!row.closest('.phone')
     const measure = selector => {
-      const element = row.querySelector('.interaction-control__label ' + selector)
+      const element = row.querySelector(selector)
       const box = element.getBoundingClientRect()
       const range = document.createRange()
       range.selectNodeContents(element)
@@ -222,24 +223,31 @@ async function pauseLayout(page: Page) {
     }
     const stop = row.querySelector(${JSON.stringify(stop)})
     const field = row.querySelector(${JSON.stringify(correction)})
+    const stopBox = stop.getBoundingClientRect()
     return { width: innerWidth, theme: document.documentElement.dataset.theme, height: Math.round(bounds.height),
-      status: measure('.interaction-control__status'), machine: measure('.interaction-control__machine'),
-      stop: visible(stop.getBoundingClientRect()) && !stop.disabled && stop.getAttribute('aria-disabled') !== 'true',
+      expanded: !!row.querySelector('.interaction-control__details, [aria-expanded=true]'),
+      status: measure('.interaction-control__label .interaction-control__status'),
+      machine: measure(phone ? '.interaction-control__task' : '.interaction-control__label .interaction-control__machine'),
+      stop: visible(stopBox) && !stop.disabled && stop.getAttribute('aria-disabled') !== 'true' && (!phone || stopBox.width >= 44 && stopBox.height >= 44),
       correction: visible(field.getBoundingClientRect()) && !field.disabled && !field.readOnly }
   })()`, decodeRecord)
 }
 
-test.each([320, 390, 1440].flatMap((width) => (["light", "dark"] as const).map((theme) => [width, theme] as const)))("a background Mac pause at %ipx names the window without implying takeover (%s)", async (width, theme) => {
+test.each([320, 375, 390, 430, 767, 768, 950, 1440].flatMap((width) => (["light", "dark"] as const).map((theme) => [width, theme] as const)))("a background Mac pause at %ipx names the window without implying takeover (%s)", async (width, theme) => {
   const page = await open(width, theme)
   try {
     await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status')`)
-    const composer = `document.querySelector('.composer-resident:not([inert]) .composer__input')`
+    const owner = width < 768 ? '.phone[data-phone-screen=focus] .phone-compose' : '.composer-resident:not([inert])'
+    const composer = `document.querySelector('${owner} .composer__input')`
     await wait(page, `${composer} !== null`)
+    expect(await page.evaluate(`document.querySelectorAll('.phone-compose .composer__input,.composer-resident:not([inert]) .composer__input').length`)).toBe(1)
     await page.evaluate(`(() => { const draft = ${composer}; draft.value = 'Keep this draft'; draft.dispatchEvent(new InputEvent('input', { bubbles: true })); draft.setSelectionRange(5, 9); window.__draft = draft })()`)
     await page.evaluate(`interactionFixture.change({ state: 'paused', platform: 'macos', control: 'background', label: 'Build settings', reason: 'foreground_required', generation: ${JSON.stringify(first)} })`)
     await wait(page, text(status, "macOS control paused · Build settings · Work in background · Window needs attention"))
     const attention = await pauseLayout(page)
-    expect(await page.evaluate(labels)).toEqual(["Resume interaction", "Stop action", "Stop control", "Send correction"])
+    const commands = ["Resume interaction", "Stop action", "Stop control", "Send correction"]
+    expect(await page.evaluate(labels)).toEqual(width < 768 ? ["Live control details", ...commands] : commands)
+    expect(await page.evaluate(text(status, "You have control"))).toBe(false)
     expect(await page.evaluate(`document.querySelector(${JSON.stringify(correction)})?.value`)).toBe("")
     expect(await page.evaluate(stopReachable)).toBe(true)
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
@@ -250,6 +258,8 @@ test.each([320, 390, 1440].flatMap((width) => (["light", "dark"] as const).map((
     expect(await page.evaluate(text(status, "Window needs attention"))).toBe(false)
     expect(await page.evaluate(`requestLog.filter(call => ['session.interaction.resume', 'session.interaction.stop'].includes(call.operation))`)).toEqual([])
     const takeover = await pauseLayout(page)
+    expect(await page.evaluate(text(status, "You have control"))).toBe(true)
+    await capture(page, `background-mac-takeover-${width}-${theme}`)
     console.info("Mac pause layout", JSON.stringify({ attention, takeover }))
     expect(await page.evaluate(stopReachable)).toBe(true)
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
@@ -257,15 +267,55 @@ test.each([320, 390, 1440].flatMap((width) => (["light", "dark"] as const).map((
     expect(await page.evaluate(`(() => { const draft = ${composer}; return [draft === window.__draft, draft.value, draft.selectionStart, draft.selectionEnd] })()`)).toEqual([true, "Keep this draft", 5, 9])
     expect(await page.evaluate(controlCalls)).toEqual([])
     expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.prompt')`)).toEqual([])
-    for (const layout of [attention, takeover]) {
+    const layouts = [attention, takeover]
+    if (width === 320 || width === 390) {
+      await page.setViewport(width, width === 320 ? 568 : 844)
+      layouts.push(await pauseLayout(page))
+      await capture(page, `background-mac-short-${width}-${theme}`)
+      expect(await page.evaluate(stopReachable)).toBe(true)
+    }
+    for (const layout of layouts) {
       const label = decodeRecord(layout.status)
+      expect(label.text).toBe(`macOS control paused · Build settings · Work in background · ${layout === attention ? "Window needs attention" : "Stepped back"}`)
       expect(decodeNumber(label.lines), JSON.stringify(layout)).toBeLessThanOrEqual(4)
       expect(decodeNumber(label.size)).toBeGreaterThanOrEqual(13)
       expect(decodeNumber(decodeRecord(layout.machine).size)).toBeGreaterThanOrEqual(13)
-      expect(layout).toMatchObject({ width, theme, stop: true, correction: true, status: { fits: true }, machine: { fits: true, lines: 1, text: "Controlling Studio Mac" } })
+      expect(layout).toMatchObject({ width, theme, expanded: false, stop: true, correction: true, status: { fits: true }, machine: { fits: true, lines: 1, text: "Controlling Studio Mac" } })
     }
   } finally { await page.close() }
 }, 30_000)
+
+for (const [width, height] of [[320, 568], [390, 844]] as const) {
+  test(`a paused Mac at ${width}px keeps its reason, machine and Stop visible before expansion with larger text and Voice off`, async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.setMobileViewport(width, height)
+      await page.setReducedMotion(true)
+      await page.navigate(`${origin}/verify/remote.html?interaction=1&voiceReadiness=off`)
+      await wait(page, `window.requestLog?.some(call => call.operation === 'session.interaction.status') && !!document.querySelector('.phone-compose .composer__input')`)
+      await page.evaluate(`document.documentElement.dataset.textSize = 'Large'`)
+      for (const [reason, text] of [["foreground_required", "Window needs attention"], ["protected", "Protected app needs you"], ["user_takeover", "Stepped back"]]) {
+        const state = { state: "paused", platform: "macos", control: "background", label: "Selected macOS window", machine: "Build Mac", generation: first, reason }
+        await page.evaluate(`interactionFixture.change(${JSON.stringify(state)})`)
+        const expected = `macOS control paused · Selected macOS window · Work in background · ${text}`
+        await wait(page, `document.querySelector('.interaction-control__status')?.innerText === ${JSON.stringify(expected)} && !!document.querySelector('[aria-label="Voice disabled"][aria-disabled="true"]')`)
+        const layout = await pauseLayout(page)
+        await capture(page, `mac-paused-${width}-large-${reason}`)
+        expect(decodeNumber(decodeRecord(layout.status).size)).toBeGreaterThan(13)
+        expect(layout, JSON.stringify(layout)).toMatchObject({ width, expanded: false, stop: true, correction: true,
+          status: { text: expected, fits: true }, machine: { text: "Controlling Build Mac", fits: true } })
+        expect(await page.evaluate(stopReachable)).toBe(true)
+        expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+      }
+      expect(await page.evaluate(`${interactionCalls}.filter(call => !['session.interaction.status', 'session.interaction.capabilities', 'session.interaction.detail'].includes(call.operation))`)).toEqual([])
+      await page.evaluate(`document.querySelector(${JSON.stringify(stop)}).focus({preventScroll:true})`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await wait(page, text(status, "Cleanup pending"))
+      expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.stop').map(call => call.input)`)).toEqual([{ generation: first }])
+      expect(await page.evaluate(`requestLog.filter(call => ['session.prompt', 'session.interaction.resume', 'session.interaction.preview'].includes(call.operation))`)).toEqual([])
+    } finally { await page.close() }
+  }, 30_000)
+}
 
 async function revealPiPFrame(page: Page, ready = true) {
   await wait(page, `${interactionCalls}.some(call => call.operation === 'session.interaction.status')`)

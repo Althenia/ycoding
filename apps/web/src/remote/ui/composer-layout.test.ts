@@ -161,11 +161,16 @@ const phone = "@media (max-width: 767px)"
 const phoneRule = (header: string) => declarationsWhere(composer, (rule) => rule.header === header && rule.conditions.includes(phone))
 const source = await Bun.file(new URL("./composer.tsx", import.meta.url)).text()
 
-test("the agent and model summary lives inside the phone card and is hidden from tablet width up", () => {
-  expect(base(".composer__mobile-trigger").display).toBe("none")
-  expect(phoneRule(".composer__mobile-trigger")).toMatchObject({ display: "flex", "min-block-size": "var(--yc-hit-min)" })
-  expect(base(".composer__summary").display).toBe("flex")
-  expect(source).toContain("phoneSummary")
+test("the phone editor opens agent and model choices through Run details instead of a second toolbar", async () => {
+  const phone = await Bun.file(new URL("./phone/core.css", import.meta.url)).text().then(text => parseStylesheet("phone/core.css", text))
+  const run = declarationsWhere(phone, rule => rule.header === ".phone-compose__run" && rule.conditions.length === 0)
+  expect(run).toMatchObject({ display: "flex", "min-block-size": "46px", "inline-size": "100%" })
+  expect(source).toContain("if (props.phone) return <>{pathPicker()}<PhoneEditor options={props.phone}")
+  expect(source.indexOf("<PhoneEditor ")).toBeLessThan(source.indexOf("<SharedComposerSurface "))
+  const editor = await Bun.file(new URL("./phone/editor.tsx", import.meta.url)).text()
+  expect(editor).toContain('aria-label="Run details"')
+  expect(editor).toContain('nav.showSheet("run", target())')
+  expect(editor).not.toContain("<ComposerToolbar")
   expect(source).not.toContain("mobileMount")
   expect(composer.rules.some((rule) => rule.header.includes("composer__mobile-identity"))).toBe(false)
 })
@@ -176,8 +181,10 @@ test("the desktop companion does not change composer layout rules", () => {
   expect(source).toContain("<ComposerStatus onCycleApproval={cycle()} />")
 })
 
-test("below 768px the overflow popover uses the combined agent and model picker", () => {
-  expect(phoneRule(".composer.composer--phone-summary .composer-toolbar__items .composer__control-set > :not(.composer__context)")).toMatchObject({ display: "none" })
+test("phone Run details names the active agent and model and opens both pickers for the same target", async () => {
+  const panel = await Bun.file(new URL("./phone/conversation.tsx", import.meta.url)).text()
+  expect(panel).toContain('title="Agents" icon="user" detail={agent() ?? "Default agent"} popup onClick={() => props.showSheet("agents", target())}')
+  expect(panel).toContain('title="Models" icon="cpu" detail={modelText()} popup onClick={() => props.showSheet("models", target())}')
   expect(composer.rules.some((rule) => rule.conditions.some((condition) => condition.includes("479px")) && rule.header.includes(".mini-composer__mount"))).toBe(false)
 })
 

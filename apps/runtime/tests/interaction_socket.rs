@@ -98,27 +98,71 @@ async fn chrome_socket_is_unavailable_when_native_helper_refuses_hello() {
     let mut services = support::services(LocalAuth::disabled(), true);
     services.core.as_mut().unwrap().interaction = Some(authority.clone());
     let server = support::start(services, standard().unwrap()).await;
-    let mut request = format!("ws://{}{}", server.address(), chrome::CONNECT_PATH)
-        .into_client_request()
-        .unwrap();
-    request.headers_mut().insert(
-        "origin",
-        format!("chrome-extension://{}", chrome::EXTENSION_ID)
-            .parse()
-            .unwrap(),
+    let origin = format!("http://{}", server.address());
+    assert!(
+        !directory.join("hello-received").exists(),
+        "startup must not launch the helper"
     );
-    let status = match connect_async(request).await {
-        Ok((_, response)) => response.status().as_u16(),
-        Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
-        Err(error) => panic!("expected an HTTP response: {error}"),
+    let connect = || {
+        let mut request = format!("ws://{}{}", server.address(), chrome::CONNECT_PATH)
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "origin",
+            format!("chrome-extension://{}", chrome::EXTENSION_ID)
+                .parse()
+                .unwrap(),
+        );
+        request
     };
+    let (mut unauth, response) = connect_async(connect()).await.unwrap();
+    assert_eq!(response.status().as_u16(), 101);
+    assert!(
+        !directory.join("hello-received").exists(),
+        "upgrade before authentication must not launch the helper"
+    );
+    let unpaired = "P".repeat(43);
+    unauth
+        .send(Message::Text(format!(r#"{{"type":"enroll","version":2,"profileID":"{unpaired}","profileLabel":"Synthetic Chrome"}}"#).into()))
+        .await
+        .unwrap();
+    let Message::Close(Some(frame)) = ycoding_core::exec::timeout(support::WAIT, unauth.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("unpaired enroll must close the socket");
+    };
+    assert_eq!(u16::from(frame.code), 4401);
+    assert!(
+        !directory.join("hello-received").exists(),
+        "unauthenticated enroll must not launch the helper"
+    );
+    drop(unauth);
+    let paired = chrome::issue_pairing(&directory, &origin, std::process::id()).unwrap();
+    let (mut socket, response) = connect_async(connect()).await.unwrap();
+    assert_eq!(response.status().as_u16(), 101);
+    socket
+        .send(Message::Text(format!(r#"{{"type":"enroll","version":2,"profileID":"{paired}","profileLabel":"Synthetic Chrome"}}"#).into()))
+        .await
+        .unwrap();
+    let Message::Close(Some(frame)) = ycoding_core::exec::timeout(support::WAIT, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("helper refusal must close the socket without authenticating");
+    };
+    drop(socket);
     server.shutdown().await.unwrap();
     authority.shutdown().await.unwrap();
     let hello_received = directory.join("hello-received").is_file();
     assert!(!profiles.exists());
     std::fs::remove_dir_all(&directory).unwrap();
     assert!(hello_received, "the unready helper must receive hello");
-    assert_eq!(status, 503);
+    assert_eq!(u16::from(frame.code), 1011);
 }
 
 #[cfg(unix)]
@@ -211,6 +255,10 @@ async fn chrome_socket_uses_the_bound_origin_and_exact_extension_admission() {
     drop(socket);
     server.shutdown().await.unwrap();
     authority.shutdown().await.unwrap();
+    assert!(
+        !directory.join("hello-received").exists(),
+        "invalid frames must not launch the helper"
+    );
     assert!(!transport.admit(
         chrome::CONNECT_PATH,
         &format!("chrome-extension://{}", chrome::EXTENSION_ID),
@@ -325,6 +373,10 @@ async fn chrome_socket_pairs_once_through_the_native_host_without_a_second_promp
             .unwrap(),
     );
     let (mut socket, _) = connect_async(request).await.unwrap();
+    assert!(
+        !directory.join("hello-received").exists(),
+        "upgrade before enroll must not launch the helper"
+    );
     socket.send(Message::Text(format!(r#"{{"type":"enroll","version":2,"profileID":"{profile}","profileLabel":"Synthetic Chrome"}}"#).into())).await.unwrap();
     let message = ycoding_core::exec::timeout(support::WAIT, socket.next())
         .await
@@ -334,6 +386,7 @@ async fn chrome_socket_pairs_once_through_the_native_host_without_a_second_promp
     let reply = from_domain(&parse_json(message.to_text().unwrap()).unwrap()).unwrap();
     assert_eq!(reply["type"], "authenticated");
     assert_eq!(reply["credential"].as_str().unwrap().len(), 43);
+    assert!(directory.join("hello-received").is_file());
     drop(socket);
     server.shutdown().await.unwrap();
     authority.shutdown().await.unwrap();

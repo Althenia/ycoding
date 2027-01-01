@@ -12,7 +12,9 @@ use super::runtime::{
     HEARTBEAT_TIMEOUT, MeetingRuntime, ProviderFactory, RuntimeOptions, SessionFactory,
 };
 use super::store::MeetingDatabase;
+use super::yecho::YechoHost;
 use crate::exec::TaskHandle;
+use crate::resources::credential;
 use crate::session::analysis::{Analysis, Generator};
 use crate::tools::registry::{Registration, RegistrationError, Registry};
 use futures_util::FutureExt;
@@ -53,6 +55,7 @@ pub struct ServiceOptions {
     pub analysis: Option<Arc<Analysis>>,
     pub mcp: Option<Arc<dyn Mcp>>,
     pub catalog: Option<Catalog>,
+    pub yecho_credentials: Option<credential::Service>,
     pub assets: ViewAssets,
     pub heartbeat_timeout: Duration,
     pub expiry_interval: Duration,
@@ -70,6 +73,7 @@ impl ServiceOptions {
             analysis: None,
             mcp: None,
             catalog: None,
+            yecho_credentials: None,
             assets: ViewAssets::default(),
             heartbeat_timeout: HEARTBEAT_TIMEOUT,
             expiry_interval: EXPIRY_INTERVAL,
@@ -297,7 +301,22 @@ impl MeetingService {
                 .as_ref()
                 .map(|generator| from_generator(generator.clone()))
         });
-        let runtime = match MeetingRuntime::with_sessions(
+        let directory = options.directory.clone();
+        let db = database.clone();
+        let yecho = match crate::exec::spawn_blocking(move || {
+            YechoHost::open(directory, db, options.yecho_credentials).map_err(failed)
+        })
+        .await
+        .map_err(|_| failed("Meeting voice initialization interrupted"))
+        .and_then(std::convert::identity)
+        {
+            Ok(host) => Some(Arc::new(host)),
+            Err(error) => {
+                let _ = database.close().await;
+                return Err(error);
+            }
+        };
+        let runtime = match MeetingRuntime::with_sessions_and_yecho(
             RuntimeOptions {
                 directory: options.directory.clone(),
                 database: database.clone(),
@@ -309,6 +328,7 @@ impl MeetingService {
                 mcp: options.mcp.clone(),
             },
             options.generator,
+            yecho,
         )
         .await
         {
@@ -358,6 +378,10 @@ impl MeetingService {
 
     pub fn runtime(&self) -> &Arc<MeetingRuntime> {
         &self.runtime
+    }
+
+    pub fn yecho(&self) -> Option<&Arc<YechoHost>> {
+        self.runtime.yecho()
     }
 
     pub fn url(&self) -> &str {

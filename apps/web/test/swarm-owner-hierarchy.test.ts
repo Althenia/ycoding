@@ -1,6 +1,64 @@
 import { expect, test } from "bun:test"
+import { decodeStrict, encodeStrict, PublicEventSchema } from "@ycoding-ai/remote"
+import { readWireMessage, writeWireMessage } from "../src/remote/wire"
 import { applySwarmEvent, emptySwarmLedger, swarmExecution } from "../src/remote/coordination"
 import { swarmIndex, swarmRoster } from "../src/remote/ui/team-model"
+
+test("v2 paused and unpaused update the same child, with or without the launch in the ledger", () => {
+  const board = { groupID: "cgrp_project", nodes: [
+    { sessionID: "ses_root", role: "master", title: "Master", state: "idle" },
+    { sessionID: "ses_child", parentSessionID: "ses_root", role: "subagent", title: "Child", state: "running" },
+    { sessionID: "ses_sibling", parentSessionID: "ses_root", role: "subagent", title: "Sibling", state: "waiting" },
+  ] } as const
+  const update = (type: string, seq: number, version: number) => {
+    const event = { id: `evt_${seq}`, created: seq, type: "session.task.updated", sourceEpoch: "epoch_a",
+      durable: { seq, version, aggregateID: "ses_child" }, data: { sessionID: "ses_child", change: { type } } }
+    const bytes = encodeStrict(PublicEventSchema, writeWireMessage(PublicEventSchema, event))
+    const decoded = readWireMessage(PublicEventSchema, decodeStrict(PublicEventSchema, bytes))
+    expect(decoded).toEqual(event)
+    return decoded
+  }
+  const paused = update("paused", 3, 2)
+  const unpaused = update("unpaused", 4, 2)
+  const launched = applySwarmEvent(emptySwarmLedger, { type: "session.task.updated", data: {
+    sessionID: "ses_child", change: { type: "launched", parentID: "ses_root", description: "Child", agent: "builder" },
+  } })
+  const running = applySwarmEvent(launched, update("started", 2, 1))
+  const held = applySwarmEvent(running, paused)
+  const resumed = applySwarmEvent(held, unpaused)
+  expect([running, held, resumed].map(ledger => ledger.tasks.ses_child?.state)).toEqual(["running", "paused", "running"])
+  expect(held.tasks.ses_child).toEqual({ parentID: "ses_root", description: "Child", agent: "builder", state: "paused" })
+  expect(resumed.tasks).toEqual(running.tasks)
+  const states = (ledger: typeof emptySwarmLedger) => swarmExecution(ledger, "ses_root", board)?.members.map(member => member.state)
+  const cold = applySwarmEvent(emptySwarmLedger, paused)
+  expect(cold.tasks).toEqual({})
+  expect(states(cold)).toEqual(["idle", "paused", "waiting"])
+  expect(states(applySwarmEvent(cold, paused))).toEqual(states(cold))
+  expect(states(applySwarmEvent(cold, unpaused))).toEqual(["idle", "running", "waiting"])
+})
+
+test("v1 task events cannot introduce or clear a pause", () => {
+  const legacy = (type: string) => ({ type: "session.task.updated", durable: { version: 1, aggregateID: "ses_child", seq: 3 },
+    data: { sessionID: "ses_child", change: { type } } })
+  const running = applySwarmEvent(emptySwarmLedger, legacy("started"))
+  expect(applySwarmEvent(running, legacy("paused"))).toBe(running)
+  const paused = applySwarmEvent(running, { ...legacy("paused"), durable: { version: 2, aggregateID: "ses_child", seq: 4 } })
+  expect(paused.taskEvents.ses_child).toBe("paused")
+  expect(applySwarmEvent(paused, legacy("unpaused"))).toBe(paused)
+})
+
+test("a paused Board snapshot is not a running Session or a child question", () => {
+  const board = { groupID: "cgrp_project", nodes: [
+    { sessionID: "ses_root", role: "master", title: "Master", state: "idle" },
+    { sessionID: "ses_child", parentSessionID: "ses_root", role: "subagent", title: "Child", state: "paused" },
+  ] } as const
+  const state = (ledger: typeof emptySwarmLedger) => swarmExecution(ledger, "ses_root", board)?.members[1]?.state
+  const execution = applySwarmEvent(emptySwarmLedger, { type: "session.execution.started", data: { sessionID: "ses_child" } })
+  const pending = applySwarmEvent(execution, { type: "permission.asked", data: { sessionID: "ses_child", id: "per_check" } })
+  expect([emptySwarmLedger, execution, pending].map(state)).toEqual(["paused", "paused", "paused"])
+  const resumed = applySwarmEvent(execution, { type: "session.task.updated", data: { sessionID: "ses_child", change: { type: "unpaused" } } })
+  expect(state(resumed)).toBe("running")
+})
 
 test("Project ownership places a member beneath its supervisor and keeps the member's subagent beneath the member", () => {
   const events = [

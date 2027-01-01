@@ -32,6 +32,7 @@ func pump(_ seconds: TimeInterval, pooled: Bool) {
 struct PillMemoryTests {
     @MainActor
     static func main() {
+        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else { exit(77) }
         setvbuf(stdout, nil, _IOLBF, 0)
         _ = NSApplication.shared.setActivationPolicy(.accessory)
         var failures = 0

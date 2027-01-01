@@ -132,7 +132,7 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
     }
     return [...facts.values()]
   }
-  const evidence = createEvidenceContext(atelier, state, () => (graph() ?? readGraph()).nodes)
+  const evidence = createEvidenceContext(atelier, state, () => (graph() ?? readGraph()).nodes, enabled)
   const current = createMemo(() => {
     if (!timeline()) return undefined
     if (selected()) return events().find(node => historyKey(node) === selected())

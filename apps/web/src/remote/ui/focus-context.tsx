@@ -221,6 +221,7 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
   })
 
   const usage = () => !isChildSource() && state().sessionUsage?.sessionID === parentView()?.id ? state().sessionUsage : undefined
+  const usageFailed = () => usage()?.unavailable && !usage()?.recovering
   const reportedTokens = () => {
     const totalValue = usage()?.total
     if (totalValue?.tokens === undefined) return undefined
@@ -617,7 +618,7 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
       </Show>
       <div class="focus-context__metrics" aria-label="Context metrics">
         <span>Cache hit<b title={cacheHitMetric() ? undefined : "No cache hit ratio in this response"}>{cacheHitMetric() ?? "not reported"}</b></span>
-        <span>Session cost<b title={costMetric() ? undefined : usage()?.unavailable ? "Session usage read failed" : "No recorded cost yet"}>{costMetric() ?? "—"}</b></span>
+        <span>Session cost<b title={costMetric() ? undefined : usageFailed() ? "Session usage read failed" : usage()?.recovering ? "Reading Session usage…" : "No recorded cost yet"}>{costMetric() ?? "—"}</b></span>
         <a class="focus-context__metrics-link" href={state().activeDeviceID ? usageURL(state().activeDeviceID!) : "/remote/usage"}>
           Usage<Icon name="arrow-up-right" size={14} />
         </a>
@@ -640,9 +641,10 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
       </Show>
     </section>
 
-    <section class="focus-row" aria-labelledby="focus-context-usage">
+    <section class="focus-row" aria-labelledby="focus-context-usage" aria-busy={usage()?.recovering}>
       <div class="focus-heading"><h3 id="focus-context-usage">Session usage</h3><a href={state().activeDeviceID ? usageURL(state().activeDeviceID!) : "/remote/usage"}>Open Usage</a></div>
-      <Show when={usage()?.unavailable}><p class="focus-context__usage-alert" role="alert" data-failure-code={usage()?.failure?.code}>The latest Session usage read failed{usage()?.failure?.message ? `: ${usage()!.failure!.message.replace(/\.$/, "")}` : ""}.{usage()?.total ? " Showing the last confirmed values." : " Refresh context to try again."}</p></Show>
+      <Show when={usage()?.recovering}><p class="focus-meta" role="status">Reading Session usage…</p></Show>
+      <Show when={usageFailed()}><p class="focus-context__usage-alert" role="alert" data-failure-code={usage()?.failure?.code}>The latest Session usage read failed{usage()?.failure?.message ? `: ${usage()!.failure!.message.replace(/\.$/, "")}` : ""}.{usage()?.total ? " Showing the last confirmed values." : " Refresh context to try again."}</p></Show>
       <Show when={usage()?.total} fallback={<Show when={isChildSource() || !usage()?.unavailable}><p class="focus-meta">{isChildSource() ? costMetric() ? `Recorded child cost: ${costMetric()}` : "No child cost reported." : state().connection.kind === "connected" ? "Reading Session usage" : "Connect this machine to read Session usage."}</p></Show>}>{totalValue => <dl>
         <Show when={reportedTokens()}>{tokens => <div><dt>Reported tokens</dt><dd title={tokens().detail}>{tokens().text}</dd></div>}</Show>
         <Show when={sessionCostText(totalValue())}>{cost => <div><dt>Recorded cost</dt><dd>{cost()}</dd></div>}</Show>

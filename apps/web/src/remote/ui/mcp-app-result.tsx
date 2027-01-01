@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup, Show, type JSX } from "solid-js"
-import type { SessionView } from "../projection"
+import type { AssistantPart, SessionView } from "../projection"
+import { mediaLabels } from "../presentation/media-results"
 import type { RemoteStoreState } from "../store"
 import { onScreenEvent } from "./intelligent/screen-events"
 import { McpApp, type McpAppHostHandlers, type McpAppView } from "./mcp-app"
@@ -15,13 +16,17 @@ export type AppSource = {
   readonly completed?: number
 }
 
+export function appCandidate(part: AssistantPart): part is Extract<AssistantPart, { kind: "tool" }> {
+  return part.kind === "tool" && part.status === "completed" && !!part.callID.trim() && !!part.name.trim() && !mediaLabels(part).length
+}
+
 export function currentAppSource(source: AppSource, state: Pick<RemoteStoreState, "activeDeviceID" | "activeSessionID" | "generation"> & {
   readonly view?: Pick<SessionView, "id" | "messages" | "sourceEpoch">
 }): boolean {
   if (source.deviceID !== state.activeDeviceID || source.generation !== state.generation || source.sessionID !== state.activeSessionID ||
     source.sessionID !== state.view?.id || source.sourceEpoch !== state.view.sourceEpoch) return false
   const message = state.view.messages.find(item => item.id === source.messageID)
-  return message?.kind === "assistant" && message.parts.some(part => part.kind === "tool" && part.status === "completed" &&
+  return message?.kind === "assistant" && !message.shortened && message.parts.some(part => appCandidate(part) &&
     part.callID === source.callID && part.name === source.name && part.completed === source.completed)
 }
 

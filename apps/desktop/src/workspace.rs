@@ -344,6 +344,7 @@ pub struct Activity {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Child {
     pub session_id: String,
+    pub run: Option<u64>,
     pub title: String,
     pub status: String,
     pub agent: Option<String>,
@@ -3335,6 +3336,7 @@ impl Workspace {
                 let time = child.get("time");
                 Ok(Child {
                     session_id,
+                    run: task_run(child),
                     title: text(child, "description")?.into(),
                     status: text(child, "state")?.into(),
                     agent: word(Some(child), "agent"),
@@ -3513,11 +3515,12 @@ impl Workspace {
         &self,
         revision: Revision,
         master_id: &str,
-        child_id: &str,
+        target: (&str, u64),
         message_id: &str,
         text: &str,
         delivery: &str,
     ) -> Result<(), WorkspaceError> {
+        let (child_id, run) = target;
         validate_session(master_id)?;
         validate_session(child_id)?;
         if text.trim().is_empty() {
@@ -3536,6 +3539,7 @@ impl Workspace {
                     "childID": child_id,
                 },
                 "payload": {
+                    "expectedRun": run,
                     "messageID": message_id,
                     "text": text,
                     "delivery": delivery,
@@ -3551,13 +3555,14 @@ impl Workspace {
         revision: Revision,
         master_id: &str,
         child_id: &str,
+        run: u64,
         stopped_at: Option<u64>,
     ) -> Result<(), WorkspaceError> {
         self.subagent_message(
             revision,
             master_id,
-            child_id,
-            &restart_message_id(child_id, stopped_at),
+            (child_id, run),
+            &restart_message_id(child_id, run, stopped_at),
             RESTART_TEXT,
             "steer",
         )
@@ -4207,6 +4212,12 @@ impl ModelItem {
                 None => return false,
             },
             None if self.enabled => &self.variants,
+            None if self.identity.provider_id == "antigravity" && self.profiles.is_empty() => {
+                return choice
+                    .variant
+                    .as_ref()
+                    .is_some_and(|variant| self.variants.contains(variant));
+            }
             None => return false,
         };
         choice
@@ -4228,10 +4239,18 @@ pub(crate) fn machine() -> v5::scope::Target {
 }
 pub(crate) const RESTART_TEXT: &str = "Restart the task.";
 
-pub(crate) fn restart_message_id(child_id: &str, stopped_at: Option<u64>) -> String {
+pub(crate) fn task_run(row: &Value) -> Option<u64> {
+    row.get("run")?.as_u64().filter(|run| *run > 0)
+}
+
+pub(crate) fn restart_message_id(child_id: &str, run: u64, stopped_at: Option<u64>) -> String {
     let digest = ring::digest::digest(
         &ring::digest::SHA256,
-        format!("restart\0{child_id}\0{}", stopped_at.unwrap_or_default()).as_bytes(),
+        format!(
+            "restart\0{child_id}\0{run}\0{}",
+            stopped_at.unwrap_or_default()
+        )
+        .as_bytes(),
     );
     let hex: String = digest.as_ref()[..16]
         .iter()
@@ -4966,6 +4985,43 @@ mod response_visibility_tests {
 #[cfg(test)]
 mod model_speed_tests {
     use super::*;
+
+    #[test]
+    fn model_list_accepts_only_offered_acp_efforts_and_preserves_grok_profiles() {
+        let mut source = json!({
+            "id":"gemini-4-neon", "providerID":"antigravity", "name":"Gemini 4 Neon",
+            "status":"active", "enabled":false, "limit":{"context":100,"output":10},
+            "variants":[{"id":"low"},{"id":"high"}]
+        });
+        let acp = model_item(&source).unwrap();
+        let mut choice = ModelChoice {
+            identity: acp.identity.clone(),
+            profile: None,
+            variant: None,
+        };
+        assert!(!acp.accepts(&choice));
+        choice.variant = Some("high".into());
+        assert!(acp.accepts(&choice));
+        choice.variant = Some("medium".into());
+        assert!(!acp.accepts(&choice));
+        source["providerID"] = json!("grok");
+        source["id"] = json!("grok-4.7");
+        source["name"] = json!("Grok 4.7");
+        source["enabled"] = json!(true);
+        let levels = ["low", "medium", "high", "xhigh"];
+        source["variants"] = json!(levels.map(|id| json!({"id":id})));
+        source["profiles"] = json!([{"name":"work","active":true,"variants":levels}]);
+        let grok = model_item(&source).unwrap();
+        assert_eq!(grok.variants, levels);
+        assert_eq!(grok.profiles[0].variants, levels);
+        for level in levels {
+            assert!(grok.accepts(&ModelChoice {
+                identity: grok.identity.clone(),
+                profile: Some("work".into()),
+                variant: Some(level.into()),
+            }));
+        }
+    }
 
     #[test]
     fn parses_only_declared_speed_metadata() {
@@ -7177,12 +7233,16 @@ mod restart_and_shell_output_tests {
     #[test]
     fn two_clicks_on_one_stop_send_one_message_and_a_later_stop_sends_another() {
         assert_eq!(
-            restart_message_id(SESSION, Some(10)),
-            restart_message_id(SESSION, Some(10))
+            restart_message_id(SESSION, 1, Some(10)),
+            restart_message_id(SESSION, 1, Some(10))
         );
         assert_ne!(
-            restart_message_id(SESSION, Some(10)),
-            restart_message_id(SESSION, Some(20))
+            restart_message_id(SESSION, 1, Some(10)),
+            restart_message_id(SESSION, 1, Some(20))
+        );
+        assert_ne!(
+            restart_message_id(SESSION, 1, Some(10)),
+            restart_message_id(SESSION, 2, Some(10))
         );
     }
 }

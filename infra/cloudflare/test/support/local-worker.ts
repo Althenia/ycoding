@@ -21,7 +21,20 @@ export type LocalWorker = {
 type Binding = Record<string, unknown>
 
 export function isolatedCloudflareEnvironment(home: string) {
-  return { PATH: process.env.PATH ?? "", HOME: home, XDG_CONFIG_HOME: join(home, "config"), XDG_CACHE_HOME: join(home, "cache"), CI: "1", CF_QUIET: "1", CF_NO_OSC_PROGRESS: "1" }
+  return {
+    PATH: process.env.PATH ?? "",
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, "config"),
+    XDG_CACHE_HOME: join(home, "cache"),
+    MINIFLARE_CACHE_DIR: join(home, ".mf"),
+    WRANGLER_CACHE_DIR: join(home, ".wrangler", "cache"),
+    CLOUDFLARE_CF_FETCH_ENABLED: "false",
+    CF_SEND_TELEMETRY: "false",
+    WRANGLER_SEND_METRICS: "false",
+    CI: "1",
+    CF_QUIET: "1",
+    CF_NO_OSC_PROGRESS: "1",
+  }
 }
 
 export async function createLocalWorker(input: {
@@ -63,7 +76,11 @@ export async function createLocalWorker(input: {
   if (input.entrypointSource !== undefined) await writeFile(join(root, "worker.ts"), input.entrypointSource)
   const define = Object.fromEntries(Object.entries(input.define ?? {}).map(([name, value]) => [name, JSON.stringify(value)]))
   await writeFile(join(root, "package.json"), JSON.stringify({ name: input.name, private: true, type: "module", devDependencies: { "@cloudflare/vite-plugin": "2.0.0-rc.8" } }))
-  await symlink(join(cloudflareRoot, "node_modules"), join(root, "node_modules"))
+  const modules = join(root, "node_modules")
+  await mkdir(join(modules, "@cloudflare"), { recursive: true })
+  await Promise.all(["vite", "@cloudflare/config", "@cloudflare/vite-plugin"].map(name =>
+    symlink(join(cloudflareRoot, "node_modules", name), join(modules, name), "dir"),
+  ))
   await writeFile(join(root, "cloudflare.config.ts"), `export default ${JSON.stringify({ worker }, null, 2)}\n`)
   await writeFile(join(root, "vite.config.ts"), [
     `import { cloudflare } from "@cloudflare/vite-plugin"`,

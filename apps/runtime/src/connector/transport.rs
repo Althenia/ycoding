@@ -1065,7 +1065,7 @@ async fn connect(
         .sessions
         .wake_on_view_progress(Arc::downgrade(&wake))
         .map_err(|_| local_fault("view_progress"))?;
-    let mut usage_published = core.usage_published.as_ref().map(watch::Sender::subscribe);
+    let mut quota_published: Option<watch::Receiver<()>> = None;
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (completions, mut results) =
         completion_channels::<(Done, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
@@ -1138,7 +1138,7 @@ async fn connect(
             }
             reap(&mut tasks.jobs).await?;
             if driver.established {
-                let usage_changed = usage_published.as_mut().is_some_and(|publication| {
+                let quota_changed = quota_published.as_mut().is_some_and(|publication| {
                     if publication.has_changed().unwrap_or(false) {
                         let _ = publication.borrow_and_update();
                         true
@@ -1146,7 +1146,7 @@ async fn connect(
                         false
                     }
                 });
-                let woke = std::mem::take(&mut woken) || usage_changed;
+                let woke = std::mem::take(&mut woken) || quota_changed;
                 let mut raised = false;
                 let now = Instant::now();
                 let missed = subscriber.drain(&core.events, now, |item| {
@@ -1169,7 +1169,7 @@ async fn connect(
                 if coordination.drain(&core.events, now, |_| raised = true) {
                     raised = true;
                 }
-                invalidation_pending |= raised || usage_changed;
+                invalidation_pending |= raised || quota_changed;
                 let inventory_ready = invalidation_pending
                     && (raised || woke)
                     && core.sessions.views_current().unwrap_or(false);
@@ -1306,9 +1306,9 @@ async fn connect(
                     .fuse()
                 );
                 let established = driver.established;
-                let mut usage_wait = std::pin::pin!(
+                let mut quota_wait = std::pin::pin!(
                     async {
-                        if established && let Some(publication) = &mut usage_published {
+                        if established && let Some(publication) = &mut quota_published {
                             if publication.changed().await.is_ok() {
                                 let _ = publication.borrow_and_update();
                                 true
@@ -1343,7 +1343,7 @@ async fn connect(
                     _ = wake_wait => Event::Woken,
                     _ = resumed => Event::Woken,
                     request = track_wait => Event::Track(request),
-                    changed = usage_wait => Event::UsageChanged(changed),
+                    changed = quota_wait => Event::UsageChanged(changed),
                     _ = timer => Event::Timer,
                     result = completed_wait => Event::Completed(result),
                     result = notification => Event::Notification(result),
@@ -1484,7 +1484,7 @@ async fn connect(
                     invalidation_pending = true;
                     woken = true;
                 } else {
-                    usage_published = None;
+                    quota_published = None;
                 }
             }
             Event::Timer | Event::LegacyRead => {}
@@ -1635,9 +1635,6 @@ async fn connect(
                                     &environment.services.identity.version,
                                     peer_contract,
                                 );
-                                if let Some(usage_published) = &mut usage_published {
-                                    let _ = usage_published.borrow_and_update();
-                                }
                                 driver.established = true;
                                 control.publish(intent.generation, State::On, None);
                                 let body = v5::frame::Body::Control(v5::Control {
@@ -1703,6 +1700,13 @@ async fn connect(
                                     });
                                     continue;
                                 };
+                                if quota_published.is_none()
+                                    && (descriptor.diagnostic_name == "usage.dashboard"
+                                        || descriptor.diagnostic_name.starts_with("providerUsage."))
+                                {
+                                    quota_published =
+                                        core.quota_published.as_ref().map(watch::Sender::subscribe);
+                                }
                                 let trace = Trace::start(descriptor);
                                 driver.stash_log(&request, &descriptor.diagnostic_name)?;
                                 let cancel = CancellationToken::new();

@@ -95,7 +95,7 @@ pub fn shell_action_allowed(
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Target {
-    Subagent(String),
+    Subagent(String, Option<u64>),
     Shell(String),
 }
 
@@ -453,6 +453,7 @@ impl ShellControls {
 pub enum Command {
     CancelSubagent {
         revision: u64,
+        run: u64,
         master_id: String,
         child_id: String,
         ticket: u64,
@@ -469,7 +470,9 @@ pub enum Command {
 impl Command {
     pub fn target(&self) -> Target {
         match self {
-            Self::CancelSubagent { child_id, .. } => Target::Subagent(child_id.clone()),
+            Self::CancelSubagent { child_id, run, .. } => {
+                Target::Subagent(child_id.clone(), Some(*run))
+            }
             Self::KillShell { shell_id, .. } => Target::Shell(shell_id.clone()),
         }
     }
@@ -498,8 +501,11 @@ fn process<'a>(team: &'a Team, target: &Target) -> Option<&'a crate::ui::TeamShe
 
 fn live(team: &Team, target: &Target) -> bool {
     match target {
-        Target::Subagent(id) => team.children.iter().any(|child| {
-            &child.session_id == id && matches!(child.status.as_str(), "running" | "waiting")
+        Target::Subagent(id, run) => team.children.iter().any(|child| {
+            &child.session_id == id
+                && run.is_some()
+                && *run == child.run
+                && matches!(child.status.as_str(), "running" | "waiting")
         }),
         Target::Shell(id) => team
             .shells
@@ -548,7 +554,8 @@ impl TeamControls {
         self.next += 1;
         let ticket = self.next;
         let command = match &target {
-            Target::Subagent(child) => Command::CancelSubagent {
+            Target::Subagent(child, run) => Command::CancelSubagent {
+                run: (*run)?,
                 revision,
                 master_id: team.session_id.clone(),
                 child_id: child.clone(),
@@ -620,7 +627,7 @@ impl TeamControls {
             return None;
         }
         let verb = match target {
-            Target::Subagent(_) => "Cancel",
+            Target::Subagent(..) => "Cancel",
             Target::Shell(_) => "Kill",
         };
         Some(match self.phase(target)? {
@@ -643,6 +650,7 @@ mod tests {
         Team {
             session_id: master.into(),
             children: vec![TeamChild {
+                run: Some(1),
                 session_id: "ses_child".into(),
                 status: child_status.into(),
                 ..TeamChild::default()
@@ -659,7 +667,7 @@ mod tests {
     }
 
     fn child() -> Target {
-        Target::Subagent("ses_child".into())
+        Target::Subagent("ses_child".into(), Some(1))
     }
 
     #[test]
@@ -671,6 +679,7 @@ mod tests {
             command,
             Command::CancelSubagent {
                 revision: 3,
+                run: 1,
                 master_id: "ses_master".into(),
                 child_id: "ses_child".into(),
                 ticket: 1
@@ -708,7 +717,7 @@ mod tests {
                 .request(
                     &team("ses_master", "running", "running"),
                     1,
-                    Target::Subagent("ses_other".into())
+                    Target::Subagent("ses_other".into(), Some(1))
                 )
                 .is_none()
         );

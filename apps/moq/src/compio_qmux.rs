@@ -142,8 +142,7 @@ pub async fn dial_qmux(url: &str, headers: &[(&str, &str)]) -> Result<QmuxSessio
 }
 
 pub async fn dial_qmux_request(mut request: ClientRequest) -> Result<QmuxSession, QmuxError> {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     request.headers_mut().insert(
         SEC_WEBSOCKET_PROTOCOL,
         HeaderValue::from_static(SUBPROTOCOL),

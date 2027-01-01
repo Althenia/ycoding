@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import type { Decision } from "@ycoding-ai/remote"
 import { storeTracksFixture } from "../../test/tracks-store"
 import { fixtureSession, fixtureSourceEpoch, type BinarySocket } from "../../test/wire-peer"
-import { FOLLOWING, READING, textPart } from "./history-window"
+import { FOLLOWING, READING } from "./history-window"
 import type { RemoteStore } from "./store"
 
 type Dispatch = Extract<Decision, { type: "dispatch" }>
@@ -20,11 +20,18 @@ function device(total: number) {
   let refuse = false
   let newestOnly = false
   const large = new Map<string, string>()
+  const replies = new Set<string>()
+  const reads: Record<string, unknown>[] = []
+  let revision = "first"
+  let delayPart: ((send: () => void) => void) | undefined
+  let invalid = false
   const words = new Map<string, string>()
   const slice = 250
   const notices = new Map<string, "skill" | "agent-switched" | "model-switched" | "compaction">()
   const row = (messageID: string) => {
     const base = { id: messageID, time: { created: Number(messageID.slice(4)) + 1 } }
+    if (replies.has(messageID)) return { ...base, time: { ...base.time, completed: 60 }, type: "assistant", agent: "build", model: { providerID: "openai", id: "gpt-6" },
+      metadata: { "ycoding.shortened": true }, content: [{ type: "text", text: "**Conclusion**", phase: "final_answer" }] }
     const type = notices.get(messageID)
     if (type === "compaction") return { ...base, type, status: "pending", trigger: "manual", jobID: "cmp_test" }
     if (type === "skill") return { ...base, type, skill: "review", name: "Review", text: "Review the changes" }
@@ -48,7 +55,7 @@ function device(total: number) {
   const found = (search: string, before: unknown) => {
     const end = typeof before === "string" ? messages.indexOf(before) : messages.length
     const start = Math.max(0, end - slice)
-    const match = messages.slice(start, end).findLast((messageID) => words.get(messageID)?.includes(search))
+    const match = messages.slice(start, end).findLast((messageID) => (large.get(messageID) ?? words.get(messageID))?.includes(search))
     const answer = page(match === undefined ? {} : { around: match })
     if (match !== undefined) return { data: { ...answer.data, found: match } }
     const { before: _before, ...rest } = answer.data
@@ -57,8 +64,20 @@ function device(total: number) {
   const respond = (request: { readonly operation: string; readonly sessionID?: string; readonly input?: Record<string, unknown> }, dispatch: Dispatch, peer: BinarySocket) => {
     const text = large.get(String(request.input?.messageID))
     if (request.operation === "session.message" && text !== undefined) {
-      const part = textPart(text, Number(request.input?.offset ?? 0), 1024)
-      peer.result(dispatch, { data: row(String(request.input?.messageID)), slice: { ...part, revision: "first" } })
+      const input = request.input!
+      reads.push({ sessionID: request.sessionID, ...input })
+      const bytes = Buffer.from(text)
+      const search = typeof input.search === "string" ? input.search : undefined
+      const hit = search ? bytes.indexOf(search) : -1
+      const offset = hit < 0 ? Number(input.offset ?? 0) : hit - 11
+      const body = bytes.subarray(offset, offset + 1024)
+      const end = offset + body.byteLength
+      const slice = { revision, text: body.toString(), total: bytes.length, offset,
+        ...(invalid ? { next: offset } : end < bytes.length ? { next: end } : {}),
+        ...(hit < 0 ? {} : { found: hit, foundEnd: hit + Buffer.byteLength(search!) }) }
+      const send = () => peer.result(dispatch, { data: row(String(input.messageID)), slice })
+      if (delayPart) delayPart(send)
+      else send()
       return true
     }
     if (request.operation !== "session.snapshot" || request.sessionID !== "ses_a") return false
@@ -76,7 +95,10 @@ function device(total: number) {
     return true
   }
   return {
-    places, respond, large, words, notices,
+    places, respond, large, words, notices, replies, reads,
+    revise: (value: string) => { revision = value },
+    delayPart: (value: typeof delayPart) => { delayPart = value },
+    invalidate: (value: boolean) => { invalid = value },
     refuse: (value: boolean) => { refuse = value },
     newestOnly: () => { newestOnly = true },
     hold: (value: typeof hold) => { hold = value },
@@ -372,6 +394,92 @@ describe("a long conversation in the browser", () => {
       expect(shown(store)).toContain(id(1_200))
       expect(shown(store)).not.toContain(id(500))
       expect(store.state().history?.status).toBe("idle")
+    } finally { f.cleanup() }
+  })
+
+  const original = "ก🌍x".repeat(400) + "exact ต้นฉบับ"
+  const largeReply = (peer: ReturnType<typeof device>) => {
+    peer.replies.add(id(20))
+    peer.large.set(id(20), original)
+  }
+
+  test("a shortened reply opens the readable original in bytes; a new revision must start from the beginning", async () => {
+    const { f, store, peer } = await opened(50, { prepare: largeReply })
+    const row = () => store.state().view?.messages.find(item => item.id === id(20))
+    try {
+      expect(peer.reads).toEqual([])
+      await store.loadOversizedMessage(id(20), 0)
+      expect(peer.reads).toEqual([{ sessionID: "ses_a", messageID: id(20), offset: 0, maxBytes: 2_097_152, limit: 49_152 }])
+      expect(row()).toMatchObject({ kind: "assistant", shortened: { state: "parts", part: { revision: "first", text: "ก🌍x".repeat(128), offset: 0, next: 1024 } } })
+      peer.revise("second")
+      peer.large.set(id(20), "new content".padEnd(2100, "z"))
+      await store.loadOversizedMessage(id(20), 1024)
+      expect(row()).toMatchObject({ kind: "assistant", shortened: { state: "error", wanted: 0 } })
+      expect(row()).not.toHaveProperty("shortened.part")
+      await store.loadOversizedMessage(id(20))
+      expect(row()).toMatchObject({ shortened: { state: "parts", part: { revision: "second", offset: 0, text: "new content".padEnd(1024, "z") } } })
+      peer.invalidate(true)
+      await store.loadOversizedMessage(id(20), 1024)
+      expect(row()).toMatchObject({ shortened: { state: "error", wanted: 1024, part: { offset: 0 } } })
+      peer.invalidate(false)
+      await store.loadOversizedMessage(id(20))
+      expect(row()).toMatchObject({ shortened: { state: "parts", part: { revision: "second", offset: 1024 } } })
+      expect(peer.reads.map(item => item.offset)).toEqual([0, 1024, 0, 1024, 1024])
+    } finally { f.cleanup() }
+  })
+
+  test("Find loads the original at a UTF-8 match, cancels a held read and leaves the reader still on refusal", async () => {
+    const { f, store, peer } = await opened(500, { prepare: largeReply })
+    const held: (() => void)[] = []
+    try {
+      const before = shown(store)
+      peer.delayPart(send => { held.push(send) })
+      const delayed = store.findInHistory("ต้นฉบับ")
+      await f.flushMicrotasks(64)
+      expect(held).toHaveLength(1)
+      store.followLatest()
+      held[0]!()
+      expect(await delayed).toBeUndefined()
+      expect(shown(store)).toEqual(before)
+      peer.delayPart(undefined)
+      peer.invalidate(true)
+      expect((await store.findInHistory("ต้นฉบับ"))?.status).toBe("stopped")
+      expect(shown(store)).toEqual(before)
+      peer.invalidate(false)
+      expect(await store.findInHistory("ต้นฉบับ")).toEqual({ status: "found", id: id(20) })
+      expect(peer.reads.at(-1)).toEqual({ sessionID: "ses_a", messageID: id(20), offset: 0, search: "ต้นฉบับ", maxBytes: 2_097_152, limit: 49_152 })
+      expect(store.state().view?.messages.find(item => item.id === id(20))).toMatchObject({ kind: "assistant", shortened: { state: "parts",
+        part: { text: "🌍xexact ต้นฉบับ", revision: "first", offset: 3195, found: 3206, foundEnd: 3227 } } })
+    } finally { f.cleanup() }
+  })
+
+  test("a held part cannot cross a selection, and a reconnect revalidates a loaded original without losing the excerpt", async () => {
+    const { f, store, peer } = await opened(50, { prepare: largeReply })
+    const held: (() => void)[] = []
+    const row = () => store.state().view?.messages.find(item => item.id === id(20))
+    try {
+      peer.delayPart(send => { held.push(send) })
+      const pending = store.loadOversizedMessage(id(20), 0)
+      await f.flushMicrotasks()
+      expect(held).toHaveLength(1)
+      await store.selectSession("ses_b")
+      held[0]!()
+      await pending
+      expect(store.state().view?.id).toBe("ses_b")
+      expect(row()).toBeUndefined()
+      peer.delayPart(undefined)
+      await store.selectSession("ses_a")
+      await store.loadOversizedMessage(id(20), 0)
+      await store.loadOversizedMessage(id(20), 1024)
+      const before = peer.reads.length
+      f.sockets[0]!.drop()
+      await f.advance(50)
+      f.sockets[1]!.open()
+      await f.advance(0)
+      await f.flushMicrotasks(64)
+      expect(peer.reads.slice(before).map(item => item.offset)).toEqual([1024])
+      expect(row()).toMatchObject({ kind: "assistant", parts: [{ kind: "text", text: "**Conclusion**" }], shortened: {
+        state: "parts", part: { offset: 1024, text: "ก🌍x".repeat(128), revision: "first" } } })
     } finally { f.cleanup() }
   })
 

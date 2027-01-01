@@ -18,6 +18,8 @@ import {
 
 export { safeHref } from "./transcript-links"
 
+const Excerpt = createContext(false)
+
 export const MarkdownClipboard = createContext<(text: string) => Promise<void>>()
 
 export type TranscriptLinkContextValue = {
@@ -93,18 +95,21 @@ export function LinkifiedText(props: { readonly text: string }): JSX.Element {
 }
 
 function Inline(props: { readonly tokens: readonly Token[]; readonly plain?: boolean }): JSX.Element {
+  const excerpt = useContext(Excerpt)
+  const plain = () => excerpt || props.plain
   return <For each={props.tokens.map(tokenKey)}>{(key) => {
     const current = () => props.tokens[Number(key.slice(0, key.indexOf(":")))]!
     const token = current()
     const text = () => { const value = current(); return "text" in value && typeof value.text === "string" ? value.text : value.raw }
     const tokens = () => { const value = current(); return "tokens" in value ? value.tokens ?? [] : [] }
-    if (token.type === "text" || token.type === "escape") return props.plain ? <>{text()}</> : <LinkifiedText text={text()} />
-    if (token.type === "codespan") return <code>{props.plain ? text() : <LinkifiedText text={text()} />}</code>
+    if (token.type === "text" || token.type === "escape") return plain() ? <>{text()}</> : <LinkifiedText text={text()} />
+    if (token.type === "codespan") return <code>{plain() ? text() : <LinkifiedText text={text()} />}</code>
     if (token.type === "strong") return <strong><Inline tokens={tokens()} plain={props.plain} /></strong>
     if (token.type === "em") return <em><Inline tokens={tokens()} plain={props.plain} /></em>
     if (token.type === "del") return <del><Inline tokens={tokens()} plain={props.plain} /></del>
     if (token.type === "br") return <br />
     if (token.type === "link" || token.type === "image") {
+      if (excerpt) return token.type === "image" ? <>{text()}</> : <Inline tokens={tokens()} plain />
       const href = () => { const value = current(); return (value.type === "link" || value.type === "image") ? safeHref(value.href) : undefined }
       const fileRef = () => {
         const value = current()
@@ -127,11 +132,12 @@ function Inline(props: { readonly tokens: readonly Token[]; readonly plain?: boo
       )
     }
     if (token.type === "html") return <>{current().raw}</>
-    return props.plain ? <>{text()}</> : <LinkifiedText text={text()} />
+    return plain() ? <>{text()}</> : <LinkifiedText text={text()} />
   }}</For>
 }
 
 function MarkdownTable(props: { readonly table: () => Tokens.Table | undefined }): JSX.Element {
+  const excerpt = useContext(Excerpt)
   const nativeCopy = useContext(MarkdownClipboard)
   const [result, setResult] = createSignal<{ readonly markdown: string; readonly label: string }>()
   const [copying, setCopying] = createSignal(false)
@@ -161,21 +167,23 @@ function MarkdownTable(props: { readonly table: () => Tokens.Table | undefined }
 
   return (
     <div class="transcript-md__table" ref={(element) => copySources.set(element, markdown)}>
-      <div class="transcript-md__table-head" data-copy-skip>
-        <button
-          type="button"
-          class="transcript-md__code-button"
-          data-action="copy-table"
-          aria-live="polite"
-          aria-busy={copying()}
-          data-feedback={label() === "Copied" ? "success" : label() === "Copy failed" ? "failure" : undefined}
-          aria-label={label()}
-          onClick={(event) => { event.stopPropagation(); void copyTable() }}
-        >
-          <Icon name={label() === "Copied" ? "check" : label() === "Copy failed" ? "alert" : "copy"} size={16} />
-          <span>{label()}</span>
-        </button>
-      </div>
+      <Show when={!excerpt}>
+        <div class="transcript-md__table-head" data-copy-skip>
+          <button
+            type="button"
+            class="transcript-md__code-button"
+            data-action="copy-table"
+            aria-live="polite"
+            aria-busy={copying()}
+            data-feedback={label() === "Copied" ? "success" : label() === "Copy failed" ? "failure" : undefined}
+            aria-label={label()}
+            onClick={(event) => { event.stopPropagation(); void copyTable() }}
+          >
+            <Icon name={label() === "Copied" ? "check" : label() === "Copy failed" ? "alert" : "copy"} size={16} />
+            <span>{label()}</span>
+          </button>
+        </div>
+      </Show>
       <div class="transcript-md__table-scroll" tabindex="0">
         <table>
           <thead>
@@ -265,6 +273,7 @@ export function fencedMarkdown(text: string, language?: string): string {
 }
 
 function FencedCode(props: { readonly text: string; readonly language?: string }) {
+  const excerpt = useContext(Excerpt)
   const nativeCopy = useContext(MarkdownClipboard)
   const [wrapped, setWrapped] = createSignal(false)
   const [result, setResult] = createSignal<{ text: string; label: string }>()
@@ -289,10 +298,12 @@ function FencedCode(props: { readonly text: string; readonly language?: string }
   return <div class="transcript-md__code" data-language={codeLanguage(props.language) ?? "code"} ref={(element) => copySources.set(element, () => fencedMarkdown(props.text, props.language))}>
     <div class="transcript-md__code-head" data-copy-skip>
       <span class="transcript-md__code-lang"><Icon name="code" size={16} /><span>{codeLanguageLabel(props.language)}</span></span>
-      <span class="transcript-md__code-actions">
-        <button type="button" class="transcript-md__code-button" data-action="wrap" aria-label="Wrap lines" data-tooltip="Wrap lines" aria-pressed={wrapped()} onClick={(event) => { event.stopPropagation(); setWrapped(!wrapped()) }}><Icon name="wrap" size={16} /></button>
-        <button type="button" class="transcript-md__code-button" data-action="copy" aria-live="polite" aria-busy={copying()} aria-label={label()} data-tooltip={label()} data-feedback={label() === "Copied" ? "success" : label() === "Copy failed" ? "failure" : undefined} onClick={(event) => { event.stopPropagation(); void copy() }}><Icon name={label() === "Copied" ? "check" : label() === "Copy failed" ? "alert" : "copy"} size={16} /></button>
-      </span>
+      <Show when={!excerpt}>
+        <span class="transcript-md__code-actions">
+          <button type="button" class="transcript-md__code-button" data-action="wrap" aria-label="Wrap lines" data-tooltip="Wrap lines" aria-pressed={wrapped()} onClick={(event) => { event.stopPropagation(); setWrapped(!wrapped()) }}><Icon name="wrap" size={16} /></button>
+          <button type="button" class="transcript-md__code-button" data-action="copy" aria-live="polite" aria-busy={copying()} aria-label={label()} data-tooltip={label()} data-feedback={label() === "Copied" ? "success" : label() === "Copy failed" ? "failure" : undefined} onClick={(event) => { event.stopPropagation(); void copy() }}><Icon name={label() === "Copied" ? "check" : label() === "Copy failed" ? "alert" : "copy"} size={16} /></button>
+        </span>
+      </Show>
     </div>
     <pre tabindex="0" data-wrap={wrapped() ? "true" : undefined}><code><For each={tokens()}>{(token) => token.kind ? <span class={`code-token code-token--${token.kind}`}>{token.text}</span> : <>{token.text}</>}</For></code></pre>
   </div>
@@ -326,6 +337,10 @@ function createCompiled(source: () => string | undefined, streaming: () => boole
     state.fed = text
     return state.compiler.snapshot()
   })
+}
+
+export function ExcerptMarkdown(props: { readonly text: string }): JSX.Element {
+  return <Excerpt.Provider value={true}><div class="transcript-md"><TextBlocks text={props.text} /></div></Excerpt.Provider>
 }
 
 function TextBlocks(props: { readonly text: string }): JSX.Element {

@@ -31,7 +31,7 @@ def interaction_inventory(root, helper, target):
         listener.settimeout(10)
         listener.bind(str(endpoint))
         listener.listen(1)
-        subprocess.run(["open", "-ng", "-a", helper, "--args", "--interaction", endpoint, str(os.getpid())], check=True)
+        subprocess.run(["open", "-n", "-g", "-j", "-a", helper, "--args", "--interaction", endpoint, str(os.getpid())], check=True)
         connection, _ = listener.accept()
         with connection, connection.makefile("rb") as stream:
             connection.settimeout(10)
@@ -68,7 +68,7 @@ def exercise(root, helper):
     subprocess.run(["swiftc", here / "CoveredWindow.swift", "-o", binary], check=True)
     events = root / "events"
     events.touch()
-    subprocess.run(["open", "-ng", "-a", fixture], check=True)
+    subprocess.run(["open", "-n", "-g", "-j", "-a", fixture], check=True)
     wait_for(lambda: "ready " in events.read_text(), events)
     ready, pid, window = events.read_text().splitlines()[0].split()
     assert ready == "ready"
@@ -76,7 +76,7 @@ def exercise(root, helper):
     interaction_inventory(root, helper, target)
     launch = root / "launch.json"
     launch.write_text(json.dumps(dict(action="service", ownerPID=os.getpid(), controlDirectory=str(root))))
-    subprocess.run(["open", "-ng", "-a", helper, "--args", "--computer-control", launch], check=True)
+    subprocess.run(["open", "-n", "-g", "-j", "-a", helper, "--args", "--computer-control", launch], check=True)
     endpoint = root / "computer-use.sock"
     wait_for(endpoint.is_socket, events)
     with socket.socket(socket.AF_UNIX) as client, client.makefile("rb") as stream:
@@ -125,6 +125,8 @@ def exercise(root, helper):
 
 
 if __name__ == "__main__":
+    if os.environ.get("YCODING_TEST_ISOLATED_MACOS") != "1":
+        raise SystemExit("Native integration requires an isolated Mac test session")
     app = Path(sys.argv[1]).resolve(strict=True)
     subprocess.run(["sh", here.parent / "macos-signing.sh", "verify", "interaction", app], check=True)
     with tempfile.TemporaryDirectory(prefix="cu-") as directory:

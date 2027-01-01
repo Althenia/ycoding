@@ -159,6 +159,91 @@ async fn manual_exchange_validates_state_and_unknown_outcome_is_not_replayed() {
 }
 
 #[compio::test]
+async fn old_antigravity_credentials_stay_stored_but_cannot_authorize_or_refresh() {
+    use ycoding_core::resources::auth::{ManualAttempt, Preparation, integration::Registry};
+    use ycoding_schema::{connection, integration};
+
+    let store = Store::disposable(
+        Options::core(),
+        Catalog::new(1, resources::TABLES),
+        Metadata::new([8; 16], 1),
+    )
+    .unwrap();
+    let service = Service::new(store.client());
+    let secret = resources::Secret::new(
+        credential::Value::OAuth(credential::OAuth {
+            method_id: ycoding_schema::integration_id::IntegrationMethodId::new("google").unwrap(),
+            access: "fixture-access".into(),
+            refresh: "fixture-refresh".into(),
+            expires: NonNegativeInt::new(301_000).unwrap(),
+            metadata: None,
+        })
+        .encode(),
+    )
+    .unwrap();
+    let stored = service
+        .create("id".into(), "antigravity".into(), None, secret, 0)
+        .await
+        .unwrap();
+    let preparation = Preparation::default();
+    for now in [999, 1000, 301_000] {
+        assert!(matches!(
+            preparation
+                .prepare_value(&service, stored.clone(), now, None)
+                .await,
+            Err(Error::ProfileUnavailable)
+        ));
+    }
+    assert_eq!(
+        preparation
+            .refresh_rejected(&service, stored.clone(), 1000, None)
+            .await,
+        Err(Error::ProfileUnavailable)
+    );
+    let registry = Registry::new(service.clone(), Default::default());
+    assert!(registry.active(stored.integration_id()).unwrap().is_none());
+    let mut manual = ManualAttempt::new(
+        service.clone(),
+        stored.integration_id().clone(),
+        None,
+        "https://fixture.invalid".into(),
+        "Sign in".into(),
+        |_| async { panic!("disallowed login reached the exchange") },
+    );
+    assert_eq!(
+        manual
+            .complete(stored.integration_id(), Some("fixture".into()))
+            .await,
+        Err(Error::ProfileUnavailable)
+    );
+    assert_eq!(
+        registry.refresh(stored.id(), 999).await.unwrap(),
+        integration::RefreshResult::Failed {
+            message: Error::ProfileUnavailable.to_string().into(),
+        }
+    );
+    let stale = connection::Info::Credential(connection::CredentialInfo {
+        id: credential::Id(stored.id().clone()),
+        label: stored.label().clone(),
+        active: true,
+        kind: None,
+        status: None,
+        message: None,
+    });
+    assert!(matches!(
+        registry.snapshot(stale, 999).await,
+        Err(Error::ProfileUnavailable)
+    ));
+    assert_eq!(
+        registry.activate(stored.id().clone(), 1000).await,
+        Err(Error::ProfileUnavailable)
+    );
+    assert_eq!(service.get(stored.id()).unwrap().unwrap(), stored);
+    registry.shutdown().await.unwrap();
+    service.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn refresh_precedes_request_preparation_at_five_minute_boundary() {
     let store = Store::disposable(
         Options::core(),

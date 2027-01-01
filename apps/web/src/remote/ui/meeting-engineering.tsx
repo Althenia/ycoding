@@ -265,7 +265,7 @@ export function EvidenceReview(props: { owner: Project; meetingID: string; openS
   let ticket = 0
   let restoring = true
   let frame: number | undefined
-  const scroller = () => root?.closest<HTMLElement>(".workspace__scroll, .meeting-page-host--standalone")
+  const scroller = () => root?.closest<HTMLElement>(".workspace__scroll, .phone__scroll, .meeting-page-host--standalone")
   const remember = () => {
     if (restoring || !owner.connected || !pane || !findings || !root?.isConnected) return
     const scroll = scroller()

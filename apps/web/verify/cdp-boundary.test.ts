@@ -96,7 +96,7 @@ test("primitive and compound decoders validate every consumed value", () => {
 
 test("a browser whose DevTools connection fails is ended, and it saw only the given environment", async () => {
   const root = await mkdtemp(join(tmpdir(), "ycoding-cdp-launch-"))
-  const chrome = join(root, "chrome")
+  const chrome = join(root, "chrome-headless-shell")
   await Bun.write(chrome, `#!/bin/sh
 [ "$1" = --version ] && { echo "Chromium 999.0.0.0"; exit 0; }
 echo $$ >"${root}/pid"
@@ -123,7 +123,7 @@ for (const [behaviour, listening] of [["prints no endpoint", false], ["never com
   test(`a browser that ${behaviour} is ended at the start limit`, async () => {
     const root = await mkdtemp(join(tmpdir(), "ycoding-cdp-silent-"))
     const silent = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {}, open() {} } })
-    const chrome = join(root, "chrome")
+    const chrome = join(root, "chrome-headless-shell")
     await Bun.write(chrome, `#!/bin/sh
 [ "$1" = --version ] && { echo "Chromium 999.0.0.0"; exit 0; }
 echo $$ >"${root}/pid"

@@ -27,9 +27,9 @@ export type ThemeValue = {
   readonly scheme: () => SchemeID
   readonly resolvedScheme: () => SchemeID
   readonly animations: () => AnimationsPreference
-  readonly setAnimations: (animations: AnimationsPreference) => void
-  readonly setPreference: (preference: ThemePreference) => void
-  readonly setScheme: (scheme: SchemeID) => void
+  readonly setAnimations: (animations: AnimationsPreference) => boolean
+  readonly setPreference: (preference: ThemePreference) => boolean
+  readonly setScheme: (scheme: SchemeID) => boolean
   readonly cycle: () => void
 }
 
@@ -60,10 +60,11 @@ export function ThemeProvider(props: { readonly children: JSX.Element }) {
     window.removeEventListener("storage", storageListener)
   })
 
-  const [workbench, setWorkbench] = createSignal(document.querySelector(".app") !== null)
+  const inWorkbench = () => document.querySelector(".app, main.phone") !== null
+  const [workbench, setWorkbench] = createSignal(inWorkbench())
   const host = document.getElementById("app")
   if (host) {
-    const observer = new MutationObserver(() => setWorkbench(document.querySelector(".app") !== null))
+    const observer = new MutationObserver(() => setWorkbench(inWorkbench()))
     observer.observe(host, { childList: true })
     onCleanup(() => observer.disconnect())
   }
@@ -95,24 +96,20 @@ export function ThemeProvider(props: { readonly children: JSX.Element }) {
     setPreference: (next) => {
       const normalized = normalizeThemePreference(next)
       setPreference(normalized)
-      writeThemePreference(browserStorage(), normalized)
+      return writeThemePreference(browserStorage(), normalized)
     },
     animations,
     setAnimations: (next) => {
       const normalized = normalizeAnimationsPreference(next)
       setAnimations(normalized)
-      writeAnimationsPreference(browserStorage(), normalized)
+      return writeAnimationsPreference(browserStorage(), normalized)
     },
     setScheme: (next) => {
       const normalized = normalizeSchemePreference(next)
       setScheme(normalized)
-      writeSchemePreference(browserStorage(), normalized)
+      return writeSchemePreference(browserStorage(), normalized)
     },
-    cycle: () => {
-      const next = nextThemePreference(preference())
-      setPreference(next)
-      writeThemePreference(browserStorage(), next)
-    },
+    cycle: () => value.setPreference(nextThemePreference(preference())),
   }
 
   return <ThemeContext.Provider value={value}>{props.children}</ThemeContext.Provider>

@@ -8,7 +8,8 @@ import { Portal } from "solid-js/web"
 import { TranscriptActivityRow } from "./conversation"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
 import { useRemote } from "../context"
-import { dotSteerDisplay, toolTone, transcriptPartVisible, type RemoteMessageView } from "../projection"
+import { messageReader } from "../history-window"
+import { dotSteerDisplay, toolTone, type RemoteMessageView } from "../projection"
 import type { GuardrailDecisionView } from "../decision-grades"
 import { previewBlocked } from "../artifact"
 import { ArtifactPreview, type PreviewTarget } from "./artifact-preview"
@@ -23,7 +24,7 @@ import { spineLive, spineMark } from "./focus-spine"
 import { SpineNode } from "./spine-node"
 import { createDocumentVisibility } from "./visibility"
 import { onScreenEvent } from "./intelligent/screen-events"
-import { claimSessionToolJump, resolveTranscriptScreenTarget, sessionToolPrerequisite } from "./session-tool-nav"
+import { claimSessionToolJump, hasTranscriptTool, resolveTranscriptScreenTarget, sessionToolPrerequisite } from "./session-tool-nav"
 import "./transcript-nav.css"
 
 export function estimateRowHeight(message: RemoteMessageView | undefined): number {
@@ -81,6 +82,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const [clearance, setClearance] = createSignal(0)
   const [heldActivityHeight, setHeldActivityHeight] = createSignal<number>()
   const targets = () => navigationTargets(scrollTop(), !away())
+  const hasReader = createMemo(() => props.messages().some(message => messageReader(message) !== undefined))
   const [match, setMatch] = createSignal<TranscriptPosition>()
   const placed = createMemo(() => match() ?? props.position)
   const positioned = () => {
@@ -187,8 +189,10 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const controls = slot?.querySelector<HTMLElement>(".transcript-navigation__controls")
     if (!slot || !controls) return
     const bounds = slot.getBoundingClientRect()
-    if (bounds.height > 0 && bounds.top >= viewport.bottom) { setClearance(0); return }
+    const style = getComputedStyle(scrollRoot)
+    const reserve = style.clipPath === "none" ? 0 : Number.parseFloat(style.getPropertyValue("--yc-composer-reserve")) || 0
     const bottom = bounds.top + controls.offsetTop + controls.offsetHeight + clearance()
+    if (bounds.height > 0 && bottom - controls.offsetHeight >= viewport.bottom - reserve) { setClearance(0); return }
     const left = bounds.left + controls.offsetLeft
     const gap = Number.parseFloat(getComputedStyle(controls).bottom)
     setClearance(pillClearance({ left, width: controls.offsetWidth, bottom, height: controls.offsetHeight, gap }, [...scrollRoot.querySelectorAll<HTMLElement>(pillObstacles)].map((row) => row.getBoundingClientRect())))
@@ -293,7 +297,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     contentUpdate = false
     if (position.back) setReturnAnchor(position.back)
     const root = scrollRoot
-    const target = position.callID ? row?.querySelector<HTMLElement>(`[data-call-id="${CSS.escape(position.callID)}"]`) ?? row : row
+    const target = position.callID ? row?.querySelector<HTMLElement>(`[data-call-id="${CSS.escape(position.callID)}"]`) ?? row
+      : position === match() ? row?.querySelector<HTMLElement>(".message-parts__text mark") ?? row : row
     const drift = () => target ? target.getBoundingClientRect().top - root.getBoundingClientRect().top - (position.offset ?? 0) : position.top - root.scrollTop
     measureRows()
     virtual.write(root, root.scrollTop + drift())
@@ -348,7 +353,11 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       visibility.maybeExecute()
       return
     }
-    if (distance() <= 1 && (intent() === "leaving" || !following() && document.activeElement?.closest(".native-card"))) return
+    if (distance() <= 1 && (intent() === "leaving" || !following() && document.activeElement?.closest(".native-card"))) {
+      setScrollTop(scrollRoot.scrollTop)
+      visibility.maybeExecute()
+      return
+    }
     if (contentUpdate && following()) {
       pin()
       return
@@ -552,7 +561,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     return result
   }
   const showFound = (messageID: string) => {
-    const row = rows().find((item) => item.kind === "message" && item.message.id === messageID)
+    const row = rows().find(item => item.kind === "message" && item.message.id === messageID && (!item.continued || !messageReader(item.message)?.part?.match))
     searching = false
     if (row === undefined || !scrollRoot) return
     jumping = false
@@ -829,7 +838,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       if (!rendered && screen !== 78) {
         const source = rows().findLast(row => row.kind === "message" && (screen === 80
           ? row.message.kind === "recall"
-          : row.message.kind === "assistant" && row.message.parts.some(part => part.kind === "tool" && transcriptPartVisible(part))))
+          : hasTranscriptTool(row.message)))
         if (source) {
           revealedTool = source.id
           virtual.reveal(source.id)
@@ -910,7 +919,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   })
 
   const readComponent = (event: Event) => {
-    if (!(event.target instanceof Element) || !event.target.closest(".native-card")) return
+    if (!(event.target instanceof Element)) return
+    if (!event.target.closest(".native-card") && !(event.target.closest(".transcript-image, .video-result__poster") && distance() > 1)) return
     jumping = false
     setFollowing(false)
   }
@@ -942,7 +952,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
             row.measure(element)
             const hasComposition = createMemo(() => {
               const value = message()
-              return value?.kind === "assistant" && value.parts.some(part => part.kind === "text" && part.text.includes("```ycoding-ui"))
+              return value?.kind === "assistant" && !value.shortened && value.parts.some(part => part.kind === "text" && part.text.includes("```ycoding-ui"))
             })
             createEffect(() => {
               if (!hasComposition()) return
@@ -964,6 +974,6 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     </ol>
     <Show when={preview()} keyed>{target => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
     <div class="transcript-navigation__activity" ref={activitySlot} style={{ "--activity-reserve": heldActivityHeight() !== undefined ? `${heldActivityHeight()}px` : undefined }}><TranscriptActivityRow visible={props.active !== false && visibleDocument()} /></div>
-    <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onReturn={returnAnchor() !== undefined ? returnToAnchor : undefined} onFind={targets().top || targets().bottom ? openFind : undefined} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
+    <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onReturn={returnAnchor() !== undefined ? returnToAnchor : undefined} onFind={targets().top || targets().bottom || hasReader() ? openFind : undefined} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
   </div>
 }

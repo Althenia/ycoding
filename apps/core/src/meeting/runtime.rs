@@ -180,6 +180,7 @@ pub struct MeetingRuntime {
     create_session: SessionFactory,
     provider_factory: ProviderFactory,
     intelligence: Arc<Intelligence>,
+    yecho: Option<Arc<super::yecho::YechoHost>>,
     heartbeat_timeout: Duration,
     state: Mutex<State>,
     control_turn: maitake_sync::Mutex<()>,
@@ -212,12 +213,26 @@ impl MeetingRuntime {
         options: RuntimeOptions,
         generator: Option<Arc<crate::session::analysis::Generator>>,
     ) -> Result<Arc<Self>, RuntimeError> {
+        Self::with_sessions_and_yecho(options, generator, None).await
+    }
+
+    pub(super) async fn with_sessions_and_yecho(
+        options: RuntimeOptions,
+        generator: Option<Arc<crate::session::analysis::Generator>>,
+        yecho: Option<Arc<super::yecho::YechoHost>>,
+    ) -> Result<Arc<Self>, RuntimeError> {
         options.database.recover().await?;
         if let Some(owner) = &generator {
             options.database.bind_sessions(owner.clone()).await?;
         }
         if let Some(days) = options.config.storage.retention_days {
             options.database.retain(f64::from(days)).await?;
+        }
+        if let Some(host) = yecho.clone() {
+            crate::exec::spawn_blocking(move || host.forget_missing_meetings())
+                .await
+                .map_err(|_| RuntimeError("Meeting voice recovery interrupted".into()))?
+                .map_err(|error| RuntimeError(error.message.into()))?;
         }
         let database = options.database.clone();
         let (selected, passive) = crate::exec::spawn_blocking(move || {
@@ -244,6 +259,7 @@ impl MeetingRuntime {
             database: options.database,
             create_session: options.create_session,
             intelligence,
+            yecho,
             provider_factory: options
                 .provider_factory
                 .unwrap_or_else(|| Arc::new(create_provider)),
@@ -281,6 +297,34 @@ impl MeetingRuntime {
         &self.database
     }
 
+    pub fn yecho(&self) -> Option<&Arc<super::yecho::YechoHost>> {
+        self.yecho.as_ref()
+    }
+
+    pub(super) async fn claim_participant(
+        &self,
+        id: String,
+        attempt: &str,
+    ) -> Result<(), StoreError> {
+        let patch = to_store(&json!({"status":"recording", "participantAttempt":attempt}))?;
+        let host = self.yecho.clone();
+        let database = self.database.clone();
+        crate::exec::spawn_blocking(move || {
+            let _claim = host.as_ref().map(|host| host.participant_guard());
+            if host
+                .as_ref()
+                .is_some_and(|host| host.pending_room().is_some())
+            {
+                return Err(StoreError("Unconfirmed room departure".into()));
+            }
+            database.write_blocking(move |tx| {
+                records::update_meeting(tx, &id.into(), &patch, &now()).map(|_| ())
+            })
+        })
+        .await
+        .map_err(|_| StoreError("Meeting reservation interrupted".into()))?
+    }
+
     pub(super) async fn begin_question(
         &self,
         id: String,
@@ -303,6 +347,17 @@ impl MeetingRuntime {
             return Err(json!({"status":"error","error":"select_meeting"}));
         }
         self.database.questions.begin(meeting, id, entry)
+    }
+
+    async fn forget_voice(&self, id: &str) -> Result<(), RuntimeError> {
+        if let Some(host) = self.yecho.clone() {
+            let id = id.to_owned();
+            crate::exec::spawn_blocking(move || host.forget_meeting(&id))
+                .await
+                .map_err(|_| RuntimeError("Meeting voice deletion interrupted".into()))?
+                .map_err(|error| RuntimeError(error.message.into()))?;
+        }
+        Ok(())
     }
 
     async fn forget_meeting(&self, id: &str) {
@@ -758,6 +813,7 @@ impl MeetingRuntime {
                 if !input.confirmed || !idle {
                     return fail("Deletion needs confirmation and an idle meeting runtime");
                 }
+                self.forget_voice(&id).await?;
                 let surfaces_older = self
                     .capture_meeting(None)?
                     .is_none_or(|meeting| meeting.meeting_id == id);
@@ -2013,8 +2069,15 @@ impl MeetingRuntime {
         }
         if let Some(days) = next.storage.retention_days {
             let removed = self.database.retain_meetings(f64::from(days)).await?;
+            let mut failure = None;
             for id in removed {
                 self.forget_meeting(&id).await;
+                if let Err(error) = self.forget_voice(&id).await {
+                    failure.get_or_insert(error);
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error);
             }
         }
         Ok(())
@@ -2109,6 +2172,15 @@ impl MeetingRuntime {
         let provider = self.state().provider.take();
         if let Some(provider) = provider {
             provider.dispose().await;
+        }
+        if let Some(yecho) = self.yecho.clone() {
+            let result = crate::exec::spawn_blocking(move || yecho.shutdown())
+                .await
+                .map_err(|_| RuntimeError("Meeting voice shutdown interrupted".into()))
+                .and_then(|out| out.map_err(|error| RuntimeError(error.message.into())));
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
         }
         if let Err(error) = self.database.close().await {
             failure.get_or_insert(error.into());

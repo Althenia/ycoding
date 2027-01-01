@@ -1,5 +1,10 @@
 #[cfg(target_os = "macos")]
+#[path = "../tests/fixture_guard/require.rs"]
+mod fixture_guard;
+
+#[cfg(target_os = "macos")]
 fn main() -> Result<(), String> {
+    fixture_guard::require()?;
     let mut args = std::env::args_os().skip(1).peekable();
     let foreground = args.peek().is_some_and(|arg| arg == "--allow-foreground");
     if foreground || args.peek().is_some_and(|arg| arg == "--offscreen") {

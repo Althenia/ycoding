@@ -6,10 +6,8 @@ import {
   readMeetingScreen,
   readVoiceReadiness,
   setMeetingReadiness,
-  type Join,
   type MeetingReadiness,
   type MeetingScreen,
-  type MeetingSource,
   type MeetingWorkspace,
   createMeetingScreenLoad,
 } from "../meeting"
@@ -202,7 +200,7 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
     elapsedMs: item.elapsedMs,
   }))
 
-  const handleExplicitStart = (source: MeetingSource, mic: boolean, join?: Join) => {
+  const handleExplicitStart: NonNullable<MeetingSurfaceProps["onStart"]> = (source, mic, join, reviewed) => {
     if (!props.connected || !props.deviceID || !props.workspaceID) return
     const startedScreen = screen()
     void props.meeting.start(
@@ -213,6 +211,7 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
       join,
       sessionID => { if (join) props.onOpenSession?.(sessionID) },
       { source, includeMic: mic },
+      reviewed,
     ).then(ok => {
       if (ok && join && activeRoom() && screen() === startedScreen) updateScreen("live")
     })

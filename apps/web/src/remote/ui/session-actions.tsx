@@ -162,7 +162,7 @@ export function ManageSessionScreen(props: ManageSessionLinks) {
   const session = createMemo(() => {
     const state = remote.state()
     const id = state.activeSessionID
-    if (id === undefined) return undefined
+    if (id === undefined || state.hiddenSessionIDs?.includes(id)) return undefined
     return state.sessions.find((entry) => entry.id === id) ?? (state.selectedSessionInfo?.id === id ? state.selectedSessionInfo : undefined)
   })
   return <div class="session-tool-page">
@@ -529,7 +529,7 @@ export function SessionManageActions(props: {
           onClose={() => setConfirmDelete(undefined)}
           requestClose={(close) => { closeConfirm = close }}
         >
-          <p>Delete <strong>{props.session.title}</strong> permanently? This stops any running turn and deletes the Session and its history. It cannot be undone.</p>
+          <p>Delete <strong>{props.session.title}</strong> permanently? This stops any running turn and deletes the Session, its descendants and their history. Separate forks are kept. It cannot be undone.</p>
           <Show when={error()}>{(message) => <p role="alert" class="session-actions__error">{message()}</p>}</Show>
           <div class="device-cleanup-actions">
             <button type="button" class="button button--secondary" onClick={() => closeConfirm?.()}>Cancel</button>

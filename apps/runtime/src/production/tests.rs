@@ -1115,6 +1115,90 @@ fn markdown_agents_defaults_requests_models_and_permissions_are_loaded() {
     );
 }
 
+#[compio::test]
+async fn initial_catalog_wait_is_shared_and_bounded_when_discovery_stalls() {
+    let discovery = InitialCatalog::new();
+    let wait = || discovery.wait(Duration::from_secs(5));
+    assert!(wait().now_or_never().is_none());
+    discovery.wait(Duration::ZERO).await;
+    assert!(wait().now_or_never().is_some());
+}
+
+#[compio::test]
+async fn empty_or_failed_initial_catalog_reload_releases_all_list_readers() {
+    let f = fixture("{}", "{}");
+    for success in [false, true] {
+        let discovery = Arc::new(InitialCatalog::new());
+        let notify = Arc::new(maitake_sync::WaitQueue::new());
+        let connections = f
+            .feed
+            .subscribe_types(
+                ycoding_core::event_feed::Scope::Global,
+                &["integration.connection.updated"],
+                || {},
+            )
+            .unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let (_models, models) = watch::channel(0);
+        let (_wellknown, wellknown) = watch::channel(0);
+        let (_sender, updates) = async_channel::unbounded();
+        let (send, reloads) = async_channel::unbounded();
+        let task = ycoding_core::exec::spawn_local(run_watch_loop(
+            stopped,
+            Some(discovery.clone()),
+            models,
+            wellknown,
+            f.feed.clone(),
+            connections,
+            notify,
+            updates,
+            true,
+            move |cause| {
+                send.try_send(cause.name).unwrap();
+                std::future::ready(success)
+            },
+        ));
+        discovery.wake();
+        let wait = || discovery.wait(Duration::from_secs(5));
+        ycoding_core::exec::timeout(Duration::from_secs(2), async {
+            futures_util::join!(wait(), wait());
+        })
+        .await
+        .unwrap();
+        assert!(wait().now_or_never().is_some());
+        let _ = stop.send_replace(true);
+        task.await.unwrap();
+        assert_eq!(reloads.try_recv().unwrap(), "catalog_discovery");
+        assert!(reloads.is_empty());
+    }
+}
+
+#[compio::test]
+async fn grok_only_locations_schedule_account_discovery_unless_denied() {
+    let f = fixture("{}", "{}");
+    let directory = f.directory().to_str().unwrap().into();
+    let prepare = || f.factory.prepare_initial(&directory).unwrap();
+    assert!(!prepare().pending_catalog_discovery);
+    f.factory
+        .credentials
+        .create(
+            "cred_grok".into(),
+            "grok".into(),
+            Some("Work".into()),
+            Secret::new(parse_json(r#"{"type":"oauth","methodID":"subscription","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000}"#).unwrap()).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    let prepared = prepare();
+    let mut denied = (*prepared.models.catalog()).clone();
+    denied.set_denied(ycoding_schema::provider::Id("grok".into()), true);
+    assert!(
+        !needs_remote_catalog_discovery(&denied, &prepared.disk, &f.factory.credentials).unwrap()
+    );
+    assert!(prepared.pending_catalog_discovery);
+}
+
 #[test]
 fn local_catalog_load_does_not_wait_for_optional_remote_discovery() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

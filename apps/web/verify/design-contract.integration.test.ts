@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { SITEMAP_PATHS } from "../src/seo/sitemap"
 import { PUBLIC_ROUTE_PATTERNS, REMOTE_ROUTE_PATHS } from "../src/routes"
-import { REMOTE_SCENARIOS } from "./remote-scenarios"
-import { launchBrowser, until, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeRecord, decodeString } from "./cdp"
+import { REMOTE_SCENARIOS, type RemoteScenario } from "./remote-scenarios"
+import { current, editor, element, idle, named, nav, screen, tabs, tap } from "./phone-connected-actions"
+import { caseLimit, launchBrowser, until, type Page, decodeArray, decodeBoolean, decodeNullable, decodeNumber, decodeRecord, decodeString } from "./cdp"
 
 const port = 4197
 const browserPath = process.env.YCODING_WEB_CHROME
@@ -78,10 +79,13 @@ describe("web design contract inventory", () => {
 
     const page = await requireBrowser().openPage()
     for (const scenario of REMOTE_SCENARIOS) {
-      await page.setViewport(scenario.viewport, 900)
+      const phone = scenario.viewport === 390
+      if (phone) await page.setMobileViewport(scenario.viewport, 900)
+      if (!phone) await page.setViewport(scenario.viewport, 900)
       const expectedScenario = `${scenario.name}-${scenario.viewport}`
       await page.navigate(`${url("/verify/remote.html")}?scenario=${expectedScenario}`)
-      for (let attempt = 0; attempt < 50 && !await page.evaluate(`new URLSearchParams(location.search).get("scenario") === ${JSON.stringify(expectedScenario)} && document.documentElement.dataset.theme === ${JSON.stringify(scenario.theme)} && (document.querySelector('.app') !== null || document.querySelector('main.sign-in') !== null)`); attempt += 1) await Bun.sleep(50)
+      const mount = phone ? 'main.pd-access h1, main.phone .phone__page[aria-busy="false"]' : ".app, main.sign-in"
+      await until(page, `new URLSearchParams(location.search).get("scenario") === ${JSON.stringify(expectedScenario)} && document.documentElement.dataset.theme === ${JSON.stringify(scenario.theme)} && !!${element(mount)}`)
       const state = await page.evaluate(`(() => ({
         scenario: new URLSearchParams(location.search).get("scenario"),
         theme: document.documentElement.dataset.theme ?? "",
@@ -92,7 +96,7 @@ describe("web design contract inventory", () => {
         pathname: location.pathname,
         sessionID: new URLSearchParams(location.search).get("session_id"),
         deviceID: new URLSearchParams(location.search).get("device_id"),
-        signIn: document.querySelector("main.sign-in") !== null,
+        signIn: document.querySelector('main.sign-in, main.pd-access[data-phone-screen="signin"]') !== null,
       }))()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, scenario: (decodeNullable(decodeString))(record["scenario"]), theme: (decodeString)(record["theme"]), background: (decodeString)(record["background"]), ink: (decodeString)(record["ink"]), overflow: (decodeBoolean)(record["overflow"]), path: (decodeString)(record["path"]), pathname: (decodeString)(record["pathname"]), sessionID: (decodeNullable(decodeString))(record["sessionID"]), deviceID: (decodeNullable(decodeString))(record["deviceID"]), signIn: (decodeBoolean)(record["signIn"]) } })
       expect({ id: scenario.id, scenario: state.scenario }).toEqual({ id: scenario.id, scenario: expectedScenario })
       expect({ id: scenario.id, theme: state.theme }).toEqual({ id: scenario.id, theme: scenario.theme })
@@ -102,16 +106,17 @@ describe("web design contract inventory", () => {
       // A signed-out browser sees only the sign-in screen, on every remote route.
       expect({ id: scenario.id, signIn: state.signIn }).toEqual({ id: scenario.id, signIn: scenario.account === "signedout" })
       if (!state.signIn) expect(state.pathname).toBe(fixturePath(scenario))
-      if (!state.signIn) expect(state.path).toContain(`app--${scenario.view === "chat" ? scenario.noSelection ? "conversation" : "selected" : scenario.view}`)
+      if (phone) await checkPhoneRoute(page, scenario)
+      if (!phone && !state.signIn) expect(state.path).toContain(`app--${scenario.view === "chat" ? scenario.noSelection ? "conversation" : "selected" : scenario.view}`)
       if (!state.signIn && scenario.view === "chat" && !scenario.noSelection) expect({ sessionID: state.sessionID, deviceID: state.deviceID }).toEqual({ sessionID: "ses_fixture", deviceID: "dev_studio" })
-      if (!state.signIn) {
+      if (!phone && !state.signIn) {
         const title = scenario.view === "usage" ? "Usage" : scenario.view === "settings" ? "Settings" : scenario.view === "projects" ? "Projects" : scenario.view === "workspaces" ? "Workspaces" : scenario.view === "sessions" ? "Sessions" : undefined
         const switcher = await page.evaluate(`(() => { const trigger = document.querySelector('.top-bar__switcher'); const box = trigger?.getBoundingClientRect(); return { present: trigger !== null && box.width > 0, title: trigger?.querySelector('.top-bar__title')?.textContent?.trim() ?? '' } })()`, (value: unknown) => { const record = decodeRecord(value); return { present: decodeBoolean(record["present"]), title: decodeString(record["title"]) } })
         expect({ id: scenario.id, present: switcher.present }).toEqual({ id: scenario.id, present: true })
         if (title !== undefined) expect({ id: scenario.id, title: switcher.title }).toEqual({ id: scenario.id, title })
         else expect(switcher.title).not.toBe("")
       }
-      const surface = scenario.connection === "offline" ? `document.querySelector('.remote-connection[role="status"]')?.getAttribute('aria-label') ?? ''` : "document.body.innerText"
+      const surface = phone ? 'document.querySelector("main.phone").innerText' : scenario.connection === "offline" ? `document.querySelector('.remote-connection[role="status"]')?.getAttribute('aria-label') ?? ''` : "document.body.innerText"
       const ready = async () => {
         const text = await page.evaluate(surface, decodeString)
         return scenario.expectedText.every(expected => text.includes(expected))
@@ -122,7 +127,8 @@ describe("web design contract inventory", () => {
       for (const expected of scenario.expectedText) {
         expect({ id: scenario.id, missing: visibleText.includes(expected) ? undefined : expected }).toEqual({ id: scenario.id, missing: undefined })
       }
-      if (scenario.id.startsWith("coordination-projects-")) {
+      if (phone) await checkPhoneDetails(page, scenario)
+      if (!phone && scenario.name === "coordination-projects") {
         for (const [project, title] of [["Release train", "Release lead"], ["Docs sweep", "Spare research session"]]) {
           expect(await page.evaluate(`(() => {
             const master = document.querySelector('button[aria-label="Open Master conversation for ${project}"]')
@@ -137,15 +143,22 @@ describe("web design contract inventory", () => {
           await page.evaluate(`document.querySelectorAll('.preferences__more:not([open]) summary, .usage-more:not([open]) summary').forEach(node => node.click())`)
           await Bun.sleep(100)
         }
-        const subText = await page.evaluate("document.body.innerText", decodeString)
+        const subText = await page.evaluate(surface, decodeString)
         for (const expected of subpage.expectedText) {
           expect({ id: `${scenario.id}${subpage.hash}`, missing: subText.includes(expected) ? undefined : expected }).toEqual({ id: `${scenario.id}${subpage.hash}`, missing: undefined })
         }
         expect({ id: `${scenario.id}${subpage.hash}`, overflow: await page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth", decodeBoolean) }).toEqual({ id: `${scenario.id}${subpage.hash}`, overflow: false })
+        if (phone && subpage.hash === "#settings/workspace") {
+          await openPhone(page, "Autonomy", "autonomy")
+          await phoneText(page, ["Permissions", "Guardrails", "Answers"])
+          await openPhone(page, "Back", "setworkspace")
+          await openPhone(page, "Session goal", "goal")
+          await phoneText(page, ["Mobile refactor", "Active"])
+        }
       }
     }
     await page.close()
-  }, 60_000)
+  }, caseLimit)
 
   test("keeps computed public geometry, theme tokens, and controls within representative viewports", async () => {
     const page = await requireBrowser().openPage()
@@ -211,38 +224,42 @@ describe("web design contract inventory", () => {
       }
     }
 
-    await page.setViewport(390, 700)
+    await page.setMobileViewport(390, 700)
     await page.navigate(`${url("/verify/remote.html")}?view=settings`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.preferences__body') !== null`); attempt += 1) await Bun.sleep(50)
+    await until(page, `${screen} === "settings" && !!${named("Appearance")}`)
+    await idle(page)
     const ownership = await page.evaluate(`(() => {
       document.querySelector(".fixture__banner")?.remove()
       document.querySelector(".fixture__controls")?.remove()
       const fixture = document.querySelector(".fixture")
       if (fixture instanceof HTMLElement) { fixture.style.minHeight = "0"; fixture.style.height = "100dvh"; fixture.style.overflow = "hidden" }
-      const candidates = [document.scrollingElement, ...document.querySelectorAll(".app,.workspace,.workspace__main,.workspace__scroll,.preferences__body")].filter(element => element instanceof HTMLElement)
+      const candidates = [document.scrollingElement, ...document.querySelectorAll(".fixture,.phone,.phone__scroll,.phone__page,.pd-settings")].filter(element => element instanceof HTMLElement)
       const owners = candidates.filter(element => element.scrollHeight > element.clientHeight + 1 && ["auto", "scroll"].includes(getComputedStyle(element).overflowY)).length
-      const scroll = document.querySelector(".workspace__scroll")
+      const scroll = document.querySelector("main.phone")
       const scrollStyle = scroll ? getComputedStyle(scroll) : undefined
       const outerInset = scrollStyle ? [scrollStyle.paddingTop, scrollStyle.paddingRight, scrollStyle.paddingBottom, scrollStyle.paddingLeft].every((value) => value === "0px") : false
       const outerHidden = scrollStyle?.overflowY === "hidden"
-      const sections = [...document.querySelectorAll(".settings > *, .settings__section")].filter(element => element instanceof HTMLElement && element.getBoundingClientRect().width > 0).slice(0, 4)
+      const sections = [...document.querySelectorAll(".phone__page > .pd-settings")].filter(element => element instanceof HTMLElement && element.getBoundingClientRect().width > 0).slice(0, 4)
       return { owners, outerInset, outerHidden, documentScrollable: document.documentElement.scrollHeight > document.documentElement.clientHeight && ["auto", "scroll"].includes(getComputedStyle(document.documentElement).overflowY), edges: sections.map(element => { const rect = element.getBoundingClientRect(); return { left: rect.left, right: rect.right } }) }
     })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, owners: (decodeNumber)(record["owners"]), outerInset: (decodeBoolean)(record["outerInset"]), outerHidden: (decodeBoolean)(record["outerHidden"]), documentScrollable: (decodeBoolean)(record["documentScrollable"]), edges: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]) } }))(record["edges"]) } })
     expect(ownership.owners).toBe(1)
     expect(ownership.outerInset).toBe(true)
     expect(ownership.outerHidden).toBe(true)
     expect(ownership.documentScrollable).toBe(false)
-    expect(ownership.edges.length).toBeGreaterThan(1)
+    expect(ownership.edges.length).toBe(3)
+    expect(ownership.edges[0]).toEqual({ left: 20, right: 370 })
     expect(ownership.edges.every((edge) => Math.abs(edge.left - ownership.edges[0]!.left) <= 1 && Math.abs(edge.right - ownership.edges[0]!.right) <= 1)).toBe(true)
 
     await page.navigate(`${url("/verify/remote.html")}?scenario=conversation-workspace-390`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.top-bar__switcher') !== null`); attempt += 1) await Bun.sleep(50)
-    await page.evaluate(`document.querySelector('.top-bar__switcher')?.click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
-    await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
-    for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[aria-label="Color scheme"]') !== null`); attempt += 1) await Bun.sleep(50)
-    await page.evaluate(`document.querySelectorAll('.preferences__more:not([open]) summary, .usage-more:not([open]) summary').forEach(node => node.click())`)
-    await page.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.click()`)
+    await until(page, `${screen} === "focus" && !!${element(editor)}`)
+    await openPhone(page, "Back", "sessions")
+    await openPhone(page, "Explore", "explore")
+    await openPhone(page, "Settings", "settings")
+    await openPhone(page, "Appearance", "setappearance")
+    await openPhone(page, "Theme", "themes")
+    await tap(page, named("Color scheme"))
+    await until(page, `!!document.querySelector('dialog[open] [role="listbox"]')`)
+    await idle(page)
     const dropdown = await page.evaluate(`(() => {
       const trigger = document.querySelector('[aria-label="Color scheme"]')
       const list = document.querySelector('[role="listbox"]')
@@ -251,12 +268,14 @@ describe("web design contract inventory", () => {
       return { expanded: trigger.getAttribute("aria-expanded") === "true", withinViewport: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight }
     })()`)
     expect(dropdown).toEqual({ expanded: true, withinViewport: true })
-    await page.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.focus()`)
+    expect(await page.evaluate(`document.querySelector('dialog[open]').contains(document.activeElement)`)).toBe(true)
     await page.pressEscape()
+    await until(page, `!document.querySelector('dialog[open]')`)
+    await idle(page)
     expect(await page.evaluate(`document.querySelector('[aria-label="Color scheme"]')?.getAttribute("aria-expanded") === "false" && document.activeElement?.getAttribute("aria-label") === "Color scheme"`)).toBe(true)
 
     await page.close()
-  }, 30_000)
+  }, 60_000)
 
   test("fills the desk between gutters for data screens and the Focus host, lays Settings edge-to-edge with a 304px rail and centered 865px column, and centers the Focus track", async () => {
     const page = await requireBrowser().openPage()
@@ -413,18 +432,27 @@ describe("web design contract inventory", () => {
         await page.setViewport(width, height)
         for (const path of ["/", "/docs/quickstart", "/changelog", "/verify/remote.html?view=chat", "/verify/remote.html?view=settings"]) {
           await page.navigate(url(path))
-          if (path.includes("view=chat")) for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.composer') !== null`); attempt += 1) await Bun.sleep(50)
+          const phone = width < 768
+          const remote = path.startsWith("/verify/")
+          const composer = phone ? `.phone-compose ${editor}` : ".composer"
+          const settings = phone ? '.phone[data-phone-screen="settings"] .pd-settings' : ".preferences__body"
+          await until(page, `!!${element(!remote ? "#main" : path.includes("view=chat") ? composer : settings)}`)
+          if (remote && phone) await idle(page)
           const layout = await page.evaluate(`(() => {
             document.documentElement.dataset.theme = ${JSON.stringify(theme)}
             const visible = (element) => element instanceof HTMLElement && getComputedStyle(element).visibility !== 'hidden' && getComputedStyle(element).display !== 'none' && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0
-            const controls = [...document.querySelectorAll('.app-header button, .app-header a, .activity-bar a, .bottom-nav a, .site-header button, .site-header a')].filter(visible)
+            const controls = [...document.querySelectorAll('.app-header button, .app-header a, .activity-bar a, .bottom-nav a, .site-header button, .site-header a, .phone__header button, .phone__tabs button, .phone-compose button')].filter(visible)
             return {
               overflow: document.documentElement.scrollWidth > innerWidth,
               escaped: controls.filter(element => { const box = element.getBoundingClientRect(); return box.left < -1 || box.right > innerWidth + 1 }).map(element => element.getAttribute('aria-label') ?? element.textContent?.trim() ?? element.tagName),
-              undersizedTabs: [...document.querySelectorAll('.activity-bar a')].filter(visible).filter(element => { const box = element.getBoundingClientRect(); return box.width < 44 || box.height < 44 }).map(element => element.textContent?.trim() ?? ''),
-              composer: visible(document.querySelector('.composer')),
+              undersizedTabs: [...document.querySelectorAll('.activity-bar a, .phone__tabs button')].filter(visible).filter(element => { const box = element.getBoundingClientRect(); return box.width < 44 || box.height < 44 }).map(element => element.textContent?.trim() ?? ''),
+              composer: visible(document.querySelector(${JSON.stringify(composer)})),
             }
           })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, overflow: (decodeBoolean)(record["overflow"]), escaped: (decodeArray(decodeString))(record["escaped"]), undersizedTabs: (decodeArray(decodeString))(record["undersizedTabs"]), composer: (decodeBoolean)(record["composer"]) } })
+          if (phone && remote) {
+            const chat = path.includes("view=chat")
+            expect(await page.evaluate(`[document.querySelectorAll('${nav} button').length, document.querySelectorAll('${editor}').length]`)).toEqual(chat ? [0, 1] : [5, 0])
+          }
           expect(layout.overflow, `${path} ${width}/${theme}`).toBe(false)
           expect(layout.escaped, `${path} ${width}/${theme}`).toEqual([])
           expect(layout.undersizedTabs, `${path} ${width}/${theme}`).toEqual([])
@@ -435,6 +463,68 @@ describe("web design contract inventory", () => {
     await page.close()
   }, 60_000)
 })
+
+async function openPhone(page: Page, label: string, target: string) {
+  await idle(page)
+  await tap(page, named(label))
+  await until(page, `${screen} === ${JSON.stringify(target)}`)
+  await current(page, target)
+}
+
+async function phoneText(page: Page, expected: readonly string[]) {
+  const text = await page.evaluate(`document.querySelector("main.phone").innerText`, decodeString)
+  for (const value of expected) expect(text).toContain(value)
+  expect(await page.evaluate(`document.querySelector(".phone__scroll").scrollWidth <= innerWidth`)).toBe(true)
+}
+
+async function checkPhoneRoute(page: Page, scenario: RemoteScenario) {
+  const signedOut = scenario.account === "signedout"
+  const target = signedOut ? "signin" : scenario.view === "chat" ? scenario.noSelection ? "home" : "focus"
+    : scenario.view === "workspaces" ? "spaces" : scenario.name === "devices-enrollment" ? "setaccount" : scenario.view
+  await current(page, target)
+  expect(await page.evaluate(`document.querySelectorAll('.app, .top-bar__switcher, main.sign-in').length`), scenario.id).toBe(0)
+  const chat = target === "focus"
+  expect(await page.evaluate(`Array.from(document.querySelectorAll('${nav} button'), button => button.innerText.trim())`), scenario.id).toEqual(signedOut || chat ? [] : tabs)
+  expect(await page.evaluate(`document.querySelectorAll('${editor}').length`), scenario.id).toBe(chat ? 1 : 0)
+  const heading = chat ? ".phone__heading strong" : "main.phone h1"
+  const title = await page.evaluate(`${element(heading)}?.innerText.trim()`, decodeString)
+  const titles = { sessions: "Chats", usage: "Usage", spaces: "Workspaces", projects: "Projects", setaccount: "Profile & devices", settings: "Settings", home: "YCoding", signin: "Sign in to YCoding" }
+  const expected = target === "focus" ? scenario.sessions.find(row => row.id === "ses_fixture")?.title : titles[target]
+  if (expected === undefined) throw new Error(`${scenario.id}: missing expected phone title for ${target}`)
+  expect(title, scenario.id).toBe(expected)
+  if (signedOut) expect(await page.evaluate(`!!${named("Browser")} && !document.querySelector('.phone__header, .phone-transcript')`)).toBe(true)
+}
+
+async function checkPhoneDetails(page: Page, scenario: RemoteScenario) {
+  if (scenario.name === "workspace-directory") {
+    expect(await page.evaluate(`${named("auth-gate")}?.querySelector('.phone-row__value')?.innerText`)).toBe("Current")
+  }
+  if (scenario.name === "permission-guardrail-form-requests") {
+    expect(await page.evaluate(`document.querySelectorAll('#pending-requests button.phone-row:not(:disabled)').length`)).toBe(3)
+  }
+  if (scenario.name === "coordination-projects") {
+    for (const [project, master] of [["Release train", "Release lead"], ["Docs sweep", "Spare research session"]] as const) {
+      await openPhone(page, project, "project")
+      await phoneText(page, [project, "Master chat", "Members", "Activity"])
+      expect(await page.evaluate(`${named("Master chat")}?.querySelector('small')?.innerText`)).toBe(master)
+      expect(await page.evaluate(`${named("Master chat")}.disabled`)).toBe(false)
+      await openPhone(page, "Back", "projects")
+    }
+  }
+  if (scenario.name === "devices-enrollment") {
+    await openPhone(page, "Account", "account")
+    await openPhone(page, "Manage devices", "machines")
+    await phoneText(page, ["Studio Mac", "Current", "Workstation-Box", "Offline", "Legacy-MacBook", "Revoked"])
+    await openPhone(page, "Pair device", "pair")
+    await until(page, `!!${named("Create enrollment code")}`)
+    expect(await page.evaluate("window.remoteEnrollmentReport()")).toEqual([])
+    await tap(page, named("Create enrollment code"))
+    await until(page, `!!${named("Hide code")}`)
+    await phoneText(page, ["enr_fixture_00000001", "Pairing code", "shown once"])
+    expect(await page.evaluate(`!!Array.from(document.querySelectorAll('input[readonly]')).find(input => input.value === 'AAAA-BBBB-CCCC-DDDD-EEEE')`)).toBe(true)
+    expect(await page.evaluate("window.remoteEnrollmentReport()")).toEqual(["create"])
+  }
+}
 
 function missingRoutePatterns(paths: readonly string[], patterns: readonly string[]): readonly string[] {
   return paths.filter((path) => !patterns.some((pattern) => pattern === path || (pattern.endsWith("/*slug") && path.startsWith(pattern.slice(0, -"*slug".length)))))

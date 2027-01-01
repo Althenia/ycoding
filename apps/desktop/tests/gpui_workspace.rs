@@ -1,4 +1,7 @@
 #![cfg(target_os = "macos")]
+#[cfg(feature = "visual-fixture")]
+mod fixture_guard;
+
 use gpui::{Context, TestAppContext, Window, div, prelude::*, px};
 use std::{cell::RefCell, rc::Rc};
 use ycoding_desktop::{
@@ -1131,12 +1134,7 @@ fn workspace_rows_are_flat_and_mark_the_current_and_the_unavailable_folder(
 #[cfg(feature = "visual-fixture")]
 #[test]
 fn workbench_layout_and_window_survive_a_native_relaunch_and_reset_at_640x480_and_1360x860() {
-    let executable = std::env::current_exe().expect("test executable");
-    let fixture = executable
-        .ancestors()
-        .map(|directory| directory.join("examples/visual_scene"))
-        .find(|example| example.is_file())
-        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
+    let fixture = fixture_guard::scene();
     for viewport in ["640x480", "1360x860"] {
         let output = std::env::temp_dir().join(format!(
             "ycoding-workbench-journey-{}-{viewport}",
@@ -1328,6 +1326,7 @@ fn team_kill_shell_distinguishes_requested_accepted_failed_and_exited(cx: &mut T
         active: 1,
         children: vec![ui::TeamChild {
             session_id: "ses_first".into(),
+            run: Some(1),
             title: "Own first work".into(),
             agent: Some("first".into()),
             status: "running".into(),
@@ -1393,7 +1392,7 @@ fn team_kill_shell_distinguishes_requested_accepted_failed_and_exited(cx: &mut T
     reveal_and_click(cx, "team-cancel-ses_first", 600.);
     assert!(matches!(
         actions.borrow().last(),
-        Some(Intent::TeamControl { revision: 5, master_id, target: Target::Subagent(child) }) if master_id == "ses_master" && child == "ses_first"
+        Some(Intent::TeamControl { revision: 5, master_id, target: Target::Subagent(child, Some(1)) }) if master_id == "ses_master" && child == "ses_first"
     ));
 
     let requested = |state: &mut ui::State| match &state.team {

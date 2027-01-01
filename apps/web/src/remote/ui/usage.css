@@ -6,6 +6,9 @@
   container-type: inline-size;
 }
 
+.workspace__scroll:has(.route-panel--active .usage-page .usage-features),
+.phone__scroll:has(.usage-features) { overflow-anchor: auto; }
+
 .usage-page h1, .usage-page h2, .usage-page h3, .usage-page p { margin: 0; }
 .usage-page button { font: inherit; }
 .usage-page button:focus-visible { outline: none; box-shadow: var(--yc-focus-ring); }

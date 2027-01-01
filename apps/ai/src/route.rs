@@ -270,8 +270,8 @@ impl Route {
             supports_temperature: true,
         }
     }
-    fn is_antigravity_language(&self, request: &Request, id: &str) -> bool {
-        self.id == id
+    pub(crate) fn is_antigravity_acp(&self, request: &Request) -> bool {
+        self.id == "antigravity-acp"
             && self.provider.0.as_str() == Some("antigravity")
             && request.model.provider.0.as_str() == Some("antigravity")
             && matches!(self.transport, Transport::Language(_))
@@ -282,16 +282,6 @@ impl Route {
             && self.endpoint.path == "/chat/completions"
             && self.endpoint.dynamic_path.is_none()
             && self.endpoint.query.is_empty()
-    }
-    pub(crate) fn is_antigravity_acp(&self, request: &Request) -> bool {
-        self.is_antigravity_language(request, "antigravity-acp")
-    }
-    fn is_antigravity_interactions(&self, request: &Request) -> bool {
-        self.id == "antigravity-interactions"
-            && self.provider.0.as_str() == Some("antigravity")
-            && request.model.provider.0.as_str() == Some("antigravity")
-            && matches!(self.transport, Transport::Http(Framing::Sse))
-            && self.protocol.id() == "google-interactions"
     }
     pub(crate) fn wire_body(
         &self,
@@ -334,9 +324,7 @@ impl Route {
     pub fn prepare(&self, request: &Request) -> Result<Prepared, Error> {
         let antigravity = self.provider.0.as_str() == Some("antigravity")
             || request.model.provider.0.as_str() == Some("antigravity");
-        if (antigravity
-            && !self.is_antigravity_acp(request)
-            && !self.is_antigravity_interactions(request))
+        if (antigravity && !self.is_antigravity_acp(request))
             || self.provider.is_retired_route()
             || request.model.provider.is_retired_route()
         {
@@ -649,7 +637,7 @@ impl Executor {
         (self.client)()
     }
     pub fn http_client() -> Result<Client, Error> {
-        let _ = compio::rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Client::builder()
             .use_rustls_default()
             .redirect(cyper::redirect::Policy::none())

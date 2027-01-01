@@ -205,12 +205,8 @@ where
 
     async fn connect(&self) -> Result<Phase, &'static str> {
         let attempt = attendee::identity(&self.config, &self.meet, &self.id);
-        let id = self.id.clone();
-        let patch = to_store(&json!({"status":"recording", "participantAttempt":attempt}))
-            .map_err(|_| "Meeting storage unavailable")?;
         self.runtime
-            .database()
-            .write(move |tx| records::update_meeting(tx, &id.into(), &patch, &now()))
+            .claim_participant(self.id.clone(), &attempt)
             .await
             .map_err(|_| "Meeting storage unavailable")?;
         if let Some(include_mic) = self.include_mic {

@@ -8,6 +8,7 @@ from rust_test_layout import inspect_layout
 
 root = Path(__file__).resolve().parents[1]
 manifest = root / "Cargo.toml"
+subprocess.run([sys.executable, "-B", str(root / "script/yecho-sdk.py")], check=True)
 metadata = json.loads(
     subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
@@ -27,7 +28,9 @@ expected = {
     "ycoding-crash": set(),
     "ycoding-store": {"ycoding-schema"},
     "ycoding-ai": {"ycoding-schema"},
-    "ycoding-core": {"ycoding-ai", "ycoding-crash", "ycoding-jsonc", "ycoding-schema", "ycoding-store"},
+    "ycoding-core": {"ycoding-ai", "ycoding-crash", "ycoding-jsonc", "ycoding-schema", "ycoding-store", "yecho-sdk"},
+    "yecho-sdk": {"yecho-core"},
+    "yecho-core": set(),
     "ycoding-runtime": {"ycoding-core", "ycoding-moq", "ycoding-protocol"},
 }
 expected_dev = {"ycoding-runtime": {"ycoding-client"}}
@@ -38,6 +41,8 @@ for name, allowed in expected.items():
         errors.append(f"missing workspace crate {name}")
         continue
     dependencies = workspace_nodes[package["id"]]["deps"]
+    if name == "yecho-sdk" and not {"meet", "discord"}.issubset(workspace_nodes[package["id"]]["features"]):
+        errors.append("yecho-sdk requires both meet and discord")
     for kind, expected_edges in (
         (None, allowed),
         ("dev", expected_dev.get(name, set())),

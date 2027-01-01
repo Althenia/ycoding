@@ -184,7 +184,6 @@ pub enum ProviderFamily {
     OpenAI,
     Anthropic,
     Google,
-    Antigravity,
     Grok,
     OpenRouter,
     Compatible,
@@ -200,7 +199,6 @@ pub fn family(package: &provider::Package) -> Result<ProviderFamily, Error> {
         | "@ycoding-ai/ai/providers/anthropic"
         | "@ycoding-ai/ai/providers/anthropic-compatible" => Ok(ProviderFamily::Anthropic),
         "@ai-sdk/google" | "@ycoding-ai/ai/providers/google" => Ok(ProviderFamily::Google),
-        ycoding_ai::google_interactions::PACKAGE => Ok(ProviderFamily::Antigravity),
         ycoding_ai::grok::PACKAGE => Ok(ProviderFamily::Grok),
         "@ai-sdk/openai-compatible"
         | "@ycoding-ai/ai/providers/openai-compatible"

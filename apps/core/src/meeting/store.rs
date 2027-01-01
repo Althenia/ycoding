@@ -138,6 +138,19 @@ impl MeetingDatabase {
         Ok(self.client()?.submit(operation)?.await?)
     }
 
+    pub(super) fn write_blocking<R: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Write<'_>) -> Result<R, ycoding_store::Error> + Send + 'static,
+    ) -> Result<R, StoreError> {
+        Ok(self.client()?.submit(operation)?.wait()?)
+    }
+
+    pub(super) fn pending_participant_blocking(
+        &self,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        self.write_blocking(records::pending_participant)
+    }
+
     pub async fn recover(&self) -> Result<(), StoreError> {
         let now = now();
         self.write(move |tx| records::recover(tx, &now)).await

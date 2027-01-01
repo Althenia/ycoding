@@ -70,12 +70,12 @@ export function FormRequest(props: {
   )
 }
 
-function FormFieldInput(props: {
+export function FormFieldInput(props: {
   readonly field: FormFieldView
   readonly name: string
   readonly value: () => FormDraft[string]
   readonly update: (value: FormDraft[string]) => void
-  readonly assessment: () => FormFieldAssessment | undefined
+  readonly assessment?: () => FormFieldAssessment | undefined
 }): JSX.Element {
   const field = props.field
   const text = () => typeof props.value() === "string" || typeof props.value() === "number" ? String(props.value()) : ""
@@ -106,7 +106,7 @@ function FormFieldInput(props: {
         <input type="checkbox" checked={values().includes(option.value)} onChange={event => props.update(event.currentTarget.checked
           ? [...values(), option.value] : values().filter(value => value !== option.value))} />
         <span><strong>{option.label}</strong><Show when={option.description}> — {option.description}</Show>
-          <OptionGrade grade={() => props.assessment()?.grades?.find((grade) => grade.choice === option.value)} />
+          <OptionGrade grade={() => props.assessment?.()?.grades?.find((grade) => grade.choice === option.value)} />
         </span>
       </label>}</For>
       <Show when={field.custom || field.options.length === 0}><label class="question__custom">
@@ -125,7 +125,7 @@ function FormFieldInput(props: {
     <For each={field.options ?? []}>{option => <label class="question__option">
       <input type="radio" name={props.name} checked={props.value() === option.value} onChange={() => props.update(option.value)} />
       <span><strong>{option.label}</strong><Show when={option.description}> — {option.description}</Show>
-        <OptionGrade grade={() => props.assessment()?.grades?.find((grade) => grade.choice === option.value)} />
+        <OptionGrade grade={() => props.assessment?.()?.grades?.find((grade) => grade.choice === option.value)} />
       </span>
     </label>}</For>
     <Show when={freeForm() || field.custom}><label class="question__custom">

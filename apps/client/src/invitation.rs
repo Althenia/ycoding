@@ -148,7 +148,7 @@ impl Invitation {
     }
 
     async fn post(&self) -> Outcome {
-        let _ = compio::rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let builder = cyper::Client::builder()
             .use_rustls_default()
             .redirect(cyper::redirect::Policy::none());

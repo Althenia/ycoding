@@ -443,7 +443,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     sessions: sessionListSessions,
     expectedText: ["Async Auth Token Revocation Migration", "auth-gate"],
   }
-  if (name === "workspace-directory") return { ...common, view: "workspaces", sessions: sessionListSessions, expectedText: ["Workspaces", "CURRENT WORKSPACE"] }
+  if (name === "workspace-directory") return { ...common, view: "workspaces", sessions: sessionListSessions, expectedText: viewport === 390 ? ["Workspaces", "auth-gate", "Current", "Other repository"] : ["Workspaces", "CURRENT WORKSPACE"] }
   if (name === "session-list-waiting") return {
     ...common, view: "sessions", noSelection: true, permissions: [], guardrails: [], forms: [],
     sessions: [
@@ -457,7 +457,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     ...common,
     view: "chat",
     noSelection: true,
-    expectedText: ["Ready for a new session", viewport === 390 ? "Controls" : "Default agent"],
+    expectedText: viewport === 390 ? ["Choose a workspace", "Studio Mac", "Start a new chat", "Recent chats"] : ["Ready for a new session", "Default agent"],
   }
   if (name === "conversation-tool-terminal-output") return {
     ...common,
@@ -483,7 +483,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
           [viewport === 768 ? "git reset --hard HEAD~12 && git push -f" : "rm -rf /var/log/audit/*"])],
     forms: permissionGuardrailFormRequestsForms(viewport),
     expectedText: viewport === 390
-      ? ["Permission · Network Socket Access · 1 of 3", "bind 0.0.0.0:8080 (TCP / LISTEN)"]
+      ? ["Network Socket Access · bind 0.0.0.0:8080 (TCP / LISTEN)", "Matches the destructive Git and deletion rules.", "Select Target Cluster", "Waiting for you"]
       : viewport === 768
         ? ["Guardrail · destructive-git · 1 of 2", "Matches the destructive Git and deletion rules.", "git reset --hard HEAD~12 && git push -f"]
         : ["Permission · Write File Request · 1 of 6", "/etc/systemd/system/ycoding-worker.service"],
@@ -491,7 +491,9 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
   if (name === "usage-quotas") return {
       ...common,
       view: "usage",
-      expectedText: ["Provider limits", "OpenRouter\nPay as you go", "Balance", "$38.42", "Claude", "Current session", "Provider distribution", "Breakdown"],
+      expectedText: viewport === 390
+        ? ["Provider limits", "OpenRouter · Pay as you go", "Balance: $38.42 left", "Claude · Max", "Current session: 41% used", "By model", "Share of known spend", "70%", "20%", "10%"]
+        : ["Provider limits", "OpenRouter\nPay as you go", "Balance", "$38.42", "Claude", "Current session", "Provider distribution", "Breakdown"],
     }
   if (name === "empty-backend") return {
       ...common,
@@ -516,7 +518,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
       account: "signedout",
       devices: [],
       sessions: [],
-      expectedText: ["Sign in to YCoding", "Continue in browser"],
+      expectedText: ["Sign in to YCoding", "Browser", "Google", "Continue", "Device code", "Workspace invitation", "Cancel"],
     }
   if (name === "devices-enrollment") return {
     ...common,
@@ -525,7 +527,9 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     accountID: "account_fixture",
     devices: [studio(), workstation, legacy],
     openControl: "enrollment",
-    expectedText: ["Account", "Studio Mac", "Workstation-Box", "Legacy-MacBook", "Enrollment ID", "Enrollment code (shown once)"],
+    expectedText: viewport === 390
+      ? ["Profile & devices", "Account", "Signed in", "Pair device"]
+      : ["Account", "Studio Mac", "Workstation-Box", "Legacy-MacBook", "Enrollment ID", "Enrollment code (shown once)"],
   }
   if (name === "coordination-projects") return {
     ...common,
@@ -539,7 +543,9 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
       baseSession({ id: "ses_audit", title: "Audit dashboards", time: time(26) }),
       baseSession({ id: "ses_available", title: "Triage flaky tests", time: time(35) }),
     ],
-    expectedText: ["Projects", "Release train", "Docs sweep", "Project Home", "Release lead", "Spare research session", "TEAM & PROCESSES"],
+    expectedText: viewport === 390
+      ? ["Projects", "Release train", "Docs sweep", "Release lead", "Spare research session", "2 running · 1 waiting · 1 failed", "New project"]
+      : ["Projects", "Release train", "Docs sweep", "Project Home", "Release lead", "Spare research session", "TEAM & PROCESSES"],
   }
   const goalText = viewport === 1440 ? "Refactor remote settings pane for responsive review board" : viewport === 768 ? "Refactor telemetry UI" : "Mobile refactor"
   return {
@@ -560,8 +566,12 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     },
     expectedText: ["Appearance"],
     subpages: [
-      { hash: "#settings/workspace", expectedText: ["Workspace", "Permissions", "Guardrails", "Answers", "Session goal", goalText] },
-      { hash: "#settings/notice", expectedText: ["Notifications", "Needs your input", "Task complete", "Machine offline"] },
+      { hash: "#settings/workspace", expectedText: viewport === 390
+        ? ["Workspace", "Default folder", "Autonomy", "Session goal", "Show tool calls"]
+        : ["Workspace", "Permissions", "Guardrails", "Answers", "Session goal", goalText] },
+      { hash: "#settings/notice", expectedText: viewport === 390
+        ? ["Notifications", "Needs attention", "Task finished", "Machine offline", "Private preview"]
+        : ["Notifications", "Needs your input", "Task complete", "Machine offline"] },
     ],
   }
 }

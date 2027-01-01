@@ -76,14 +76,14 @@ export function createRemoteHttp(options: RemoteHttpOptions = {}): RemoteHttp {
   const json = async <T>(
     input: string,
     init?: RequestInit,
-    read?: (payload: unknown) => T | undefined,
+    read?: (payload: unknown, status: number) => T | undefined,
   ): Promise<RemoteHttpResult<T>> => {
     try {
       const response = await send(input, init)
       if (!response.ok) return failure<T>(response.status, await errorMessage(response), "http")
       const payload = await readJson(response)
       if (read === undefined) return { ok: true, value: undefined as T }
-      const value = read(payload)
+      const value = read(payload, response.status)
       return value === undefined
         ? failure<T>(response.status, "The response was not an API document", "unexpected-body")
         : { ok: true, value }
@@ -112,7 +112,11 @@ export function createRemoteHttp(options: RemoteHttpOptions = {}): RemoteHttp {
       json<void>(`/api/devices/${encodeURIComponent(deviceID)}/revoke`, { method: "POST" }),
     removeRevokedDevices: (deviceID) =>
       json<void>(deviceID === undefined ? "/api/devices/revoked" : `/api/devices/${encodeURIComponent(deviceID)}`, { method: "DELETE" }),
-    logout: () => json<void>("/api/auth/logout", { method: "POST" }),
+    logout: async () => {
+      const result = await json("/api/auth/logout", { method: "POST" }, (payload, status) =>
+        status === 204 || isRecord(payload) && payload.signedOut === true ? true : undefined)
+      return result.ok ? { ok: true, value: undefined } : result
+    },
   }
 }
 

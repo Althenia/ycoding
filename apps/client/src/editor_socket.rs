@@ -188,7 +188,7 @@ async fn connect_to(
                 .headers_mut()
                 .insert("x-claude-code-ide-authorization", header);
         }
-        let _ = compio::rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let limits = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));

@@ -16,7 +16,6 @@ pub(crate) mod catalog;
 const BUILT_IN: &[(&str, &str)] = &[
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic"),
-    ("antigravity", "Antigravity"),
     ("openrouter", "OpenRouter"),
     ("grok", "Grok"),
 ];
@@ -103,14 +102,6 @@ pub(crate) enum Response {
 }
 
 const ANTIGRAVITY_ACP: &str = "Antigravity ACP";
-const ANTIGRAVITY_OAUTH: &str = "Antigravity OAuth";
-
-pub(crate) fn connector(integration: &Value) -> String {
-    if integration["id"] == "antigravity" {
-        return ANTIGRAVITY_OAUTH.to_owned();
-    }
-    name(integration)
-}
 
 pub(crate) fn name(integration: &Value) -> String {
     let id = wire::field(integration, "id").unwrap_or_default();
@@ -228,13 +219,7 @@ fn catalog(connect: &Connect) -> Vec<&Value> {
                 .iter()
                 .find(|integration| integration["id"] == *id)
         })
-        .filter(|integration| {
-            if integration["id"] == "antigravity" {
-                !oauth(integration).is_empty()
-            } else {
-                !methods(integration).is_empty()
-            }
-        })
+        .filter(|integration| !methods(integration).is_empty())
         .collect()
 }
 
@@ -296,62 +281,31 @@ fn google(connect: &Connect) -> Option<&Value> {
 }
 
 fn services(connect: &Connect) -> Vec<Service<'_>> {
-    let mut services = Vec::new();
-    for integration in catalog(connect) {
-        if integration["id"] == "antigravity" {
-            services.push(Service::Antigravity);
-        }
-        services.push(Service::Integration(integration));
-    }
-    if !services
-        .iter()
-        .any(|service| matches!(service, Service::Antigravity))
-    {
-        services.push(Service::Antigravity);
-    }
-    services.push(Service::Custom);
-    services
-}
-
-fn oauth_integration(connect: &Connect) -> Option<&Value> {
-    catalog(connect).into_iter().find(|integration| {
-        integration["id"] == "antigravity" && !credentials(integration).is_empty()
-    })
-}
-
-fn oauth_linked(services: &[Service<'_>]) -> bool {
-    services.iter().any(|service| {
-        matches!(service, Service::Integration(integration)
-            if integration["id"] == "antigravity" && !credentials(integration).is_empty())
-    })
+    catalog(connect)
+        .into_iter()
+        .map(Service::Integration)
+        .chain([Service::Antigravity, Service::Custom])
+        .collect()
 }
 
 fn list_items(services: &[Service<'_>], cli_connected: bool) -> Vec<Item> {
-    let oauth_linked = oauth_linked(services);
     services
         .iter()
         .map(|service| {
             let integration = match service {
                 Service::Integration(integration) => integration,
                 Service::Antigravity => {
-                    let row = item(ANTIGRAVITY_ACP);
-                    let mut row = if oauth_linked {
-                        row.describe("Inactive while Antigravity OAuth is linked")
-                    } else {
-                        row
-                    }
-                    .footer(if oauth_linked {
-                        "Manage OAuth profiles"
-                    } else if cli_connected {
-                        "Linked · agy"
-                    } else {
-                        "Not linked"
-                    })
-                    .state(Some(if cli_connected && !oauth_linked {
-                        Glyph::Connected
-                    } else {
-                        Glyph::Disabled
-                    }));
+                    let mut row = item(ANTIGRAVITY_ACP)
+                        .footer(if cli_connected {
+                            "Linked · agy"
+                        } else {
+                            "Not linked"
+                        })
+                        .state(Some(if cli_connected {
+                            Glyph::Connected
+                        } else {
+                            Glyph::Disabled
+                        }));
                     row.keywords = "agy".into();
                     return row;
                 }
@@ -362,7 +316,7 @@ fn list_items(services: &[Service<'_>], cli_connected: bool) -> Vec<Item> {
             let linked = integration["connections"]
                 .as_array()
                 .is_some_and(|list| !list.is_empty());
-            let mut row = item(connector(integration))
+            let mut row = item(name(integration))
                 .footer(if linked {
                     format!("Linked · {}", summary(integration))
                 } else {
@@ -444,7 +398,7 @@ fn manage(integration: &Value) -> (Vec<Item>, Vec<Choice>) {
         rows.push(if connection["active"] == true {
             (
                 item(label(connection))
-                    .describe(format!("Active profile · {}", connector(integration)))
+                    .describe(format!("Active profile · {}", name(integration)))
                     .footer(state_label(connection))
                     .state(Some(Glyph::Connected))
                     .details(details),
@@ -514,7 +468,7 @@ fn fallback(integration: &Value) -> String {
 }
 
 fn accounts_title(integration: &Value) -> String {
-    format!("Provider accounts · {}", connector(integration))
+    format!("Provider accounts · {}", name(integration))
 }
 
 fn account_card(integration: &Value, choice: &Choice) -> Vec<CardRow> {
@@ -763,12 +717,6 @@ fn advance(
                     let integration = match services[index] {
                         Service::Integration(integration) => integration.clone(),
                         Service::Antigravity => {
-                            if let Some(integration) = oauth_integration(connect) {
-                                return (
-                                    Some(Stage::Manage(integration.clone(), List::default())),
-                                    Next::None,
-                                );
-                            }
                             return (
                                 Some(Stage::AntigravityMethods {
                                     services: list,
@@ -808,12 +756,6 @@ fn advance(
             match methods.key(key, &spec("Connect Antigravity ACP", &items), size) {
                 Outcome::Close => (Some(Stage::List(services)), Next::None),
                 Outcome::Submit(0) => {
-                    if let Some(integration) = oauth_integration(connect) {
-                        return (
-                            Some(Stage::Manage(integration.clone(), List::default())),
-                            Next::None,
-                        );
-                    }
                     let (catalog, request) = catalog_request(app);
                     (
                         Some(Stage::AntigravitySubscription {
@@ -871,20 +813,6 @@ fn advance(
                     Next::Requests(vec![request]),
                 );
             }
-            if key == Key::Enter
-                && matches!(
-                    catalog,
-                    catalog::State::Settled(catalog::Result::Unavailable(
-                        catalog::Failure::OAuthRoute
-                    ))
-                )
-                && let Some(integration) = oauth_integration(connect)
-            {
-                return (
-                    Some(Stage::Manage(integration.clone(), List::default())),
-                    Next::None,
-                );
-            }
             let next = match key {
                 Key::Char('c') => catalog
                     .copy_text()
@@ -912,7 +840,7 @@ fn advance(
         }
         Stage::Methods(integration, mut list) => {
             let items = method_items(&integration);
-            let title = format!("Connect {}", connector(&integration));
+            let title = format!("Connect {}", name(&integration));
             match list.key(key, &spec(&title, &items), size) {
                 Outcome::Close => (None, Next::None),
                 Outcome::Submit(index) => {
@@ -932,7 +860,7 @@ fn advance(
                         let message = match operation {
                             "credential.activate" => "Default profile changed".to_owned(),
                             "credential.refresh" => format!("Refreshed {}", label(connection)),
-                            _ => format!("Disconnected {}", connector(&integration)),
+                            _ => format!("Disconnected {}", name(&integration)),
                         };
                         Next::Requests(vec![crate::services::Request::Connect(
                             Request::Credential(
@@ -1141,7 +1069,7 @@ fn advance(
             Key::Enter => {
                 let request = Request::Key {
                     integration: wire::field(&integration, "id").unwrap_or_default().into(),
-                    name: connector(&integration),
+                    name: name(&integration),
                     key: input.text().clone(),
                     label: label.clone(),
                     credential: credential
@@ -1210,12 +1138,10 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
             let items = antigravity_methods(connect);
             crate::listing::panel(&spec("Connect Antigravity ACP", &items), methods, size)
         }
-        Stage::AntigravitySubscription { catalog, .. } => catalog
-            .panel(oauth_integration(connect).is_some(), size)
-            .paged(size),
+        Stage::AntigravitySubscription { catalog, .. } => catalog.panel(size).paged(size),
         Stage::Methods(integration, list) => {
             let items = method_items(integration);
-            let title = format!("Connect {}", connector(integration));
+            let title = format!("Connect {}", name(integration));
             crate::listing::panel(&spec(&title, &items), list, size)
         }
         Stage::Manage(integration, list) => {
@@ -1232,7 +1158,7 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
         Stage::Profile {
             integration, input, ..
         } => crate::listing::prompt(
-            &format!("Name this {} profile", connector(integration)),
+            &format!("Name this {} profile", name(integration)),
             &fallback(integration),
             input,
             false,
@@ -1252,7 +1178,7 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
                 Some(connection) => format!("Replace key for {}", label(connection)),
                 None => wire::field(method, "label")
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("Connect {}", connector(integration))),
+                    .unwrap_or_else(|| format!("Connect {}", name(integration))),
             };
             crate::listing::prompt(&title, "API key", input, true, error.as_deref(), size)
                 .paged(size)
@@ -1375,14 +1301,6 @@ pub(crate) fn settle(app: &mut App, response: Response) {
                 result
             } else {
                 catalog::Result::RuntimeUnavailable
-            };
-            let result = match result {
-                catalog::Result::Ready(_)
-                    if current(app).is_some_and(|c| oauth_integration(c).is_some()) =>
-                {
-                    catalog::Result::Unavailable(catalog::Failure::OAuthRoute)
-                }
-                result => result,
             };
             if let catalog::Result::Ready(catalog) = result {
                 app.models
@@ -1621,12 +1539,12 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_lists_explicit_acp_and_oauth_connectors() {
+    fn antigravity_lists_only_acp_regardless_of_saved_profiles() {
         let oauth = |connections: Value| {
             json!({
                 "id": "antigravity",
                 "name": "Antigravity",
-                "methods": [{"type": "oauth", "id": "google", "label": "Google AI Ultra plan"}],
+                "methods": [{"type": "oauth", "id": "google", "label": "Stale method"}],
                 "connections": connections
             })
         };
@@ -1638,23 +1556,13 @@ mod tests {
         let listed = services(&connect);
         assert!(matches!(
             listed.as_slice(),
-            [
-                Service::Antigravity,
-                Service::Integration(_),
-                Service::Custom
-            ]
+            [Service::Antigravity, Service::Custom]
         ));
         let items = list_items(&listed, false);
         assert_eq!(items[0].title, "Antigravity ACP");
         assert_eq!(items[0].keywords, "agy");
         assert_eq!(items[0].footer, "Not linked");
         assert_eq!(items[0].state, Some(Glyph::Disabled));
-        assert_eq!(items[1].title, "Antigravity OAuth");
-        assert_eq!(items[1].footer, "Not linked");
-        assert_eq!(
-            method_items(&connect.integrations[0])[0].title,
-            "Google AI Ultra plan"
-        );
         let cli = list_items(&listed, true);
         assert_eq!(cli[0].footer, "Linked · agy");
         assert_eq!(cli[0].state, Some(Glyph::Connected));
@@ -1667,12 +1575,11 @@ mod tests {
         };
         let items = list_items(&services(&linked), true);
         assert_eq!(items[0].title, "Antigravity ACP");
-        assert_eq!(
-            items[0].description.as_deref(),
-            Some("Inactive while Antigravity OAuth is linked")
-        );
-        assert_eq!(items[1].title, "Antigravity OAuth");
-        assert_eq!(items[1].footer, "Linked · work");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].description, None);
+        assert_eq!(items[0].footer, "Linked · agy");
+        assert_eq!(items[0].state, Some(Glyph::Connected));
+        assert_eq!(items[1].title, CUSTOM);
 
         let unavailable = Connect {
             ids: Some(vec!["antigravity".into()]),

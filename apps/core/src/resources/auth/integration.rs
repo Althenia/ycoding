@@ -137,10 +137,7 @@ impl Draft {
             {
                 continue;
             }
-            if matches!(
-                record.provider.id.0.as_str(),
-                Some(crate::tools::builtin::antigravity::PROVIDER_ID | super::grok::INTEGRATION)
-            ) {
+            if record.provider.id.0.as_str() == Some(super::grok::INTEGRATION) {
                 continue;
             }
             if crate::resources::model::family(&record.provider.package).is_err()
@@ -792,6 +789,9 @@ impl Registry {
         }
     }
     pub fn active(&self, id: &LosslessString) -> Result<Option<connection::Info>, Error> {
+        if ensure_supported(id.as_str().unwrap_or_default()).is_err() {
+            return Ok(None);
+        }
         let methods = self
             .0
             .state
@@ -1086,6 +1086,7 @@ impl Registry {
         let Some(stored) = self.0.credentials.get(&id)? else {
             return Ok(());
         };
+        ensure_supported(stored.integration_id().as_str().unwrap_or_default())?;
         self.0.credentials.activate(id, time).await?;
         self.publish_connection(stored.integration_id().clone());
         Ok(())
@@ -2024,18 +2025,28 @@ fn materialized(state: &State, before: Option<u64>) -> Draft {
 mod tests {
     use super::Draft;
     use crate::{
-        resources::catalog::Catalog,
-        tools::builtin::antigravity::{PROVIDER_ID, Route},
+        resources::{auth::Preparation, catalog::Catalog},
+        tools::builtin::antigravity::PROVIDER_ID,
     };
+
     #[test]
-    fn register_endpoints_leaves_antigravity_to_its_oauth_registration_on_every_route() {
-        let mut catalog = Catalog::new(Vec::new());
-        for route in [Route::Acp, Route::OAuth] {
-            catalog.set_antigravity_route(route);
+    fn antigravity_is_not_an_auth_integration_even_with_legacy_environment() {
+        let mut env = std::collections::BTreeMap::new();
+        for name in [
+            "YCODING_ANTIGRAVITY_CLIENT_ID",
+            "YCODING_ANTIGRAVITY_CLIENT_SECRET",
+            "YCODING_ANTIGRAVITY_USER_AGENT",
+            "YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT",
+        ] {
+            env.insert(name.into(), "fixture".into());
             let mut draft = Draft::default();
-            draft.register_endpoints(&catalog);
+            draft.register_endpoints(&Catalog::new(Vec::new()));
+            Preparation::default()
+                .register(&mut draft, &env, None)
+                .unwrap();
             assert!(draft.get(&PROVIDER_ID.into()).is_none());
             assert!(draft.methods(&PROVIDER_ID.into()).is_empty());
+            assert!(!draft.methods(&"openai".into()).is_empty());
         }
     }
 }

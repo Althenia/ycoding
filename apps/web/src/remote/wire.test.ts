@@ -14,6 +14,34 @@ import {
   serializeRequest,
 } from "@ycoding-ai/remote"
 import { readWireMessage, writeWireMessage, prepareRemoteRequest } from "./wire"
+import { readTeamChildren, readTeamTask } from "./team-read"
+
+test("4067 keeps every child state and the cursor on a mixed v5 page", () => {
+  const list = remotePayloadCodecs.get("session.subagent.list")!
+  expect(list.operation.operationId).toBe(4067)
+  const states = ["waiting", "paused", "starting", "running", "supervising", "cancelling", "cancelled", "completed", "failed", "lost"] as const
+  const tasks = states.map((state, index) => ({
+    sessionID: `ses_child_${index}`, parentID: "ses_root", description: `Task ${index}`, agent: "builder",
+    model: { providerID: "synthetic", id: "example" }, background: true, state, revision: 2, run: 1, runStartedAt: 4,
+    time: { created: 1, updated: 6 },
+  }))
+  const page = { data: tasks, cursor: { next: "next-page" }, summary: { total: 11, active: 6, running: 1, waiting: 1, paused: 1, failed: 1 } }
+  const codec = list.result
+  const decoded = readWireMessage(codec.schema, codec.decode(codec.encode(writeWireMessage(codec.schema, { data: page }))))
+  expect(decoded).toEqual({ data: page })
+  const children = readTeamChildren(typeof decoded === "object" && decoded !== null ? Reflect.get(decoded, "data") : undefined, "ses_root")
+  expect(children?.tasks.map(task => task.state)).toEqual([...states])
+  expect(children?.next).toBe("next-page")
+  expect(readTeamTask({ ...tasks[1], question: { id: "qst_old", text: "Stale" } })).toEqual(children?.tasks[1])
+  expect(readTeamTask({ ...tasks[1], state: "unpaused" })).toBeUndefined()
+  expect(readTeamChildren({ ...page, data: [tasks[1], { ...tasks[0], state: "unknown" }] }, "ses_root")).toBeUndefined()
+})
+
+test("the read-only paused state never gives Web a 4137 control request", () => {
+  expect(remotePayloadCodecs.has("session.subagent.control")).toBe(false)
+  expect([...remotePayloadCodecs.values()].some(codec => codec.operation.operationId === 4137)).toBe(false)
+  expect(() => prepareRemoteRequest("session.subagent.control", { sessionID: "ses_root" })).toThrow("Unknown remote operation")
+})
 
 test("Meeting requests use the advertised workspace only, never a caller-selected Location", () => {
   const identity = { meeting_id: "meeting_a", request_id: "request_a" }

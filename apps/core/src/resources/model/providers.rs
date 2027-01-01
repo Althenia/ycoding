@@ -8,10 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use ycoding_ai::{
-    auth::Credential,
-    llm::{Defaults, Model},
-};
+use ycoding_ai::llm::Model;
 use ycoding_schema::{DomainDecode, DomainEncode, JsonValue, credential, model};
 
 #[derive(Clone)]
@@ -96,49 +93,6 @@ impl ProviderContext {
         if info.provider_id.is_retired_route() {
             return Err(Error::ProviderRetired);
         }
-        if info.package.as_ref().and_then(|value| value.as_str())
-            == Some(ycoding_ai::google_interactions::PACKAGE)
-        {
-            let credential::Value::OAuth(oauth) = value.ok_or(Error::ProfileUnavailable)? else {
-                return Err(Error::ProfileUnavailable);
-            };
-            if oauth.method_id.as_lossless().as_str() != Some("google") {
-                return Err(Error::ProfileUnavailable);
-            }
-            let access = oauth
-                .access
-                .as_str()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or(Error::ProfileUnavailable)?;
-            let identity = |name| {
-                self.environment
-                    .get(name)
-                    .filter(|value| {
-                        !value.trim().is_empty() && !value.chars().any(char::is_control)
-                    })
-                    .cloned()
-                    .ok_or(Error::InvalidSettings)
-            };
-            let settings = info
-                .settings
-                .as_ref()
-                .map(DomainEncode::encode)
-                .unwrap_or_else(|| JsonValue::Object(Default::default()));
-            let model_defaults = defaults(info, &settings, "antigravity")?;
-            let mut model =
-                ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
-                    access_token: Credential::value(access),
-                    identity: ycoding_ai::google_interactions::Identity {
-                        user_agent: identity("YCODING_ANTIGRAVITY_USER_AGENT")?,
-                        google_api_client: identity("YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT")?,
-                    },
-                    defaults: model_defaults.clone(),
-                })
-                .model(info.model_id.clone());
-            model.defaults = model_defaults;
-            model.provider = info.provider_id.clone();
-            return Ok(self.model_endpoint(model));
-        }
         let mut configured = info.clone();
         let mut settings = info
             .settings
@@ -205,56 +159,11 @@ impl ProviderContext {
         )
     }
 }
-pub(super) fn defaults(
-    info: &model::Info,
-    settings: &JsonValue,
-    namespace: &str,
-) -> Result<Defaults, Error> {
-    let mut defaults = Defaults {
-        output_limit: (info.limit.output.get() > 0).then(|| info.limit.output.get() as f64),
-        context_limit: (info.limit.context.get() > 0).then(|| info.limit.context.get() as f64),
-        ..Default::default()
-    };
-    if let Some(headers) = &info.headers {
-        defaults.http.headers = headers
-            .iter()
-            .map(|(name, value)| {
-                Ok((
-                    name.to_utf8().map_err(|_| Error::InvalidSettings)?,
-                    text(value).ok_or(Error::InvalidSettings)?.into(),
-                ))
-            })
-            .collect::<Result<_, Error>>()?;
-    }
-    defaults.http.body = info.body.as_ref().map(DomainEncode::encode);
-    let mut options = ycoding_schema::JsonObject::new();
-    if let JsonValue::Object(fields) = settings {
-        for (name, value) in fields.iter().filter(|(name, _)| {
-            !matches!(
-                name.as_str(),
-                Some(
-                    "apiKey"
-                        | "authToken"
-                        | "accessToken"
-                        | "baseURL"
-                        | "serviceKey"
-                        | "claudeCodeSource"
-                )
-            )
-        }) {
-            options.insert(name.clone(), value.clone());
-        }
-    }
-    let options = JsonValue::Object(options);
-    defaults.provider_options = Some(object(&[(namespace, options)]));
-    Ok(defaults)
-}
 fn vendor_env(family: ProviderFamily) -> Option<&'static str> {
     Some(match family {
         ProviderFamily::OpenAI => "OPENAI_API_KEY",
         ProviderFamily::Anthropic => "ANTHROPIC_API_KEY",
         ProviderFamily::Google => "GOOGLE_GENERATIVE_AI_API_KEY",
-        ProviderFamily::Antigravity => return None,
         _ => return None,
     })
 }
@@ -285,36 +194,17 @@ mod tests {
     }
 
     #[compio::test]
-    async fn antigravity_google_interactions_forwards_variant_thinking_level() {
-        use ycoding_ai::llm;
+    async fn legacy_antigravity_package_never_constructs_an_http_model() {
         use ycoding_schema::{
-            DomainDecode, JsonObject, JsonValue, credential, integration_id::IntegrationMethodId,
-            provider, schema::NonNegativeInt,
+            credential, integration_id::IntegrationMethodId, provider, schema::NonNegativeInt,
         };
 
-        let context = ProviderContext::new(
-            BTreeMap::from([
-                (
-                    "YCODING_ANTIGRAVITY_USER_AGENT".into(),
-                    "ycoding-test/1.0".into(),
-                ),
-                (
-                    "YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT".into(),
-                    "ycoding-test-client/1.0".into(),
-                ),
-            ]),
-            "fixture",
-        )
-        .unwrap();
+        let context = ProviderContext::new(BTreeMap::new(), "fixture").unwrap();
         let mut info = crate::resources::catalog::empty_model(
             provider::Id("antigravity".into()),
             "gemini-4-neon".into(),
         )
         .unwrap();
-        info.package = Some(ycoding_ai::google_interactions::PACKAGE.into());
-        let mut settings = JsonObject::new();
-        settings.insert("thinkingLevel".into(), JsonValue::String("high".into()));
-        info.settings = Some(provider::Settings::decode(&JsonValue::Object(settings)).unwrap());
         let oauth = credential::Value::OAuth(credential::OAuth {
             method_id: IntegrationMethodId::new("google").unwrap(),
             access: "fixture-access".into(),
@@ -322,13 +212,16 @@ mod tests {
             expires: NonNegativeInt::new(9_000_000).unwrap(),
             metadata: None,
         });
-        let model = context.model(&info, Some(&oauth)).await.unwrap();
-        let mut request = llm::Request::new(model.clone());
-        request.messages.push(llm::Message::user("hello"));
-        let lowered = model.route.protocol.lower(&request).unwrap();
-        let raw: serde_json::Value =
-            serde_json::from_str(&ycoding_schema::stringify_json(&lowered)).unwrap();
-        assert_eq!(raw["generation_config"]["thinking_level"], "high");
-        assert_eq!(raw["generation_config"]["thinking_summaries"], "auto");
+        for package in [
+            "@ycoding-ai/ai/providers/antigravity",
+            "aisdk:@ycoding-ai/ai/providers/antigravity",
+            "@ai-sdk/openai",
+        ] {
+            info.package = Some(package.into());
+            assert!(matches!(
+                context.model(&info, Some(&oauth)).await,
+                Err(super::Error::UnsupportedPackage)
+            ));
+        }
     }
 }

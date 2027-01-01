@@ -159,11 +159,19 @@ function stopTracks(stream: MediaStream) {
   for (const track of stream.getTracks()) track.stop()
 }
 
+export function voiceInputConstraints(inputID?: string): MediaStreamConstraints {
+  return {
+    audio: { ...(inputID ? { deviceId: { exact: inputID } } : {}), echoCancellation: true, channelCount: 1 },
+    video: false,
+  }
+}
+
 export async function openVoiceAudio(
   onFrame: (pcm: Uint8Array) => void,
   onLost: (reason?: "output") => void,
   onPlaybackChange?: PlaybackChange,
   signal?: AbortSignal,
+  inputID?: string,
 ): Promise<VoiceAudio> {
   signal?.throwIfAborted()
   const devices = navigator.mediaDevices
@@ -223,13 +231,14 @@ export async function openVoiceAudio(
   async function acquireMicrophone() {
     if (output) await routeVoiceOutput(context, output)
     if (closed) return
-    const acquired = await devices.getUserMedia({ audio: { echoCancellation: true, channelCount: 1 }, video: false })
+    const acquired = await devices.getUserMedia(voiceInputConstraints(inputID))
     if (closed) {
       stopTracks(acquired)
       return
     }
     stream = acquired
     track = stream.getAudioTracks()[0]
+    if (inputID && track?.getSettings().deviceId !== inputID) throw new Error("The selected microphone could not be verified")
   }
 
   async function start() {

@@ -485,8 +485,9 @@ export function deviceLine(device: RemoteDeviceInfo, activeDeviceID: string | un
 
 export function interactionWatched(view: {
   readonly conversationShown: boolean
+  readonly takeoverShown?: boolean
   readonly settingsPageID: number | undefined
   readonly sessionSelected: boolean
 }) {
-  return view.sessionSelected && (view.conversationShown || view.settingsPageID === 108)
+  return view.sessionSelected && (view.conversationShown || view.takeoverShown === true || view.settingsPageID === 108)
 }

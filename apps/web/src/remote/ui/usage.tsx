@@ -18,6 +18,7 @@ import { UsageDock } from "./usage-dock"
 import { parseScreenHash } from "./screen-index-model"
 import { MISSING_REPORT_RETRY_DELAYS_MS, usageTickRead, nextPreparingSettleDelay, rebindTodayFilters, resolveUsageDockScreen, resolveUsageScreen, shouldRetainBreakdown, usageRangeLabel, usageRowNavigation, usageSectionVisibility, usageTaskOwner, usageViewForGroup, USAGE_SCREEN_VIEWS } from "./usage-screens"
 import { UsageHeading, UsageSectionFeedback } from "./usage-sections"
+import { UsageFeatures } from "./usage-features"
 import { dailyScopeLabel, speedCells } from "./usage-speed-model"
 import { costCoverage, consumptionNeedsProfile, consumptionRow, forecastDetails, joinParts, providerProvenanceLines } from "./usage-accounting"
 import { cacheHitFigure, cacheReadFigure, cacheWriteFigure, usageStatus, reportingProviders, breakdownRowNote, compactUsageTotal, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, reportIdentity, promptRowName, reportLabel, reportCost, reportCostText, taskDurationText, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, sortProvidersActiveFirst, spendMetrics, spendCostText, tokenFigure, tokenLowerBound, totalTokenFigure, tooltipPosition, usageReportInputs, usageStatsInputs, usageReportSlots, usageScopeLabel, usageZoneKey, visibleProviders, providerLimitStatus, zonedTime, type SpendDay, usageCoverage, usageProviderKey, usageStageReportKey, type UsageReportSlot, type UsageSectionName, type UsageProvider, type UsageReportInput, type UsageBreakdown, type UsageReportRow, type UsageWindow } from "./usage-model"
@@ -807,6 +808,11 @@ export function UsagePage(props: { readonly active?: boolean; readonly screen?: 
         </button>}</For></div>
       </Show>
     </section>
+    <UsageFeatures state={overview()} connected={connected()} scope={scopeKey()} consent={remote.state().telemetryConsent} active={props.active}
+      preparingTimedOut={preparingExhausted()} retry={() => {
+        const scope = remote.scope()
+        if (scope && connected() && props.active !== false) void remote.queries.loadUsageDashboard(scope, reports(), "reconnect", "overview")
+      }} />
     <details class="usage-controls usage-more"><summary>More</summary><div class="usage-controls__body">
       <Show when={dailyData() && !scopedView()}>
           <div class="usage-tiles"><For each={tileIDs}>{(id) => <article class="usage-tile">

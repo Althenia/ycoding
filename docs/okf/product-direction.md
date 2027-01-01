@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2027-01-01T01:04:30+00:00'
+  at: '2027-01-01T12:02:30+00:00'
 verified: []
 ---
 
@@ -54,7 +54,7 @@ The four records are Session history, OKF memory, Recall, and Harness² guidance
 
 The macOS Desktop app is a Rust GPUI application published as an Apple silicon release asset.[^product-dir]
 
-The two Apple Silicon archives share one signed runtime. The opt-in prereleases 0.5.0-alpha.1 through 0.5.0-alpha.7 are for Apple Silicon only. Alpha.2 includes terminal navigation and fixes for reading long replies. Alpha.3 includes voice steering and scopes repeat approvals to the selected command or window. Alpha.4 adds private engineering review in Meetings. Subagents have no deadline unless one is set. Alpha.5 lets you load a skill directly from an MCP server and steer a background Mac window by voice. Alpha.6 adds finished-agent removal, feature outcomes and Recall detail. Learning remains opt-in. Alpha.7 adds direct child run controls, full-width Chat transcripts and recorded history reader fixes. The web client shares the version without a site deployment.[^product-dir]
+The two Apple Silicon archives share one signed runtime. The opt-in prereleases 0.5.0-alpha.1 through 0.5.0-alpha.8 are for Apple Silicon only. Alpha.2 includes terminal navigation and fixes for reading long replies. Alpha.3 includes voice steering and scopes repeat approvals to the selected command or window. Alpha.4 adds private engineering review in Meetings. Subagents have no deadline unless one is set. Alpha.5 lets you load a skill directly from an MCP server and steer a background Mac window by voice. Alpha.6 adds finished-agent removal, feature outcomes and Recall detail. Learning remains opt-in. Alpha.7 adds direct child run controls, full-width Chat transcripts and recorded history reader fixes. Alpha.8 includes subscription media by default and omits the Discord voice helper from both archives. The web client shares the version without a site deployment.[^product-dir]
 
 A change that affects Sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.[^product-dir]
 

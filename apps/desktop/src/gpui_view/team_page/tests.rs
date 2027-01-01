@@ -62,6 +62,7 @@ fn workspace(jump: usize, sent: Rc<RefCell<Vec<Intent>>>) -> Workspace {
             children: vec![
                 ui::TeamChild {
                     session_id: "ses_other".into(),
+                    run: Some(1),
                     title: "Write docs".into(),
                     agent: Some("Author".into()),
                     status: "running".into(),
@@ -69,6 +70,7 @@ fn workspace(jump: usize, sent: Rc<RefCell<Vec<Intent>>>) -> Workspace {
                 },
                 ui::TeamChild {
                     session_id: "ses_owner".into(),
+                    run: Some(1),
                     title: "Build".into(),
                     agent: Some("Builder".into()),
                     status: "completed".into(),

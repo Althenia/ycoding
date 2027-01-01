@@ -75,7 +75,6 @@ impl Preparation {
                 label: None,
             });
         }
-        super::antigravity::register(draft, environment)?;
         super::grok::register(draft, self.grok_client())?;
         if let Some(claude) = claude {
             let executable = environment

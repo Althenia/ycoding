@@ -65,7 +65,7 @@ export function forgetPreferredModel(storage: StorageLike | null | undefined = b
 
 export function preferredComposerModel(catalog: CatalogView | undefined, preferred: ModelRefView | undefined): ModelRefView | undefined {
   const option = catalog?.models.find((item) => item.providerID === preferred?.providerID && item.id === preferred.id)
-  if (option && (preferred?.variant === undefined || option.variants.includes(preferred.variant))) return preferred
+  if (option && (preferred?.profile !== undefined || preferred?.variant === undefined || option.variants.includes(preferred.variant))) return preferred
   return undefined
 }
 

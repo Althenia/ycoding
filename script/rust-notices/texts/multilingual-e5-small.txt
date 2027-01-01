@@ -1,0 +1,4 @@
+license: mit
+
+Multilingual E5 Text Embeddings: A Technical Report (https://arxiv.org/abs/2402.05672).
+Liang Wang, Nan Yang, Xiaolong Huang, Linjun Yang, Rangan Majumder, Furu Wei, arXiv 2024

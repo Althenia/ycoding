@@ -17,7 +17,7 @@ futures-channel.workspace = true
 futures-util.workspace = true
 rcgen.workspace = true
 ring.workspace = true
-rustls = { version = "=0.23.45", default-features = false, features = ["std", "tls12", "ring"] }
+rustls.workspace = true
 see.workspace = true
 thiserror.workspace = true
 time.workspace = true

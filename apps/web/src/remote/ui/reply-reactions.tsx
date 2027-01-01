@@ -15,8 +15,8 @@ export function isOutputResponse(messages: readonly RemoteMessageView[], id: str
   const start = messages.findLastIndex((message, position) => position < index && message.kind === "user") + 1
   const next = messages.findIndex((message, position) => position > index && message.kind === "user")
   const response = messages.slice(start, next < 0 ? undefined : next).findLast((message) =>
-    message.kind === "assistant" && (assistantCopyText(message) !== "" || message.error?.trim()))
-  return response?.id === id && response.kind === "assistant" && response.completed !== undefined && response.retry === undefined
+    message.kind === "assistant" && (message.shortened || assistantCopyText(message) !== "" || message.error?.trim()))
+  return response?.id === id && response.kind === "assistant" && !response.shortened && response.completed !== undefined && response.retry === undefined
 }
 
 export const ratingAfter = (current: ReplyRating | undefined, chosen: ReplyRating): ReplyRating | undefined => (current === chosen ? undefined : chosen)

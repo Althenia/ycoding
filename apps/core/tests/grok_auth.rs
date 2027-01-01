@@ -845,6 +845,38 @@ async fn account_models_come_from_the_profile_and_route_with_its_bearer_only() {
         );
     }
     let info = ids.remove(0);
+    let levels = ["low", "medium", "high", "xhigh"];
+    assert_eq!(
+        info.variants
+            .iter()
+            .map(|v| v.id.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        levels
+    );
+    assert_eq!(
+        info.profiles.as_ref().unwrap()[0]
+            .variants
+            .as_ref()
+            .unwrap(),
+        &levels.map(ycoding_schema::model::VariantId::from)
+    );
+    assert!(ids[0].variants.is_empty());
+    assert!(matches!(
+        model::with_variant(info.clone(), Some(&"none".into())),
+        Err(model::Error::VariantUnavailable)
+    ));
+    for effort in levels.into_iter().map(Some).chain([None]) {
+        let selected = model::with_variant(info.clone(), effort.map(Into::into).as_ref()).unwrap();
+        let routed =
+            model::from_catalog_model(&selected, Some(&bearer_profile().domain().unwrap()))
+                .unwrap();
+        let request = ycoding_ai::llm::Request::new(routed.clone());
+        let prepared = routed.route.prepare(&request).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&prepared.encoded_body).unwrap();
+        assert_eq!(body["reasoning"]["effort"].as_str(), effort);
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["store"], false);
+    }
     assert_eq!(info.limit.context.get(), 0, "unknown limits stay unknown");
     assert!(info.cost.is_empty(), "unknown prices stay unknown");
     let wire = model::from_catalog_model(

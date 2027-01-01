@@ -1757,7 +1757,7 @@ pub fn variants(item: &ModelItem, profile: Option<&str>) -> Option<Vec<String>> 
             .iter()
             .find(|profile| profile.name == name)
             .map(|profile| profile.variants.clone()),
-        None if item.enabled => Some(item.variants.clone()),
+        None if item.enabled || item.variant_only() => Some(item.variants.clone()),
         None => None,
     }
 }
@@ -1809,6 +1809,7 @@ pub fn listed_choice(catalog: &crate::ui::ModelCatalog, choice: &ModelChoice) ->
         .items
         .iter()
         .find(|item| item.identity == choice.identity)
+        .filter(|item| !item.variant_only() || choice.variant.is_some())
         .and_then(|item| variants(item, choice.profile.as_deref()))
         .is_some_and(|variants| {
             choice

@@ -6513,6 +6513,9 @@ impl Local {
             .provider(&selection.provider_id)
             .and_then(|provider| provider.integration_id.as_ref().map(|id| id.as_lossless()))
             .unwrap_or(&selection.provider_id.0);
+        if integration.as_str() == Some(crate::resources::auth::grok::INTEGRATION) {
+            return true;
+        }
         let matched_secret = |integration_id: &str| -> Option<ycoding_schema::credential::Value> {
             let relevant = saved
                 .iter()

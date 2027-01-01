@@ -136,11 +136,7 @@ export function CustomSelect(props: {
     media.addEventListener("change", resize)
     const releaseViewport = watchVisualViewport(() => updateSheetFrame())
     const outside = (event: PointerEvent) => {
-      if (!open() || !(event.target instanceof Node)) return
-      if (compact()) {
-        if (event.target instanceof HTMLDialogElement && event.target.classList.contains("custom-select__dialog")) closeMenu(true)
-        return
-      }
+      if (!open() || compact() || !(event.target instanceof Node)) return
       if (!root?.contains(event.target) && !surface?.contains(event.target)) closeMenu(false)
     }
     document.addEventListener("pointerdown", outside)

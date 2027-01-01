@@ -1,4 +1,5 @@
 import type { SessionInfoView } from "../store"
+import type { TeamTaskView } from "../team-read"
 
 export type FocusSuggestion = {
   readonly title: string
@@ -256,7 +257,7 @@ type ActiveTaskInput = {
   readonly parentID?: string
   readonly description: string
   readonly agent?: string
-  readonly state: "starting" | "running" | "waiting" | "supervising" | "cancelling" | "cancelled" | "completed" | "failed" | "lost"
+  readonly state: TeamTaskView["state"]
   readonly startedAt?: number
   readonly updatedAt: number
   readonly machineName?: string
@@ -275,12 +276,13 @@ type ActiveShellInput = {
   readonly startedAt: number
 }
 
-const activeTaskStates = new Set<ActiveTaskInput["state"]>(["starting", "running", "waiting", "supervising", "cancelling"])
+const activeTaskStates = new Set<ActiveTaskInput["state"]>(["starting", "running", "waiting", "paused", "supervising", "cancelling"])
 
 const taskStatusLabels: Record<ActiveTaskInput["state"], string> = {
   starting: "Starting",
   running: "Running",
   waiting: "Waiting",
+  paused: "Paused",
   supervising: "Supervising",
   cancelling: "Cancelling",
   cancelled: "Cancelled",

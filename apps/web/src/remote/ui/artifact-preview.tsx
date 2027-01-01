@@ -275,10 +275,10 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
 
   let closeButton: HTMLButtonElement | undefined
   onMount(() => {
-    if (props.inline) return
-    closeButton?.focus({ preventScroll: true })
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat || document.querySelector("dialog[open]")) return
+      if (props.inline && !confirm() && !media() && !selectedEntry() && !subpath()) return
+      event.preventDefault()
       event.stopPropagation()
       if (confirm()) { setConfirm(false); return }
       if (media()) { setMedia(undefined); return }
@@ -287,8 +287,10 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
       props.close()
     }
     window.addEventListener("keydown", escape, true)
+    onCleanup(() => window.removeEventListener("keydown", escape, true))
+    if (props.inline) return
+    closeButton?.focus({ preventScroll: true })
     onCleanup(() => {
-      window.removeEventListener("keydown", escape, true)
       if (target.opener instanceof HTMLElement && target.opener.isConnected) target.opener.focus({ preventScroll: true })
     })
     onCleanup(onScreenEvent(screen => {
@@ -756,7 +758,7 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
   return props.inline ? surface() : <Portal>{surface()}</Portal>
 }
 
-function Player(props: { src: string; type: string; fail: (reason: string) => void }) {
+export function Player(props: { src: string; type: string; fail: (reason: string) => void; onReady?: (video: HTMLVideoElement) => void }) {
   const fail = () => props.fail("Cannot play this format or stream. Download the original instead.")
   let element: HTMLMediaElement | undefined
   onCleanup(() => {
@@ -766,7 +768,7 @@ function Player(props: { src: string; type: string; fail: (reason: string) => vo
     element.load()
   })
   return props.type.startsWith("video/")
-    ? <video ref={el => { element = el }} controls playsinline preload="metadata" src={props.src} onError={fail} />
+    ? <video ref={el => { element = el }} controls playsinline preload="metadata" src={props.src} onLoadedMetadata={event => props.onReady?.(event.currentTarget)} onError={fail} />
     : <audio ref={el => { element = el }} controls preload="metadata" src={props.src} onError={fail} />
 }
 

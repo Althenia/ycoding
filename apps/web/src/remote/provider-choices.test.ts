@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { customEndpointChoice, isBuiltInProvider, providerChoices } from "@ycoding-ai/remote"
 
-const kept = ["openai", "anthropic", "antigravity", "openrouter", "google", "grok"] as const
+const kept = ["openai", "anthropic", "openrouter", "google", "grok"] as const
 const retired = [
   "agy",
   "alibaba",
@@ -41,13 +41,14 @@ const retired = [
   "zenmux",
 ] as const
 
-test("provider choices exclude all 36 retired IDs and non-canonical Antigravity while keeping supported providers", () => {
+test("auth choices exclude all 36 retired IDs and CLI-only Antigravity while keeping supported providers", () => {
   const items = [
     ...kept.map((id) => ({ id, name: id })),
     ...retired.flatMap((id) => [
       { id, name: id },
       { id: id.toUpperCase(), name: id.toUpperCase() },
     ]),
+    { id: "antigravity", name: "Antigravity" },
     { id: "AntiGravity", name: "AntiGravity" },
     { id: "ANTIGRAVITY", name: "ANTIGRAVITY" },
     { id: "custom-openai", name: "Team endpoint" },
@@ -59,7 +60,7 @@ test("provider choices exclude all 36 retired IDs and non-canonical Antigravity 
     ["openrouter", "OpenRouter"],
     ["grok", "Grok"],
   ])
-  expect(choices.custom.map((item) => item.id)).toEqual(["antigravity", "google", "custom-openai"])
+  expect(choices.custom.map((item) => item.id)).toEqual(["google", "custom-openai"])
   expect(isBuiltInProvider("openai")).toBe(true)
   expect(isBuiltInProvider("anthropic")).toBe(true)
   expect(isBuiltInProvider("openrouter")).toBe(true)

@@ -500,19 +500,23 @@ fn model_menus(
     let reasoning = if variants.is_empty() {
         Vec::new()
     } else {
-        std::iter::once((
-            "Default".to_owned(),
-            variant.is_none(),
-            choice(profile, None),
-        ))
-        .chain(variants.iter().map(|value| {
-            (
-                view::safe_text(value),
-                variant == Some(value.as_str()),
-                choice(profile, Some(value)),
-            )
-        }))
-        .collect()
+        (!item.variant_only())
+            .then(|| {
+                (
+                    "Default".to_owned(),
+                    variant.is_none(),
+                    choice(profile, None),
+                )
+            })
+            .into_iter()
+            .chain(variants.iter().map(|value| {
+                (
+                    view::safe_text(value),
+                    variant == Some(value.as_str()),
+                    choice(profile, Some(value)),
+                )
+            }))
+            .collect()
     };
     let speeds = crate::model_picker::speeds(items, item, profile, variant)
         .map(|(label, active, choice)| (label.to_owned(), active, choice))
@@ -582,6 +586,29 @@ mod tests {
         );
         catalog.default = Some(choice("removed", None));
         assert_eq!(values(&catalog, None), ["Model not in catalog"; 3]);
+    }
+
+    #[test]
+    fn antigravity_reasoning_menu_only_offers_reported_efforts() {
+        let item = ui::ModelItem {
+            identity: ui::ModelIdentity {
+                provider_id: "antigravity".into(),
+                id: "gemini-4-neon".into(),
+            },
+            name: "Gemini 4 Neon".into(),
+            enabled: false,
+            context_limit: 128_000,
+            variants: vec!["low".into(), "high".into()],
+            profiles: Vec::new(),
+            speed: None,
+        };
+        let [profile, reasoning, _] =
+            model_menus(std::slice::from_ref(&item), &item, None, Some("high"));
+        assert!(profile.2.is_empty());
+        assert_eq!(reasoning.1, "high");
+        assert_eq!(reasoning.2.len(), 2);
+        assert_eq!(reasoning.2[0].2.variant.as_deref(), Some("low"));
+        assert_eq!(reasoning.2[1].2.variant.as_deref(), Some("high"));
     }
 
     #[test]

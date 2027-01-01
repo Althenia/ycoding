@@ -61,6 +61,7 @@
 .message-parts { display:grid; gap:var(--yc-space-2); min-inline-size:0; }
 .message-parts__place { margin:0; color:var(--yc-ink-secondary); font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
 .message-parts__text { max-inline-size:100%; max-block-size:60vh; margin:0; padding:var(--yc-space-2) var(--yc-space-3); overflow:auto; border-radius:var(--yc-radius-card); background:var(--yc-plane-recess); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; -webkit-user-select:text; }
+.message-parts__text mark { background:var(--yc-warning-ink); color:var(--yc-plane-canvas); }
 .message-parts__text:focus-visible { outline:2px solid var(--yc-focus); outline-offset:2px; }
 .message-parts__actions { display:flex; flex-wrap:wrap; gap:var(--yc-space-2); }
 .transcript-message__system { margin:0; padding:var(--yc-space-2) var(--yc-space-3); border:0; border-radius:var(--yc-radius-card); background:var(--yc-plane-recess); overflow-wrap:anywhere; font-size:var(--yc-size-xs); }
@@ -223,7 +224,12 @@
 .transcript-activity__word { flex:none; font-weight:var(--yc-weight-semibold); }
 .transcript-activity__word:not(.working-shimmer) { color:var(--yc-ink); }
 .transcript-activity__word[data-label]::before { content:attr(data-label); }
-.transcript-activity__line { min-inline-size:0; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-variant-numeric:tabular-nums; }
+.transcript-activity__line { min-inline-size:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+@media (min-width:768px) {
+  .transcript-navigation__activity .transcript-activity__live { min-block-size:2lh; align-items:start; }
+  .transcript-navigation__activity .transcript-activity__typing { block-size:1lh; }
+  .conversation-pane[data-session-view="focus"]:has(> .transcript-navigation:not(.transcript-navigation--empty)) { padding-block-end:calc(var(--yc-control-h-dense) + var(--yc-space-3)); }
+}
 @media (max-width:30em) {
   .transcript-activity__live { display:grid; grid-template-columns:auto 1fr; grid-template-rows:repeat(2,1lh); }
   .transcript-activity__word { justify-self:start; }

@@ -400,28 +400,6 @@ fn shared(
 ) -> io::Result<Arc<Shared>> {
     let interaction_origin =
         (address.ip() == std::net::Ipv4Addr::LOCALHOST).then(|| format!("http://{address}"));
-    if let (Some(origin), Some(authority)) = (
-        interaction_origin.clone(),
-        services
-            .core
-            .as_ref()
-            .and_then(|core| core.interaction.clone()),
-    ) {
-        let mut stopped = shutdown.subscribe();
-        spawn(async move {
-            let mut stop = std::pin::pin!(stopped.wait_for(|stopped| *stopped).fuse());
-            let mut bind = std::pin::pin!(authority.bind_chrome_async(&origin).fuse());
-            futures_util::select_biased! {
-                _ = stop => {}
-                result = bind => {
-                    if let Err(error) = result {
-                        tracing::warn!(reason = error.0, "Interaction Chrome transport bind failed");
-                    }
-                }
-            }
-        })
-        .detach();
-    }
     let dispatcher = Arc::new(dispatcher);
     let environment = Arc::new(Environment {
         services,
@@ -774,6 +752,24 @@ async fn interaction_upgrade(
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let origin = headers
+        .get("origin")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let url = uri.to_string();
+    let address = peer.ip().to_string();
+    if !ycoding_core::platform::interaction::chrome::Transport::admit_origin(
+        bind_origin,
+        &url,
+        &origin,
+        &address,
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(socket) = socket else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let transport = match authority.bind_chrome_async(bind_origin).await {
         Ok(Some(transport)) => transport,
         Ok(None) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -782,19 +778,9 @@ async fn interaction_upgrade(
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
-    let origin = headers
-        .get("origin")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    let url = uri.to_string();
-    let address = peer.ip().to_string();
     if !transport.admit(&url, &origin, &address) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Ok(socket) = socket else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
     socket
         .max_message_size(262144)
         .max_frame_size(262144)

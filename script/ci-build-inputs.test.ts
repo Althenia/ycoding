@@ -64,7 +64,7 @@ test("selects only web builds for a SHA-256 web change", () => {
 })
 
 test("selects the locked Rust audit for relevant inputs and uncertain comparisons", () => {
-  for (const file of ["Cargo.lock", "apps/core/src/lib.rs", "apps/crash/src/lib.rs", "apps/core/tests/example.rs", "NOTICE", "script/rust-notices/sources.json", "script/rust-notices.ts", "script/rust-notices.test.ts", "script/rust-workspace-check.py", "script/rust_test_layout.py", "script/ci-build-inputs.test.ts", ".github/workflows/release.yml"]) {
+  for (const file of ["Cargo.lock", "apps/core/src/lib.rs", "apps/crash/src/lib.rs", "apps/core/tests/example.rs", "NOTICE", "script/rust-notices/sources.json", "script/rust-notices.ts", "script/rust-notices.test.ts", "script/rust-workspace-check.py", "script/yecho-sdk.py", "vendor/yecho-v2/SHA256SUMS", "script/rust_test_layout.py", "script/ci-build-inputs.test.ts", ".github/workflows/release.yml"]) {
     withHistory(added(file), (run) => expect(run("pull_request", {}, true)).toContain("rust-audit=true\n"))
   }
   withHistory(added("docs/architecture.md"), (run) => {

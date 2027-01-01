@@ -23,9 +23,10 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-31T05:51:08+00:00'
+  at: '2027-01-01T07:18:49+00:00'
 verified: []
 ---
+
 
 ## Durable Admission
 
@@ -137,6 +138,8 @@ YCoding presents a bounded current view of running shell work to the owning agen
 Visible text streams immediately, then in small batches. Incremental draft checkpoints preserve the verified prefix of an interrupted answer without resuming inference. Compaction checkpoints serve a different purpose.[^runtime-doc]
 
 ## Bounded History and retention
+
+A successful page can carry `continuation: paused` for temporary pressure or Step headroom, or `continuation: exhausted` when this request cannot continue. A remaining byte offset is not permission for another read.[^runtime-doc]
 
 `session_control history` reads only authorized text from its own Session. An ordinary request normally shares two fresh lookups and an 8 KiB evidence ceiling (reserving 1 KiB for framing) across Steps, retries and nested calls, admitting up to four total (and at most three broad searches) only for verified exact `next` offsets or one unfinished `before` continuation under normal pressure and remaining headroom. A search fits 2 KiB including framing; an explicit page fits 8 KiB. A reused receipt avoids repeating text. Legacy spend records deny extra broad scans conservatively, a budget stop is not a miss, and opening or inspecting recorded history starts no search.[^runtime-doc]
 

@@ -152,6 +152,26 @@ describe("a message too large to keep", () => {
     expect(shortenPage([queued])[0]).toBe(queued)
   })
 
+  test("readable parts keep public tool output and answers but never private reasoning", () => {
+    const words = readableText({ kind: "assistant", id: "msg_read", created: 1, completed: 3, parts: [
+      { kind: "reasoning", ordinal: 0, text: "private before" },
+      { kind: "tool", callID: "call_a", name: "shell", status: "completed", input: { command: "echo __file__" }, content: [{ kind: "text", text: "__file__" }] },
+      { kind: "reasoning", ordinal: 1, text: "private after" },
+      { kind: "text", ordinal: 0, phase: "final_answer", text: "Saved **the file**." },
+    ] })
+    expect(words).toBe('shell {"command":"echo __file__"}\n\n__file__\n\nSaved **the file**.')
+  })
+
+  test("the whole-message fallback includes the stored shell output but excludes internal tool calls", () => {
+    expect(readableText({ kind: "shell", id: "msg_done", shellID: "sh_1", created: 1, command: "printf hello", status: "exited",
+      output: { text: "hello", cursor: 5, size: 5, truncated: false } })).toBe("printf hello\n\nhello")
+    expect(readableText({ kind: "assistant", id: "msg_hidden", created: 1, parts: [
+      { kind: "tool", name: "goal", status: "completed", callID: "call_hidden", content: [{ kind: "text", text: "internal" }] },
+      { kind: "tool", name: "skill", status: "completed", callID: "call_active", structured: { alreadyActive: true }, content: [] },
+      { kind: "text", ordinal: 0, text: "Visible" },
+    ] })).toBe("Visible")
+  })
+
   test("its parts join to the whole text and never split a character", () => {
     const text = "a🌍ก".repeat(40_000)
     const whole = readableText(row(0, text))
@@ -182,6 +202,16 @@ describe("a page that was read before a change", () => {
     changes.note("session.text.ended", { assistantMessageID: id(1) }, 9)
     expect(changes.settle(page, 8, new Set())).toBeUndefined()
     expect(changes.settle(page, 8, new Set([id(1)]))).toHaveLength(3)
+  })
+
+  test("a stale history page cannot overwrite a newer rating or its removal", () => {
+    const changes = new HistoryChanges()
+    for (const [seq, rating] of [[7, "up"], [9, undefined]] as const) {
+      changes.note("session.message.rated", { messageID: id(1), rating }, seq)
+      expect(changes.settle(page, seq - 1, new Set())).toBeUndefined()
+      expect(changes.settle(page, seq, new Set())).toHaveLength(3)
+      expect(changes.settle(page, seq - 1, new Set([id(1)]))).toHaveLength(3)
+    }
   })
 
   test("is read again after a revert and after more changes than are remembered", () => {

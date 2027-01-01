@@ -1,5 +1,6 @@
 use super::{
     Decision, Earlier, Needle, Next, PAGE_BYTES, Place, SEARCH_BYTES, Service,
+    budget::Constraints as BudgetConstraints,
     budget::{Claim, Spend},
     earlier_message, edge,
     evidence::Source,
@@ -346,6 +347,12 @@ pub(super) enum Query {
     At(session_message::Id, u64),
 }
 
+struct ScanBudget {
+    limit: Limit,
+    charged: Spend,
+    limits: BudgetConstraints,
+}
+
 impl Query {
     fn prepare(input: Earlier) -> Result<(Self, String), Failure> {
         Ok(match input {
@@ -400,7 +407,7 @@ impl Query {
         scope: &Scope,
         source: &Source,
         caller: &Context,
-        limit: Limit,
+        budget: ScanBudget,
     ) -> Result<(Answer, JsonValue), Error> {
         let id = &scope.id;
         let valid = || {
@@ -408,6 +415,10 @@ impl Query {
             source.valid().then_some(()).ok_or_else(changed)
         };
         valid()?;
+        let missing_continuation =
+            budget
+                .charged
+                .continuation_with(scope, Next::MissingRange, budget.limits);
         let answer = match self {
             Self::At(message, offset) => {
                 let _turn = transcript::decoding_turn(i64::MAX);
@@ -418,7 +429,8 @@ impl Query {
                     &info,
                     *offset,
                     None,
-                    limit,
+                    budget.limit,
+                    missing_continuation,
                 );
             }
             Self::Search(needle, before) => {
@@ -434,10 +446,19 @@ impl Query {
                             &info,
                             0,
                             Some(span),
-                            limit,
+                            budget.limit,
+                            missing_continuation,
                         );
                     }
-                    transcript::Search::Unfinished(seq) => Answer::unfinished(id, seq),
+                    transcript::Search::Unfinished(seq) => {
+                        let mut answer = Answer::unfinished(id, seq);
+                        answer.continuation = budget.charged.continuation_with(
+                            scope,
+                            Next::ContinueSearch,
+                            budget.limits,
+                        );
+                        answer
+                    }
                     transcript::Search::Exhausted => Answer::default(),
                 }
             }
@@ -522,6 +543,7 @@ impl Service {
                     let caller = context.clone();
                     let expected = scope.clone();
                     let guard = source.clone();
+                    let limits = BudgetConstraints::capture(context.history.room());
                     let (query, answer, value) = self
                         .pipeline
                         .read_transcript(move |snapshot| {
@@ -533,13 +555,17 @@ impl Service {
                                 &expected,
                                 &guard,
                                 &caller,
-                                expected.limit(limit),
+                                ScanBudget {
+                                    limit: expected.limit(limit),
+                                    charged,
+                                    limits,
+                                },
                             )?;
                             Ok((query, answer, value))
                         })
                         .await
                         .map_err(failure)?;
-                    let next = charged.guidance(&scope, answer.next());
+                    let next = charged.guidance_with(&scope, answer.next(), limits);
                     (lookup.decision(), value, limit, Some((query, answer)), next)
                 }
             }

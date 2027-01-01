@@ -1,0 +1,6 @@
+.phone-reply__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--yc-space-1); margin-block-start: var(--yc-space-2); }
+.phone-reply__actions .reply-reactions { margin: 0; }
+.phone-reply__actions .transcript-message__copy { opacity: 1; }
+.phone .phone-message__choices .phone-row[aria-pressed="true"] .phone-row__value { color: var(--yc-accent-ink); }
+.phone-message__result .phone-notice { text-align: start; padding-block: 8px; }
+.phone-message__review > p + p { margin-block-start: var(--yc-space-2); }

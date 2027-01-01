@@ -20,6 +20,7 @@ pub mod store;
 pub mod tool;
 pub mod transcription;
 pub mod work;
+pub mod yecho;
 
 use std::future::Future;
 use std::pin::Pin;

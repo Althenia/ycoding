@@ -64,15 +64,18 @@ Object.assign(window, {
   remoteOpened: () => opened.slice(),
   remoteOpenedUsage: () => openedUsage.slice(),
 })
-const root = document.getElementById("app")
-if (!root) throw new Error("Missing notifications fixture root")
-render(() => <RemoteProvider createStore={() => store}>
-  <main style={{ "min-height": "100dvh", background: "var(--yc-plane-canvas)", color: "var(--yc-ink)" }}>
+function Fixture() {
+  const inbox = createNotificationInbox()
+  return <main style={{ "min-height": "100dvh", background: "var(--yc-plane-canvas)", color: "var(--yc-ink)" }}>
     <header data-toast-clearance style={{ display: "flex", "align-items": "center", "justify-content": "space-between", height: "var(--yc-header-h)", padding: "0 var(--yc-gutter)", "border-bottom": "1px solid var(--yc-line-subtle)", background: "var(--yc-plane-recess)" }}>
       <strong>YCoding</strong>
-      <NotificationCenter inbox={createNotificationInbox()} onOpenSession={(id) => opened.push(id)} onOpenUsage={(id) => openedUsage.push(id)} />
+      <NotificationCenter inbox={inbox} onOpenSession={(id) => opened.push(id)} onOpenUsage={(id) => openedUsage.push(id)} />
     </header>
     <p style={{ padding: "var(--yc-space-6) var(--yc-gutter)" }}>Conversation workspace</p>
     <ToastLayer sessionID="ses_alpha" onOpenSession={(id) => opened.push(id)} />
   </main>
-</RemoteProvider>, root)
+}
+
+const root = document.getElementById("app")
+if (!root) throw new Error("Missing notifications fixture root")
+render(() => <RemoteProvider createStore={() => store}><Fixture /></RemoteProvider>, root)

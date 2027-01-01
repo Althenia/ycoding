@@ -1742,7 +1742,7 @@ impl RenderOnce for Page {
                 .children(control(
                     format!("team-cancel-{}", child.session_id),
                     "Cancel subagent",
-                    Target::Subagent(child.session_id.clone()),
+                    Target::Subagent(child.session_id.clone(), child.run),
                     &data,
                     actionable_revision,
                     &self.state,
@@ -1967,7 +1967,7 @@ fn render_agent_detail(
         if intents.is_empty() {
             return None;
         }
-        let target = Target::Subagent(child.session_id.clone());
+        let target = Target::Subagent(child.session_id.clone(), child.run);
         if state.team_controls.can_request(data, revision, &target) {
             intents.push(Intent::TeamControl {
                 revision,
@@ -2004,26 +2004,30 @@ fn render_agent_detail(
         })
     });
     let created = child.created;
-    let resume_agent = settled.then_some(revision).flatten().map(|rev| {
-        let send = submit.clone();
-        let master = data.session_id.clone();
-        let cid = child.session_id.clone();
-        desk::pill(
-            format!("team-resume-agent-{}", child.session_id),
-            "Restart",
-            Tone::Primary,
-            30.,
-            palette,
-            Rc::new(move || {
-                send(Intent::SubagentResume {
-                    created,
-                    revision: rev,
-                    master_id: master.clone(),
-                    child_id: cid.clone(),
-                });
-            }),
-        )
-    });
+    let resume_agent = revision
+        .filter(|_| settled)
+        .zip(child.run)
+        .map(|(rev, run)| {
+            let send = submit.clone();
+            let master = data.session_id.clone();
+            let cid = child.session_id.clone();
+            desk::pill(
+                format!("team-resume-agent-{}", child.session_id),
+                "Restart",
+                Tone::Primary,
+                30.,
+                palette,
+                Rc::new(move || {
+                    send(Intent::SubagentResume {
+                        run,
+                        created,
+                        revision: rev,
+                        master_id: master.clone(),
+                        child_id: cid.clone(),
+                    });
+                }),
+            )
+        });
     let remove_agent = revision
         .filter(|_| {
             settled
@@ -2150,7 +2154,7 @@ fn render_agent_detail(
         .children(control(
             format!("team-detail-cancel-{}", child.session_id),
             "Cancel subagent",
-            Target::Subagent(child.session_id.clone()),
+            Target::Subagent(child.session_id.clone(), child.run),
             data,
             revision,
             state,
@@ -2158,6 +2162,7 @@ fn render_agent_detail(
             palette,
         ));
     if let Some(rev) = revision
+        && let Some(run) = child.run
         && matches!(
             child.status.as_str(),
             "running" | "starting" | "waiting" | "supervising"
@@ -2194,6 +2199,7 @@ fn render_agent_detail(
                 state.message_drafts.remove(&child_id);
                 cx.notify();
                 Some(Intent::SubagentMessage {
+                    run,
                     created,
                     revision: rev,
                     master_id: master_id.clone(),

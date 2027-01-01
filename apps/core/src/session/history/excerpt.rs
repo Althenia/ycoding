@@ -1,4 +1,4 @@
-use super::{Next, PAGE_BYTES, SEARCH_BYTES, invalid_cursor, provenance};
+use super::{Next, PAGE_BYTES, SEARCH_BYTES, budget::Continuation, invalid_cursor, provenance};
 use crate::session::readable::{self, Part};
 use icu_segmenter::GraphemeClusterSegmenter;
 use std::ops::Range;
@@ -10,6 +10,7 @@ use ycoding_store::Error;
 #[derive(Clone, Default)]
 pub(super) struct Answer {
     pub(super) before: Option<LosslessString>,
+    pub(super) continuation: Option<Continuation>,
     hit: Option<Hit>,
 }
 
@@ -73,6 +74,7 @@ impl Answer {
     pub(super) fn unfinished(id: &session::Id, seq: i64) -> Self {
         Self {
             before: Some(super::encode_cursor(id, seq).into()),
+            continuation: None,
             hit: None,
         }
     }
@@ -96,6 +98,7 @@ impl Answer {
         let hit = self.hit.as_ref()?;
         (&hit.message == id && hit.range.start == offset && !hit.range.is_empty()).then(|| Self {
             before: None,
+            continuation: self.continuation,
             hit: Some(Hit {
                 found: None,
                 ..hit.clone()
@@ -124,7 +127,13 @@ impl Answer {
             .field("sessionID", id)
             .field("lookup", if reused { "reused" } else { "scan" })
             .field("found", &self.hit.is_some())
-            .optional("before", &self.before);
+            .optional("before", &self.before)
+            .optional(
+                "continuation",
+                &self
+                    .continuation
+                    .map(|value| LosslessString::from(value.as_str())),
+            );
         if let Some(hit) = &self.hit {
             output = output
                 .field("messageID", &hit.message)
@@ -154,6 +163,7 @@ pub(super) fn fit(
     offset: u64,
     found: Option<(u64, u64)>,
     limit: Limit,
+    next_continuation: Option<Continuation>,
 ) -> Result<(Answer, JsonValue), Error> {
     let (role, created) = provenance(message)?;
     let (start, end) = found.unwrap_or((offset, offset));
@@ -206,6 +216,9 @@ pub(super) fn fit(
         if range.start <= required.start && range.end >= required.end {
             let answer = Answer {
                 before,
+                continuation: (range.end < window.total)
+                    .then_some(next_continuation)
+                    .flatten(),
                 hit: Some(Hit {
                     range: required.start..range.end,
                     ..hit
@@ -228,8 +241,12 @@ pub(super) fn fit(
         let high = edges.partition_point(|&at| base + at as u64 <= until) - 1;
         let range = edges[low]..edges[high];
         let absolute = base + range.start as u64..base + range.end as u64;
+        let continuation = (absolute.end < window.total)
+            .then_some(next_continuation)
+            .flatten();
         let answer = Answer {
             before: before.clone(),
+            continuation,
             hit: Some(Hit {
                 range: absolute,
                 ..hit.clone()

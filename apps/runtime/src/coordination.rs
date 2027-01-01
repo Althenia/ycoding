@@ -533,7 +533,7 @@ fn validate_model(locations: WeakLocations) -> ValidateModel {
                 if !current.is_current(&held) {
                     return Err(unavailable());
                 }
-                if composed.models.catalog().uses_antigravity_cli(&model) {
+                if composed.models.catalog().uses_antigravity_acp(&model) {
                     model_switch(composed.session_generate.store.clone(), composed)
                         .validate_antigravity(&info, &model)
                         .await

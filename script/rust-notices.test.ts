@@ -126,14 +126,14 @@ async function build(specs: Spec[], patch: (data: Data) => void = () => {}, opti
     embedded: [],
     vendored: { directory: "queries", licenses: [] },
     models: { component: "model catalog", url: "https://example.test/models", file: "texts/models.txt", sha256: "" },
-    embeddingModel: { component: "embedding model", url: "https://example.test/embedding", file: "texts/embedding.txt", sha256: "" },
+    embeddingModels: [{ component: "embedding model", url: "https://example.test/embedding", file: "texts/embedding.txt", sha256: "" }],
   }
   const models = "model catalog license\n"
   await writeFile(path.join(dataDirectory, "texts/models.txt"), models)
   data.models.sha256 = createHash("sha256").update(models).digest("hex")
   const embedding = "embedding model license\n"
   await writeFile(path.join(dataDirectory, "texts/embedding.txt"), embedding)
-  data.embeddingModel.sha256 = createHash("sha256").update(embedding).digest("hex")
+  data.embeddingModels[0]!.sha256 = createHash("sha256").update(embedding).digest("hex")
   await mkdir(path.join(base, "queries"), { recursive: true })
   patch(data)
   const shipped = (triple: string) =>
@@ -860,7 +860,7 @@ describe("repository data", () => {
       ...(data.native.onnxruntime?.licenses ?? []),
       ...data.vendored.licenses,
       data.models,
-      data.embeddingModel,
+      ...data.embeddingModels,
     ]
     for (const entry of entries) {
       const bytes = await readFile(path.join(root, "script/rust-notices", entry.file))
@@ -923,6 +923,13 @@ describe("repository data", () => {
 })
 
 describe("repository NOTICE", () => {
+  test("attributes both pinned retrieval profiles", async () => {
+    const notice = await readFile(path.join(root, "NOTICE"), "utf8")
+    expect(notice.includes("BAAI/bge-small-en-v1.5 embedding model")).toBe(true)
+    expect(notice.includes("intfloat/multilingual-e5-small embedding model")).toBe(true)
+    expect(notice.includes("614241f622f53c4eeff9890bdc4f31cfecc418b3")).toBe(true)
+  })
+
   test("keeps the upstream and non-Rust notices before the generated section", async () => {
     const prefix = prefixOf(await readFile(path.join(root, "NOTICE"), "utf8"))
     for (const required of [

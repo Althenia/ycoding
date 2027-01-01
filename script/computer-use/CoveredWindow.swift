@@ -1,5 +1,6 @@
 import AppKit
 
+guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else { exit(77) }
 let directory = Bundle.main.bundleURL.deletingLastPathComponent()
 let events = try FileHandle(forWritingTo: directory.appendingPathComponent("events"))
 func record(_ event: String) {

@@ -283,6 +283,9 @@ pub fn from_catalog_model(
     if info.provider_id.is_retired_route() {
         return Err(Error::ProviderRetired);
     }
+    if info.provider_id.0.as_str() == Some(crate::tools::builtin::antigravity::PROVIDER_ID) {
+        return Err(Error::UnsupportedPackage);
+    }
     if matches!(credential, Some(credential::Value::OAuth(value)) if value.method_id.as_lossless().as_str() == Some("claude-code"))
     {
         return Err(Error::ClaudeCliUnavailable);
@@ -356,10 +359,7 @@ pub fn from_catalog_model(
         ProviderFamily::Anthropic => "anthropic",
         ProviderFamily::Google => "google",
         ProviderFamily::OpenRouter => "openrouter",
-        ProviderFamily::OpenAI
-        | ProviderFamily::Antigravity
-        | ProviderFamily::Grok
-        | ProviderFamily::Compatible => "openai",
+        ProviderFamily::OpenAI | ProviderFamily::Grok | ProviderFamily::Compatible => "openai",
     };
     let options = if native {
         field(&settings, "providerOptions").cloned()
@@ -479,7 +479,7 @@ pub fn from_catalog_model(
         Api::Chat
     };
     let mut model = match family {
-        ProviderFamily::Antigravity | ProviderFamily::Grok => {
+        ProviderFamily::Grok => {
             return Err(Error::ProfileUnavailable);
         }
         ProviderFamily::OpenAI if matches!(credential, Some(credential::Value::OAuth(value)) if matches!(value.method_id.as_lossless().as_str(),Some("chatgpt-browser"|"chatgpt-headless"))) =>

@@ -1,0 +1,20 @@
+{
+  "darwin-arm64": {
+    "archive": "node-v24.24.0-darwin-arm64.tar.gz",
+    "sha256": "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+    "native": "@snazzah/davey-darwin-arm64",
+    "manifest_sha256": "417479794e60996f95c0f3fea3e26835bf6bf1750611976de16e43b17a47cb2e"
+  },
+  "linux-x64": {
+    "archive": "node-v24.24.0-linux-x64.tar.gz",
+    "sha256": "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
+    "native": "@snazzah/davey-linux-x64-gnu",
+    "manifest_sha256": "d0d821f87e674f321add767dc0423d7977b14a647c41c610bf706e8d8130f012"
+  },
+  "win32-x64": {
+    "archive": "node-v24.24.0-win-x64.zip",
+    "sha256": "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+    "native": "@snazzah/davey-win32-x64-msvc",
+    "manifest_sha256": "0bfc1ff599ec11c4e32d701fc9d0c8bdbf180d0007fa679fdf62b47b2bafb2c5"
+  }
+}

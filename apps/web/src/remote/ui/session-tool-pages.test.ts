@@ -23,6 +23,28 @@ test("the recall view says why nothing was shown", () => {
   expect(recallVisible(entry)).toBe(false)
 })
 
+test("the newest and older Cue & Recall pages keep recorded passage evidence on its original source after refolding", () => {
+  const history = Array.from({ length: 201 }, (_, i) => ({
+    type: "session.recall.recorded", id: `receipt_${i}`, created: i,
+    data: { sessionID: "ses_a", key: `k_${i}`, trigger: "prompt", methods: ["bm25"], outcome: "injected", elapsedMs: 1, injectedTokens: 3,
+      items: [{ kind: "memory", id: `facts/${i}`, stage: "injected", method: "bm25", source: { id: "seed", revision: "1" },
+        scores: i === 0 ? { bm25: 0, bm25Rank: 19, startByte: 2, endByte: 13, chunk: "08".repeat(32), digest: "dc".repeat(32), decision: "skipped" } : { rank: 0 } }] },
+  }))
+  const newest = recallPage(foldRecallEvents(history).entries)
+  expect(newest.rows).toHaveLength(200)
+  expect(newest.rows.some(row => row.rows.some(field => field.label === "source ranks"))).toBe(false)
+  const reopened = foldRecallEvents([...history, ...history]).entries
+  expect(newest.older).toBeDefined()
+  const older = recallPage(reopened, newest.older)
+  expect(older.rows.map(row => row.title)).toEqual(["memory facts/0"])
+  expect(older.rows[0]!.rows).toContainEqual({ label: "source ranks", value: "BM25 19" })
+  expect(older.rows[0]!.rows).toContainEqual({ label: "UTF-8 bytes", value: "[2, 13)" })
+  expect(older.rows[0]!.rows).toContainEqual({ label: "digest", value: "dc".repeat(32) })
+  expect(older.rows[0]!.rows).toContainEqual({ label: "route", value: "skipped" })
+  expect(older.newer).toBeDefined()
+  expect(recallPage(reopened, older.newer)).toEqual(newest)
+})
+
 test("the recall view of a long Session reaches every source from either end, also after a reload", () => {
   const messages = (count: number) => Array.from({ length: count }, (_, index) => {
     const id = `recall_${String(index).padStart(4, "0")}`

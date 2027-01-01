@@ -91,6 +91,7 @@ fn activity(tab: Tab, empty: bool) -> workspace::Activity {
             .into_iter()
             .filter(|_| !empty)
             .map(|(id, title, status, progress)| workspace::Child {
+                run: None,
                 session_id: id.into(),
                 title: title.into(),
                 status: status.into(),

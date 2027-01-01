@@ -41,7 +41,7 @@ describe("office settings storage", () => {
     settings.update({ motion: "reduced", followSelected: false })
     const generation = settings.generation()
 
-    settings.reset()
+    expect(settings.reset()).toBe(true)
 
     expect(settings.preferences()).toEqual(defaultOfficePreferences)
     expect(settings.generation()).toBe(generation + 1)
@@ -50,6 +50,25 @@ describe("office settings storage", () => {
     expect(createOfficeSettings(memory.storage).presentation()).toBe("conversation")
     expect(memory.storage.getItem("ycoding.remote.other")).toBe("kept")
   })
+
+  for (const blocked of [OFFICE_PREFERENCES_KEY, WORKSPACE_PRESENTATION_KEY]) {
+    test(`reset reports a refused write to ${blocked} and still applies the other default`, () => {
+      const memory = memoryStorage({ [WORKSPACE_PRESENTATION_KEY]: "office", [OFFICE_PREFERENCES_KEY]: JSON.stringify({ ...defaultOfficePreferences, labels: false }) })
+      const settings = createOfficeSettings({
+        getItem: key => memory.storage.getItem(key),
+        setItem: (key, value) => {
+          if (key === blocked) throw new Error("quota")
+          memory.storage.setItem(key, value)
+        },
+      })
+      expect(settings.reset()).toBe(false)
+      expect(settings.preferences()).toEqual(defaultOfficePreferences)
+      expect(settings.presentation()).toBe("conversation")
+      const reopened = createOfficeSettings(memory.storage)
+      expect(reopened.presentation()).toBe(blocked === WORKSPACE_PRESENTATION_KEY ? "office" : "conversation")
+      expect(reopened.preferences().labels).toBe(blocked !== OFFICE_PREFERENCES_KEY)
+    })
+  }
 
   test("ignores malformed or foreign stored values", () => {
     const settings = createOfficeSettings(memoryStorage({

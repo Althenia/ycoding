@@ -1,6 +1,7 @@
 import { freePort } from "./free-port"
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { launchBrowser, type Page } from "./cdp"
+import { idle } from "./phone-connected-actions"
 
 let port = 0
 const executable = process.env.YCODING_WEB_CHROME
@@ -90,6 +91,69 @@ test("integrated remote route wires FocusChanges sections for screens 21, 22, 96
     await page.close()
   }
 }, 60_000)
+
+test("#21 and #22 title the active Changes section in both headers without changing the companion identity", async () => {
+  const page = await browser!.openPage()
+  const headings = `(() => {
+    const panel = document.querySelector('#session-companion-panel:not([inert])')
+    return [panel.querySelector('.reader-panel__bar h2').textContent.trim(), panel.querySelector('.rl-pane-kicker').textContent.trim(),
+      panel.getAttribute('aria-label'), panel.querySelectorAll('[aria-label="Close Session companion"]').length]
+  })()`
+  try {
+    await openChanges(page)
+    for (const width of [1363, 950]) {
+      await page.setViewport(width, 816)
+      for (const [screen, section, title] of [[21, "changes", "Changes"], [22, "review", "Review"]] as const) {
+        await page.evaluate(`location.hash = '#screen/${screen}'`)
+        await waitFor(page, `document.querySelector('#session-companion-panel .focus-changes[data-active-section="${section}"]')`)
+        await idle(page)
+        expect(await page.evaluate(headings)).toEqual([title, title, "Session companion", 1])
+      }
+      await page.evaluate(`document.querySelector('.focus-changes__more summary').click()`)
+      await page.evaluate(`document.querySelector('[data-changes-section="changes"]').focus()`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      expect(await page.evaluate(headings)).toEqual(["Changes", "Changes", "Session companion", 1])
+      await page.evaluate(`document.querySelector('.focus-changes__more summary').click()`)
+    }
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 45_000)
+
+test("#97 and #98 use the Files & results suite, retain the Session and require confirmation for Undo", async () => {
+  const page = await browser!.openPage()
+  const active = `.suite-page[aria-label="Files & results"]`
+  const status = `(() => {
+    const suite = document.querySelector('${active}')
+    return [suite?.querySelector('.preferences__heading h1')?.textContent, suite?.querySelector('.preferences__rail [aria-current=page]')?.innerText.trim(),
+      !!suite?.querySelector('#session-companion-panel[aria-label="Session companion"] .focus-changes'), document.querySelectorAll('.focus-changes').length,
+      document.querySelectorAll('#opsNav').length, new URLSearchParams(location.search).get('session_id'), document.documentElement.scrollWidth - innerWidth]
+  })()`
+  try {
+    await openChanges(page)
+    await page.evaluate(`location.hash = '#screen/97'`)
+    await waitFor(page, `document.querySelector('.diff-compare')`)
+    await idle(page)
+    expect(await page.evaluate(status)).toEqual(["Compare revisions", "Compare revisions", true, 1, 0, "ses_fixture", 0])
+    await page.evaluate(`document.querySelector('.diff-compare [data-revision=working]').click()`)
+    await waitFor(page, `document.querySelector('.diff-compare').innerText.includes('The diff could not be read')`)
+    await page.evaluate(`document.querySelector('.diff-compare [data-revision=captured]').click()`)
+    await page.evaluate(`document.querySelector('.diff-compare [data-action=open-restore]').focus()`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await waitFor(page, `location.hash === '#screen/98' && document.querySelector('.changes-restore [data-action=review-restore]:enabled')`)
+    await page.setViewport(950, 816)
+    await idle(page)
+    expect(await page.evaluate(status)).toEqual(["Restore changes", "Restore changes", true, 1, 0, "ses_fixture", 0])
+    await page.evaluate(`document.querySelector('.changes-restore [data-action=review-restore]').focus()`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await waitFor(page, `document.querySelector('dialog:modal')`)
+    await page.pressEscape()
+    await waitFor(page, `!document.querySelector('dialog[open]')`)
+    await idle(page)
+    expect(await page.evaluate(`document.activeElement.matches('[data-action=review-restore]')`)).toBe(true)
+    expect(await page.evaluate(`window.requestLog.filter(row => row.operation.startsWith('session.revert.'))`)).toEqual([])
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 55_000)
 
 test("a file marked reviewed that changes again in a later turn is no longer shown as reviewed", async () => {
   const page = await browser!.openPage()

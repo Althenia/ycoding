@@ -48,6 +48,7 @@ fn task_json(
         "model": {"providerID": "openai", "id": "gpt-5"},
         "background": true,
         "state": state,
+        "run": 1,
         "revision": 1,
         "time": {"created": created, "updated": created}
     })
@@ -697,6 +698,7 @@ async fn project_controls_restart_uses_deterministic_message_id_per_stop() {
                                 "model": {"providerID": "openai", "id": "gpt-5"},
                                 "background": true,
                                 "state": state,
+                                "run": 1,
                                 "revision": 1,
                                 "time": {"created": 100, "updated": updated}
                             }],
@@ -819,8 +821,8 @@ async fn project_controls_restart_uses_deterministic_message_id_per_stop() {
 
     let ids = message_ids.lock().unwrap().clone();
     assert_eq!(ids.len(), 3);
-    let expected_first = workspace::restart_message_id("ses_sub_a", Some(150));
-    let expected_second = workspace::restart_message_id("ses_sub_a", Some(250));
+    let expected_first = workspace::restart_message_id("ses_sub_a", 1, Some(150));
+    let expected_second = workspace::restart_message_id("ses_sub_a", 1, Some(250));
     assert_eq!(ids[0], expected_first);
     assert_eq!(ids[1], expected_first);
     assert_eq!(ids[2], expected_second);

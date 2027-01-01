@@ -1,9 +1,11 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
 import { useRemote } from "../context"
 import { createRemoteQuery } from "../query"
 import { newSessionDisplayView, sessionProjectLabel, workspaceLabels } from "../view-model"
 import { applyNewSessionFocusSuggestion, contextualFocusSuggestions, landingActiveRows, landingGreeting, recentSessionCards } from "./landing-model"
 import { MiniComposer, type ComposerSubmission } from "./composer"
+import { ComposerMemoryContext, useComposerMemory } from "./composer-memory"
+import type { PhoneComposerOptions } from "./phone/editor"
 import { ComposerPicker } from "./composer-picker"
 import { Icon } from "../../ui/icon"
 import { Link } from "../../ui/link"
@@ -25,11 +27,20 @@ function revealFocused(event: FocusEvent) {
   if (event.target instanceof HTMLElement) event.target.scrollIntoView({ block: "nearest", inline: "nearest" })
 }
 
-export function NewSessionComposer(props: { readonly view?: "focus" | "board" | "timeline"; readonly workspaceID?: string; readonly onOpenSession?: (sessionID: string) => void; readonly repositoryRequired?: boolean; readonly onCreated: (sessionID: string) => void; readonly onWorkspaceChange?: (workspaceID: string | undefined) => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void }): JSX.Element {
+export function NewSessionComposer(props: { readonly phone?: PhoneComposerOptions; readonly view?: "focus" | "board" | "timeline"; readonly workspaceID?: string; readonly onOpenSession?: (sessionID: string) => void; readonly repositoryRequired?: boolean; readonly onCreated: (sessionID: string) => void; readonly onWorkspaceChange?: (workspaceID: string | undefined) => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void }): JSX.Element {
   const remote = useRemote()
   const helperId = `new-session-helper-${crypto.randomUUID()}`
-  const [workspaceID, setWorkspaceID] = createSignal("")
-  const [text, setText] = createSignal("")
+  const memory = useComposerMemory()
+  const [origin, setOrigin] = createSignal(props.workspaceID)
+  const workspaceID = () => origin() ?? (props.phone ? "" : memory.repository())
+  const setWorkspaceID = memory.chooseRepository
+  const draftTarget = () => {
+    const workspaceID = origin()
+    return workspaceID ? { workspaceID } : undefined
+  }
+  const target = () => workspaceID() ? { workspaceID: workspaceID() } : undefined
+  const text = () => memory.text(draftTarget())
+  const setText = (value: string | ((draft: string) => string)) => memory.write(draftTarget(), typeof value === "string" ? value : value(text()))
   const [folderPickerOpen, setFolderPickerOpen] = createSignal(false)
   let folderPickerTrigger: HTMLButtonElement | undefined
   let mounted = true
@@ -76,9 +87,11 @@ export function NewSessionComposer(props: { readonly view?: "focus" | "board" | 
   createEffect(() => props.onWorkspaceChange?.(workspace()?.id))
   onCleanup(() => props.onWorkspaceChange?.(undefined))
 
-  createEffect(() => {
-    setWorkspaceID(props.workspaceID ?? "")
-  })
+  createEffect(on([() => props.workspaceID, () => props.phone?.nav.sheet()?.id], ([id], previous) => {
+    if (id === origin()) return
+    if (previous?.[1] === "spaces") memory.moveLanding(draftTarget(), id ? { workspaceID: id } : undefined)
+    setOrigin(id)
+  }, { defer: true }))
 
   const create = async (submission: ComposerSubmission) => {
     if (disabled()) return false
@@ -101,7 +114,10 @@ export function NewSessionComposer(props: { readonly view?: "focus" | "board" | 
     const prompt = submission.kind === "command"
       ? { command: submission.input.command, ...(submission.input.arguments ? { arguments: submission.input.arguments } : {}), ...(submission.input.files ? { files: submission.input.files } : {}), ...(submission.input.agents ? { agents: submission.input.agents } : {}) }
       : submission.input.text || submission.input.files?.length ? { text: submission.input.text, ...(submission.input.files ? { files: submission.input.files } : {}), ...(submission.input.agents ? { agents: submission.input.agents } : {}), ...(submission.input.skills ? { skills: submission.input.skills } : {}) } : undefined
+    const attempt = memory.beginCreation(draftTarget())
     const sessionID = await remote.store.createSession({ ...(selectedID ? { workspaceID: selectedID } : {}), ...(submission.input.agent ? { agent: submission.input.agent } : {}), ...(submission.input.model ? { model: submission.input.model } : {}), ...(prompt ? { prompt } : {}) })
+    if (sessionID) memory.finishCreation(attempt)
+    else if (!creation()) memory.dismissCreation()
     if (mounted && sessionID) props.onCreated(sessionID)
     return sessionID !== undefined
   }
@@ -132,8 +148,30 @@ export function NewSessionComposer(props: { readonly view?: "focus" | "board" | 
   }
   const retry = async () => {
     const sessionID = await remote.store.retrySessionCreation()
+    if (sessionID) memory.finishCreation()
     if (mounted && sessionID) props.onCreated(sessionID)
   }
+  const dismiss = () => {
+    remote.store.dismissSessionCreation()
+    if (!creation()) memory.dismissCreation()
+  }
+  const composer = () => <ComposerMemoryContext.Provider value={memory}>
+    <MiniComposer phone={props.phone} registerPaletteModel={props.registerPaletteModel} modelPreviewWorkspaceID={previewWorkspace()} target={target()} allowEmpty draftKey={memory.scope(draftTarget())} text={text()} onText={setText} disabled={!!creation()} sendDisabled={disabled()} sendDescription={display().sendBlockedReason} onSubmit={create} />
+  </ComposerMemoryContext.Provider>
+  const status = () => <>
+      <Show when={creation()?.status === "creating"}><p role="status">Creating session…</p></Show>
+      <Show when={creation()?.status === "unknown" || creation()?.status === "failed"}><div class="new-session__outcome" classList={{ "new-session__outcome--unknown": creation()?.status === "unknown" }} role="alert">
+        <p>{creation()?.message ?? "Session creation failed."}</p>
+        <Show when={creation()?.status === "unknown"}><p>The session may already exist. Check Sessions before dismissing.</p></Show>
+        <button class="button button--primary" type="button" disabled={!connected()} onClick={() => void retry()}>Retry</button>
+        <button class="button button--secondary" type="button" onClick={dismiss}>{creation()?.status === "unknown" ? "Dismiss" : "Choose another repository"}</button>
+      </div></Show>
+  </>
+  if (props.phone) return <div class="phone-new-chat">
+    {status()}
+    <Show when={disabled() && !creation()}><button type="button" onClick={() => props.phone?.nav.showSheet("spaces")}>{display().message}</button></Show>
+    {composer()}
+  </div>
   return <section class="new-session-composer landing" aria-label="New chat">
     <div class="landing__body">
       <WorkspaceOverview view={props.view} repositoryCount={workspaceStatus() === "ready" ? workspaces().length : undefined} onOpenSession={props.onOpenSession} />
@@ -170,7 +208,7 @@ export function NewSessionComposer(props: { readonly view?: "focus" | "board" | 
       </ul>
       <div class="new-session-composer__surface">
         <div class="new-session-composer__repository" classList={{ "new-session-composer__repository--required": display().repositoryHighlight, "new-session-composer__repository--selected": Boolean(workspace()) }}>
-          <Show when={workspaceStatus() === "loading" && !workspace()} fallback={<ComposerPicker label="Repository" icon="folder" placeholder={display().repositoryPlaceholder} value={workspaceID()} options={workspaces().map((item) => ({ value: item.id, label: labels().get(item.id) ?? item.name ?? "Repository" }))} disabled={!connected() || props.workspaceID !== undefined || workspaces().length === 0} required={repositoryRequired()} describedBy={helperId} badge={display().repositoryHighlight ? "Required" : undefined} onChange={setWorkspaceID} />}>
+          <Show when={workspaceStatus() === "loading" && !workspace()} fallback={<ComposerPicker label="Repository" icon="folder" placeholder={display().repositoryPlaceholder} value={workspaceID()} options={workspaces().map((item) => ({ value: item.id, label: labels().get(item.id) ?? item.name ?? "Repository" }))} disabled={!connected() || !!creation() || props.workspaceID !== undefined || workspaces().length === 0} required={repositoryRequired()} describedBy={helperId} badge={display().repositoryHighlight ? "Required" : undefined} onChange={setWorkspaceID} />}>
             <LoadingPlaceholder kind="repository" label="Loading previously opened repositories…" />
           </Show>
           <Show when={props.workspaceID === undefined}>
@@ -206,7 +244,7 @@ export function NewSessionComposer(props: { readonly view?: "focus" | "board" | 
             }
           }}
         />
-        <MiniComposer phoneSummary registerPaletteModel={props.registerPaletteModel} modelPreviewWorkspaceID={previewWorkspace()} target={workspace() ? { workspaceID: workspaceID() } : undefined} text={text()} onText={setText} disabled={!!creation()} sendDisabled={disabled()} sendDescription={display().sendBlockedReason} allowEmpty onSubmit={create} />
+        {composer()}
       </div>
       <p id={helperId} class="field__hint new-session-composer__helper" classList={{ "new-session-composer__helper--blocked": display().repositoryHighlight || display().refreshHighlight }} role={display().messageTone}>
         {greeting} {display().message}<Show when={originUnavailable()}>
@@ -215,13 +253,7 @@ export function NewSessionComposer(props: { readonly view?: "focus" | "board" | 
           </Show>
         </Show>
       </p>
-      <Show when={creation()?.status === "creating"}><p role="status">Creating session…</p></Show>
-      <Show when={creation()?.status === "unknown" || creation()?.status === "failed"}><div class="new-session__outcome" classList={{ "new-session__outcome--unknown": creation()?.status === "unknown" }} role="alert">
-        <p>{creation()?.message ?? "Session creation failed."}</p>
-        <Show when={creation()?.status === "unknown"}><p>The session may already exist. Check Sessions before dismissing.</p></Show>
-        <button class="button button--primary" type="button" disabled={!connected()} onClick={() => void retry()}>Retry</button>
-        <button class="button button--secondary" type="button" onClick={() => remote.store.dismissSessionCreation()}>{creation()?.status === "unknown" ? "Dismiss" : "Choose another repository"}</button>
-      </div></Show>
+      {status()}
     </div>
   </section>
 }

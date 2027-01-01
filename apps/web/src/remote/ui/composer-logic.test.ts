@@ -111,6 +111,39 @@ test("same-provider changes retain unavailable profile identity and block it whi
   expect(modelSpeeds(profileFast, { providerID: "openai", id: "base", profile: "work" })?.options.find((entry) => entry.speed === "fast")?.available).toBe(false)
 })
 
+test("W72 unnamed recent models keep the same-provider account until an explicit default choice", () => {
+  const active = { providerID: "openai", id: "model-a", profile: "work", variant: "high" }
+  const account = { name: "work", active: false, variants: ["high"] }
+  const other = { name: "personal", active: true, variants: ["low"] }
+  const offered: ModelOption[] = [
+    { providerID: "openai", id: "model-a", name: "A", variants: ["low"], profiles: [account] },
+    { providerID: "openai", id: "model-b", name: "B", variants: ["low"], profiles: [other] },
+    { providerID: "openai", id: "model-c", name: "C", variants: ["low"], profiles: [account, other] },
+    { providerID: "openai", id: "model-c-fast", name: "C Fast", speed: { base: "model-c", tier: "fast" }, variants: ["low"], profiles: [account] },
+    { providerID: "anthropic", id: "claude", name: "Claude", variants: ["high"], profiles: [account, other] },
+  ]
+  const unavailable = { providerID: "openai", id: "model-b" }
+  const fast = { providerID: "openai", id: "model-c-fast" }
+  const explicit = { providerID: "openai", id: "model-c", profile: "personal" }
+  const foreign = { providerID: "anthropic", id: "claude" }
+  const named = { ...foreign, profile: "personal" }
+  const recent = [unavailable, fast, explicit, foreign, named]
+  const rows = orderedModelOptions(offered, recent, active)
+  const pick = (index: number) => pickModelOption(offered, rows[index]!, active)
+  const blocked = { ...unavailable, profile: "work" }
+  expect(pick(0)).toEqual(blocked)
+  expect(modelSelection(offered, pick(0))).toMatchObject({ model: blocked, blocked: true })
+  expect(modelSelection(offered, unavailable)).toEqual({ model: unavailable })
+  expect(pick(1)).toEqual({ ...fast, profile: "work" })
+  expect(modelSelection(offered, pick(1)).blocked).toBeUndefined()
+  expect(pick(2)).toEqual(explicit)
+  expect(pick(3)).toEqual(foreign)
+  expect(pick(4)).toEqual(named)
+  expect(pickModelOption(offered, orderedModelOptions(offered, recent, undefined)[0]!, undefined)).toEqual(unavailable)
+  const duplicate = orderedModelOptions(offered, [fast, { ...fast, profile: "work" }, explicit], active)
+  expect(duplicate.filter(row => row.recentSelection).map(row => pickModelOption(offered, row, active))).toEqual([{ ...fast, profile: "work" }, explicit])
+})
+
 test("named profiles use only their own variants, and disabled provider defaults require an explicit profile", () => {
   const catalog = readCatalog({ agents: [], commands: [], skills: [], references: [], resources: [], defaultModel: null,
     models: [{ providerID: "anthropic", id: "claude", name: "Claude", enabled: false, variants: ["high", "low"], profiles: [
@@ -134,6 +167,20 @@ test("missing-profile recovery takes precedence over stale effort while valid pr
   ] }]
   expect(modelSelection(models, { providerID: "openai", id: "gpt", profile: "removed", variant: "high" }).warning).toContain("Profile removed is not offered")
   expect(modelSelection(models, { providerID: "openai", id: "gpt", profile: "work", variant: "low" }).warning).toContain("Saved effort low is not offered by profile work")
+})
+
+test("Grok 4.7 retains every reported subscription effort in the model picker", () => {
+  const variants = ["low", "medium", "high", "xhigh"]
+  const identity = { providerID: "grok", id: "grok-4.7" }
+  const catalog = readCatalog({ agents: [], commands: [], skills: [], references: [], resources: [], models: [
+    { ...identity, name: "Grok 4.7", enabled: true, variants, profiles: [{ name: "work", active: true, variants }] },
+  ] })!
+  expect(catalog.models[0]?.variants).toEqual(variants)
+  for (const variant of variants) {
+    const model = { ...identity, profile: "work", variant }
+    expect(modelSelection(catalog.models, model)).toEqual({ model })
+  }
+  expect(modelSelection(catalog.models, { ...identity, profile: "work", variant: "max" }).blocked).toBe(true)
 })
 
 test("Antigravity ACP variant-only models require an offered effort rather than a named profile", () => {

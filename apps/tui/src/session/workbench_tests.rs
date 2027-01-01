@@ -427,7 +427,6 @@ mod provider_selection {
     use crate::{connect, services};
 
     const ACP: &str = "Antigravity ACP";
-    const OAUTH: &str = "Antigravity OAuth";
     const CUSTOM: &str = "Custom OpenAI-compatible Endpoint";
     const IDS: &[&str] = &["openai", "anthropic", "openrouter"];
     const LOADED: &[&str] = &["OpenAI", "Anthropic", "OpenRouter", ACP, CUSTOM];
@@ -459,7 +458,7 @@ mod provider_selection {
         let integrations = vec![
             json!({"id":"openai","methods":[{"type":"oauth","id":"chatgpt","label":"ChatGPT Plus/Pro"},{"type":"key"}],"connections":[]}),
             json!({"id":"anthropic","methods":[{"type":"key"}],"connections":[]}),
-            json!({"id":"antigravity","methods":[{"type":"oauth","id":"google","label":"Google AI Ultra plan"}],"connections":[]}),
+            json!({"id":"antigravity","methods":[{"type":"oauth","id":"google","label":"Stale method"}],"connections":[]}),
             json!({"id":"openrouter","methods":[{"type":"key"}],"connections":[]}),
         ];
         let ids = ids.iter().copied().map(String::from).collect();
@@ -563,16 +562,16 @@ mod provider_selection {
     }
 
     #[test]
-    fn acp_and_oauth_remain_distinct_when_other_providers_arrive() {
+    fn acp_is_the_only_antigravity_choice_when_other_providers_arrive() {
         let mut app = open(false);
         load(&mut app, &["antigravity"]);
-        registry(&app, &[ACP, OAUTH, CUSTOM], ACP);
+        registry(&app, &[ACP, CUSTOM], ACP);
         local(&mut app, Key::Down, WIDE);
-        registry(&app, &[ACP, OAUTH, CUSTOM], OAUTH);
+        registry(&app, &[ACP, CUSTOM], CUSTOM);
         load(&mut app, &["openai", "antigravity"]);
-        registry(&app, &["OpenAI", ACP, OAUTH, CUSTOM], OAUTH);
+        registry(&app, &["OpenAI", ACP, CUSTOM], CUSTOM);
         local(&mut app, Key::Up, WIDE);
-        registry(&app, &["OpenAI", ACP, OAUTH, CUSTOM], ACP);
+        registry(&app, &["OpenAI", ACP, CUSTOM], ACP);
         load(&mut app, IDS);
         registry(&app, LOADED, ACP);
     }
@@ -594,24 +593,24 @@ mod provider_selection {
     #[test]
     fn a_disappearing_second_match_selects_the_only_remaining_service() {
         let mut app = open(false);
-        load(&mut app, &["antigravity"]);
-        type_text(&mut app, "antigravity", WIDE);
+        load(&mut app, &["openai", "openrouter"]);
+        type_text(&mut app, "open", WIDE);
         local(&mut app, Key::Down, WIDE);
-        registry(&app, &[ACP, OAUTH], OAUTH);
-        load(&mut app, IDS);
-        registry(&app, &[ACP], ACP);
+        registry(&app, &["OpenAI", "OpenRouter", CUSTOM], "OpenRouter");
+        load(&mut app, &[]);
+        registry(&app, &[CUSTOM], CUSTOM);
     }
 
     #[test]
     fn the_last_match_disappearing_leaves_no_card_or_enter_target_until_recovery() {
         let mut app = open(false);
-        load(&mut app, &["antigravity"]);
-        type_text(&mut app, "antigravity oauth", WIDE);
-        registry(&app, &[OAUTH], OAUTH);
-        load(&mut app, IDS);
+        load(&mut app, &["anthropic"]);
+        type_text(&mut app, "anthropic", WIDE);
+        registry(&app, &["Anthropic"], "Anthropic");
+        load(&mut app, &["openai"]);
         local(&mut app, Key::Enter, WIDE);
         let empty = draw(&app, WIDE);
-        at(&empty, 43, 9, "antigravity oauth");
+        at(&empty, 43, 9, "anthropic");
         at(&empty, 43, 11, "No results found");
         assert!(
             !empty
@@ -619,8 +618,8 @@ mod provider_selection {
                 .iter()
                 .any(|line| line.contains("Manage accounts"))
         );
-        load(&mut app, &["antigravity"]);
-        registry(&app, &[OAUTH], OAUTH);
+        load(&mut app, &["anthropic"]);
+        registry(&app, &["Anthropic"], "Anthropic");
     }
 }
 

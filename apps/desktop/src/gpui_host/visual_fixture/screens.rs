@@ -875,6 +875,7 @@ fn child_context(state: &mut State) {
     if let Some(companion) = &mut state.companion {
         companion.activity = Read::Ready(crate::workspace::Activity {
             children: vec![crate::workspace::Child {
+                run: None,
                 session_id: "ses_child_build".into(),
                 title: "Verify the bundle".into(),
                 status: "running".into(),

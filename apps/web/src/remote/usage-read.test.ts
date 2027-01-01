@@ -93,3 +93,13 @@ test("readSessionUsageResult classifies decode failures with safe typed codes an
     expect(badCost.failure.message).not.toContain("sk-must-not-leak")
   }
 })
+
+test("an explicit partial request retains its known subtotal without claiming a total", () => {
+  const partial = { pricedRequests: 0, unpricedRequests: 1, partialRequests: 1, known: 0, provenance: "recorded" } as const
+  expect(readUsageCost(partial)).toEqual(partial)
+  expect(readUsageCost({ ...partial, total: 0 })).toBeUndefined()
+  expect(readUsageCost({ ...partial, partialRequests: 2 })).toBeUndefined()
+  expect(readUsageCost({ ...partial, partialRequests: 0.5 })).toBeUndefined()
+  expect(readUsageCost({ ...partial, partialRequests: 0 })).toBeUndefined()
+  expect(readUsageCost({ ...partial, known: undefined, provenance: undefined })).toBeUndefined()
+})

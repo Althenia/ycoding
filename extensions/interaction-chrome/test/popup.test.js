@@ -63,7 +63,7 @@ function collectText(root) {
   return parts.join(" ").trim()
 }
 
-async function mountPopup(initial, next) {
+async function mountPopup(initial, next, options) {
   const nodes = new Map()
   const calls = []
   const intervals = []
@@ -77,6 +77,7 @@ async function mountPopup(initial, next) {
     "#scope-note",
     "#connect",
     "#forget",
+    "#allow-downloads",
     "#open-panel",
     "#feedback",
     "#active",
@@ -85,6 +86,7 @@ async function mountPopup(initial, next) {
   nodes.get("#header-status").hidden = true
   nodes.get("#connect").hidden = true
   nodes.get("#forget").hidden = true
+  nodes.get("#allow-downloads").hidden = true
   nodes.get("#open-panel").hidden = true
   nodes.get("#feedback").hidden = true
   nodes.get("#active").hidden = true
@@ -97,9 +99,16 @@ async function mountPopup(initial, next) {
     intervals.push(callback)
     return intervals.length
   }
+  const permissionRequests = []
   globalThis.chrome = {
     windows: {
       getCurrent: async () => ({ id: 7 }),
+    },
+    permissions: {
+      request: async (query) => {
+        permissionRequests.push(query)
+        return typeof options?.permissionResult === "function" ? options.permissionResult(query) : (options?.permissionResult ?? true)
+      },
     },
     runtime: {
       sendMessage: async (message) => {
@@ -122,6 +131,7 @@ async function mountPopup(initial, next) {
   return {
     nodes,
     calls,
+    permissionRequests,
     click: async (target, trusted = true) => {
       const el = typeof target === "string" ? nodes.get(target) : target
       const handler = el.listeners.get("click")
@@ -366,9 +376,55 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(code).not.toMatch(/https?:\/\//)
 
     expect(manifest.permissions).toEqual(["alarms", "debugger", "nativeMessaging", "storage", "tabs", "tabGroups"])
+    expect(manifest.optional_permissions).toEqual(["downloads"])
+    expect(manifest.permissions).not.toContain("downloads")
+    expect(manifest.permissions).not.toContain("history")
+    expect(manifest.optional_permissions).not.toContain("history")
     expect(manifest.host_permissions).toEqual(["http://127.0.0.1/*"])
     expect(manifest.content_security_policy.extension_pages).toBe(
       "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src data:; connect-src ws://127.0.0.1:*; object-src 'none'",
     )
+    expect(html).toContain('id="allow-downloads"')
+  })
+
+  test("optional downloads permission is never requested during Connect and requires an explicit trusted click", async () => {
+    const unpaired = await mountPopup(
+      [
+        { ok: true, status: "idle", authorized: false, downloadsGranted: false, active: [] },
+        { ok: true, status: "enrolling", authorized: false, downloadsGranted: false, active: [] },
+      ],
+      { ok: true, status: "enrolling" },
+    )
+    expect(unpaired.nodes.get("#allow-downloads").hidden).toBe(true)
+    await unpaired.click("#connect", true)
+    expect(unpaired.permissionRequests).toEqual([])
+
+    const granted = await mountPopup(
+      [
+        { ok: true, status: "connected", authorized: true, downloadsGranted: false, active: [] },
+        { ok: true, status: "connected", authorized: true, downloadsGranted: true, active: [] },
+      ],
+      undefined,
+      { permissionResult: true },
+    )
+    expect(granted.nodes.get("#allow-downloads").hidden).toBe(false)
+    expect(granted.nodes.get("#allow-downloads").textContent).toBe("")
+    await granted.click("#allow-downloads", false)
+    expect(granted.permissionRequests).toEqual([])
+    await granted.click("#allow-downloads", true)
+    expect(granted.permissionRequests).toEqual([{ permissions: ["downloads"] }])
+    expect(granted.nodes.get("#allow-downloads").hidden).toBe(true)
+    expect(granted.nodes.get("#feedback").textContent).toBe("")
+
+    const denied = await mountPopup(
+      { ok: true, status: "connected", authorized: true, downloadsGranted: false, active: [] },
+      undefined,
+      { permissionResult: false },
+    )
+    await denied.click("#allow-downloads", true)
+    expect(denied.permissionRequests).toEqual([{ permissions: ["downloads"] }])
+    expect(denied.nodes.get("#feedback").hidden).toBe(false)
+    expect(denied.nodes.get("#feedback").textContent).toBe("Flow downloads permission was not granted.")
+    expect(denied.nodes.get("#allow-downloads").hidden).toBe(false)
   })
 })

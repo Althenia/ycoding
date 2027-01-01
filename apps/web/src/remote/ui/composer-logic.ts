@@ -119,7 +119,9 @@ export function visibleModels(models: readonly ModelOption[]): ModelOption[] {
   }).map((option) => ({ ...option, name: modelDisplayName(models, option) }))
 }
 
-export function orderedModelOptions(models: readonly ModelOption[], recent: readonly ModelRefView[], selected: ModelRefView | undefined): (ModelOption & { readonly recentSelection?: ModelRefView })[] {
+export type ModelPickerOption = ModelOption & { readonly recentSelection?: ModelRefView }
+
+export function orderedModelOptions(models: readonly ModelOption[], recent: readonly ModelRefView[], selected: ModelRefView | undefined): ModelPickerOption[] {
   const available = visibleModels(models)
   const byKey = indexModels(available)
   const all = indexModels(models)
@@ -130,10 +132,12 @@ export function orderedModelOptions(models: readonly ModelOption[], recent: read
     const base = original.speed?.base
     const option = base === undefined ? byKey.get(modelKey(model.providerID, model.id))
       : byKey.get(modelKey(model.providerID, base)) ?? available.find((item) => item.providerID === model.providerID && item.speed?.base === base)
-    const key = option ? JSON.stringify([option.providerID, option.id, model.profile]) : ""
-    if (!option || seenRecent.has(key)) return []
+    if (!option) return []
+    const row = { ...option, recentSelection: model }
+    const key = JSON.stringify([option.providerID, option.id, profileForModel(models, selected, row)])
+    if (seenRecent.has(key)) return []
     seenRecent.add(key)
-    return [{ ...option, recentSelection: model }]
+    return [row]
   })
   const recentKeys = new Set(recentOptions.map((item) => modelKey(item.providerID, item.id)))
   const byProvider = new Map<string, ModelOption[]>()
@@ -193,11 +197,11 @@ export function switchModelSpeed(models: readonly ModelOption[], selected: Model
   return { providerID: target.providerID, id: target.id, ...(variant ? { variant } : {}), ...(profile ? { profile } : {}) }
 }
 
-export function pickModelOption(models: readonly ModelOption[], item: ModelOption & { readonly recentSelection?: ModelRefView }, current: ModelRefView | undefined, rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined): ModelRefView | undefined {
+export function pickModelOption(models: readonly ModelOption[], item: ModelPickerOption, current: ModelRefView | undefined, rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined): ModelRefView | undefined {
   const recent = item.recentSelection
   const target = recent ? models.find((model) => model.providerID === recent.providerID && model.id === recent.id) : item
   if (!target) return undefined
-  const profile = recent ? recent.profile : profileForModel(models, current, target)
+  const profile = profileForModel(models, current, item)
   const speeds = modelSpeeds(models, current)
   if (!recent && current && speeds?.base.providerID === item.providerID && speeds.base.id === item.id && current.profile === profile && !modelSelection(models, current).blocked) return current
   const currentVariant = current?.providerID === target.providerID && current.id === target.id && current.profile === profile ? current.variant : undefined
@@ -206,8 +210,15 @@ export function pickModelOption(models: readonly ModelOption[], item: ModelOptio
   return !recent && speeds && speeds.active !== "standard" ? switchModelSpeed(models, chosen, speeds.active) ?? chosen : chosen
 }
 
-export function profileForModel(models: readonly ModelOption[], current: ModelRefView | undefined, target: ModelOption) {
-  return current?.providerID === target.providerID ? current.profile : undefined
+export function profileForModel(models: readonly ModelOption[], current: ModelRefView | undefined, target: ModelPickerOption) {
+  return target.recentSelection?.profile ?? (current?.providerID === target.providerID ? current.profile : undefined)
+}
+
+export function filterModelOptions(options: ModelPickerOption[], current: ModelRefView | undefined, query: string) {
+  const term = query.trim().toLowerCase()
+  if (!term) return options
+  return options.filter(item => [item.name, item.id, item.providerName ?? item.providerID, item.providerID,
+    profileForModel(options, current, item), ...(item.profiles?.map(profile => profile.name) ?? [])].join(" ").toLowerCase().includes(term))
 }
 
 export function effortLevel(variant: string | undefined) {
@@ -374,6 +385,8 @@ export function selectedMachineName(devices: readonly Pick<RemoteDeviceInfo, "id
 export function createSelectionSlots() {
   const slots = new Map<string, { readonly start: number; readonly end: number; readonly direction: "forward" | "backward" | "none" }>()
   return {
+    clear: () => slots.clear(),
+    forget: (key: string) => { slots.delete(key) },
     park: (key: string, start: number, end: number, direction: "forward" | "backward" | "none" | null = "none") => { slots.set(key, { start, end, direction: direction ?? "none" }) },
     recall: (key: string, text: string) => {
       const slot = slots.get(key)

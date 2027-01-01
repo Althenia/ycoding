@@ -1,4 +1,5 @@
 import { redactText, redactURL } from "./redact.js"
+import { flowChunkSize, flowJobID, flowRole, flowURL, validFlowRequest, validFlowResult } from "./flow.js"
 
 const maxTargets = 64
 const maxCalls = 512
@@ -136,6 +137,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     if (leases.get(lease.id) !== lease || lease.paused === reason) return
     lease.paused = reason
     lease.target.held = reason
+    if (lease.flow) clearFlow(lease)
     if (reason === "user_takeover") for (const run of lease.runs.values()) run.abort()
     lease.refs.clear()
     lease.awaitingObservation = true
@@ -205,6 +207,116 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     const request = requests.get(input.candidateID)
     if (!request || request.sessionID !== input.sessionID || now() >= request.expiresAt) throw new ChromeFault("consent")
     return request
+  }
+
+  function flowTarget(lease) {
+    const url = flowURL(lease.target.url)
+    if (!url || lease.publicTarget.kind !== "chrome-owned" || !lease.target.owned || lease.control || lease.target.control ||
+      url.origin !== lease.publicTarget.origin || url.origin !== lease.target.origin || url.pathname !== lease.target.pathname ||
+      url.pathname !== lease.publicTarget.pathname || !lease.target.document) throw new ChromeFault("policy")
+  }
+
+  function clearFlow(lease) {
+    lease.flow.upload = undefined
+    lease.flow.proof = undefined
+    platform.clearFlow?.(lease.target)
+  }
+
+  function admitFlow(lease, request) {
+    const job = lease.flow
+    if (!job || lease.revision <= 1) throw new ChromeFault("stale")
+    if (job.id !== request.jobID) throw new ChromeFault("ownership")
+    if (request.kind === "uploadChunk" || request.kind === "uploadEnd") {
+      const upload = job.upload
+      if (!upload || upload.revision !== lease.revision || upload.transferID !== request.transferID) throw new ChromeFault("stale")
+      if (request.kind === "uploadEnd" ? upload.offset !== upload.bytes :
+        request.offset !== upload.offset || request.offset + flowChunkSize(request.data) > upload.bytes) {
+        clearFlow(lease)
+        throw new ChromeFault("invalid")
+      }
+      return
+    }
+    if (lease.awaitingObservation || job.upload) throw new ChromeFault("stale")
+    const ready = job.ready
+    if (request.kind === "prepare") {
+      if (job.submitted || job.inputs.length || job.resume !== undefined && job.resume !== !!request.resume) throw new ChromeFault("stale")
+      job.resume = !!request.resume
+      job.ready = undefined
+    } else {
+      if (!ready) throw new ChromeFault("stale")
+      if (request.project !== ready.project || request.account !== ready.account) throw new ChromeFault("ownership")
+      if (["select", "uploadStart", "stage", "submit"].includes(request.kind)) {
+        if (job.resume || job.submitted) throw new ChromeFault("stale")
+        if (request.kind === "submit") {
+          if (!job.proof || job.proof !== request.proof) throw new ChromeFault("stale")
+          job.submitted = true
+        } else if (request.kind === "stage") {
+          if (request.estimate !== ready.estimate || Object.keys(request.settings).some((key) => request.settings[key] !== ready.settings[key]) ||
+            request.inputs.length !== job.inputs.length || request.inputs.some((input, index) =>
+              Object.keys(input).some((key) => input[key] !== job.inputs[index][key]))) throw new ChromeFault("stale")
+        } else if (request.index !== job.inputs.length || flowRole(ready.settings.operation, request.index) !== request.role ||
+          request.transferID && job.transfers.has(request.transferID)) throw new ChromeFault("stale")
+      } else {
+        if (job.resume ? !request.item : !job.submitted) throw new ChromeFault("stale")
+        if (job.item && request.item && job.item !== request.item || !job.item && !job.resume && request.item) throw new ChromeFault("ownership")
+        if (request.kind === "download" && (!job.complete || request.resolution !== job.resolution || job.download || job.transfers.has(request.transferID)))
+          throw new ChromeFault("stale")
+        if (request.kind === "downloadStatus" && job.download !== request.transferID) throw new ChromeFault("stale")
+        if (request.kind === "cancel") {
+          if (job.cancelled || job.complete) throw new ChromeFault("stale")
+          job.cancelled = true
+        }
+      }
+    }
+    job.proof = undefined
+    lease.awaitingObservation = true
+    lease.verification = undefined
+    lease.refs.clear()
+  }
+
+  function settleFlow(lease, request, result) {
+    const job = lease.flow
+    if (!validFlowResult(request, result)) throw new ChromeFault("invalid")
+    if (result.state === "paused") pause(lease, result.reason)
+    if (result.state === "failed") {
+      clearFlow(lease)
+      if (request.kind === "downloadStatus") job.download = undefined
+    }
+    if (result.state === "preparing" && result.pathname) {
+      if (lease.publicTarget.pathname.includes("/project/") || result.pathname !== lease.target.pathname ||
+        lease.target.origin !== lease.publicTarget.origin || flowURL(lease.target.url)?.pathname !== result.pathname)
+        throw new ChromeFault("target_lost")
+      lease.publicTarget = { ...lease.publicTarget, pathname: result.pathname, url: lease.target.url }
+    }
+    if (result.state === "ready") {
+      job.ready = result
+      job.resolution = request.settings.resolution
+    }
+    if (result.state === "uploading") {
+      if (request.kind === "uploadStart") {
+        job.upload = { ...request, revision: lease.revision }
+        job.transfers.add(request.transferID)
+      }
+      job.upload.offset = result.offset
+    }
+    if (result.state === "uploaded") {
+      if (job.upload?.digest !== result.digest || job.upload.index !== result.index) throw new ChromeFault("invalid")
+      job.inputs.push({ index: result.index, role: job.upload.role, digest: result.digest })
+      job.upload = undefined
+    }
+    if (result.state === "selected") job.inputs.push({ index: result.index, role: "source", item: result.item })
+    if (result.state === "staged") job.proof = result.proof
+    if (result.item && result.state !== "selected") {
+      if (job.item && job.item !== result.item) throw new ChromeFault("invalid")
+      job.item = result.item
+    }
+    if (result.state === "complete") job.complete = true
+    if (result.state === "downloading") {
+      job.download = request.transferID
+      job.transfers.add(request.transferID)
+    }
+    if (result.state === "downloaded") job.download = undefined
+    return result
   }
 
   async function withLease(input, operation, whilePaused = false) {
@@ -416,23 +528,64 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     },
 
     observe: (input) => withLease(input, async (lease, fence) => {
+      if (input.flowJobID !== undefined || lease.flow) {
+        flowTarget(lease)
+        if (!flowJobID(input.flowJobID) || input.check !== undefined) throw new ChromeFault("invalid")
+        if (!lease.flow && (lease.revision !== 1 || lease.calls.size)) throw new ChromeFault("policy")
+        if (lease.flow && lease.flow.id !== input.flowJobID || [...leases.values()].some((other) =>
+          other !== lease && (other.flow?.id === input.flowJobID || other.flow && other.sessionID === lease.sessionID)))
+          throw new ChromeFault("ownership")
+        lease.flow ??= { id: input.flowJobID, transfers: new Set(), inputs: [] }
+        if (lease.flow.upload) clearFlow(lease)
+      }
       const check = observationCheck(input.check)
       if (input.check !== undefined && !check) throw new ChromeFault("invalid")
-      const observation = await platform.observe(lease.target, fence, check)
+      const observation = await platform.observe(lease.target, fence, check, input.flowJobID)
       fence()
+      if (lease.flow && lease.paused) throw new ChromeFault("paused")
       if (observation.pathname !== lease.publicTarget.pathname) {
         void close(lease, "target_lost").catch(() => {})
         throw new ChromeFault("target_lost")
       }
-      lease.refs = new Set(observation.elements.map((element) => element.id))
+      lease.refs = new Set(lease.flow ? [] : observation.elements.map((element) => element.id))
       lease.awaitingObservation = false
       const verification = lease.verification
       lease.verification = undefined
+      if (lease.flow) return { elements: [], pathname: observation.pathname, revision: ++lease.revision }
       const settled = verification && observation.postcondition?.callID === verification
         ? { postcondition: observation.postcondition.outcome === "verified" ? "verified" : "unverified" }
         : verification ? { postcondition: "unverified" } : {}
       return { elements: observation.elements, pathname: observation.pathname, ...settled, ...(observation.check ? { check: observation.check } : {}), revision: ++lease.revision }
     }),
+
+    async flow(input) {
+      const current = requireLease(input)
+      if (current.paused) return { state: "paused", reason: current.paused }
+      flowTarget(current)
+      if (!validFlowRequest(input.flow) || input.deadline !== undefined && !Number.isSafeInteger(input.deadline)) throw new ChromeFault("invalid")
+      if (input.flowJobID !== undefined && input.flowJobID !== input.flow.jobID) throw new ChromeFault("ownership")
+      if (input.pathname !== undefined && current.publicTarget.pathname !== input.pathname) throw new ChromeFault("stale")
+      const deadline = Math.min(input.deadline ?? Infinity, now() + 8000)
+      return withLease({ ...input, deadline, intent: input.intent ?? current.intent }, async (lease, fence) => {
+        if (lease.paused) return { state: "paused", reason: lease.paused }
+        admitFlow(lease, input.flow)
+        const check = () => {
+          fence()
+          if (lease.paused) throw new ChromeFault("paused")
+        }
+        try {
+          const result = await platform.flow(lease.target, input.flow, check, deadline)
+          check()
+          return settleFlow(lease, input.flow, result)
+        } catch (error) {
+          if (leases.get(lease.id) === lease && now() >= deadline) clearFlow(lease)
+          fence()
+          if (lease.paused) return { state: "paused", reason: lease.paused }
+          void close(lease, "uncertain").catch(() => {})
+          throw error instanceof ChromeFault ? error : new ChromeFault("unavailable")
+        }
+      })
+    },
 
     perform: async (input) => {
       const current = requireLease(input)
@@ -442,6 +595,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
         const action = chromeAction(input.action)
         if (!action) throw new ChromeFault("invalid")
         if (lease.awaitingObservation) throw new ChromeFault("stale")
+        if (lease.flow) throw new ChromeFault("policy")
         if (input.action.elementID !== undefined && !lease.refs.has(input.action.elementID)) throw new ChromeFault("stale")
         const verify = expectation(input.expect, input.action)
         if (verify === null) throw new ChromeFault("invalid")
@@ -493,6 +647,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
         const script = scriptRun(input)
         if (!script) throw new ChromeFault("invalid")
         if (lease.awaitingObservation) throw new ChromeFault("stale")
+        if (lease.flow) throw new ChromeFault("policy")
         if (!uuid.test(input.runID ?? "") || lease.calls.has(input.runID) || lease.calls.size >= maxCalls) throw new ChromeFault("stale")
         lease.calls.add(input.runID)
         lease.refs.clear()
@@ -551,6 +706,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
       if (!Number.isSafeInteger(input.intent) || input.intent < 1) throw new ChromeFault("invalid")
       if (input.intent <= lease.intent) return
       lease.intent = input.intent
+      if (lease.flow) clearFlow(lease)
       for (const request of requests.values()) if (request.lease === lease) clearPending(request)
     },
 
@@ -616,8 +772,14 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     activated(tabId, windowId) {
       for (const lease of leases.values()) {
         if (lease.paused) continue
-        if (lease.control ? lease.target.windowId === windowId && lease.target.tabId !== tabId : lease.target.tabId === tabId && lease.runs.size)
+        if (lease.control ? lease.target.windowId === windowId && lease.target.tabId !== tabId : lease.target.tabId === tabId && (lease.runs.size || lease.flow))
           pause(lease, "user_takeover")
+      }
+    },
+    hasActive: () => leases.size > 0,
+    revokeDownloads() {
+      for (const lease of leases.values()) {
+        if (lease.flow) clearFlow(lease)
       }
     },
     invalidate,

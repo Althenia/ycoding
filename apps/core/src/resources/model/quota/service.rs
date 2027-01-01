@@ -747,6 +747,15 @@ impl Service {
         Ok(())
     }
 
+    fn quota_accounts(&self, provider: &provider::Id) -> Result<Vec<Info>, Error> {
+        if provider.0.as_str() == Some(antigravity::PROVIDER_ID) {
+            return Ok(Vec::new());
+        }
+        self.credentials
+            .list(&provider.0)
+            .map_err(|_| Error::Storage)
+    }
+
     fn snapshots(&self, providers: &[provider::Id], now: i64) -> Result<Vec<PreparedQuota>, Error> {
         let mut providers = providers.to_vec();
         providers.sort();
@@ -755,10 +764,7 @@ impl Service {
         let observations = self.observations.lock().map_err(|_| Error::Worker)?;
         let mut result = Vec::new();
         for provider in &providers {
-            let saved = self
-                .credentials
-                .list(&provider.0)
-                .map_err(|_| Error::Storage)?;
+            let saved = self.quota_accounts(provider)?;
             let selected = if saved.len() > 1 {
                 let mut selected = saved.iter().collect::<Vec<_>>();
                 selected.sort_by(|a, b| a.label().cmp(b.label()));
@@ -1468,9 +1474,7 @@ impl Service {
                             let current = snapshots.iter().position(|current| {
                                 current.snapshot.provider_id == auxiliary.0.provider_id
                                     && current.snapshot.profile == auxiliary.0.profile
-                                    && (current.account.is_none()
-                                        || auxiliary.0.provider_id.0.as_str()
-                                            == Some(antigravity::PROVIDER_ID))
+                                    && current.account.is_none()
                             });
                             match current {
                                 None => snapshots.push(PreparedQuota::new(
@@ -1570,10 +1574,7 @@ impl Service {
             let location = self.forecast_snapshot(&snapshots, true, now, location_rates)?;
             let mut primary = BTreeMap::new();
             for provider in providers {
-                let saved = self
-                    .credentials
-                    .list(&provider.0)
-                    .map_err(|_| Error::Storage)?;
+                let saved = self.quota_accounts(provider)?;
                 let selected = saved
                     .iter()
                     .rev()
@@ -1734,7 +1735,7 @@ impl Service {
         scoped.antigravity = scoped
             .antigravity
             .take()
-            .filter(|source| catalog.antigravity_route().uses_cli() && source.permitted(catalog));
+            .filter(|source| source.permitted(catalog));
         scoped
     }
     pub fn with_store(mut self, store: ycoding_store::Client) -> Self {
@@ -2149,7 +2150,7 @@ impl Service {
         now: i64,
     ) -> (Snapshot, Option<LosslessString>) {
         let label = label(&provider);
-        let saved = match self.credentials.list(&provider.0) {
+        let saved = match self.quota_accounts(&provider) {
             Ok(saved) => saved,
             Err(_) => {
                 return (
@@ -2321,7 +2322,7 @@ impl Service {
             ),
         };
         if provider.0 == "anthropic".into() || provider.0 == "openai".into() && selected.secret().domain().is_ok_and(|value| matches!(value,credential::Value::OAuth(oauth) if ["chatgpt-browser","chatgpt-headless"].iter().any(|method| oauth.method_id.as_lossless() == &(*method).into()))) { snapshot.source = "provider_internal_api".into(); snapshot.stability = "best_effort".into(); }
-        let current = self.credentials.list(&provider.0);
+        let current = self.quota_accounts(&provider);
         let current = match current {
             Ok(current) => current,
             Err(_) => {
@@ -2426,7 +2427,7 @@ impl Service {
             if self.antigravity.is_some() && provider == antigravity_id {
                 continue;
             }
-            let saved = match self.credentials.list(&provider.0) {
+            let saved = match self.quota_accounts(&provider) {
                 Ok(saved) => saved,
                 Err(_) => {
                     targets.push((provider, None));
@@ -2679,7 +2680,7 @@ impl Service {
         credential_id: Option<&LosslessString>,
         now: i64,
     ) -> Option<u64> {
-        let saved = self.credentials.list(&provider.0).ok()?;
+        let saved = self.quota_accounts(provider).ok()?;
         let selected = credential_id
             .and_then(|id| saved.iter().find(|c| c.id() == id))
             .or_else(|| {
@@ -2700,8 +2701,7 @@ impl Service {
     fn with_next_check(&self, quota: PreparedQuota, now: NonNegativeInt) -> Snapshot {
         let started = (self.clock)();
         let saved = self
-            .credentials
-            .list(&quota.snapshot.provider_id.0)
+            .quota_accounts(&quota.snapshot.provider_id)
             .unwrap_or_default();
         let wait = self
             .checks
@@ -2817,8 +2817,7 @@ impl Service {
                         source.is_none()
                             && available.contains(provider)
                             && self
-                                .credentials
-                                .list(&provider.0)
+                                .quota_accounts(provider)
                                 .is_ok_and(|saved| saved.len() > 1)
                     })
                     .filter_map(|(_, evidence)| {
@@ -3122,10 +3121,7 @@ impl Service {
         }
         let key = (observation.provider_id.clone(), profile_source.clone());
         let profile = if let Some(source) = &profile_source {
-            let saved = self
-                .credentials
-                .list(&observation.provider_id.0)
-                .map_err(|_| Error::Storage)?;
+            let saved = self.quota_accounts(&observation.provider_id)?;
             let Some(account) = saved
                 .iter()
                 .find(|credential| super::super::account_identity(credential) == *source)
@@ -3985,6 +3981,44 @@ mod pure_read_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use ycoding_schema::{DomainDecode, parse_json};
     use ycoding_store::{Metadata, Options, Store, native};
+
+    #[compio::test]
+    async fn antigravity_quota_never_binds_to_old_oauth_profiles() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([77; 16], 1),
+        )
+        .unwrap();
+        let credentials = crate::resources::credential::Service::new(store.client());
+        let provider = provider::Id(antigravity::PROVIDER_ID.into());
+        let service = Service::new(credentials.clone(), Endpoints::default()).unwrap();
+        for profile in ["first", "second"] {
+            let secret = ycoding_store::resources::Secret::new(
+                parse_json(r#"{"type":"oauth","methodID":"google","access":"synthetic","refresh":"synthetic","expires":9000000}"#).unwrap(),
+            )
+            .unwrap();
+            credentials
+                .create(
+                    profile.into(),
+                    provider.0.clone(),
+                    Some(profile.into()),
+                    secret,
+                    1,
+                )
+                .await
+                .unwrap();
+            let prepared = service
+                .snapshots(std::slice::from_ref(&provider), 1)
+                .unwrap();
+            assert_eq!(prepared.len(), 1);
+            assert!(prepared[0].account.is_none());
+            assert!(prepared[0].snapshot.profile.is_none());
+        }
+        service.shutdown().await.unwrap();
+        credentials.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
 
     #[compio::test]
     async fn cold_quota_lookup_preserves_a_local_refusal_only_for_its_location_and_current_account()

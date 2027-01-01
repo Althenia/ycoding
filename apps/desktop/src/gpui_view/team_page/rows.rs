@@ -450,7 +450,7 @@ impl Rows<'_> {
         if let Some(group) = project {
             path.insert(0, group.name.clone());
         }
-        let target = Target::Subagent(child.session_id.clone());
+        let target = Target::Subagent(child.session_id.clone(), child.run);
         let stop = self
             .revision
             .filter(|rev| {

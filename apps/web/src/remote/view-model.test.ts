@@ -27,8 +27,8 @@ import {
   providerProfileMethod,
   providerProfileRefreshVisible,
   providerProfileView,
-  attachConfirmationValid,
-  detachConfirmationValid,
+  attachTargetValid,
+  detachTargetValid,
   dotSteerReceipt,
   assistantCopyText,
   dotsConnectionView,
@@ -141,10 +141,10 @@ describe("Dots connection display", () => {
     expect(blocked({ error: "Read failed" })).toMatchObject({ canChange: false, canAttach: false })
     expect(blocked({ online: false })).toMatchObject({ canChange: false, canAttach: false })
   })
-  test("an attach confirmation survives refreshes and is invalidated only by a settled change of target, access, connectivity or read", () => {
+  test("an attach target survives refreshes and is invalidated only by a settled change of target, access, connectivity or read", () => {
     const target = { dotID: "dot-a", threadID: "thread-a", environmentID: "env-a", revision: "a".repeat(64) }
     const detached = { ...status, computer: { state: "detached" as const, target } }
-    const valid = (override: Partial<Parameters<typeof attachConfirmationValid>[0]> = {}) => attachConfirmationValid({ status: detached, online: true, target, ...override })
+    const valid = (override: Partial<Parameters<typeof attachTargetValid>[0]> = {}) => attachTargetValid({ status: detached, online: true, target, ...override })
     expect(valid()).toBe(true)
     expect(valid({ status: { ...detached, computer: { state: "detached", target: { ...target } } } })).toBe(true)
     expect(valid({ status: { ...detached, computer: { state: "detached", target: { ...target, revision: "b".repeat(64) } } } })).toBe(false)
@@ -154,7 +154,7 @@ describe("Dots connection display", () => {
     expect(valid({ status: undefined })).toBe(false)
     expect(valid({ online: false })).toBe(false)
     expect(valid({ error: "Read failed" })).toBe(false)
-    expect(attachConfirmationValid({ status: { ...status, computer: { state: "detached" } }, online: true })).toBe(true)
+    expect(attachTargetValid({ status: { ...status, computer: { state: "detached" } }, online: true })).toBe(true)
   })
   test("shows this computer's executor only while access is on", () => {
     const view = (computer: { state: "attached" | "detached" | "unavailable"; message?: string } | undefined, enabled = true) =>
@@ -172,9 +172,9 @@ describe("Dots connection display", () => {
     const view = (state: "attached" | "detached" | "unavailable", override: { readonly online?: boolean; readonly loading?: boolean; readonly pending?: boolean; readonly error?: string } = {}, enabled = true) =>
       dotsConnectionView({ ...input, ...override, status: { ...status, access: { enabled, revision: 3 }, computer: { state } } })
     expect(view("detached")).toMatchObject({ canAttach: true, attachAction: "Use this computer for Dots tasks" })
-    expect(view("detached").attachConfirmation).toContain("stay connected")
-    expect(view("detached").attachConfirmation).toContain("Other computers")
-    expect(view("detached").attachConfirmation).toContain("ChatGPT")
+    expect(view("detached").attachScope).toContain("stay connected")
+    expect(view("detached").attachScope).toContain("Other computers")
+    expect(view("detached").attachScope).toContain("ChatGPT")
     expect(view("attached").canAttach).toBe(false)
     expect(view("unavailable").canAttach).toBe(false)
     expect(view("detached", {}, false).canAttach).toBe(false)
@@ -914,7 +914,7 @@ describe("Dots computer detachment view", () => {
     const view = (state: "attached" | "detached" | "unavailable" | "removed", override: { readonly online?: boolean; readonly loading?: boolean; readonly pending?: boolean; readonly error?: string } = {}, enabled = true) =>
       dotsConnectionView({ ...input, status: status(state, enabled), ...override })
     expect(view("attached")).toMatchObject({ canDetach: true, detachAction: "Detach this computer from Dots tasks" })
-    expect(view("attached").detachConfirmation).toContain("stop running Dots tasks")
+    expect(view("attached").detachScope).toContain("stop running Dots tasks")
     for (const state of ["detached", "unavailable", "removed"] as const) expect(view(state).canDetach).toBe(false)
     expect(view("attached", {}, false).canDetach).toBe(false)
     for (const override of [{ online: false }, { loading: true }, { pending: true }, { error: "Read failed" }] as const) expect(view("attached", override).canDetach).toBe(false)
@@ -923,11 +923,11 @@ describe("Dots computer detachment view", () => {
   test("a detach confirmation is valid only for the exact attached target", () => {
     const target = { dotID: "dot-a", threadID: "thread-a", environmentID: "env-a", revision: "a".repeat(64) }
     const attached = { ...status("attached"), computer: { state: "attached", target } } as const
-    expect(detachConfirmationValid({ status: attached, online: true, target })).toBe(true)
-    expect(detachConfirmationValid({ status: attached, online: true, target: { ...target, revision: "b".repeat(64) } })).toBe(false)
-    expect(detachConfirmationValid({ status: status("detached"), online: true })).toBe(false)
-    expect(detachConfirmationValid({ status: attached, online: false, target })).toBe(false)
-    expect(detachConfirmationValid({ status: attached, online: true, error: "Read failed", target })).toBe(false)
+    expect(detachTargetValid({ status: attached, online: true, target })).toBe(true)
+    expect(detachTargetValid({ status: attached, online: true, target: { ...target, revision: "b".repeat(64) } })).toBe(false)
+    expect(detachTargetValid({ status: status("detached"), online: true })).toBe(false)
+    expect(detachTargetValid({ status: attached, online: false, target })).toBe(false)
+    expect(detachTargetValid({ status: attached, online: true, error: "Read failed", target })).toBe(false)
   })
   test("labels the removed state and shows readiness, task usability and the Dot environment only when reported", () => {
     const view = (computer: NonNullable<Parameters<typeof dotsConnectionView>[0]["status"]>["computer"]) => dotsConnectionView({ ...input, status: { ...status("attached"), computer } })

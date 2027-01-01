@@ -294,7 +294,7 @@ async fn upgrade(config: &VoiceConfig, credential: Credential) -> Result<Socket,
         })
         .map_err(|_| VoiceError::Authentication)?;
     *request.headers_mut() = headers;
-    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(MAX_WIRE_BYTES))
         .max_frame_size(Some(MAX_WIRE_BYTES))

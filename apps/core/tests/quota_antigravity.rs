@@ -11,7 +11,7 @@ use ycoding_core::{
         credential,
         model::quota::{Endpoints, Service},
     },
-    tools::builtin::antigravity::{CatalogSource, Route},
+    tools::builtin::antigravity::CatalogSource,
 };
 use ycoding_schema::{DomainDecode, location, parse_json, provider, schema::NonNegativeInt};
 use ycoding_store::{Metadata, Options, Store, native};
@@ -227,16 +227,16 @@ async fn failed_refresh_keeps_last_good_snapshot_as_stale() {
 }
 
 #[compio::test]
-async fn oauth_route_and_denied_policy_never_spawn_the_cli() {
+async fn disabled_and_denied_providers_never_spawn_the_cli() {
     let fixture = Fixture::new();
     fixture.agy(&format!("printf '%s' '{REPORT}'"));
     let store = store();
     let service = service(&store, fixture.source());
-    let mut oauth = Catalog::default();
-    oauth.set_antigravity_route(Route::OAuth);
+    let mut disabled = Catalog::new(Vec::new());
+    disabled.set_disabled(&antigravity(), true);
     let mut denied = Catalog::default();
     denied.set_denied(antigravity(), true);
-    for catalog in [oauth, denied] {
+    for catalog in [disabled, denied] {
         let snapshot = service
             .for_catalog(&catalog)
             .list(&[antigravity()], true, 100)

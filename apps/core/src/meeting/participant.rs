@@ -453,6 +453,10 @@ impl Coordinator {
         &self.runtime
     }
 
+    pub fn yecho(&self) -> Option<&Arc<super::yecho::YechoHost>> {
+        self.runtime.yecho()
+    }
+
     pub fn ended(snapshot: &Snapshot) -> bool {
         snapshot.terminal()
     }
@@ -565,6 +569,13 @@ impl Coordinator {
         .await
         .map_err(|_| CLOSED)??;
         let database = self.runtime.database();
+        if self
+            .runtime
+            .yecho()
+            .is_some_and(|yecho| yecho.pending_room().is_some())
+        {
+            return Err(OUTSTANDING);
+        }
         if let Some((key, attempt)) = database
             .write(records::pending_participant)
             .await
@@ -829,6 +840,22 @@ impl Coordinator {
                 .update_meeting(id, Some("stopped"), Change::Keep, Change::Keep)
                 .await
                 .map_err(|_| STORE)?;
+        }
+        if matches!(
+            action,
+            Control::EnableSpeaking(true) | Control::Speak { .. }
+        ) && self.runtime.yecho().is_some_and(|yecho| {
+            let snap = yecho.snapshot();
+            snap.call_id.is_some()
+                && (snap.mode == yecho_sdk::Mode::Copilot
+                    || snap
+                        .profile
+                        .as_ref()
+                        .is_some_and(|p| p.model == "gemini-4-live-translate"))
+        }) {
+            return Err(Error::Conflict(
+                "Public speaking is disabled during a private YEcho Copilot or Live Translate call",
+            ));
         }
         lock(&state).control(request, action)
     }

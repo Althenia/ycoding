@@ -3,6 +3,7 @@ import { answerProse } from "./intelligent/answer"
 import { formatPartDuration, toolElapsed, toolTone, type AssistantPart, type RemoteMessageView } from "../projection"
 import { liveControlNotice } from "../live-control"
 import { toolDisplayName } from "../presentation/tool-display"
+import { mediaLabels } from "../presentation/media-results"
 import { attachedUnitTasks, type BoardChanges, type BoardGate, type BoardTask } from "./board-model"
 import { isProcessPart, type PromptUnit } from "./prompt-units"
 
@@ -110,6 +111,8 @@ function shellAction(command?: string) {
 }
 
 function toolAction(part: ToolPart) {
+  const media = mediaLabels(part)
+  if (media.length) return media.join(" · ")
   switch (part.name.toLowerCase()) {
     case "bash":
     case "shell": return shellAction(field(part, "command") ?? field(part, "commandPreview"))
@@ -147,8 +150,9 @@ function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[],
     }
     if (message.kind !== "assistant") return artifacts
     const replyState = message.error !== undefined ? "failed" : running && message.completed === undefined ? "running" : "done"
+    const label = message.shortened ? "Shortened reply" : message.agent ?? "Reply"
     const parts = message.parts.flatMap((part): readonly Raw[] => {
-      if (part.kind === "text") return part.text.trim() === "" ? [] : [{ id: `reply:${message.id}:${part.ordinal}`, kind: "reply", label: message.agent ?? "Reply", summary: firstLine(answerProse(part.text)), state: replyState, messageID: message.id, ...(message.completed === undefined ? {} : { time: message.completed }), ...(part.text.includes("```ycoding-ui") ? { answer: { ordinal: part.ordinal, text: part.text } } : {}) }]
+      if (part.kind === "text") return part.text.trim() === "" ? [] : [{ id: `reply:${message.id}:${part.ordinal}`, kind: "reply", label, summary: firstLine(answerProse(part.text)), state: replyState, messageID: message.id, ...(message.completed === undefined ? {} : { time: message.completed }), ...(!message.shortened && part.text.includes("```ycoding-ui") ? { answer: { ordinal: part.ordinal, text: part.text } } : {}) }]
       if (part.kind !== "tool" || isProcessPart(part)) return []
       const child = childOf(part)
       if (child === undefined) {
@@ -168,8 +172,9 @@ function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[],
       const settled = state === "done" || state === "failed"
       return settled ? [fork, { id: `merge:${part.callID}`, kind: "merge", label: state === "failed" ? `${agent} failed` : `${agent} returned`, ...(description === undefined ? {} : { summary: description }), state, messageID: message.id, sessionID: child, child, ...(part.completed === undefined ? {} : { time: part.completed }) }] : [fork]
     })
-    if (message.error !== undefined && !parts.some(part => part.kind === "reply")) {
-      parts.push({ id: `reply:${message.id}:error`, kind: "reply", label: message.agent ?? "Reply", summary: "Response failed", state: "failed", messageID: message.id, time: message.completed })
+    if ((message.error !== undefined || message.shortened) && !parts.some(part => part.kind === "reply")) {
+      const failed = message.error !== undefined
+      parts.push({ id: `reply:${message.id}:${failed ? "error" : "preview"}`, kind: "reply", label, summary: failed ? "Response failed" : "Read the whole message in Focus.", state: replyState, messageID: message.id, time: message.completed })
     }
     return [...parts, ...artifacts]
   })

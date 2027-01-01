@@ -97,6 +97,23 @@ async function accountHarness(options: {
 }
 
 describe("remote account lifecycle", () => {
+  test("an unreachable relay never confirms sign-out, even on duplicate input", async () => {
+    const store = createRemoteStore({
+      http: createRemoteHttp({ baseURL: "http://127.0.0.1:65536" }),
+      createTransport: () => { throw new Error("No connected device") },
+    })
+    try {
+      const results = await Promise.all([store.logout(), store.logout()])
+      expect(store.state().connection.kind).toBe("error")
+      expect(store.state().notice).toContain("Sign-out was not confirmed")
+      expect(store.state().owner).toBeUndefined()
+      expect(store.state().devices).toHaveLength(0)
+      expect(results).toEqual([expect.objectContaining({ ok: false, kind: "network" }), expect.objectContaining({ ok: false })])
+    } finally {
+      store.dispose()
+    }
+  })
+
   test("never reports a signed-out browser before the account read settles", async () => {
     const gate = deferred()
     const test = await accountHarness({ gate: (call) => (call === 1 ? gate.promise : undefined) })
@@ -144,7 +161,7 @@ describe("remote account lifecycle", () => {
       await h.store.load()
       expect(h.store.state().owner?.id).not.toBe("user_3")
       signingOut.resolve()
-      await logout
+      expect(await logout).toEqual({ ok: true, value: undefined })
       expect(h.store.state().owner).toBeUndefined()
     } finally { signingOut.resolve(); await h.stop() }
   })

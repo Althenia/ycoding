@@ -825,6 +825,57 @@ test("opening a saved Session loads paged Recall and lifecycle rows without repl
   }
 })
 
+for (const mode of ["tracks", "legacy"] as const) test(`Recall v1 and v2 survive live delivery, repeated history and reconnection on ${mode}`, async () => {
+  const sessionID = "ses_a"
+  const scores = { bm25: 0, semantic: 0.9, rrf: 0.01, rank: 0, bm25Rank: 6, semanticRank: 1, exactRank: 5,
+    startByte: 0, endByte: 7, chunk: "de".repeat(32), digest: "40".repeat(32), decision: "fused" } as const
+  const receipt = (seq: number, version: 1 | 2) => ({
+    type: "session.recall.recorded", id: `evt_${seq}`, sourceEpoch: "epoch_1", created: seq,
+    durable: { aggregateID: sessionID, seq, version },
+    data: { sessionID, key: `key_${seq}`, trigger: "prompt", methods: ["bm25", "semantic", "rrf"], outcome: "injected", elapsedMs: 2, injectedTokens: 7,
+      items: [{ kind: "memory", id: `evidence/${seq}`, stage: "injected", method: "rrf", reason: "matched", source: { id: "memory:repository", revision: "1" },
+        scores: version === 2 ? scores : { bm25: 3, rank: 0 } }] },
+  })
+  const history = [receipt(1, 1), receipt(2, 2)]
+  const h = await harness({
+    mode, sessions: [sessionID, "ses_b"],
+    snapshot: id => ({ sourceEpoch: "epoch_1", session: { id }, messages: [], watermark: { seq: history.length } }),
+    handler: request => request.operation === "session.log.read" && request.input?.recall === true
+      ? { ok: true, value: { data: request.sessionID === sessionID ? history : [] } } : "default",
+  })
+  const view = () => h.store.state().view
+  const check = () => {
+    expect(view()?.messages.map(message => message.id)).toEqual(history.map(event => event.id))
+    expect(view()?.recall?.entries.map(entry => entry.items[0]?.scores)).toEqual(history.map(event => event.data.items[0]!.scores))
+  }
+  try {
+    await h.store.load()
+    await h.runUntil(() => h.store.state().sessions.length === 2)
+    await h.store.selectSession(sessionID)
+    await h.runUntil(() => view()?.recall?.whole === true)
+    check()
+    for (const version of [2, 1] as const) {
+      const event = receipt(history.length + 1, version)
+      history.push(event)
+      h.relay.pushEvent(sessionID, event)
+      await h.runUntil(() => view()?.watermark === event.durable.seq)
+      check()
+    }
+    const reads = () => h.relay.requests.filter(request => request.operation === "session.log.read" && request.input?.recall === true).length
+    const initial = reads()
+    h.relay.dropConnections(1012, "restart")
+    await h.runUntil(() => reads() > initial && view()?.recall?.whole === true, 500)
+    check()
+    await h.store.selectSession("ses_b")
+    await h.runUntil(() => view()?.id === "ses_b" && view()?.recall?.whole === true)
+    expect(view()?.recall?.entries).toEqual([])
+    await h.store.selectSession(sessionID)
+    await h.runUntil(() => view()?.id === sessionID && view()?.recall?.whole === true)
+    check()
+    expect(h.relay.rejectedFrames).toEqual([])
+  } finally { await h.stop() }
+})
+
 test("Recall history says when it could not be read, is read again after a reconnect and belongs to its Session", async () => {
   const receipt = {
     id: "evt_recall_1", type: "session.recall.recorded", created: 2, sourceEpoch: "epoch_1",

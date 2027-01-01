@@ -53,9 +53,7 @@ impl ContextWindow {
                 }
                 (omitted, previous.or(start).unwrap_or(0), opaque)
             }
-            "anthropic-messages" | "gemini" | "openai-chat" | "google-interactions" => {
-                (0, 0, false)
-            }
+            "anthropic-messages" | "gemini" | "openai-chat" => (0, 0, false),
             _ => return Self::default(),
         };
         let slots = request

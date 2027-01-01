@@ -43,6 +43,7 @@ const RELEASE_PAGE: &str = "https://github.com/Althenia/ycoding/releases/tag";
 const DOWNLOAD_BASE: &str = "https://github.com/Althenia/ycoding/releases/download";
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_RELEASES: usize = 20;
+const MAX_PAGES: usize = 8;
 
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub(crate) enum Error {
@@ -107,7 +108,10 @@ fn eligible(release: &Release) -> Option<&str> {
 
 fn eligible_tag(tag: &str) -> Option<&str> {
     let version = tag.strip_prefix('v')?;
-    if !crate::resources::valid_version(version) || version.contains(['-', '+']) {
+    if !crate::resources::valid_version(version)
+        || version.contains(['-', '+'])
+        || (compare_cores(version, "0.7.0").is_ge() && compare_cores(version, "0.13.0").is_lt())
+    {
         return None;
     }
     Some(version)
@@ -166,27 +170,45 @@ fn is_newer(version: &str, current: &str) -> bool {
     }
 }
 
-fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
+#[derive(Default)]
+struct Discovery {
+    best: Option<Release>,
+}
+
+impl Discovery {
+    fn read_page(&mut self, bytes: &[u8], page_size: usize) -> Result<bool, Error> {
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::InvalidMetadata);
+        }
+        let entries: Vec<Option<Release>> =
+            serde_json::from_slice(bytes).map_err(|_| Error::InvalidMetadata)?;
+        if entries.len() > page_size {
+            return Err(Error::InvalidMetadata);
+        }
+        let complete = entries.len() < page_size;
+        for release in entries.into_iter().flatten() {
+            let Some(version) = eligible(&release) else {
+                continue;
+            };
+            if let Some(best) = self.best.as_ref().and_then(eligible) {
+                match compare_cores(version, best) {
+                    Ordering::Less => continue,
+                    Ordering::Equal => return Err(Error::InvalidMetadata),
+                    Ordering::Greater => {}
+                }
+            }
+            self.best = Some(release);
+        }
+        Ok(complete)
+    }
+}
+
+fn selected(best: Option<Release>, current: &str) -> Result<DesktopUpdate, Error> {
     if !crate::resources::valid_version(current) {
         return Err(Error::InvalidCurrentVersion);
     }
-    if bytes.len() > MAX_BYTES {
-        return Err(Error::InvalidMetadata);
-    }
-    let entries: Vec<serde_json::Value> =
-        serde_json::from_slice(bytes).map_err(|_| Error::InvalidMetadata)?;
-    if entries.len() > MAX_RELEASES {
-        return Err(Error::InvalidMetadata);
-    }
-    let releases = entries
-        .into_iter()
-        .filter_map(|entry| serde_json::from_value::<Release>(entry).ok())
-        .collect::<Vec<_>>();
-    let (release, version) = releases
-        .iter()
-        .filter_map(|entry| eligible(entry).map(|version| (entry, version)))
-        .max_by(|(_, left), (_, right)| compare_cores(left, right))
-        .ok_or(Error::NoRelease)?;
+    let release = best.ok_or(Error::NoRelease)?;
+    let version = eligible(&release).ok_or(Error::InvalidMetadata)?;
 
     let notes = release.body.as_deref().unwrap_or_default().trim();
     let mut preview = notes.chars().take(600).collect::<String>();
@@ -198,11 +220,11 @@ fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
         available: is_newer(version, current),
         release_url: format!("{RELEASE_PAGE}/{}", release.tag_name),
         notes: preview,
-        desktop_artifacts_listed: release_assets(release).is_some(),
+        desktop_artifacts_listed: release_assets(&release).is_some(),
     })
 }
 
-async fn fetch_metadata() -> Result<Vec<u8>, Error> {
+async fn fetch_metadata(page: usize) -> Result<Vec<u8>, Error> {
     let mut child = Command::new("/usr/bin/curl")
         .args([
             "--disable",
@@ -211,7 +233,7 @@ async fn fetch_metadata() -> Result<Vec<u8>, Error> {
             "--silent",
             "--fail",
             "--max-time",
-            "10",
+            "6",
             "--max-filesize",
             "1048576",
             "--header",
@@ -220,7 +242,7 @@ async fn fetch_metadata() -> Result<Vec<u8>, Error> {
             "ycoding-desktop",
             "--write-out",
             "\n%{http_code}",
-            ENDPOINT,
+            &format!("{ENDPOINT}&page={page}"),
         ])
         .stdin(Stdio::null())
         .unwrap()
@@ -232,7 +254,7 @@ async fn fetch_metadata() -> Result<Vec<u8>, Error> {
         .map_err(|_| Error::Unavailable)?;
     let mut guard = crate::runtime::KillOnDrop::new(child.id());
     let stdout = child.stdout.take().ok_or(Error::Unavailable)?;
-    let timeout = crate::runtime::timeout(Duration::from_secs(12), async move {
+    let timeout = crate::runtime::timeout(Duration::from_secs(8), async move {
         // Keep a local bound even with curl versions that only check Content-Length.
         let BufResult(res, mut bytes) = stdout
             .take((MAX_BYTES + 5) as u64)
@@ -276,8 +298,18 @@ pub(crate) async fn replaced_bundle(app: &std::path::Path) -> Option<String> {
     )
 }
 
+async fn discover(current: &str) -> Result<DesktopUpdate, Error> {
+    let mut discovery = Discovery::default();
+    for page in 1..=MAX_PAGES {
+        if discovery.read_page(&fetch_metadata(page).await?, MAX_RELEASES)? {
+            return selected(discovery.best, current);
+        }
+    }
+    Err(Error::Unavailable)
+}
+
 pub(crate) async fn check(current: &str) -> Result<DesktopUpdate, Error> {
-    let update = metadata(&fetch_metadata().await?, current)?;
+    let update = discover(current).await?;
     let available = update.available.then(|| update.version.clone());
     record(record_directory(), move |directory| {
         Record::checked(directory, available.as_deref())
@@ -328,6 +360,43 @@ pub(crate) async fn recorded_install(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
+        let mut discovery = Discovery::default();
+        if !discovery.read_page(bytes, MAX_RELEASES)? {
+            return Err(Error::Unavailable);
+        }
+        selected(discovery.best, current)
+    }
+
+    #[test]
+    fn preserved_release_pages_require_complete_discovery() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../script/ycoding-releases-through-alpha6.json"
+        ))
+        .unwrap();
+        assert_eq!(rows.len(), 35);
+        let pages = rows
+            .chunks(12)
+            .map(|rows| serde_json::to_vec(rows).unwrap())
+            .collect::<Vec<_>>();
+        let select = |input: &[Vec<u8>]| {
+            let mut discovery = Discovery::default();
+            for page in input {
+                if discovery.read_page(page, 12)? {
+                    return selected(discovery.best, "0.4.1");
+                }
+            }
+            Err(Error::Unavailable)
+        };
+        assert_eq!(metadata(&pages[0], "0.4.1"), Err(Error::NoRelease));
+        assert_eq!(select(&pages).unwrap().version, "0.4.2");
+        assert_eq!(select(&pages[..1]), Err(Error::Unavailable));
+        assert_eq!(select(&pages[..2]), Err(Error::Unavailable));
+        let mut truncated = pages;
+        truncated[2].pop();
+        assert_eq!(select(&truncated), Err(Error::InvalidMetadata));
+    }
 
     fn entry(tag: &str, draft: bool, prerelease: bool, assets: &[&str]) -> Value {
         json!({

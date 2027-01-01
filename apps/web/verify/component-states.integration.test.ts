@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { decodeBoolean, decodeNumber, decodeRecord, decodeString, launchBrowser, type Page } from "./cdp"
 import { freePort } from "./free-port"
+import { idle, named, tap } from "./phone-connected-actions"
 
 const chrome = process.env.YCODING_WEB_CHROME
 if (!chrome) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
@@ -68,6 +69,27 @@ const decodePanelInfo = (value: unknown) => {
   }
 }
 
+test("component pages bind real preferences and never fabricate delivery, recovery or work", async () => {
+  const page = await open(1363, 936, "#screen/130")
+  try {
+    await until(page, `!!document.querySelector('[data-component-state="130"]')`, "buttons and feedback")
+    const panel = `document.querySelector('.component-state__body')`
+    const density = `${panel}.querySelector('[data-action="toggle-density-pref"]')`
+    expect(await page.evaluate(`${panel}.innerText`)).not.toContain("Start work")
+    const initial = await page.evaluate(`${density}.textContent`)
+    await page.evaluate(`${density}.click()`)
+    expect(await page.evaluate(`${density}.textContent`)).not.toBe(initial)
+    await page.evaluate(`${panel}.querySelector('[data-action="undo-density-pref"]').click()`)
+    expect(await page.evaluate(`${density}.textContent`)).toBe(initial)
+    for (const screen of [131, 132, 134, 135]) {
+      await page.evaluate(`location.hash = '#screen/${screen}'`)
+      await until(page, `!!document.querySelector('[data-component-state="${screen}"]')`, `live ${screen}`)
+      expect(await page.evaluate(`${panel}.querySelectorAll('[aria-label^="Example"],.component-state__examples,[aria-label="Auto-save drafts"],#component-state-volume').length`)).toBe(0)
+    }
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 45_000)
+
 test("screens 130-135 render distinct real component states inside Focus without fake demo copy or overflow", async () => {
   const page = await open(1440, 900)
   try {
@@ -113,13 +135,64 @@ test("screens 130-135 render distinct real component states inside Focus without
       expect(info.text).not.toContain("2.7M input tokens")
     }
 
-    await page.setViewport(390, 844)
+    await page.setMobileViewport(390, 844)
     await page.evaluate(`location.hash = '#screen/135'`)
-    await until(page, `document.querySelector('.component-state')?.dataset.componentState === '135'`, "phone viewport 135")
+    await until(page, `document.querySelector('.phone[data-phone-screen="motion"] .component-state')?.dataset.componentState === '135'`, "phone viewport 135")
     expect(await page.evaluate(`(() => {
       const panel = document.querySelector('.component-state')
       return panel.scrollWidth <= panel.clientWidth + 1 && document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1
     })()`, decodeBoolean)).toBe(true)
+    const collections = [
+      [130, "buttons", "Primary action,Secondary action,Destructive action,Success,Waiting,Disabled,Error"],
+      [131, "inputs", "Text field,Search,Single selection,Multi-select,Switch,Dropdown,Validation"],
+      [132, "recovery", "Initial load,Empty,Pending,Stale,Interrupted,Offline,Restored"],
+      [133, "overlays", "Command search,Decision,Confirm,Form,Context,Image"],
+      [134, "composers", "Idle,Editing,With file,Queue,Running,Failure,Draft saved"],
+      [135, "motion", "Title,Secondary,Active,Complete,Metadata,Reduced motion"],
+    ] as const
+    for (const [number, id, examples] of collections) {
+      await page.evaluate(`location.hash = '#screen/${number}'`)
+      const collection = `.phone[data-phone-screen="${id}"] .pd-reference[data-collection="${id}"]`
+      await until(page, `!!document.querySelector('${collection}') && document.querySelector('#checkBar')?.textContent.includes('${number} / 135')`, `phone component ${number}`)
+      await idle(page)
+      expect(await page.evaluate(`(() => {
+        const section = document.querySelector('${collection}')
+        const reader = section.closest('.phone__scroll')
+        return [[...section.querySelectorAll('.pd-specimen > h2')].map(el => el.textContent.trim()).join(','),
+          reader.scrollWidth - reader.clientWidth, document.querySelectorAll('.phone').length,
+          document.querySelectorAll('.app, .composer-resident, .phone-compose, dialog[open]').length,
+          section.textContent.includes('Changes stay on this page.')]
+      })()`), `scoped ${id} examples`).toEqual([examples, 0, 1, 0, true])
+      if (id === "buttons") {
+        await tap(page, named("Delete permanently", collection))
+        expect(await page.evaluate(`document.querySelector('${collection}').innerText`)).toContain("No chat was changed.")
+      }
+      if (id === "inputs") {
+        await tap(page, named("Notifications", collection))
+        expect(await page.evaluate(`document.querySelector('${collection} [role="switch"]').getAttribute('aria-checked')`)).toBe("false")
+      }
+      if (id === "recovery") {
+        await tap(page, named("Offline · Draft saved", collection))
+        expect(await page.evaluate(`!!${named("Draft restored", collection)}`)).toBe(true)
+      }
+      if (id === "overlays") {
+        const opener = named("Browse screens", collection)
+        await tap(page, opener)
+        await until(page, `!!document.querySelector('dialog[aria-label="Command search example"]:modal')`, "real example dialog")
+        await page.pressEscape()
+        await until(page, `!document.querySelector('dialog[open]') && document.activeElement === ${opener}`, "return from example sheet")
+      }
+      if (id === "composers") {
+        await tap(page, named("Send guidance", collection))
+        expect(await page.evaluate(`document.querySelector('${collection}').innerText`)).toContain("Type a message in the example first.")
+      }
+      if (id === "motion") {
+        await page.setReducedMotion(true)
+        await tap(page, named("Show details", collection))
+        await until(page, `document.querySelector('${collection}').innerText.includes('Reduced motion active')`, "system motion preference")
+      }
+    }
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
   } finally {
     await page.close()
   }

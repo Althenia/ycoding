@@ -168,6 +168,8 @@ describe("saved scenario projection", () => {
     expect(scenarioOutcome({ status: "failed", error: { code: "invalid_message", message: "scenario limit: count" } })).toBe("count")
     expect(scenarioOutcome({ status: "failed", error: { code: "invalid_message", message: "scenario limit: bytes" } })).toBe("bytes")
     expect(scenarioOutcome({ status: "failed", error: { code: "internal_error", message: "Scenario head is 3" } })).toBe("conflict")
+    expect(scenarioOutcome({ status: "failed", error: { code: "conflict", message: "Revision changed" } })).toBe("conflict")
+    expect(scenarioOutcome({ status: "failed", error: { code: "unauthorized", message: "Revision changed" } })).toBe("failed")
     expect(scenarioOutcome({ status: "unavailable", reason: "not-connected" })).toBe("offline")
     expect(scenarioOutcome({ status: "unknown", error: { code: "outcome_unknown", message: "?" } })).toBe("unknown")
   })

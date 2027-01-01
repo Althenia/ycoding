@@ -165,11 +165,32 @@ describe("meeting jump targets and truthful live state (23–27, 42, 47, 113–1
         connected
         generation={1}
         initialScreen="recap"
+        snapshot={writeWireMessage(MeetingSnapshotSchema, { ...rawListeningSnapshot, phase: "left" })}
+        notes={writeWireMessage(MeetingIntelligenceSchema, { meeting_id: "meeting_live", segments: [], findings: [], proposals: [] })}
       />
     ))
     expect(emptyIdleRecap).not.toContain("> Saved<")
     expect(emptyIdleRecap).toContain("No speech detected")
   })
+
+  for (const screen of ["recap", "empty"] as const) {
+    test(screen + " never infers an ended or silent meeting from an absent, unread or unconfirmed record", () => {
+      const desk = createMeetingWorkspace({ request: async () => { throw new Error("Unexpected request") } }, () => scope)
+      const render = (phase?: string) => renderToString(() => <MeetingSurface
+        meeting={desk} connected generation={1} initialScreen={screen}
+        snapshot={phase ? writeWireMessage(MeetingSnapshotSchema, { ...rawListeningSnapshot, phase }) : undefined}
+      />)
+      const missing = render()
+      expect(missing).toContain("No meeting selected")
+      expect(missing).not.toMatch(/MEETING ENDED|MEETING IN PROGRESS|No speech|No transcript was created|Copy summary|Rename meeting|Export|00:00/)
+      expect(missing).toContain("New meeting")
+      expect(missing).toContain("Audio sources")
+      for (const phase of ["idle", "ready", "leaving", "unreported", "interrupted"]) {
+        expect(render(phase)).not.toMatch(/MEETING ENDED|No speech detected|No transcript was created/)
+      }
+      expect(render("left")).not.toMatch(/No speech detected|No transcript was created/)
+    })
+  }
 
   test("MeetingScreenHost renders standalone full-page region (no modal dialog) without implicit capture or mutations", () => {
     const calls: string[] = []

@@ -60,7 +60,7 @@ jpeg-decoder.workspace = true
 oxc_span.workspace = true
 ring = { workspace = true, features = ["alloc"] }
 aws-lc-rs.workspace = true
-rustls = { version = "=0.23.45", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+rustls.workspace = true
 x509-cert = { version = "=0.2.5", default-features = false, features = ["builder", "hazmat"] }
 signature = { version = "=2.2.0", default-features = false }
 pem-rfc7468 = { version = "=1.0.0", default-features = false, features = ["alloc"] }
@@ -79,6 +79,7 @@ ycoding-crash = { path = "../crash" }
 ycoding-jsonc = { path = "../jsonc" }
 ycoding-schema = { path = "../schema" }
 ycoding-store = { path = "../store" }
+yecho-sdk = { path = "../../vendor/yecho-v2/apps/sdk", version = "=2.0.0", features = ["meet", "discord"] }
 
 [build-dependencies]
 cc.workspace = true
