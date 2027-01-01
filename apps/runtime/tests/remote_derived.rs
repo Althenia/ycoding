@@ -2488,6 +2488,7 @@ async fn command_auth_cancels_and_expired_oauth_attempts_cannot_be_polled() {
             })
         }),
         refresh: None,
+        revoke: None,
         label: None,
     };
     fixture.registrations.push(
@@ -2571,6 +2572,7 @@ async fn uncertain_auth_begin_keeps_its_reservation_without_replaying_provider_w
             Box::pin(async { Err(ycoding_core::resources::credential::Error::UnknownOutcome) })
         }),
         refresh: None,
+        revoke: None,
         label: None,
     };
     fixture.registrations.push(
@@ -2961,6 +2963,7 @@ async fn provider_auth_list_reports_exact_profile_kinds_statuses_and_bounded_ref
                     })
                 }),
                 refresh: None,
+                revoke: None,
                 label: None,
             };
             if let Some(message) = failure {

@@ -1,5 +1,8 @@
 use crate::{convert, dispatch::Failure};
-use ycoding_core::ycoding_schema::{DomainDecode, JsonValue, credential, integration};
+use ycoding_core::{
+    resources::auth::integration::Revocation,
+    ycoding_schema::{DomainDecode, JsonValue, credential, integration},
+};
 use ycoding_protocol::v5;
 
 pub async fn update(
@@ -41,16 +44,36 @@ pub async fn remove(
     invocation: crate::Invocation,
     request: v5::CredentialRemoveRequest,
 ) -> Result<v5::CredentialRemoveResult, Failure> {
+    let id = credential_id(&request.params.credential_id)?;
     let core = invocation.core()?;
-    core.credentials
-        .remove(
-            credential_id(&request.params.credential_id)?,
-            crate::ids::now_millis(),
-        )
-        .await
-        .map_err(credential_unavailable)?;
+    let revocation = if core.integrations.is_some() {
+        let (_, services) = crate::integration::resolve(&invocation, &request.query).await?;
+        services
+            .registry
+            .remove(id, crate::ids::now_millis())
+            .await
+            .map_err(credential_unavailable)?
+    } else {
+        core.credentials
+            .remove(id, crate::ids::now_millis())
+            .await
+            .map_err(credential_unavailable)?;
+        Revocation::NotApplicable
+    };
     core.locations.credentials_changed().await?;
-    Ok(v5::CredentialRemoveResult { data: v5::Empty {} })
+    Ok(v5::CredentialRemoveResult {
+        data: v5::CredentialRemoveResultData {
+            revocation: match revocation {
+                Revocation::NotApplicable => None,
+                Revocation::Revoked => {
+                    Some(v5::CredentialRemoveResultDataRevocation::Revoked as i32)
+                }
+                Revocation::Unconfirmed => {
+                    Some(v5::CredentialRemoveResultDataRevocation::Unconfirmed as i32)
+                }
+            },
+        },
+    })
 }
 
 pub async fn refresh(

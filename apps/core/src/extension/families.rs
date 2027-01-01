@@ -887,6 +887,7 @@ fn implementation(
         method,
         authorize: authorizer(flow.clone()),
         refresh: registration.refresh.then(|| refresher(flow.clone())),
+        revoke: None,
         label: registration.label.then(|| labeller(labels)),
     })
 }

@@ -1,6 +1,6 @@
 # Auth guide
 
-Provider sign-in: API-key login, browser OAuth with PKCE, device and code flows, enrollment, per-provider adapters (Claude Code, Antigravity), the integration registry and the local callback page. It must never expose a secret: tokens, API keys, verifiers and refresh tokens pass only into `credential::Service` as `Secret` values.
+Provider sign-in: API-key login, browser OAuth with PKCE, device and code flows, enrollment, per-provider adapters (Claude Code, Antigravity, Grok), the integration registry and the local callback page. It must never expose a secret: tokens, API keys, verifiers and refresh tokens pass only into `credential::Service` as `Secret` values.
 
 ## Owns
 
@@ -21,6 +21,7 @@ Not here: credential storage, profiles and refresh coordination (`../credential/
 | `claude.rs` | Profile directory, `Route` (`OAuth` default, `Acp`), `Keychain`, `Store`, enrollment, `managed_secret` |
 | `claude/cli.rs`, `claude/adapter.rs`, `claude/sdk.rs`, `claude/stream.rs` | CLI probe; ACP adapter; the `claude-agent` SDK route and its package ID; stream decoding |
 | `antigravity.rs` | Antigravity OAuth flow implementation |
+| `grok.rs` | Grok subscription device flow: pinned issuer discovery, polling, refresh and revocation |
 | `page.rs` | HTML for the callback result |
 
 ## Rules

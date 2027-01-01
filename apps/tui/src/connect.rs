@@ -18,6 +18,7 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("anthropic", "Anthropic"),
     ("antigravity", "Antigravity"),
     ("openrouter", "OpenRouter"),
+    ("grok", "Grok"),
 ];
 const CUSTOM: &str = "Custom OpenAI-compatible Endpoint";
 const GOOGLE: &str = "google";
@@ -1469,17 +1470,27 @@ pub(crate) fn settle(app: &mut App, response: Response) {
             }
         }
         Response::Credential(operation, message, Ok(value)) => {
-            let (variant, message) =
-                if operation == "credential.refresh" && value["data"]["status"] != "refreshed" {
-                    (
-                        Variant::Error,
-                        wire::field(&value["data"], "message")
-                            .unwrap_or("Refresh failed")
-                            .to_owned(),
-                    )
-                } else {
-                    (Variant::Success, message)
-                };
+            let (variant, message) = if operation == "credential.refresh"
+                && value["data"]["status"] != "refreshed"
+            {
+                (
+                    Variant::Error,
+                    wire::field(&value["data"], "message")
+                        .unwrap_or("Refresh failed")
+                        .to_owned(),
+                )
+            } else if operation == "credential.remove"
+                && value["data"]["revocation"] == "unconfirmed"
+            {
+                (
+                    Variant::Warning,
+                    format!(
+                        "{message} locally; the provider did not confirm that the sign-in was revoked"
+                    ),
+                )
+            } else {
+                (Variant::Success, message)
+            };
             toast(app, variant, None, message, 5000);
         }
         Response::Credential(_, _, Err(message)) => toast(app, Variant::Error, None, message, 5000),
@@ -1740,5 +1751,79 @@ mod tests {
             .unwrap();
         assert_eq!(stale.footer, "Expired");
         assert!(stale.details.is_empty());
+    }
+
+    #[test]
+    fn grok_subscription_is_listed_with_its_oauth_method() {
+        let connect = Connect {
+            ids: Some(vec!["openai".into(), "grok".into()]),
+            integrations: vec![
+                json!({"id":"openai","name":"OpenAI","methods":[{"type":"key"}],"connections":[]}),
+                json!({"id":"grok","name":"Grok","methods":[{"type":"oauth","id":"subscription","label":"Subscription (OAuth)","remote":true}],"connections":[]}),
+            ],
+            ..Connect::default()
+        };
+        let items = list_items(&services(&connect), connect.cli_connected);
+        assert_eq!(items[1].title, "Grok");
+        assert_eq!(catalog(&connect)[1]["id"], "grok");
+        assert_eq!(
+            method_items(&connect.integrations[1])[0].title,
+            "Subscription (OAuth)"
+        );
+        let text = panel(&connect, (110, 40))
+            .lines
+            .iter()
+            .map(|line| {
+                crate::terminal::cells(line, 110)
+                    .iter()
+                    .map(|(_, text)| text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Grok"), "{text}");
+    }
+
+    #[test]
+    fn removal_warns_when_the_provider_did_not_confirm_revocation() {
+        let mut app = App::new(
+            Location {
+                directory: "/sample".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_grok_removal".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        let removed = |revocation: Value| {
+            Response::Credential(
+                "credential.remove".into(),
+                "Disconnected Grok".into(),
+                Ok(json!({"data": revocation})),
+            )
+        };
+        settle(&mut app, removed(json!({"revocation": "unconfirmed"})));
+        let toast = app.actions.toast.as_ref().unwrap();
+        assert!(matches!(toast.variant, Variant::Warning));
+        assert_eq!(
+            toast.message,
+            "Disconnected Grok locally; the provider did not confirm that the sign-in was revoked"
+        );
+        let screen = crate::testing::grid(&crate::view::frame(&app, (120, 40)))
+            .rows()
+            .join("\n");
+        for shown in [
+            "! Warning",
+            "Disconnected Grok locally; the provider did not",
+            "confirm that the sign-in was revoked",
+        ] {
+            assert!(screen.contains(shown), "{shown}\n{screen}");
+        }
+        for revocation in [json!({"revocation": "revoked"}), json!({})] {
+            settle(&mut app, removed(revocation));
+            let toast = app.actions.toast.as_ref().unwrap();
+            assert!(matches!(toast.variant, Variant::Success));
+            assert_eq!(toast.message, "Disconnected Grok");
+        }
     }
 }

@@ -284,6 +284,7 @@ async fn manual_attempt_ownership_code_requirement_terminal_retention_and_expiry
                     })
                 }),
                 refresh: None,
+                revoke: None,
                 label: None,
             })
         })
@@ -465,6 +466,7 @@ async fn automatic_attempt_cancel_drops_owned_exchange_and_cannot_store_or_publi
                     })
                 }),
                 refresh: None,
+                revoke: None,
                 label: None,
             });
         })

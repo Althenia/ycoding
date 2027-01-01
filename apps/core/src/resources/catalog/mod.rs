@@ -205,6 +205,7 @@ impl Catalog {
         let mut antigravity = builtin::antigravity().expect("fixed Antigravity catalog");
         cap_context_window(&mut antigravity.models, context_window_tokens);
         catalog.providers.push(antigravity);
+        catalog.providers.push(builtin::grok());
         catalog
     }
     pub fn supports_temperature(&self, provider: &provider::Id, id: &LosslessString) -> bool {
@@ -523,7 +524,7 @@ impl Catalog {
     }
     fn package_runnable(&self, id: &provider::Id, package: &provider::Package) -> bool {
         use routing::ProviderFamily::{
-            Anthropic, Antigravity, Compatible, Google, OpenAI, OpenRouter,
+            Anthropic, Antigravity, Compatible, Google, Grok, OpenAI, OpenRouter,
         };
         if id.0.as_str() == Some("anthropic")
             && package.as_str() == Some(auth::claude::sdk::PACKAGE)
@@ -535,7 +536,8 @@ impl Catalog {
             | (Some("anthropic"), Ok(Anthropic))
             | (Some("openrouter"), Ok(OpenRouter))
             | (Some("google"), Ok(Google))
-            | (Some("antigravity"), Ok(Antigravity)) => true,
+            | (Some("antigravity"), Ok(Antigravity))
+            | (Some(auth::grok::INTEGRATION), Ok(Grok)) => true,
             (_, Ok(Compatible)) => self.compatible_endpoints.contains(id),
             _ => false,
         }

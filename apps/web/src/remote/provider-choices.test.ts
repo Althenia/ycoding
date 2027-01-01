@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { customEndpointChoice, isBuiltInProvider, providerChoices } from "@ycoding-ai/remote"
 
-const kept = ["openai", "anthropic", "antigravity", "openrouter", "google"] as const
+const kept = ["openai", "anthropic", "antigravity", "openrouter", "google", "grok"] as const
 const retired = [
   "agy",
   "alibaba",
@@ -57,11 +57,14 @@ test("provider choices exclude all 36 retired IDs and non-canonical Antigravity 
     ["openai", "OpenAI"],
     ["anthropic", "Claude"],
     ["openrouter", "OpenRouter"],
+    ["grok", "Grok"],
   ])
   expect(choices.custom.map((item) => item.id)).toEqual(["antigravity", "google", "custom-openai"])
   expect(isBuiltInProvider("openai")).toBe(true)
   expect(isBuiltInProvider("anthropic")).toBe(true)
   expect(isBuiltInProvider("openrouter")).toBe(true)
+  expect(isBuiltInProvider("grok")).toBe(true)
+  expect(isBuiltInProvider("xai")).toBe(false)
   expect(isBuiltInProvider("antigravity")).toBe(false)
   expect(isBuiltInProvider("cursor")).toBe(false)
   expect(customEndpointChoice).toEqual({

@@ -20,6 +20,7 @@ use ycoding_store::resources::Secret;
 pub mod antigravity;
 mod builtin;
 pub mod claude;
+pub mod grok;
 pub mod integration;
 pub mod page;
 
@@ -34,6 +35,7 @@ fn ensure_supported(id: &str) -> Result<(), Error> {
 pub struct Preparation {
     pub clients: std::collections::BTreeMap<String, Client>,
     pub antigravity: Option<antigravity::Client>,
+    pub grok: Option<grok::Client>,
     pub providers: Option<crate::resources::model::ProviderContext>,
 }
 impl Preparation {
@@ -56,6 +58,15 @@ impl Preparation {
             }
             return self
                 .refresh_antigravity(credentials, stored, time)
+                .await
+                .map(|value| value.secret().clone());
+        }
+        if integration == grok::INTEGRATION {
+            if !stored.needs_refresh(time)? {
+                return Ok(stored.secret().clone());
+            }
+            return self
+                .refresh_grok(credentials, stored, time)
                 .await
                 .map(|value| value.secret().clone());
         }
@@ -98,6 +109,30 @@ impl Preparation {
             .ok_or(Error::ProfileUnavailable)
     }
 
+    fn grok_client(&self) -> grok::Client {
+        self.grok.clone().unwrap_or_else(grok::Client::production)
+    }
+
+    async fn refresh_grok(
+        &self,
+        credentials: &Service,
+        stored: Info,
+        time: i64,
+    ) -> Result<Info, Error> {
+        let credential::Value::OAuth(value) = stored
+            .secret()
+            .domain()
+            .map_err(|_| Error::InvalidCredential)?
+        else {
+            return Err(Error::InvalidCredential);
+        };
+        let client = self.grok_client();
+        credentials
+            .refresh(stored, time, async move { client.refresh(value).await })
+            .await?
+            .ok_or(Error::ProfileUnavailable)
+    }
+
     pub async fn refresh_rejected(
         &self,
         credentials: &Service,
@@ -121,6 +156,12 @@ impl Preparation {
         if integration == "antigravity" {
             return self
                 .refresh_antigravity(credentials, stored, time)
+                .await
+                .map(|_| ());
+        }
+        if integration == grok::INTEGRATION {
+            return self
+                .refresh_grok(credentials, stored, time)
                 .await
                 .map(|_| ());
         }

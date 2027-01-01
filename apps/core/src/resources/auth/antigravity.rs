@@ -86,6 +86,7 @@ pub fn register(draft: &mut Draft, environment: &BTreeMap<String, String>) -> Re
             let client = refresh.clone();
             Box::pin(async move { client.refresh(value).await })
         })),
+        revoke: None,
         label: None,
     });
     Ok(())

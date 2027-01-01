@@ -71,10 +71,12 @@ impl Preparation {
                         refresh.refresh("openai", value, now()?).await
                     })
                 })),
+                revoke: None,
                 label: None,
             });
         }
         super::antigravity::register(draft, environment)?;
+        super::grok::register(draft, self.grok_client())?;
         if let Some(claude) = claude {
             let executable = environment
                 .get("YCODING_CLAUDE_EXECUTABLE")

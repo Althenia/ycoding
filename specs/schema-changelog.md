@@ -2,6 +2,10 @@
 
 Status: **Historical pre-release compatibility ledger.** Older entries retain the names and behavior that were accurate when written; current contracts live in Protocol, Schema, Core, and the indexed specifications.
 
+## 2027-01-01: Revocation outcome on credential removal
+
+- `credential_remove_Result.data` changes from `Empty` to `credential_remove_Result_data` with optional `revocation` (tag 1, `credential_remove_Result_data_revocation`: `revoked` 1, `unconfirmed` 2). Both encode identically when the field is absent, so older peers decode new results and new clients read older results as no revocation. Regenerate the TypeScript bindings and handshake vectors from Protocol.
+
 ## 2026-12-24: Retry target on recent incidents
 
 - `ModelIncident_Item.retry` (tag 11, `sessionID`, `requestID`) is optional. `incident.recent` sets it only on a `guardrail-escalated` item whose guardrail request is still pending at read time. A client that does not read it sees the list as before, and an older runtime never sends it.

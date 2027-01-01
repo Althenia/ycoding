@@ -1246,6 +1246,7 @@ fn registration(
                 })
             }),
             refresh: None,
+            revoke: None,
             label: None,
         });
     }).map_err(|_| Error::Storage)?;

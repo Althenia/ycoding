@@ -218,7 +218,10 @@ impl AccountCatalog {
         let mut incomplete = false;
         for selected in &saved {
             let integration = selected.integration_id().as_str().unwrap_or("");
-            if !matches!(integration, "openai" | "anthropic") {
+            if !matches!(
+                integration,
+                "openai" | "anthropic" | auth::grok::INTEGRATION
+            ) {
                 continue;
             }
             if !catalog.provider_permitted(&provider::Id(integration.into())) {
@@ -346,14 +349,11 @@ impl AccountCatalog {
                 Err(_) => Err(models_dev::Error::Request),
             };
             match loaded {
-                Ok(providers) if credentials.current_account(selected).is_ok() => {
+                Ok(entries) if credentials.current_account(selected).is_ok() => {
                     next.push(Inventory {
                         selected: selected.clone(),
                         anthropic_route: route_tag,
-                        entries: providers
-                            .into_iter()
-                            .map(InventoryEntry::Provider)
-                            .collect(),
+                        entries,
                     })
                 }
                 _ => {
@@ -491,7 +491,7 @@ impl AccountCatalog {
         baseline: &Catalog,
         selected: &credential::Info,
         value: &ycoding_schema::credential::Value,
-    ) -> Result<Vec<ProviderRecord>, models_dev::Error> {
+    ) -> Result<Vec<InventoryEntry>, models_dev::Error> {
         let integration = selected
             .integration_id()
             .as_str()
@@ -505,6 +505,12 @@ impl AccountCatalog {
             }
         };
         let token = token.ok_or(models_dev::Error::Request)?;
+        if integration == auth::grok::INTEGRATION {
+            return Ok(vec![InventoryEntry::AccountOnly {
+                provider: provider::Id(integration.into()),
+                models: self.grok_models(token).await?,
+            }]);
+        }
         let Some(mut record) = baseline
             .providers
             .iter()
@@ -514,7 +520,7 @@ impl AccountCatalog {
             return Ok(Vec::new());
         };
         if integration == "anthropic" {
-            return Ok(vec![record]);
+            return Ok(vec![InventoryEntry::Provider(record)]);
         }
         record.models = record
             .models
@@ -618,7 +624,87 @@ impl AccountCatalog {
                 }
             }
         }
-        Ok(vec![record])
+        Ok(vec![InventoryEntry::Provider(record)])
+    }
+    async fn grok_models(&self, token: &str) -> Result<Vec<model::Info>, models_dev::Error> {
+        let base = self
+            .endpoints
+            .get(auth::grok::INTEGRATION)
+            .map(String::as_str)
+            .unwrap_or(ycoding_ai::grok::BASE_URL)
+            .trim_end_matches('/');
+        let get = |path: &'static str| async move {
+            crate::exec::timeout(std::time::Duration::from_secs(10), async {
+                json(
+                    self.http
+                        .get(format!("{base}/{path}"))
+                        .map_err(|_| models_dev::Error::Request)?
+                        .bearer_auth(token)
+                        .map_err(|_| models_dev::Error::Request)?
+                        .header("Accept", "application/json")
+                        .map_err(|_| models_dev::Error::Request)?
+                        .header(
+                            "User-Agent",
+                            format!("ycoding/{}", env!("CARGO_PKG_VERSION")),
+                        )
+                        .map_err(|_| models_dev::Error::Request)?
+                        .send()
+                        .await
+                        .map_err(|_| models_dev::Error::Request)?,
+                )
+                .await
+            })
+            .await
+            .map_err(|_| models_dev::Error::Request)?
+        };
+        let listed = get("models").await?;
+        let described = get("language-models").await?;
+        let (Some(JsonValue::Array(listed)), Some(JsonValue::Array(described))) =
+            (field(&listed, "data"), field(&described, "models"))
+        else {
+            return Err(models_dev::Error::InvalidSource);
+        };
+        let strings = |row: &JsonValue, name: &str| -> Vec<String> {
+            match field(row, name) {
+                Some(JsonValue::Array(values)) => {
+                    values.iter().filter_map(text).map(str::to_owned).collect()
+                }
+                _ => Vec::new(),
+            }
+        };
+        let provider = provider::Id(auth::grok::INTEGRATION.into());
+        let mut models = Vec::new();
+        for id in listed
+            .iter()
+            .filter_map(|row| field(row, "id").and_then(text))
+        {
+            let Some(row) = described.iter().find(|row| {
+                field(row, "id").and_then(text) == Some(id)
+                    || strings(row, "aliases").iter().any(|alias| alias == id)
+            }) else {
+                continue;
+            };
+            if !strings(row, "output_modalities")
+                .iter()
+                .any(|kind| kind == "text")
+                || models
+                    .iter()
+                    .any(|model: &model::Info| model.id.as_str() == Some(id))
+            {
+                continue;
+            }
+            let mut model = super::empty_model(provider.clone(), id.into())?;
+            model.package = Some(ycoding_ai::grok::PACKAGE.into());
+            model.capabilities.tools = true;
+            model.capabilities.input = strings(row, "input_modalities")
+                .into_iter()
+                .filter(|kind| matches!(kind.as_str(), "text" | "image"))
+                .map(Into::into)
+                .collect();
+            model.capabilities.output.push("text".into());
+            models.push(model);
+        }
+        Ok(models)
     }
 }
 fn persistent_effort(model: &mut model::Info, row: &JsonValue) {

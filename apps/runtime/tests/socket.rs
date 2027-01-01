@@ -768,7 +768,10 @@ async fn credential_mutations_use_the_global_store_without_disclosing_secrets() 
             },
         )
         .await;
-        assert_eq!(removed.data, v5::Empty {});
+        assert_eq!(
+            removed.data,
+            v5::CredentialRemoveResultData { revocation: None }
+        );
         assert!(core.credentials.get(&id.into()).unwrap().is_none());
         server.shutdown().await.unwrap();
     })

@@ -16,8 +16,14 @@ pub use route::{
     ClaudeHost, from_catalog_model, from_catalog_model_with_claude,
     from_catalog_model_with_claude_context,
 };
-pub(crate) const BUILTIN_PROVIDER_IDS: [&str; 5] =
-    ["openai", "anthropic", "antigravity", "openrouter", "google"];
+pub(crate) const BUILTIN_PROVIDER_IDS: [&str; 6] = [
+    "openai",
+    "anthropic",
+    "antigravity",
+    "openrouter",
+    "google",
+    "grok",
+];
 pub fn account_identity(credential: &credential::Info) -> LosslessString {
     let material = super::catalog::object(&[
         ("integrationID", credential.integration_id().encode()),
@@ -179,6 +185,7 @@ pub enum ProviderFamily {
     Anthropic,
     Google,
     Antigravity,
+    Grok,
     OpenRouter,
     Compatible,
 }
@@ -194,6 +201,7 @@ pub fn family(package: &provider::Package) -> Result<ProviderFamily, Error> {
         | "@ycoding-ai/ai/providers/anthropic-compatible" => Ok(ProviderFamily::Anthropic),
         "@ai-sdk/google" | "@ycoding-ai/ai/providers/google" => Ok(ProviderFamily::Google),
         ycoding_ai::google_interactions::PACKAGE => Ok(ProviderFamily::Antigravity),
+        ycoding_ai::grok::PACKAGE => Ok(ProviderFamily::Grok),
         "@ai-sdk/openai-compatible"
         | "@ycoding-ai/ai/providers/openai-compatible"
         | "@ycoding-ai/ai/providers/openai-compatible/responses" => Ok(ProviderFamily::Compatible),

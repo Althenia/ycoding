@@ -88,6 +88,7 @@ fn fixture() -> Fixture {
                         })
                     }),
                     refresh: None,
+                    revoke: None,
                     label: None,
                 });
                 draft.managed(

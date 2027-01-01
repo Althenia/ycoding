@@ -272,6 +272,7 @@ fn evict_inactive(
 pub struct JsonTransport {
     pub to_message: Lower,
     pub continuation: Option<Continuation>,
+    pub http_fallback: bool,
     pub(crate) shared: bool,
     pool: Arc<Pool>,
 }
@@ -282,6 +283,7 @@ impl JsonTransport {
         Self {
             to_message: Arc::new(to_message),
             continuation: None,
+            http_fallback: false,
             shared: false,
             pool: Arc::default(),
         }
@@ -464,6 +466,12 @@ impl JsonTransport {
             active: Some(active),
             secrets: crate::route::secrets(prepared),
         })
+    }
+}
+pub(crate) fn http_fallback(error: &Error) -> bool {
+    match error.status {
+        None => error.transport_kind == Some("open"),
+        Some(status) => matches!(status, 404 | 405 | 426 | 501),
     }
 }
 fn canonical(value: &JsonValue) -> JsonValue {

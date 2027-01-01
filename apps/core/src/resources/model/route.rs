@@ -243,6 +243,39 @@ pub fn from_catalog_model_with_claude_context(
     Ok(model)
 }
 
+fn grok(info: &model::Info, credential: Option<&credential::Value>) -> Result<Model, Error> {
+    let Some(credential::Value::OAuth(value)) = credential else {
+        return Err(Error::ProfileUnavailable);
+    };
+    if value.method_id.as_lossless().as_str() != Some(super::super::auth::grok::METHOD) {
+        return Err(Error::ProfileUnavailable);
+    }
+    let settings = info
+        .settings
+        .as_ref()
+        .map(|s| s.encode())
+        .unwrap_or_else(|| object(&[]));
+    let transport = field(&settings, "transport").map(text);
+    if transport.is_some_and(|transport| !matches!(transport, Some("http" | "websocket"))) {
+        return Err(Error::InvalidSettings);
+    }
+    let mut config = ycoding_ai::grok::Config::new(Credential::value(
+        value.access.to_utf8().map_err(|_| Error::InvalidSettings)?,
+    ));
+    config.websocket = transport != Some(Some("http"));
+    config.defaults = Defaults {
+        output_limit: (info.limit.output.get() > 0).then(|| info.limit.output.get() as f64),
+        context_limit: (info.limit.context.get() > 0).then(|| info.limit.context.get() as f64),
+        provider_options: field(&settings, "providerOptions").cloned(),
+        ..Defaults::default()
+    };
+    config.defaults.http.body = info.body.as_ref().map(DomainEncode::encode);
+    let mut model = ycoding_ai::grok::model(info.model_id.clone(), config);
+    model.provider = info.provider_id.clone();
+    Arc::make_mut(&mut model.route).provider = info.provider_id.clone();
+    Ok(model)
+}
+
 pub fn from_catalog_model(
     info: &model::Info,
     credential: Option<&credential::Value>,
@@ -260,6 +293,9 @@ pub fn from_catalog_model(
         && matches!(credential, Some(credential::Value::OAuth(_)))
     {
         return Err(Error::ProfileUnavailable);
+    }
+    if family == ProviderFamily::Grok {
+        return grok(info, credential);
     }
     let native = package.as_str().is_some_and(|p| !p.starts_with("aisdk:"));
     let settings = info
@@ -320,9 +356,10 @@ pub fn from_catalog_model(
         ProviderFamily::Anthropic => "anthropic",
         ProviderFamily::Google => "google",
         ProviderFamily::OpenRouter => "openrouter",
-        ProviderFamily::OpenAI | ProviderFamily::Antigravity | ProviderFamily::Compatible => {
-            "openai"
-        }
+        ProviderFamily::OpenAI
+        | ProviderFamily::Antigravity
+        | ProviderFamily::Grok
+        | ProviderFamily::Compatible => "openai",
     };
     let options = if native {
         field(&settings, "providerOptions").cloned()
@@ -442,7 +479,9 @@ pub fn from_catalog_model(
         Api::Chat
     };
     let mut model = match family {
-        ProviderFamily::Antigravity => return Err(Error::ProfileUnavailable),
+        ProviderFamily::Antigravity | ProviderFamily::Grok => {
+            return Err(Error::ProfileUnavailable);
+        }
         ProviderFamily::OpenAI if matches!(credential, Some(credential::Value::OAuth(value)) if matches!(value.method_id.as_lossless().as_str(),Some("chatgpt-browser"|"chatgpt-headless"))) =>
         {
             let mut config = ycoding_ai::openai_codex::Config::new(Credential::value(

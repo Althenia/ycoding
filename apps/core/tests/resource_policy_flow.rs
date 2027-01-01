@@ -109,6 +109,7 @@ fn policy_uses_reverse_source_order_last_matching_statement_and_reload() {
         [
             "anthropic",
             "antigravity",
+            "grok",
             "local",
             "openai",
             "openrouter",
@@ -157,7 +158,7 @@ async fn denied_provider_has_no_discovery_or_selected_generation_effects() {
         .catalog;
     assert_eq!(
         integration_providers(&catalog),
-        ["anthropic", "antigravity", "openai", "openrouter"]
+        ["anthropic", "antigravity", "grok", "openai", "openrouter"]
     );
     let mut draft = integration::Draft::default();
     draft.register_endpoints(&catalog);
@@ -226,6 +227,7 @@ async fn denied_selected_profile_never_refreshes_credentials() {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Box::pin(async move { Ok(resources::Secret::new(value.encode()).unwrap()) })
                 })),
+                revoke: None,
                 label: None,
             });
         })

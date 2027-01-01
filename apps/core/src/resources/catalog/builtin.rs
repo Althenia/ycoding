@@ -126,6 +126,27 @@ fn transform_record(
     }
     Ok(())
 }
+pub(super) fn grok() -> ProviderRecord {
+    let id = ycoding_schema::provider::Id(crate::resources::auth::grok::INTEGRATION.into());
+    ProviderRecord {
+        provider: ycoding_schema::provider::Info {
+            id: id.clone(),
+            name: "Grok".into(),
+            package: ycoding_ai::grok::PACKAGE.into(),
+            integration_id: Some(
+                ycoding_schema::integration::Id::new(id.0).expect("integration ID"),
+            ),
+            disabled: None,
+            overlays: ycoding_schema::provider::Overlays {
+                settings: None,
+                headers: None,
+                body: None,
+            },
+        },
+        models: Vec::new(),
+        environment: Vec::new(),
+    }
+}
 pub(super) fn antigravity() -> Result<ProviderRecord, models_dev::Error> {
     let id = ycoding_schema::provider::Id("antigravity".into());
     let mut models = Vec::new();

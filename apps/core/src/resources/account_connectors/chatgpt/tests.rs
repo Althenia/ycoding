@@ -797,6 +797,7 @@ impl TestHarness {
                             Ok(secret("synthetic-token-2", "acct-synthetic-1"))
                         })
                     })),
+                    revoke: None,
                     label: None,
                 });
             })

@@ -436,6 +436,7 @@ impl Fixture {
                 })
             }),
             refresh: None,
+            revoke: None,
             label: None,
         };
         self.registrations.push(

@@ -297,7 +297,7 @@ fn catalog_keeps_native_and_npm_providers_without_adding_synthetic_fallbacks() {
         KEPT.iter()
             .chain(NPM_PROVIDERS)
             .map(|(id, _)| *id)
-            .chain(["unlisted", "antigravity"])
+            .chain(["unlisted", "antigravity", "grok"])
             .collect::<Vec<_>>()
     );
     let snapshots = models_dev::normalize(&parse_json(r#"{"openai":{"id":"openai","name":"OpenAI","env":[],"npm":"@ai-sdk/openai","models":{}},"anthropic":{"id":"anthropic","name":"Anthropic","env":[],"npm":"@ai-sdk/anthropic","models":{}}}"#).unwrap()).unwrap();
@@ -324,7 +324,7 @@ fn bundled_catalog_keeps_every_provider_and_its_source_pricing() {
     let mut expected = providers
         .iter()
         .map(|(id, _)| id.as_str().unwrap())
-        .chain(["antigravity"])
+        .chain(["antigravity", "grok"])
         .collect::<Vec<_>>();
     expected.sort();
     let mut actual = catalog
@@ -335,7 +335,7 @@ fn bundled_catalog_keeps_every_provider_and_its_source_pricing() {
     actual.sort();
     assert_eq!(actual, expected);
     for record in &catalog.providers {
-        if record.provider.id.0.as_str() == Some("antigravity") {
+        if matches!(record.provider.id.0.as_str(), Some("antigravity" | "grok")) {
             continue;
         }
         let original = snapshots
@@ -559,7 +559,14 @@ fn provider_integration_choices_keep_canonical_ids_order_and_custom_profiles() {
             .iter()
             .map(|entry| entry.provider_id.0.as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["openai", "anthropic", "antigravity", "openrouter", "local"]
+        [
+            "openai",
+            "anthropic",
+            "antigravity",
+            "openrouter",
+            "grok",
+            "local"
+        ]
     );
     assert_eq!(
         catalog

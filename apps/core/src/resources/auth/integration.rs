@@ -48,6 +48,21 @@ pub struct Managed {
     pub discard: Discard,
 }
 type Refresh = Arc<dyn Fn(ycoding_schema::credential::OAuth) -> Exchange + Send + Sync>;
+type Revoke = Arc<
+    dyn Fn(
+            ycoding_schema::credential::OAuth,
+        ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What became of the provider-side grant when a credential was removed locally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revocation {
+    NotApplicable,
+    Revoked,
+    Unconfirmed,
+}
 type Label = Arc<dyn Fn(&Secret) -> Option<LosslessString> + Send + Sync>;
 
 #[derive(Clone)]
@@ -56,6 +71,7 @@ pub struct OAuthImplementation {
     pub method: integration::OAuthMethod,
     pub authorize: Authorize,
     pub refresh: Option<Refresh>,
+    pub revoke: Option<Revoke>,
     pub label: Option<Label>,
 }
 enum Mode {
@@ -1073,16 +1089,35 @@ impl Registry {
         self.publish_connection(stored.integration_id().clone());
         Ok(())
     }
-    pub async fn remove(&self, id: LosslessString, time: i64) -> Result<(), Error> {
+    pub async fn remove(&self, id: LosslessString, time: i64) -> Result<Revocation, Error> {
         let stored = self.0.credentials.get(&id)?;
         self.0.credentials.remove(id, time).await?;
-        if let Some(stored) = stored {
-            self.sweep(stored.integration_id(), stored.secret()).await;
-            self.publish_connection(stored.integration_id().clone());
-            return Ok(());
-        }
-        self.0.publish(Event::Updated);
-        Ok(())
+        let Some(stored) = stored else {
+            self.0.publish(Event::Updated);
+            return Ok(Revocation::NotApplicable);
+        };
+        self.sweep(stored.integration_id(), stored.secret()).await;
+        self.publish_connection(stored.integration_id().clone());
+        let Ok(ycoding_schema::credential::Value::OAuth(value)) = stored.secret().domain() else {
+            return Ok(Revocation::NotApplicable);
+        };
+        let revoke = self
+            .0
+            .state
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .draft
+            .entries
+            .get(stored.integration_id())
+            .and_then(|entry| entry.implementations.get(&value.method_id))
+            .and_then(|implementation| implementation.revoke.clone());
+        let Some(revoke) = revoke else {
+            return Ok(Revocation::NotApplicable);
+        };
+        Ok(match revoke(value).await {
+            Ok(()) => Revocation::Revoked,
+            Err(_) => Revocation::Unconfirmed,
+        })
     }
     pub async fn connect(
         &self,
@@ -1453,10 +1488,14 @@ impl Registry {
                     ) {
                         attempt.message = Some(error.to_string().into());
                     }
-                    attempt.status = if *error == Error::UnknownOutcome {
-                        super::Status::UnknownOutcome
-                    } else {
-                        super::Status::Failed
+                    if matches!(error, Error::Denied | Error::Expired) {
+                        attempt.message = Some(error.to_string().into());
+                    }
+                    attempt.status = match error {
+                        Error::UnknownOutcome => super::Status::UnknownOutcome,
+                        Error::Denied => super::Status::Denied,
+                        Error::Expired => super::Status::Expired,
+                        _ => super::Status::Failed,
                     };
                     attempt.remove_at = Some(time.saturating_add(60_000));
                     attempt.authorization.take();

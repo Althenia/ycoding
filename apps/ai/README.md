@@ -12,6 +12,7 @@ Provider-native request lowering and incremental response settlement. This AGPL-
 | Claude Code subscription                      | `claude_code`, with upstream account resolution                   |
 | Antigravity                                   | `google_interactions` SSE and `antigravity-acp` via `ai_sdk` |
 | OpenRouter                                    | `providers::openrouter`, stateless Responses                      |
+| Grok subscription                             | `grok`, stateless xAI Responses over WebSocket with SSE fallback  |
 | Custom OpenAI-compatible endpoints            | `providers::compatible`, Chat/Responses with an explicit base URL |
 | Google Gemini                                 | `google::route`, `gemini` streamGenerateContent                   |
 | Meeting audio                                 | `live::run`, Gemini Live, OpenAI Live (`/v1/live/sessions`), or OpenAI Realtime WebSocket |
@@ -88,6 +89,6 @@ Cache policy is independent of quota reads and diagnostics. Tool schemas are nor
 
 ## Checks
 
-Run checks from the repository root through the Cargo gate. `tests/openai_providers.rs` covers native/compatible defaults and OpenRouter stateless/cache/reasoning contracts. `tests/anthropic_system_placement.rs` covers Anthropic mid-conversation system placement on the public and Claude Code wire. `tests/images.rs`, `image_options.rs` and `media_transport.rs` cover image rules and actual loopback HTTP/recorded request bytes. Dedicated OpenAI, Claude Code, Gemini, AI SDK and transport suites cover streaming, cache, quota, native wire, tool continuation and cancellation against loopback stand-ins. Fixtures are offline; these tests do not certify live subscription access.
+Run checks from the repository root through the Cargo gate. `tests/openai_providers.rs` covers native/compatible defaults and OpenRouter stateless/cache/reasoning contracts. `tests/grok.rs` covers the Grok bearer headers, stateless body, encrypted reasoning and tool replay, usage, errors and the WebSocket-to-SSE fallback boundary. `tests/anthropic_system_placement.rs` covers Anthropic mid-conversation system placement on the public and Claude Code wire. `tests/images.rs`, `image_options.rs` and `media_transport.rs` cover image rules and actual loopback HTTP/recorded request bytes. Dedicated OpenAI, Claude Code, Gemini, AI SDK and transport suites cover streaming, cache, quota, native wire, tool continuation and cancellation against loopback stand-ins. Fixtures are offline; these tests do not certify live subscription access.
 
 `cargo test --locked -p ycoding-ai --test voice_contract --test voice_gemini --test voice_openai --test voice_openai_live` exercises the actual voice transports against strict local WebSocket peers with synthetic PCM and keys. No account or audio device is needed.

@@ -1522,7 +1522,7 @@ Native voice conversations require macOS microphone access. In a secure browser 
 
 ## Providers and models
 
-The Rust TUI's **Connect a service** menu lists **OpenAI** (`openai`), **Anthropic** (`anthropic`), **OpenRouter** (`openrouter`), **Antigravity ACP**, **Antigravity OAuth** (when the OAuth identity is configured), and **Custom OpenAI-compatible Endpoint**. Configure a custom endpoint with its own provider ID, an OpenAI-compatible package,
+The Rust TUI's **Connect a service** menu lists **OpenAI** (`openai`), **Anthropic** (`anthropic`), **OpenRouter** (`openrouter`), **Grok** (`grok`), **Antigravity ACP**, **Antigravity OAuth** (when the OAuth identity is configured), and **Custom OpenAI-compatible Endpoint**. Configure a custom endpoint with its own provider ID, an OpenAI-compatible package,
 and an explicit `settings.baseURL`. Desktop and Web can connect profiles for endpoints already
 configured on the machine; add a new endpoint in the machine’s configuration or terminal `/connect`.
 A compatible endpoint can use an API key, or no credential if the endpoint allows it. An explicit
@@ -1674,6 +1674,42 @@ inheriting the whole owning Session model retains its profile. Explicit profile 
 only within their provider. See the
 [profile isolation contract](../specs/provider-profiles.md).
 
+### Grok subscription
+
+The `grok` provider connects a Grok subscription with one method, **Subscription (OAuth)**
+(`subscription`), which works from a remote client. It needs no configuration, reads no
+`XAI_API_KEY` or other API key, and never falls back to another credential. The retired `xai`
+provider stays retired; Grok does not import its credentials.
+
+Sign-in is the RFC 8628 device flow against the pinned issuer `https://auth.x.ai`. Before starting,
+YCoding reads the issuer's OpenID discovery document without following redirects and requires the
+exact issuer, HTTPS device, token and revocation endpoints on the issuer origin, the device-code
+grant, the `none` token authentication method and every requested scope. The dialog shows the
+HTTPS verification link and the user code; open it on any device. YCoding polls at the provider's
+interval (5 seconds when omitted), adds 5 seconds on `slow_down`, stops on denial or expiry, and
+settles as an unknown outcome after three consecutive network, `429` or `5xx` failures. The token
+response must be a Bearer token with a refresh token and `expires_in`. Cancelling stops polling; a
+cancelled attempt never stores a profile. Refresh uses the stored refresh token and keeps it when
+the provider does not rotate it.
+
+Models are discovered per profile with the profile's bearer token from
+`GET https://api.x.ai/v1/models`, described by `GET https://api.x.ai/v1/language-models`. A listed
+model appears when a described model matches its ID or an alias and produces text; YCoding keeps no
+allowlist. Context limits and prices stay unknown. If either call fails, the profile offers no models.
+Tool support is assumed for every discovered model because the API does not report it.
+
+Requests use the xAI Responses API at `https://api.x.ai/v1` with the OAuth access token as
+`Authorization: Bearer`. By default each Step opens `wss://api.x.ai/v1/responses` and sends one
+`response.create`. Only when that upgrade fails before anything is sent (connection failure or
+HTTP `404`, `405`, `426` or `501`) does the Step use `POST /v1/responses` with SSE; `401`, `403` and
+`429` are reported as provider errors. Set `settings.transport` to `"http"` on the `grok` provider or
+model to always use SSE. See [provider efficiency](./provider-efficiency.md) for the wire body.
+
+Removing a Grok profile deletes it locally first, then revokes its refresh token at the discovered
+revocation endpoint. `credential.remove` reports `{ revocation: "revoked" }` when the provider
+confirmed it and `{ revocation: "unconfirmed" }` otherwise; the TUI then warns that the sign-in may
+still be valid at the provider. Providers without revocation omit the field.
+
 ### Connection state, refresh, reconnect and key replacement
 
 Every stored profile reports a connection state: **Connected**, **Expired** (an OAuth sign-in whose
@@ -1715,7 +1751,7 @@ successful `/connect` sign-in closes the dialog with `Connected <name>`; it does
 selector. The native **Custom OpenAI-compatible Endpoint** entry shows `Configure custom endpoints in
 the YCoding config` instead of the endpoint editor.
 
-Server operations: `credential.refresh` returns `{ status: "refreshed", expires }` or `{ status: "failed", message }`. `integration.oauth.connect` and `integration.connect.key` accept an optional `credentialID` naming an existing profile of that integration to replace in place; an unknown profile or one from another integration is rejected as an invalid request. From the shell:
+Server operations: `credential.refresh` returns `{ status: "refreshed", expires }` or `{ status: "failed", message }`. `credential.remove` returns `{ revocation? }`, set only for integrations that revoke on removal (see [Grok subscription](#grok-subscription)). `integration.oauth.connect` and `integration.connect.key` accept an optional `credentialID` naming an existing profile of that integration to replace in place; an unknown profile or one from another integration is rejected as an invalid request. From the shell:
 `ycoding api credential.refresh --param credentialID=<id>`, and
 `ycoding api integration.connect.key --param integrationID=<id> -d '{"key":"<key>","credentialID":"<id>"}'`
 or `integration.oauth.connect` with `{"methodID":"<method>","inputs":{},"credentialID":"<id>"}`.

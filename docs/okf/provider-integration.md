@@ -57,6 +57,8 @@ Codex HTTP supports strict JSON assessments in `text.format`. Codex WebSocket do
 
 OpenAI ChatGPT OAuth requests use the Codex backend, where OpenAI performs inference and YCoding runs tools.[^arch-doc]
 
+A Grok `subscription` OAuth profile uses stateless xAI Responses at `https://api.x.ai/v1` with the access token as the bearer, one-shot WebSocket `response.create` frames and an SSE fallback only when the upgrade fails before sending; xAI performs inference and YCoding runs tools. It never uses an API key, its models come from the profile's own `/v1/models` discovery, and removal revokes the refresh token and reports whether the provider confirmed it.[^runtime-doc][^config-doc]
+
 Anthropic API-key requests use Messages with Anthropic performing inference and YCoding running tools, except Anthropic server tools such as `web_search`, which run at the provider.[^arch-doc][^acp-contract]
 
 A managed Claude Code account on the native Anthropic route uses Messages over HTTP. Anthropic performs inference and YCoding runs tools.[^arch-doc][^acp-contract] The direct route defaults to Claude Code 2.1.358 and selects per-turn controls and mid-conversation tool changes separately for each normalized model ID.[^config-doc][^efficiency-doc] Foreign provider tool history unknown to Anthropic is replayed as assistant text, not as executable tool blocks.[^efficiency-doc]

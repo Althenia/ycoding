@@ -16,6 +16,10 @@ The terminal's automatic OAuth dialog shows manual entry only for an advertised 
 
 Secrets entered or stored through these paths are never returned in responses or connection projections.
 
+## Removal and revocation
+
+`credential.remove` resolves the Location's integration registry and removes the credential there, so managed sources are discarded as on any disconnect. A runtime composed without integrations registers no revocation hooks; it removes the credential from the store directly and omits `revocation`. An OAuth method may register a revocation hook; it runs after the local deletion has committed, so the profile is gone even when revocation fails. The result `data.revocation` is `revoked` when the provider confirmed revocation and `unconfirmed` when the call failed, timed out or the provider advertises no revocation endpoint. It is absent when the method has no hook. Grok is the only built-in method with a hook ([Grok subscription](../docs/configuration.md#grok-subscription)).
+
 ## Connection status
 
 `integration.list` and `integration.get` report a `status` on every stored-credential connection:

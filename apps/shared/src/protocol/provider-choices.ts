@@ -46,6 +46,7 @@ const builtInProviders = [
   ["openai", "OpenAI"],
   ["anthropic", "Claude"],
   ["openrouter", "OpenRouter"],
+  ["grok", "Grok"],
 ] as const
 
 export const customEndpointChoice = { id: "custom-openai-endpoint", name: "Custom OpenAI-compatible Endpoint" } as const

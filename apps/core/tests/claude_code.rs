@@ -1605,6 +1605,7 @@ async fn runner_prepares_expired_openai_oauth_before_native_request_construction
             Client::new(&fixture.endpoint, "fixture").unwrap(),
         )]),
         antigravity: None,
+        grok: None,
         providers: None,
     };
     admit(&store).await;

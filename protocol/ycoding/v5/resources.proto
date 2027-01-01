@@ -42,6 +42,11 @@ enum Integration_RefreshResultValue2_status {
   INTEGRATION_REFRESHRESULTVALUE2_STATUS_FAILED = 1 [(ycoding.v5.domain_label) = "failed"];
 }
 
+enum credential_remove_Result_data_revocation {
+  CREDENTIAL_REMOVE_RESULT_DATA_REVOCATION_REVOKED = 1 [(ycoding.v5.domain_label) = "revoked"];
+  CREDENTIAL_REMOVE_RESULT_DATA_REVOCATION_UNCONFIRMED = 2 [(ycoding.v5.domain_label) = "unconfirmed"];
+}
+
 enum Dots_NativeStatus_connection_state {
   DOTS_NATIVESTATUS_CONNECTION_STATE_UNAVAILABLE = 1 [(ycoding.v5.domain_label) = "unavailable"];
   DOTS_NATIVESTATUS_CONNECTION_STATE_OFF = 2 [(ycoding.v5.domain_label) = "off"];
@@ -623,8 +628,12 @@ message credential_remove_Request {
   required LocationQuery query = 2;
 }
 
+message credential_remove_Result_data {
+  optional credential_remove_Result_data_revocation revocation = 1;
+}
+
 message credential_remove_Result {
-  required Empty data = 1;
+  required credential_remove_Result_data data = 1;
 }
 
 message credential_update_Request_params {

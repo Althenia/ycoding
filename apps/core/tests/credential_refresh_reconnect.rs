@@ -173,6 +173,7 @@ fn harness() -> Harness {
                         Ok(oauth("at-2", "rt-2", FUTURE))
                     })
                 })),
+                revoke: None,
                 label: None,
             });
             draft.oauth(OAuthImplementation {
@@ -185,6 +186,7 @@ fn harness() -> Harness {
                 },
                 authorize: Arc::new(|_, _| Box::pin(async { Err(Error::Rejected) })),
                 refresh: None,
+                revoke: None,
                 label: None,
             });
         })

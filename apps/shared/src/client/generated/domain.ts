@@ -2853,6 +2853,10 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   "ycoding.v5.Integration_RefreshResultValue2_status": {
     "1": "failed",
   },
+  "ycoding.v5.credential_remove_Result_data_revocation": {
+    "1": "revoked",
+    "2": "unconfirmed",
+  },
   "ycoding.v5.Dots_NativeStatus_connection_state": {
     "1": "unavailable",
     "2": "off",

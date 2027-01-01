@@ -1286,7 +1286,8 @@ async fn coordination_instruction_source_retains_initial_system_when_project_cei
     store.shutdown().unwrap();
 }
 
-const NATIVE_SNAPSHOT_PROVIDERS: &[&str] = &["antigravity:Antigravity", "google:Google"];
+const NATIVE_SNAPSHOT_PROVIDERS: &[&str] =
+    &["antigravity:Antigravity", "google:Google", "grok:Grok"];
 
 const NATIVE_ENTRYPOINTS: &[&str] = &["@ai-sdk/google", "@ycoding-ai/ai/providers/google"];
 

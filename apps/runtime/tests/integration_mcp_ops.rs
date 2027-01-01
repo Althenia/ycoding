@@ -197,6 +197,7 @@ impl Fixture {
             },
             authorize: Arc::new(move |inputs, _| authorize(inputs)),
             refresh: None,
+            revoke: None,
             label: None,
         };
         self.registrations.push(

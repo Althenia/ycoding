@@ -1458,6 +1458,7 @@ impl Store {
                     })
                 }
             })),
+            revoke: None,
             label: Some(Arc::new({
                 let store = self.clone();
                 move |secret| {

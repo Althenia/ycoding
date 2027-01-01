@@ -125,6 +125,7 @@ impl Fixture {
                             Ok(secret("at-2", "rt-2"))
                         })
                     })),
+                    revoke: None,
                     label: None,
                 });
             })

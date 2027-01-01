@@ -426,6 +426,12 @@ fn flush_text(input: &mut Vec<JsonValue>, text: &mut Vec<&crate::llm::TextPart>)
     text.clear();
 }
 pub fn lower(request: &Request) -> Result<JsonValue, Error> {
+    lower_items(request, false)
+}
+pub(crate) fn lower_with_reasoning_ids(request: &Request) -> Result<JsonValue, Error> {
+    lower_items(request, true)
+}
+fn lower_items(request: &Request, reasoning_ids: bool) -> Result<JsonValue, Error> {
     let detail = openai_options::image_detail(request)?;
     let marked = openai_options::breakpoints(request);
     let listed = openai_options::listed_content(request);
@@ -638,6 +644,9 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                             ("type", s("reasoning")),
                             ("summary", JsonValue::Array(summary)),
                         ]);
+                        if reasoning_ids {
+                            json::set(&mut item, "id", s(id.clone()));
+                        }
                         if let Some(encrypted) = encrypted {
                             json::set(&mut item, "encrypted_content", encrypted.clone());
                         }

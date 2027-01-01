@@ -862,37 +862,15 @@ impl Executor {
                     redaction: prepared,
                 })
             }
-            Transport::Http(Framing::Sse) => {
-                let mut tracker = Tracker::new(&prepared, "http-json", self.observer.clone());
-                let protocol = prepared.request.model.route.protocol.clone();
-                let response = match protocol.dispatch(self, &mut prepared).await {
-                    Ok(response) => response,
-                    Err(error) => {
-                        tracker.settle(false, false, None);
-                        return Err(error);
-                    }
-                };
-                let status = response.status().as_u16();
-                Ok(EventStream {
-                    transport: StreamTransport::Http {
-                        response: Box::new(response),
-                        decoder: Sse::new(prepared.protocol == "openai-chat"),
-                        tracker,
-                        status,
-                        read_timeout: self.read_timeout,
-                    },
-                    parser,
-                    frames: VecDeque::new(),
-                    events: VecDeque::new(),
-                    pending_calls: Vec::new(),
-                    terminal: false,
-                    ended: false,
-                    textual,
-                    redaction: prepared,
-                })
-            }
+            Transport::Http(Framing::Sse) => self.stream_sse(prepared, parser, textual).await,
             Transport::WebSocket(transport) => {
-                let connection = transport.open(&prepared, self.observer.clone()).await?;
+                let connection = match transport.open(&prepared, self.observer.clone()).await {
+                    Ok(connection) => connection,
+                    Err(error) if transport.http_fallback && websocket::http_fallback(&error) => {
+                        return self.stream_sse(prepared, parser, textual).await;
+                    }
+                    Err(error) => return Err(error),
+                };
                 Ok(EventStream {
                     transport: StreamTransport::WebSocket(connection),
                     parser,
@@ -906,6 +884,40 @@ impl Executor {
                 })
             }
         }
+    }
+    async fn stream_sse(
+        &self,
+        mut prepared: Prepared,
+        parser: Box<dyn StreamParser>,
+        textual: TextualReply,
+    ) -> Result<EventStream, Error> {
+        let mut tracker = Tracker::new(&prepared, "http-json", self.observer.clone());
+        let protocol = prepared.request.model.route.protocol.clone();
+        let response = match protocol.dispatch(self, &mut prepared).await {
+            Ok(response) => response,
+            Err(error) => {
+                tracker.settle(false, false, None);
+                return Err(error);
+            }
+        };
+        let status = response.status().as_u16();
+        Ok(EventStream {
+            transport: StreamTransport::Http {
+                response: Box::new(response),
+                decoder: Sse::new(prepared.protocol == "openai-chat"),
+                tracker,
+                status,
+                read_timeout: self.read_timeout,
+            },
+            parser,
+            frames: VecDeque::new(),
+            events: VecDeque::new(),
+            pending_calls: Vec::new(),
+            terminal: false,
+            ended: false,
+            textual,
+            redaction: prepared,
+        })
     }
     pub async fn generate(&self, request: &Request) -> Result<Response, Error> {
         let mut stream = self.stream(request).await?;

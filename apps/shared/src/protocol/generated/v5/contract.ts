@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "f7891c82859226cf15aa4ebbcf864007beb95e64aac65ab925d360701f3a8981"
+export const CONTRACT_DIGEST = "ce42170f1785c591b5a8f7a4e4653d058dc43adf3c20a9d46eb1f4f44d6270e9"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -84657,6 +84657,19 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.credential_remove_Result_data": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "revocation",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.credential_remove_Result_data_revocation",
+      },
+    ],
+  },
   "ycoding.v5.credential_remove_Result": {
     oneofs: 0,
     fields: [
@@ -84666,7 +84679,7 @@ export const messages = {
         type: 11,
         required: true,
         repeated: false,
-        target: "ycoding.v5.Empty",
+        target: "ycoding.v5.credential_remove_Result_data",
       },
     ],
   },
@@ -98144,6 +98157,7 @@ export const enums = {
   "ycoding.v5.Config_DiagnosticReason": [1, 2, 3],
   "ycoding.v5.Integration_RefreshResultValue1_status": [1],
   "ycoding.v5.Integration_RefreshResultValue2_status": [1],
+  "ycoding.v5.credential_remove_Result_data_revocation": [1, 2],
   "ycoding.v5.Dots_NativeStatus_connection_state": [1, 2, 3, 4, 5],
   "ycoding.v5.Dots_NativeStatus_computer_state": [1, 2, 3, 4],
   "ycoding.v5.Dots_NativeStatus_computer_readiness": [1, 2, 3],
