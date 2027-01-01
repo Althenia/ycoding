@@ -465,3 +465,47 @@ async fn http_transport_reports_provider_errors_without_the_token() {
     assert!(rendered.contains("upstream failed"), "{rendered}");
     assert!(!rendered.contains(TOKEN), "{rendered}");
 }
+
+#[compio::test]
+async fn xai_superset_stream_settles_without_rejecting_listed_field_types() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = compio::runtime::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (_line, _headers, _body) = parse(&read_request(&mut socket).await);
+        reply(
+            &mut socket,
+            "200 OK",
+            "text/event-stream",
+            &sse(vec![
+                json!({"sequence_number":0,"type":"response.created","response":{"id":"resp_1","model":"grok-4.7","object":"response","status":"in_progress","output":[],"temperature":0.7,"top_p":0.95,"store":false,"parallel_tool_calls":true,"usage":null}}).to_string(),
+                json!({"sequence_number":1,"type":"response.in_progress","response":{"id":"resp_1","model":"grok-4.7","object":"response","status":"in_progress","output":[],"usage":null}}).to_string(),
+                json!({"sequence_number":2,"type":"response.output_item.added","item":{"type":"message","id":"msg_1","role":"assistant","content":[]}}).to_string(),
+                json!({"sequence_number":3,"type":"response.content_part.added","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}).to_string(),
+                json!({"sequence_number":4,"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":"0","delta":"pong","logprobs":[]}).to_string(),
+                json!({"sequence_number":5,"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"pong"}).to_string(),
+                json!({"sequence_number":6,"type":"response.content_part.done","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"pong","annotations":[]}}).to_string(),
+                json!({"sequence_number":7,"type":"response.output_item.done","item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"pong","annotations":[]}],"status":"completed"}}).to_string(),
+                json!({"sequence_number":8,"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"pong","annotations":[]}],"status":"completed"}],"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":15,"cost_in_usd_ticks":100,"num_sources_used":0,"num_server_side_tools_used":0}}}).to_string(),
+            ]),
+        )
+        .await;
+    });
+    let executor = Executor::new(Executor::http_client().unwrap());
+    let response = executor
+        .generate(&request(model(address, false)))
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(response.finish_reason, FinishReason::Stop);
+    let text: String = response
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            llm::Event::TextDelta(delta) => delta.text.as_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    assert_eq!(text, "pong");
+}

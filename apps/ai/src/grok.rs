@@ -141,6 +141,75 @@ struct GrokParser {
     inner: Box<dyn StreamParser>,
     model: Option<JsonValue>,
 }
+/// xAI's Responses stream is a superset of OpenAI's, so a listed field can arrive with a type
+/// the strict OpenAI validator rejects (for example a numeric `item_id` or an object `arguments`).
+/// Drop any listed key whose value has the wrong type before settlement so the event still parses;
+/// unknown extra fields are already ignored by the validator.
+fn tolerant(event: &JsonValue) -> JsonValue {
+    let JsonValue::Object(_) = event else {
+        return event.clone();
+    };
+    let mut event = event.clone();
+    for key in ["type", "delta", "text", "item_id", "arguments", "refusal"] {
+        if get(&event, key).is_some_and(|value| !matches!(value, JsonValue::String(_))) {
+            event = json::remove(&event, &[key]);
+        }
+    }
+    for key in ["code", "param", "message"] {
+        if get(&event, key)
+            .is_some_and(|value| !matches!(value, JsonValue::String(_) | JsonValue::Null))
+        {
+            event = json::remove(&event, &[key]);
+        }
+    }
+    for key in ["content_index", "summary_index"] {
+        if get(&event, key).is_some_and(|value| !matches!(value, JsonValue::Number(_))) {
+            event = json::remove(&event, &[key]);
+        }
+    }
+    if let Some(item) = get(&event, "item").cloned() {
+        let item = tolerant_item(&item);
+        json::set(&mut event, "item", item);
+    }
+    if let Some(response) = get(&event, "response").cloned()
+        && let Some(JsonValue::Array(items)) = get(&response, "output").cloned()
+    {
+        let output = items.iter().map(tolerant_item).collect::<Vec<_>>();
+        let mut response = response;
+        json::set(&mut response, "output", JsonValue::Array(output));
+        json::set(&mut event, "response", response);
+    }
+    event
+}
+/// Coerce a single output item so the strict item validator never trips on an xAI-only field type.
+fn tolerant_item(item: &JsonValue) -> JsonValue {
+    let JsonValue::Object(_) = item else {
+        return item.clone();
+    };
+    let mut item = item.clone();
+    for key in [
+        "type",
+        "id",
+        "call_id",
+        "name",
+        "arguments",
+        "status",
+        "container_id",
+        "server_label",
+    ] {
+        if get(&item, key).is_some_and(|value| !matches!(value, JsonValue::String(_))) {
+            item = json::remove(&item, &[key]);
+        }
+    }
+    for key in ["encrypted_content", "code", "result"] {
+        if get(&item, key)
+            .is_some_and(|value| !matches!(value, JsonValue::String(_) | JsonValue::Null))
+        {
+            item = json::remove(&item, &[key]);
+        }
+    }
+    item
+}
 impl GrokParser {
     fn annotate(&self, mut events: Vec<Event>) -> Vec<Event> {
         let Some(model) = &self.model else {
@@ -164,7 +233,7 @@ impl StreamParser for GrokParser {
         {
             self.model = Some(model.clone());
         }
-        let events = self.inner.push(event)?;
+        let events = self.inner.push(&tolerant(event))?;
         Ok(self.annotate(events))
     }
     fn finish(&mut self) -> Result<Vec<Event>, Error> {
