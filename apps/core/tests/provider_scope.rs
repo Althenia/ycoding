@@ -596,6 +596,11 @@ fn provider_integration_choices_keep_canonical_ids_order_and_custom_profiles() {
             "{id}"
         );
     }
+    let grok = draft.methods(&"grok".into());
+    assert!(
+        !grok.is_empty() && grok.iter().all(|method| matches!(method, Method::OAuth(_))),
+        "grok offers only its subscription OAuth method"
+    );
     assert!(draft.get(&"deepseek".into()).is_some());
 }
 

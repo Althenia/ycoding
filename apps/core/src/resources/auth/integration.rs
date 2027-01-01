@@ -137,9 +137,10 @@ impl Draft {
             {
                 continue;
             }
-            if record.provider.id.0.as_str()
-                == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
-            {
+            if matches!(
+                record.provider.id.0.as_str(),
+                Some(crate::tools::builtin::antigravity::PROVIDER_ID | super::grok::INTEGRATION)
+            ) {
                 continue;
             }
             if crate::resources::model::family(&record.provider.package).is_err()
