@@ -3,7 +3,15 @@ use crate::{composer, testing};
 use serde_json::{Value, json};
 const SIZE: (usize, usize) = (168, 48);
 fn task(id: &str, state: &str, preview: Value) -> Value {
-    json!({"sessionID":id,"parentID":"ses_parent","state":state,"agent":"Zeus","revision":7,"run":2,"time":{"created":1},"retirement":preview})
+    let description = match id {
+        "ses_live" => "Inspect source",
+        "ses_first" => "Trace callers",
+        "ses_second" => "Record faults",
+        "ses_kept" => "Check handles",
+        "ses_unknown" => "Read journal",
+        _ => "Another assignment",
+    };
+    json!({"sessionID":id,"parentID":"ses_parent","state":state,"agent":"Zeus","description":description,"revision":7,"run":2,"time":{"created":1},"retirement":preview})
 }
 fn start() -> App {
     let mut app = App::new(
@@ -60,21 +68,43 @@ fn finished_starts_folded_and_cancel_keeps_every_child() {
     let mut app = start();
     local(&mut app, Key::Char('t'));
     let first = grid(&app).join("\n");
-    assert!(
-        first.contains("Team & shells") && first.contains("Finished") && first.contains("ses_live")
-    );
-    assert!(!first.contains("ses_first"));
+    for label in ["Team & shells", "Finished", "Inspect source", "Running"] {
+        assert!(first.contains(label), "missing {label}: {first}");
+    }
+    for hidden in [
+        "ses_",
+        "Trace callers",
+        "Record faults",
+        "Check handles",
+        "Read journal",
+        "Remove finished agents",
+    ] {
+        assert!(!first.contains(hidden), "{hidden} in {first}");
+    }
     click(&mut app, "Finished");
     let rows = grid(&app).join("\n");
     for text in [
-        "ses_first",
-        "ses_second",
-        "ses_kept",
-        "pinned",
-        "ses_unknown",
-        "lost",
+        "Trace callers",
+        "Record faults",
+        "Check handles",
+        "Read journal",
+        "Completed",
+        "Failed",
+        "Lost",
     ] {
-        assert!(rows.contains(text), "missing {text}");
+        assert!(rows.contains(text), "missing {text}: {rows}");
+    }
+    assert!(
+        !rows.contains("ses_") && !rows.contains("Inspect source"),
+        "{rows}"
+    );
+    for (label, reason) in [("Check handles", "pinned"), ("Read journal", "lost")] {
+        click(&mut app, label);
+        let details = grid(&app).join("\n");
+        assert!(
+            details.contains(&format!("Protected: {reason}")),
+            "{details}"
+        );
     }
     click(&mut app, "Remove finished agents");
     let confirm = grid(&app).join("\n");
@@ -82,7 +112,11 @@ fn finished_starts_folded_and_cancel_keeps_every_child() {
         confirm.contains("Confirm removal of 2 finished agents")
             && confirm.contains("ses_first")
             && confirm.contains("ses_second")
-            && confirm.contains("revision 7")
+            && confirm.matches("revision 7").count() == 2
+            && confirm.matches("run 2").count() == 2
+            && !confirm.contains("ses_kept")
+            && !confirm.contains("ses_live")
+            && !confirm.contains("ses_unknown")
     );
     local(&mut app, Key::Escape);
     assert!(!grid(&app).join("\n").contains("Confirm removal"));

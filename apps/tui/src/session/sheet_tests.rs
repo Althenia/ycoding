@@ -1403,6 +1403,7 @@ fn new_sessions_start_in_focus_and_restore_each_view_on_return() {
 #[test]
 fn focus_keeps_running_shell_details_available_in_the_running_panel() {
     let mut app = fixture();
+    app.shell_coverage = crate::shell::Coverage::Complete;
     app.shells = vec![crate::shell::Shell {
         id: "sh_one".into(),
         owner: "ses_sheet".into(),
@@ -1435,17 +1436,29 @@ fn focus_keeps_running_shell_details_available_in_the_running_panel() {
         };
         let details = inspect(&app);
         for word in [
-            "✦",
-            "☀",
-            "▂▃",
+            "Team & shells",
+            "▾ Subagents",
+            "▾ Shells",
+            "1 running",
             "Builder",
             "cargo test",
             "11s",
-            "↳ Team",
-            "↳ Review",
+            "Running",
+            "Finished",
         ] {
             assert!(details.contains(word), "{word} at {size:?}: {details}");
         }
+        let lines = details.lines().collect::<Vec<_>>();
+        let pos = lines
+            .iter()
+            .position(|line| line.contains("cargo test"))
+            .unwrap();
+        assert!(
+            lines[pos].contains("11s")
+                && lines[pos + 1].contains("Running")
+                && lines[pos + 1].contains("Builder")
+        );
+        assert!(!details.contains("sh_one") && !details.contains("This machine"));
         app.presentation_time = Some(14_000);
         assert!(inspect(&app).contains("13s"));
     }
@@ -2884,11 +2897,17 @@ fn the_status_footer_reports_context_and_cache_only_when_reported() {
                 97 => 10,
                 _ => unreachable!(),
             };
-            let label = format!(
-                "Context {}{} {percent}%",
-                "━".repeat(filled),
-                "─".repeat(10 - filled)
-            );
+            let label = if size.0 == 80 {
+                assert!(line.contains("⌘ ? subagents >_ ? shells"), "{line}");
+                assert!(line.ends_with("F1 Keys"), "{line}");
+                format!("ctx {percent}%")
+            } else {
+                format!(
+                    "Context {}{} {percent}%",
+                    "━".repeat(filled),
+                    "─".repeat(10 - filled)
+                )
+            };
             let at = line
                 .find(&label)
                 .unwrap_or_else(|| panic!("{size:?}: {label} in {}", line));
@@ -2916,8 +2935,11 @@ fn the_status_footer_reports_context_and_cache_only_when_reported() {
         }));
         let (line, _) = status(&app);
         assert!(
-            line.contains("Context ━━━━────── 40%")
-                && !line.contains("cache")
+            line.contains(if size.0 == 80 {
+                "ctx 40%"
+            } else {
+                "Context ━━━━────── 40%"
+            }) && !line.contains("cache")
                 && !current_usage(&app, size).contains("Step cache"),
             "{size:?}: an unreported cache read is hidden, not 0%: {}",
             line
@@ -4362,7 +4384,7 @@ fn focus_wraps_long_prompts_at_the_available_edge() {
     app.transcript.messages = vec![
         json!({"id":"u1","type":"user","text":"wide ".repeat(52),"time":{"created":1_000,"consumed":1_001}}),
     ];
-    for (width, left, right, first) in [(160, 39, 117, 15), (200, 47, 147, 20), (110, 5, 106, 20)] {
+    for (width, left, right, first) in [(160, 39, 116, 15), (200, 46, 148, 20), (110, 5, 105, 20)] {
         let grid = crate::testing::grid(&view::frame(&app, (width, 40)));
         let lines = grid.rows();
         let texts = lines
@@ -4389,7 +4411,7 @@ fn focus_wraps_long_prompts_at_the_available_edge() {
 }
 
 #[test]
-fn focus_centers_prompt_content_after_reflow() {
+fn focus_aligns_prompt_content_after_reflow() {
     for (text, heights) in [
         (format!("{}end", "wide ".repeat(15)), [2, 1, 2]),
         ("first\nsecond\nthird".to_owned(), [3, 3, 3]),
@@ -4404,7 +4426,7 @@ fn focus_centers_prompt_content_after_reflow() {
             let grid = crate::testing::grid(&view::frame(&app, (width, 24)));
             let rows = grid.rows();
             let top = rows.iter().position(|row| row.contains("▏♙ You")).unwrap();
-            let cols = if width == 140 { 17..122 } else { 2..78 };
+            let cols = if width == 140 { 4..136 } else { 2..78 };
             let left = cols.start + 3;
             assert_eq!(cell_text(&grid, top, cols.start..left + 3), "▏♙ You");
             let first = top + if width == 140 { 2 } else { 1 };
@@ -4500,7 +4522,7 @@ fn focus_does_not_repeat_prompts_in_a_floating_list() {
 }
 
 #[test]
-fn focus_tables_use_the_transcript_width_without_stretching_prose() {
+fn focus_tables_and_prose_share_the_available_transcript_width() {
     let mut app = fixture();
     app.sheets.view = View::Focus;
     let text = format!(
@@ -4509,11 +4531,11 @@ fn focus_tables_use_the_transcript_width_without_stretching_prose() {
     );
     app.transcript.messages[4]["content"] = json!([{"type":"text", "text":text}]);
     for (width, left, right, expanded) in [
-        (200, 47, 146, false),
+        (200, 46, 148, false),
         (120, 32, 113, false),
         (80, 5, 75, false),
-        (200, 47, 146, false),
-        (200, 70, 169, true),
+        (200, 46, 148, false),
+        (200, 46, 193, true),
     ] {
         if expanded {
             app.set_terminal_width(width);
@@ -4533,9 +4555,11 @@ fn focus_tables_use_the_transcript_width_without_stretching_prose() {
                 );
             }
             if line.contains("prose") {
-                assert!(
-                    terminal::cell_width(line.trim_end()) <= 140,
-                    "{width}: {line}"
+                let expected = ((right - left + 1) / 6).min(45 - words);
+                assert_eq!(
+                    line.trim_end(),
+                    "prose ".repeat(expected).trim_end(),
+                    "{width}"
                 );
                 words += line.matches("prose").count();
             }
@@ -4638,8 +4662,8 @@ fn a_root_subagent_hangs_a_twig_off_the_spine() {
         .iter()
         .position(|row| row.contains("subagent explore · Audit the bench harness"))
         .expect("the subagent row");
-    assert_eq!(cell_text(&grid, twig, 44..48), " ├─✓");
-    assert_eq!(grid.row(twig)[45].fg, grid.row(twig)[46].fg);
+    assert_eq!(cell_text(&grid, twig, 43..47), " ├─✓");
+    assert_eq!(grid.row(twig)[44].fg, grid.row(twig)[45].fg);
     let narrow = the_timeline_text(&app, (80, 52));
     assert!(
         !narrow.iter().any(|row| row.contains("subagent explore")),
@@ -4647,12 +4671,26 @@ fn a_root_subagent_hangs_a_twig_off_the_spine() {
     );
 }
 
+fn live_prefix(line: &str) -> bool {
+    let Some((mark, _)) = line.trim_start().split_once(" Working") else {
+        return false;
+    };
+    mark == "●" || mark.chars().count() == 2 && mark.chars().all(|c| ('⠁'..='⣿').contains(&c))
+}
+
+fn with_running_agents(app: &mut App, count: usize) {
+    let parent = app.id.clone().unwrap();
+    let tasks = (0..count).map(|i|json!({"parentID":parent,"sessionID":if i==0 {"ses_notes".into()}else{format!("ses_notes{i}")},"description":"Review notes", "agent":"Reviewer","state":"running","revision":2,"run":1,"time":{"created":1000,"updated":1100}})).collect();
+    let mut page = crate::composer::Page::listing(&parent, tasks);
+    page.summary =
+        json!({"total":count,"active":count,"running":count,"waiting":0,"paused":0,"failed":0});
+    app.composer.page = Some(page);
+    app.subagents = count;
+}
+
 fn live_row(app: &App, size: (usize, usize)) -> Option<(usize, crate::testing::Grid)> {
     let grid = crate::testing::grid(&view::frame(app, size));
-    let row = grid
-        .rows()
-        .iter()
-        .position(|row| row.contains("● Working"))?;
+    let row = grid.rows().iter().position(|row| live_prefix(row))?;
     Some((row, grid))
 }
 
@@ -4666,7 +4704,7 @@ fn lifecycle_one_live_row_keeps_the_reader_and_draft_still() {
         let mut position = None;
         let mut trace = Vec::new();
         let reader = crate::view::chat_geometry(&app, size);
-        assert_eq!(reader, if size.0 == 80 { (70, 9) } else { (99, 35) });
+        assert_eq!(reader, if size.0 == 80 { (70, 9) } else { (156, 35) });
         for (running, children, at) in [
             (true, 0, 6000),
             (true, 3, 26000),
@@ -4690,10 +4728,10 @@ fn lifecycle_one_live_row_keeps_the_reader_and_draft_still() {
                 .unwrap();
             let activity = rows
                 .iter()
-                .position(|row| row.text.contains("● Working") || row.text.contains("Background"));
+                .position(|row| live_prefix(&row.text) || row.text.contains("● Background"));
             assert_eq!(draft, size.1 - 8);
             let label = match (running, children) {
-                (true, _) => "● Working",
+                (true, _) => "Working",
                 (false, 0) => "",
                 (false, _) => "● Background",
             };
@@ -4705,7 +4743,17 @@ fn lifecycle_one_live_row_keeps_the_reader_and_draft_still() {
                     .trim()
                     .is_empty()
             );
-            if label.is_empty() {
+            if running {
+                assert!(live_prefix(activity_line), "{size:?}: {activity_line}");
+                assert_eq!(
+                    activity_line
+                        .find(' ')
+                        .map(|at| terminal::cell_width(&activity_line[..at])),
+                    Some(2)
+                );
+                assert_eq!(activity_line.matches(label).count(), 1);
+                assert!(!activity_line.contains("agent"));
+            } else if label.is_empty() {
                 assert!(activity_line.is_empty(), "{size:?}: {activity_line}");
             } else {
                 assert!(
@@ -4752,11 +4800,13 @@ fn signal_live_samples_hold_until_the_next_step() {
     let mut sample = |time| {
         app.presentation_time = Some(time);
         let (row, grid) = live_row(&app, (80, 24)).unwrap();
-        assert_eq!(cell_text(&grid, row, 5..14), "● Working");
-        grid.row(row)[5..14]
-            .iter()
-            .map(|cell| cell.fg)
-            .collect::<Vec<_>>()
+        let mark = cell_text(&grid, row, 5..7);
+        assert_eq!(mark.chars().count(), 2);
+        assert!(mark.chars().all(|c| ('⠁'..='⣿').contains(&c)));
+        assert_eq!(cell_text(&grid, row, 7..15), " Working");
+        let signal = grid.row(row);
+        assert_eq!(signal[5].fg, signal[6].fg);
+        signal[6..15].iter().map(|cell| cell.fg).collect::<Vec<_>>()
     };
     let frames = (0..8)
         .map(|i| {
@@ -4818,6 +4868,29 @@ fn the_live_row_shimmers_only_while_the_unit_runs_and_animations_are_on() {
     assert!(at(&idle, 0).is_none(), "no live row once the unit settles");
     let board = |app: &mut App| app.sheets.view = View::Board;
     assert!(at(&board, 0).is_none(), "the live row belongs to Focus");
+}
+
+#[test]
+fn pausing_motion_holds_the_entire_work_signal_without_moving_the_label() {
+    let mut app = scene("live", false);
+    app.transcript.clock = None;
+    app.presentation_time = Some(0);
+    let size = (80, 24);
+    let (row, moving) = live_row(&app, size).unwrap();
+    assert_eq!(cell_text(&moving, row, 7..15), " Working");
+    app.settings
+        .update(&["landscape", "motion"], json!(false))
+        .unwrap();
+    assert!(!crate::live::moving(&app));
+    let (_, initial) = live_row(&app, size).unwrap();
+    assert_eq!(cell_text(&initial, row, 7..15), " Working");
+    for t in [100, 250, 600, 1100, 2000, 5000] {
+        app.presentation_time = Some(t);
+        let (y, frame) = live_row(&app, size).unwrap();
+        assert_eq!(y, row);
+        assert_eq!(frame.row(row), initial.row(row));
+    }
+    assert!(app.transcript.running);
 }
 
 #[test]
@@ -4946,11 +5019,7 @@ fn the_top_bar_is_one_row_over_a_desk_row_at_every_width_and_view() {
             }
             let signal = cell_text(&grid, 0, cols.clone());
             assert!(signal.trim().is_empty(), "{name}: {signal}");
-            let live = grid
-                .rows()
-                .iter()
-                .filter(|row| row.contains("● Working"))
-                .count();
+            let live = grid.rows().iter().filter(|row| live_prefix(row)).count();
             assert_eq!(live, usize::from(*name == "focus"));
             assert!(!cell_text(&grid, 1, cols.clone()).contains('●'));
             assert!(cell_text(&grid, 3, cols.clone()).trim().is_empty());
@@ -6064,10 +6133,10 @@ fn reading_room_receipts() {
             .iter()
             .position(|line| line.contains("Fix the overflow bug"))
             .unwrap();
-        let (left, right, gap) = match size.0 {
-            209 => (49, 154, 2),
-            80 => (2, 78, 1),
-            42 => (1, 41, 1),
+        let (left, right, gap, editor_left) = match size.0 {
+            209 => (43, 160, 2, 49),
+            80 => (2, 78, 1, 2),
+            42 => (1, 41, 1, 1),
             _ => unreachable!(),
         };
         assert!(!rows.iter().any(|line| line.contains("YOU")));
@@ -6093,8 +6162,10 @@ fn reading_room_receipts() {
             rows.join("\n")
         );
         let area = view::composer_area(&app, size).unwrap();
-        assert_eq!(area.left, left + 6);
+        assert_eq!(area.left, editor_left + 6);
         if size.0 == 209 {
+            assert_eq!(view::track(&app, size), left..right);
+            assert_eq!(grid.row(area.top)[editor_left].symbol(), "▌");
             assert!(area.left >= 30);
             assert!(right <= 179);
         }
@@ -6319,9 +6390,9 @@ fn reading_room_resting_prose() {
         ("The parser is recursive descent.", bg, "   "),
     ] {
         let y = at(text);
-        assert!(grid.row(y)[49..154].iter().all(|cell| cell.bg == fill));
+        assert!(grid.row(y)[43..160].iter().all(|cell| cell.bg == fill));
         assert_eq!(
-            cell_text(&grid, y, 49..154).trim_end(),
+            cell_text(&grid, y, 43..160).trim_end(),
             format!("{mark}{text}")
         );
     }
@@ -6439,6 +6510,133 @@ fn reading_room_header_motion_respects_reduced_motion() {
         assert!(screen(&app, size).contains("CHANGES"));
         app.edit(Key::Click { row: 4, col: 205 }, size);
         assert!(!screen(&app, size).contains("CHANGES"));
+    }
+}
+
+#[test]
+fn wide_fenced_code_reflows_by_cell_between_docked_panels_without_losing_text() {
+    let mut app = fixture();
+    let size = (209, 58);
+    app.sheets.view = View::Focus;
+    app.rail.hidden = false;
+    app.rail.open = true;
+    let prefix = "x".repeat(107);
+    let suffix = format!("界{}e\u{301} end", "y".repeat(40));
+    let code = format!("{prefix}{suffix}");
+    app.transcript.messages = vec![json!({
+        "id":"a1", "type":"assistant",
+        "content":[{"type":"text", "text":format!("```text\n{code}\n```")}]
+    })];
+    for (side, panel, columns) in [
+        ("right", Some(159..209), 46..154),
+        ("left", Some(39..89), 94..202),
+        ("right", None, 46..202),
+    ] {
+        app.settings
+            .update(&["session", "sidebar_side"], json!(side))
+            .unwrap();
+        app.rail.open = panel.is_some();
+        app.rail.hidden = panel.is_none();
+        let grid = crate::testing::grid(&view::frame(&app, size));
+        assert_eq!(view::activity_columns(&app, size), panel);
+        assert_eq!(view::transcript_columns(&app, size), columns);
+        let rows = grid.rows();
+        let row = rows.iter().position(|line| line.contains(&prefix)).unwrap();
+        let check = |y: usize, text: &str| {
+            let (before, _) = rows[y].split_once(text).unwrap();
+            assert_eq!(terminal::cell_width(before), columns.start);
+            let end = columns.start + terminal::cell_width(text);
+            assert!(end <= columns.end);
+            assert!(cell_text(&grid, y, end..columns.end).trim().is_empty());
+        };
+        let (last, tail) = if panel.is_some() {
+            check(row, &prefix);
+            check(row + 1, &suffix);
+            (row + 1, &suffix)
+        } else {
+            check(row, &code);
+            (row, &code)
+        };
+        let point = |y, x| view::transcript_point(&app, size, (y, x), false).unwrap();
+        let selection = crate::text_selection::Anchors {
+            anchor: point(row, columns.start),
+            head: point(last, columns.start + terminal::cell_width(tail) - 1),
+            size,
+        };
+        assert_eq!(
+            view::transcript_text(&app, size, &selection).as_ref(),
+            Some(&code)
+        );
+    }
+}
+
+#[test]
+fn full_width_chat_keeps_the_last_cell_interactive_and_the_editor_centered() {
+    for scrollbar in [false, true] {
+        let mut app = fixture();
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"session":{"sidebar":"hide", "scrollbar":scrollbar}, "animations":false}),
+        ));
+        app.sheets.view = View::Focus;
+        app.sheets.composing = true;
+        app.draft.insert("retained");
+        let end = if scrollbar { 199 } else { 202 };
+        let prefix = "x".repeat(end - 46 - 5);
+        let prompt = format!("{prefix} done");
+        let reply = format!("{prefix} [edge](https://example.test/edge)");
+        app.transcript.messages = vec![
+            json!({"id":"u1", "type":"user", "text":prompt}),
+            json!({"id":"a1", "type":"assistant", "content":[{"type":"text", "text":reply}]}),
+        ];
+        for size in [(209, 58), (80, 24), (209, 58)] {
+            let frame = view::frame(&app, size);
+            let grid = crate::testing::grid(&frame);
+            let area = view::composer_area(&app, size).unwrap();
+            assert_eq!(
+                frame.cursor,
+                Some(((area.left + 8) as u16, area.top as u16))
+            );
+            assert_eq!(app.draft.text(), "retained");
+            if size.0 == 80 {
+                assert_eq!(grid.row(area.top)[2].symbol(), "▌");
+                assert_eq!(
+                    view::transcript_columns(&app, size),
+                    5..if scrollbar { 72 } else { 75 }
+                );
+                assert!(grid.rows().iter().all(|line| !line.contains(&prompt)));
+                continue;
+            }
+            assert_eq!(view::transcript_columns(&app, size), 46..end);
+            assert_eq!(grid.row(area.top)[71].symbol(), "▌");
+            assert_eq!(area.width, view::composer_width(&app, size));
+            for (id, text) in [("u1", prompt.clone()), ("a1", format!("{prefix} edge"))] {
+                let row = grid
+                    .rows()
+                    .iter()
+                    .position(|line| line.contains(&text))
+                    .unwrap();
+                assert_eq!(cell_text(&grid, row, 46..end), text);
+                let point = |col| view::transcript_point(&app, size, (row, col), false).unwrap();
+                let head = point(end - 1);
+                assert_eq!(head.id, id);
+                assert!(view::transcript_point(&app, size, (row, end), false).is_none());
+                let selection = crate::text_selection::Anchors {
+                    anchor: point(46),
+                    head,
+                    size,
+                };
+                assert_eq!(view::transcript_text(&app, size, &selection), Some(text));
+                if id == "a1" {
+                    assert_eq!(
+                        frame.lines[row].link_at(end - 1),
+                        Some("https://example.test/edge")
+                    );
+                    assert!(
+                        matches!(app.edit(Key::Click { row, col: end - 1 }, size), Action::OpenUrl(url) if url == "https://example.test/edge")
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -6565,7 +6763,7 @@ fn narrow_board_tall_sheet_keeps_title_visible_and_gate_keeps_actions_visible() 
 fn narrow_live_row_preserves_agent_count_without_false_silence_warning() {
     let mut app = fixture();
     app.transcript.running = true;
-    app.subagents = 3;
+    with_running_agents(&mut app, 3);
     app.transcript.messages[4]["time"] = json!({"created": 5_100});
     app.transcript.clock = Some(5_100 + 25_000);
     let rows = crate::live::rows(&app, 60, &mut Vec::new());
@@ -6575,9 +6773,29 @@ fn narrow_live_row_preserves_agent_count_without_false_silence_warning() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !joined.contains("no events") && joined.contains("3 agents") && !joined.contains('\n'),
-        "one line must retain the agent count without warning:\n{joined}"
+        !joined.contains("no events")
+            && live_prefix(&joined)
+            && !joined.contains("agent")
+            && !joined.contains('\n'),
+        "only the activity belongs on this line:\n{joined}"
     );
+    for size in [(60, 24), (80, 24)] {
+        let grid = crate::testing::grid(&view::frame(&app, size));
+        let rows = grid.rows();
+        let footer = &rows[size.1 - 3];
+        let label = if size.0 == 80 {
+            "⌘ 3 subagents"
+        } else {
+            "⌘ 3"
+        };
+        assert!(footer.contains(label), "{footer}");
+        assert_eq!(rows.iter().filter(|line| line.contains(label)).count(), 1);
+        let at = terminal::cell_width(footer.split_once(label).unwrap().0);
+        assert!(matches!(
+            crate::atelier::at(&app.page_spots.borrow(), size.1 - 3, at),
+            Some(Intent::Team(crate::team::Filter::Agents, None))
+        ));
+    }
 }
 
 #[test]
@@ -7592,13 +7810,43 @@ fn the_side_panes_preserve_whole_commands_and_target_the_open_panel() {
     for label in [
         "Paris office",
         "Fixed the overflow.",
-        "sleep 900",
-        "This machine",
-        "terminal",
+        "BACKGROUND TASKS",
+        "echo",
+        "11s",
+        "Running",
         "Builder",
     ] {
         assert!(shown.contains(label), "{label}\n{shown}");
     }
+    for hidden in ["sleep 900", "This machine", "/repo/terminal", "sh_build"] {
+        assert!(!shown.contains(hidden), "{hidden}: {shown}");
+    }
+    let (row, col) = view::frame(&app, size)
+        .lines
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| {
+            line.text
+                .rfind("Builder")
+                .map(|at| (row, terminal::cell_width(&line.text[..at])))
+        })
+        .unwrap();
+    for key in [Key::MouseDown { row, col }, Key::Click { row, col }] {
+        assert!(matches!(app.edit(key, size), Action::None));
+    }
+    let details = screen(&app, size);
+    assert!(app.inspecting());
+    for text in [
+        "echo reviewing-api-handler; sleep 900",
+        crate::atelier::machine_name(&app),
+        "/repo/terminal",
+        "Output",
+    ] {
+        assert!(details.contains(text), "{text}: {details}");
+    }
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert!(!app.inspecting());
+    assert_eq!(panel(&app), shown);
     app.rail.tab = crate::rail::Tab::Sessions;
     app.settle_sessions(Ok(vec![
         app.transcript.info.clone(),
@@ -7716,7 +7964,7 @@ fn running_work_opens_office_and_five_safe_starters_on_board_and_focus() {
             let mut app = fixture();
             app.sheets.view = view_kind;
             app.sheets.classic = false;
-            app.subagents = 1;
+            with_running_agents(&mut app, 1);
             let shown = screen(&app, size);
             for demo in ["Explore a bicycle", "Test VS Code", "Rollout scenarios"] {
                 assert!(!shown.contains(demo), "{shown}");
@@ -7724,7 +7972,12 @@ fn running_work_opens_office_and_five_safe_starters_on_board_and_focus() {
             if view_kind == View::Focus {
                 assert!(
                     shown.contains("Background")
-                        && shown.contains("1 agent")
+                        && shown
+                            .lines()
+                            .nth(size.1 - 3)
+                            .unwrap()
+                            .contains("1 subagent")
+                        && !shown.lines().nth(size.1 - 11).unwrap().contains("agent")
                         && !shown.contains("YCODING /"),
                     "{shown}"
                 );
@@ -7772,8 +8025,20 @@ fn running_work_opens_office_and_five_safe_starters_on_board_and_focus() {
                             Action::None
                         ));
                         let live = screen(&app, size);
-                        for item in ["YCODING / Atelier", "1 subagent", "↳ Team", "↳ Review"] {
+                        for item in [
+                            "Team & shells",
+                            "1 subagent",
+                            "▾ Subagents",
+                            "1 running",
+                            "Reviewer",
+                            "Review notes",
+                            "▾ Shells",
+                            "▸ Finished",
+                        ] {
                             assert!(live.contains(item), "{item}: {live}");
+                        }
+                        for removed in ["YCODING / Atelier", "↳ Team", "↳ Review"] {
+                            assert!(!live.contains(removed), "{removed}: {live}");
                         }
                         assert!(matches!(
                             choose_screen(&mut app, size, "office", "Office"),

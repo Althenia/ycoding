@@ -150,6 +150,7 @@ struct Entry {
     cancel: watch::Sender<Option<InterruptReason>>,
     stopping: bool,
     settling: bool,
+    parked: bool,
     pending_wake: bool,
     turn: Option<Turn>,
     admission: Admission,
@@ -195,8 +196,9 @@ impl Inner {
             live.publish(
                 state
                     .entries
-                    .keys()
-                    .map(|id| id.as_lossless().clone())
+                    .iter()
+                    .filter(|(_, entry)| !entry.parked)
+                    .map(|(id, _)| id.as_lossless().clone())
                     .collect(),
             );
         }
@@ -219,6 +221,24 @@ pub struct TransitionGuard {
 }
 
 impl Coordinator {
+    pub(super) async fn park<T>(&self, id: &session::Id, wait: impl Future<Output = T>) -> T {
+        let set_parked = |parked| {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(entry) = state.entries.get_mut(id) {
+                entry.parked = parked;
+                self.0.publish_active(&state);
+            }
+        };
+        set_parked(true);
+        let result = wait.await;
+        set_parked(false);
+        result
+    }
+
     pub(crate) fn app_turn(&self, id: &session::Id) -> Option<session_message::Id> {
         let state = self
             .0
@@ -1002,6 +1022,7 @@ fn start(
             cancel,
             stopping: false,
             settling: false,
+            parked: false,
             pending_wake: false,
             turn: turn.clone().map(|id| Turn { id, wake: false }),
             admission: admission.clone(),

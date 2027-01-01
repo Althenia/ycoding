@@ -278,11 +278,20 @@ fn terminal_execution_keeps_live_feedback_clear_across_a_stale_active_read_and_w
     assert!(!needs_sync);
     assert!(!screen(&app, size).contains("● Working"));
     sync_live_session(&mut app, 9, true, Vec::new());
-    let visible = screen(&app, size);
-    assert!(
-        visible.contains("ready") && !visible.contains("● Working"),
-        "{visible}"
-    );
+    let assert_idle = |app: &App| {
+        let visible = screen(app, size);
+        assert!(app.can_write() && !app.transcript.running, "{visible}");
+        assert!(!crate::live::shown(app));
+        assert!(
+            visible.contains("Message YCoding…") && visible.contains('↵'),
+            "{visible}"
+        );
+        assert!(
+            !visible.contains("ready") && !visible.contains("● Working"),
+            "{visible}"
+        );
+    };
+    assert_idle(&app);
 
     let mut app = live_session();
     sync_live_session(&mut app, 9, true, Vec::new());
@@ -305,7 +314,7 @@ fn terminal_execution_keeps_live_feedback_clear_across_a_stale_active_read_and_w
         &mut needs_sync
     ));
     sync_live_session(&mut app, 9, true, Vec::new());
-    assert!(screen(&app, size).contains("ready"));
+    assert_idle(&app);
     assert!(apply_event(
         &mut app,
         &execution("started", 10),
@@ -644,40 +653,24 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
                 "sidebar row {row}"
             );
         }
-        for row in size.1 - crate::atelier::bar_rows(size.1)..size.1 {
-            if row == size.1 - 2 {
-                let pending_keys = &actual.lines[row].text;
-                let chat_keys = &normal.lines[row].text;
-                for label in [
-                    "↑↓  Move",
-                    "↵  Open",
-                    "Tab  Actions",
-                    "Esc  Back",
-                    "F3  Chat",
-                ] {
-                    assert!(
-                        pending_keys.contains(label),
-                        "{label} missing from {pending_keys}"
-                    );
-                }
-                for label in ["i  Write", "Tab  Actions", "↵  Compose"] {
-                    assert!(
-                        chat_keys.contains(label),
-                        "{label} missing from {chat_keys}"
-                    );
-                }
-                let backgrounds = |line: &terminal::Line| {
-                    terminal::cells(line, size.0)
-                        .into_iter()
-                        .map(|(ink, _)| ink.background_color)
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(
-                    backgrounds(&actual.lines[row]),
-                    backgrounds(&normal.lines[row])
-                );
-                continue;
-            }
+        let hints = &rows[footer_start - 1];
+        for label in ["Enter confirm", "Tab action", "Esc back"] {
+            assert!(hints.contains(label), "{label} missing from {hints}");
+        }
+        if kind == Question {
+            assert!(hints.contains("↑↓ option   Space select"), "{hints}");
+        }
+        if capped {
+            assert!(hints.contains("PgUp/PgDn scroll"), "{hints}");
+        }
+        let footer = size.1 - crate::atelier::bar_rows(size.1);
+        let status = &rows[footer + 1];
+        assert!(
+            status.contains("Default agent   Approval: ?   Sandboxed"),
+            "{status}"
+        );
+        assert!(status.trim_end().ends_with("F1 Keys"), "{status}");
+        for row in footer..size.1 {
             assert_eq!(
                 terminal::cells(&actual.lines[row], size.0),
                 terminal::cells(&normal.lines[row], size.0),
@@ -1317,20 +1310,18 @@ fn stale_location_form_has_no_actions_until_its_list_recovers() {
         "Forms deadline expired",
     )));
     let text = screen(&app, size);
-    assert!(
-        text.lines()
-            .next()
-            .unwrap()
-            .contains("Session command failed"),
-        "the top bar keeps the session failure:\n{text}"
-    );
-    assert!(
-        !text
-            .lines()
-            .next()
-            .unwrap()
-            .contains("Forms deadline expired")
-    );
+    let assert_session_failure = |text: &str| {
+        let mut lines = text.lines();
+        assert!(lines.next().unwrap().trim().is_empty());
+        let header = lines.next().unwrap();
+        assert!(
+            header.contains("Session command failed"),
+            "the top bar keeps the session failure:\n{text}"
+        );
+        assert_eq!(text.matches("Session command failed").count(), 1);
+        assert!(!header.contains("Forms deadline expired"));
+    };
+    assert_session_failure(&text);
     assert!(text.contains("Forms deadline expired"));
     let panel = crate::review_dialog::layout(&app, size).dialog.panel;
     assert!(
@@ -1354,12 +1345,7 @@ fn stale_location_form_has_no_actions_until_its_list_recovers() {
 
     app.settle_location_forms(Ok(vec![form]));
     let text = screen(&app, size);
-    assert!(
-        text.lines()
-            .next()
-            .unwrap()
-            .contains("Session command failed")
-    );
+    assert_session_failure(&text);
     assert!(!text.contains("Forms deadline expired"));
     let Action::Control(identity, call, _) = app.edit(Key::Enter, size) else {
         panic!("a fresh list should restore the retained Form actions");

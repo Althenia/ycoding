@@ -1072,7 +1072,7 @@ pub(crate) fn open(app: &mut App) {
     }
 }
 
-fn attached(app: &App) -> bool {
+pub(crate) fn attached(app: &App) -> bool {
     app.id.is_some() && app.id.as_deref() == field(&app.meeting.room, "session_id")
 }
 

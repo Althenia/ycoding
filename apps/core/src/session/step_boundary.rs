@@ -229,6 +229,18 @@ struct Held {
 }
 
 impl Guard {
+    pub(super) async fn wait_while<E>(self, held: impl Fn() -> Result<bool, E>) -> Result<(), E> {
+        let entry = self._held._entry.clone();
+        let mut selections = entry.selections.subscribe();
+        drop(self);
+        while *selections.borrow_and_update() > 0 || held()? {
+            if selections.changed().await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn new(lock: OwnedMutexGuard<(), DefaultMutex>, entry: Arc<Keyed<Entry>>) -> Self {
         Self {
             _held: Arc::new(Held {

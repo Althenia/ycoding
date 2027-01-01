@@ -68,6 +68,7 @@ pub(super) struct Delivery {
 pub(super) struct Receipt {
     owner: Weak<Delivery>,
     selected: AtomicBool,
+    structured: AtomicBool,
 }
 
 impl Receipt {
@@ -75,11 +76,17 @@ impl Receipt {
         Self {
             owner: batch.map(Arc::downgrade).unwrap_or_default(),
             selected: AtomicBool::new(batch.is_none()),
+            structured: AtomicBool::new(batch.is_none()),
         }
     }
 
     pub(super) fn available(&self, batch: Option<&Arc<Delivery>>) -> bool {
         self.selected.load(Ordering::Acquire)
+            || batch.is_some_and(|batch| self.owner.as_ptr() == Arc::as_ptr(batch))
+    }
+
+    pub(super) fn issued(&self, batch: Option<&Arc<Delivery>>) -> bool {
+        self.structured.load(Ordering::Acquire)
             || batch.is_some_and(|batch| self.owner.as_ptr() == Arc::as_ptr(batch))
     }
 }
@@ -94,13 +101,14 @@ struct Pending {
 }
 
 impl Pending {
-    fn settle(self, bytes: Option<usize>) {
+    fn settle(self, selected: Option<(usize, bool)>) {
         let Some(source) = self.source.upgrade().filter(|source| source.valid()) else {
             return;
         };
-        if bytes.is_some()
+        if let Some((_, structured)) = selected
             && let Some(receipt) = self.receipt
         {
+            receipt.structured.store(structured, Ordering::Release);
             receipt.selected.store(true, Ordering::Release);
         }
         if source.scope.input.is_none() {
@@ -134,12 +142,16 @@ impl Pending {
                 }
             }
         }
-        if let Some(bytes) = bytes {
+        if let Some((bytes, structured)) = selected {
             progress.bytes = progress.bytes.saturating_add(bytes as u64);
             progress.facts = progress
                 .facts
                 .saturating_add(u32::from(self.text.is_some()));
-            progress.next = self.next;
+            progress.next = if structured {
+                self.next
+            } else {
+                Next::UseEvidence
+            };
         } else {
             progress.omitted = progress.omitted.saturating_add(1);
             progress.next = Next::Revalidate;
@@ -224,14 +236,14 @@ impl super::Access {
             }
         }
         for record in pending {
-            let bytes = std::iter::once(&record.value)
+            let delivery = std::iter::once(&record.value)
                 .chain(record.text.as_ref())
                 .find_map(|id| {
                     let (count, length) = selected.get_mut(id)?;
                     *count = count.checked_sub(1)?;
-                    Some(*length)
+                    Some((*length, id == &record.value))
                 });
-            record.settle(bytes);
+            record.settle(delivery);
         }
     }
 }

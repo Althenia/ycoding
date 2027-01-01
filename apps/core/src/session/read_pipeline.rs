@@ -2542,11 +2542,13 @@ impl ReadPipeline {
         }
         let observer = Arc::downgrade(&state);
         let projection_observation =
-            client.observe_projections(move |tables, keys, _, position| {
+            client.observe_projections(move |tables, keys, events, position| {
                 let Some(state) = observer.upgrade() else {
                     return false;
                 };
-                state.transcript_cache.observe(position, tables, keys);
+                state
+                    .transcript_cache
+                    .observe(position, tables, keys, events);
                 if maintenance
                     && tables.iter().any(|table| {
                         matches!(
@@ -2623,7 +2625,7 @@ impl ReadPipeline {
             });
         state
             .transcript_cache
-            .observe(client.projection_position(), &[], &[]);
+            .observe(client.projection_position(), &[], &[], &[]);
         let observer = Arc::downgrade(&state);
         let shutdown_observation = client.observe_shutdown(move || {
             if let Some(state) = observer.upgrade() {

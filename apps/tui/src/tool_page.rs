@@ -222,7 +222,11 @@ impl Page {
             }
         }
         let offset = self.offset.get();
-        let view = atelier::page_body(size, 0).1.saturating_sub(1).max(1);
+        let view = if self.popup() {
+            popup_rows(size.1).1.max(1)
+        } else {
+            atelier::page_body(size, 0).1.saturating_sub(1).max(1)
+        };
         match key {
             Key::Up | Key::Wheel { up: true, .. } if selected == 0 => {
                 self.cursor.scroll = Some(offset.saturating_sub(1));
@@ -250,6 +254,11 @@ impl Page {
             Key::End => {
                 self.cursor.selected = last;
                 self.cursor.scroll = Some(usize::MAX);
+            }
+            Key::Enter
+                if self.popup() && !self.hits.borrow().iter().any(|(_, _, i)| *i == selected) =>
+            {
+                return None;
             }
             Key::Enter => return actions.into_iter().nth(selected),
             Key::Click { row, col } => {
@@ -337,7 +346,12 @@ impl Page {
                         if text.is_empty() {
                             continue;
                         }
-                        laid.hits.push((laid.lines.len(), 0..width, index));
+                        let cols = if self.popup() {
+                            pad..pad + terminal::cell_width(&terminal::trim_cells(&text, room))
+                        } else {
+                            0..width
+                        };
+                        laid.hits.push((laid.lines.len(), cols, index));
                         laid.lines.push(plain(text, color, on, row_bg));
                     }
                     index += 1;
@@ -508,10 +522,24 @@ pub(crate) fn page_hint(writing: bool, above: usize, below: usize) -> String {
     hint
 }
 
+fn popup_rows(rows: usize) -> (usize, usize) {
+    let margin = usize::from(rows >= 4);
+    (margin, rows - 2 * margin - usize::from(rows >= 2))
+}
+
 pub(crate) fn popup(app: &App, page: &Page, frame: &mut Frame) {
     let width = 34.min(frame.width);
-    let laid = page.layout(app, width, 2, RAISED);
-    let height = laid.lines.len() + 3;
+    let pad = 2.min(width.saturating_sub(1) / 2);
+    let laid = page.layout(app, width, pad, RAISED);
+    let height = (laid.lines.len() + 3).min(frame.lines.len());
+    let (margin, view) = popup_rows(height);
+    let max = laid.lines.len().saturating_sub(view);
+    let first = page
+        .cursor
+        .scroll
+        .unwrap_or_else(|| (laid.selected + 1).saturating_sub(view))
+        .min(max);
+    page.offset.set(first);
     let top = frame.lines.len().saturating_sub(height + 6);
     let more = (page.kind == Kind::More)
         .then(|| {
@@ -530,35 +558,26 @@ pub(crate) fn popup(app: &App, page: &Page, frame: &mut Frame) {
     } else {
         1.min(frame.width.saturating_sub(width))
     };
-    let mut lines = vec![chrome::line(Vec::new(), width, RAISED)];
-    lines.extend(laid.lines);
-    lines.push(hint_line(page, width, 2, RAISED, (0, 0)));
-    lines.push(chrome::line(Vec::new(), width, RAISED));
-    for (at, line) in lines.into_iter().enumerate() {
-        let Some(target) = frame.lines.get_mut(top + at) else {
-            break;
+    let blank = chrome::line(Vec::new(), width, RAISED);
+    let hint = hint_line(page, width, pad, RAISED, (first, max - first));
+    for (at, target) in frame.lines[top..top + height].iter_mut().enumerate() {
+        let line = if (margin..margin + view).contains(&at) {
+            &laid.lines[first + at - margin]
+        } else if at == margin + view {
+            &hint
+        } else {
+            &blank
         };
-        let mut cells = terminal::cells(target, frame.width);
-        for (cell, over) in cells
-            .iter_mut()
-            .skip(left)
-            .zip(terminal::cells(&line, width))
-        {
-            *cell = over;
-        }
-        *target = chrome::line(
-            cells
-                .into_iter()
-                .filter(|(_, text)| !text.is_empty())
-                .collect(),
-            frame.width,
-            BACKGROUND,
-        );
+        crate::dialog::cover_row(target, frame.width, left, line, width);
     }
     *page.hits.borrow_mut() = laid
         .hits
         .into_iter()
-        .map(|(line, cols, index)| (top + line + 1, cols.start + left..cols.end + left, index))
+        .filter_map(|(line, cols, index)| {
+            let row = line.checked_sub(first).filter(|at| *at < view)?;
+            let cols = left + cols.start..left + cols.end.min(width);
+            (!cols.is_empty()).then_some((top + margin + row, cols, index))
+        })
         .collect();
     let actions = page.actions(app);
     *app.page_spots.borrow_mut() = page
@@ -567,17 +586,13 @@ pub(crate) fn popup(app: &App, page: &Page, frame: &mut Frame) {
         .iter()
         .filter_map(|(row, cols, index)| {
             let action = actions.get(*index)?;
-            let cols = cols.start..cols.end.min(frame.width);
-            if *row >= frame.lines.len() || cols.is_empty() {
-                return None;
-            }
             let click = Key::Click {
                 row: *row,
                 col: cols.start,
             };
             Some(atelier::Hotspot {
                 row: *row,
-                cols,
+                cols: cols.clone(),
                 intent: atelier::Intent::Item(
                     format!("{}:{index}:{}", page.heading(), action.identity()),
                     vec![click],
@@ -612,6 +627,41 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn popup_replaces_complete_cells() {
+        let app = app();
+        let mut page = Page::open(Kind::More);
+        let base = Line::new(format!("界{}界keep", "x".repeat(32)), terminal::Ink::Normal);
+        let mut frame = Frame {
+            width: 40,
+            lines: vec![base; 24],
+            cursor: Some((1, 5)),
+        };
+        popup(&app, &page, &mut frame);
+        let grid = crate::testing::grid(&frame);
+        assert!(grid.rows().iter().any(|row| row.contains("Sessions")));
+        assert_eq!(grid.rows()[5], format!("{}keep", " ".repeat(36)));
+        assert!(frame.cursor.is_none());
+        assert!(
+            grid.row(5)[1..35]
+                .iter()
+                .all(|cell| cell.bg == crate::testing::rgb(RAISED))
+        );
+        frame.lines.truncate(6);
+        assert_eq!(page.key(&app, &Key::End, (40, 6)), None);
+        popup(&app, &page, &mut frame);
+        let rows = crate::testing::grid(&frame).rows();
+        let row = rows
+            .iter()
+            .position(|line| line.contains("Artifacts"))
+            .expect("selected action visible after resize");
+        assert_eq!(
+            page.key(&app, &Key::Click { row, col: 3 }, (40, 6)),
+            Some(Act::Run(Command::Files))
+        );
+        assert!(page.hits.borrow().iter().all(|(y, _, _)| *y < 6));
     }
 
     #[test]

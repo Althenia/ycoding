@@ -656,6 +656,14 @@ impl Stage {
         Ok(())
     }
     pub(super) fn publish(&mut self, store: &Client, build: UsageBuild) -> Result<(), Error> {
+        self.publish_with(store, build, |_| Some(|| {}))
+    }
+    pub(super) fn publish_with<C: FnOnce()>(
+        &mut self,
+        store: &Client,
+        build: UsageBuild,
+        prepare: impl FnOnce(&UsageData) -> Option<C>,
+    ) -> Result<(), Error> {
         let fence = self.candidate(build)?.clone();
         let revocation = store.analytics_revocation();
         if !fence.current(store) {
@@ -711,6 +719,13 @@ impl Stage {
         if !fence.current(store) {
             return Err(Error::Unavailable);
         }
+        let Some(commit) = prepare(&data) else {
+            return Err(Error::Unavailable);
+        };
+        if !fence.current(store) {
+            return Err(Error::Unavailable);
+        }
+        commit();
         self.active = Some(Publication {
             fence,
             revision,
@@ -876,6 +891,62 @@ mod tests {
             .wait()
             .unwrap();
         assert!(!stage.published().unwrap().current(&client));
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn publish_with_rejected_leaves_active_publication_and_failed_flag_unchanged() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([74; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        client
+            .submit(|tx| {
+                let mut delivery = super::super::state::current(tx)?;
+                delivery.valid = true;
+                tx.put::<crate::analytics::DeliveryTable>(&delivery)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let snapshot = client.snapshot().unwrap();
+        let fence = UsageStageFence {
+            delivery: UsageStageFence::capture_delivery(&snapshot, &client)
+                .unwrap()
+                .unwrap(),
+            source_versions: UsageStageFence::versions(
+                &snapshot,
+                &[crate::session::SessionTable::NAME],
+            )
+            .unwrap(),
+            epoch: Arc::new(Mutex::new(0)),
+            expected_epoch: 0,
+            price_epochs: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        drop(snapshot);
+        let mut stage = Stage::default();
+        let first = stage.begin(fence.clone()).unwrap();
+        let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = committed.clone();
+        stage
+            .publish_with(&client, first, |_| {
+                Some(move || {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                })
+            })
+            .unwrap();
+        assert!(committed.load(std::sync::atomic::Ordering::Acquire));
+        let baseline = stage.published().unwrap().data.clone();
+
+        let second = stage.begin(fence).unwrap();
+        let rejected = stage.publish_with(&client, second, |_| None::<fn()>);
+        assert!(matches!(rejected, Err(Error::Unavailable)));
+        assert!(!stage.is_failed());
+        assert_eq!(stage.published().unwrap().data.revision, baseline.revision);
+        assert_eq!(stage.published().unwrap().data.as_of, baseline.as_of);
         store.shutdown().unwrap();
     }
 }

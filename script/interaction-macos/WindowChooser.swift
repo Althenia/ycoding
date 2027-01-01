@@ -21,7 +21,7 @@ protocol WindowPicking {
 
 struct ChooserPicking: WindowPicking {
     func pick(_ request: WindowChoiceRequest, options: [(UUID, String)]) async -> UUID? {
-        guard let chooser = WindowChooser(options: options) else { return nil }
+        guard !options.isEmpty, (try? HelperMain.preparePanels()) != nil, let chooser = WindowChooser(options: options) else { return nil }
         return await chooser.select(until: request.expiresAt)
     }
 }

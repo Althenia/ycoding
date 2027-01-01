@@ -345,7 +345,7 @@ fn the_y_and_landscape_are_still_and_distinct_from_text_and_actions() {
         (6, 16, (180, 182, 199)),
         (3, 12, (152, 153, 172)),
         (4, 4, (255, 197, 104)),
-        (27, 5, (173, 204, 240)),
+        (27, 4, (173, 204, 240)),
         (21, 5, (248, 244, 237)),
     ] {
         let (r, g, b) = expected;
@@ -355,7 +355,8 @@ fn the_y_and_landscape_are_still_and_distinct_from_text_and_actions() {
             "{col},{row}"
         );
     }
-    for (x, y) in [(4, 4), (27, 5), (21, 5)] {
+    at(&grid, 27, 4, "⢀");
+    for (x, y) in [(4, 4), (27, 4), (21, 5)] {
         assert!(
             grid.row(y)[x]
                 .symbol()
@@ -418,6 +419,208 @@ fn the_finder_has_one_pointer_layer_and_keeps_the_underlying_draft() {
         assert_eq!(app.id, id);
         assert_eq!(app.draft.text(), "Keep 🪁 this");
         assert!(!draw(&app, WIDE).rows().join("\n").contains("ALL SCREENS"));
+    }
+}
+
+mod provider_selection {
+    use super::*;
+    use crate::{connect, services};
+
+    const ACP: &str = "Antigravity ACP";
+    const OAUTH: &str = "Antigravity OAuth";
+    const CUSTOM: &str = "Custom OpenAI-compatible Endpoint";
+    const IDS: &[&str] = &["openai", "anthropic", "openrouter"];
+    const LOADED: &[&str] = &["OpenAI", "Anthropic", "OpenRouter", ACP, CUSTOM];
+
+    fn open(pointer: bool) -> App {
+        let mut app = opening();
+        app.draft.insert("unsent");
+        local(&mut app, Key::Function(2, false), WIDE);
+        type_text(&mut app, "connect", WIDE);
+        at(&draw(&app, WIDE), 43, 14, "Connect integration");
+        let key = if pointer {
+            local(&mut app, Key::MouseDown { col: 43, row: 14 }, WIDE);
+            Key::Click { col: 43, row: 14 }
+        } else {
+            Key::Enter
+        };
+        let Action::Service(requests) = app.edit(key, WIDE) else {
+            panic!("Connect integration did not request the registry");
+        };
+        assert!(matches!(
+            requests.as_slice(),
+            [services::Request::Connect(connect::Request::Load)]
+        ));
+        assert_eq!(app.workbench_id(), "connect");
+        app
+    }
+
+    fn load(app: &mut App, ids: &[&str]) {
+        let integrations = vec![
+            json!({"id":"openai","methods":[{"type":"oauth","id":"chatgpt","label":"ChatGPT Plus/Pro"},{"type":"key"}],"connections":[]}),
+            json!({"id":"anthropic","methods":[{"type":"key"}],"connections":[]}),
+            json!({"id":"antigravity","methods":[{"type":"oauth","id":"google","label":"Google AI Ultra plan"}],"connections":[]}),
+            json!({"id":"openrouter","methods":[{"type":"key"}],"connections":[]}),
+        ];
+        let ids = ids.iter().copied().map(String::from).collect();
+        let response = connect::Response::Loaded(Ok((integrations, ids)));
+        assert!(services::settle(app, services::Response::Connect(response)).is_none());
+    }
+
+    #[track_caller]
+    fn registry(app: &App, options: &[&str], selected: &str) {
+        let grid = draw(app, WIDE);
+        at(&grid, 40, 6, "Provider registry");
+        assert!(options.contains(&selected));
+        for (i, &title) in options.iter().enumerate() {
+            let y = 11 + i;
+            at(&grid, 43, y, title);
+            assert_eq!(
+                grid.row(y)[38].symbol() == "▌",
+                title == selected,
+                "stripe on {title}, expected {selected}"
+            );
+            assert_eq!(grid.row(y)[43].bold, title == selected, "ink on {title}");
+        }
+        at(&grid, 42, 13 + options.len(), selected);
+        at(&grid, 43, 15 + options.len(), "Manage accounts");
+        assert_eq!(app.draft.text(), "unsent");
+        assert!(!app.has_local_submissions());
+        assert!(app.preferred_models.is_empty());
+    }
+
+    #[test]
+    fn late_load_behind_the_finder_keeps_the_visible_service_and_card_before_resize() {
+        for pointer in [false, true] {
+            let mut app = open(pointer);
+            registry(&app, &[ACP, CUSTOM], ACP);
+            tap(&mut app, 149, 1, WIDE);
+            at(&draw(&app, WIDE), 43, 9, "ALL SCREENS");
+            local(&mut app, Key::Escape, WIDE);
+            registry(&app, &[ACP, CUSTOM], ACP);
+            tap(&mut app, 163, 1, WIDE);
+            at(&draw(&app, WIDE), 43, 9, "ALL SCREENS");
+            load(&mut app, IDS);
+            at(&draw(&app, WIDE), 43, 9, "ALL SCREENS");
+            local(&mut app, Key::Escape, WIDE);
+            registry(&app, LOADED, ACP);
+            let compact = draw(&app, SMALL);
+            at(&compact, 3, 14, "▌");
+            at(&compact, 8, 14, ACP);
+            registry(&app, LOADED, ACP);
+        }
+    }
+
+    #[test]
+    fn enter_between_refresh_and_repaint_activates_the_last_visible_service() {
+        let mut app = open(false);
+        registry(&app, &[ACP, CUSTOM], ACP);
+        load(&mut app, IDS);
+        local(&mut app, Key::Enter, WIDE);
+        let methods = draw(&app, WIDE);
+        at(&methods, 40, 6, "Connect Antigravity ACP");
+        at(&methods, 43, 11, "Subscription (agy CLI)");
+    }
+
+    #[test]
+    fn a_catalog_ready_before_the_first_paint_keeps_the_initial_preference() {
+        let mut app = open(false);
+        load(&mut app, IDS);
+        registry(&app, LOADED, "OpenAI");
+        local(&mut app, Key::Enter, WIDE);
+        let methods = draw(&app, WIDE);
+        at(&methods, 40, 6, "Connect OpenAI");
+        at(&methods, 43, 11, "ChatGPT Plus/Pro");
+    }
+
+    #[test]
+    fn deliberate_movement_wins_even_if_the_next_paint_is_late() {
+        for painted in [false, true] {
+            let mut app = open(false);
+            if painted {
+                registry(&app, &[ACP, CUSTOM], ACP);
+            }
+            local(&mut app, Key::Down, WIDE);
+            load(&mut app, IDS);
+            registry(&app, LOADED, CUSTOM);
+            local(&mut app, Key::Up, WIDE);
+            local(&mut app, Key::Up, WIDE);
+            load(&mut app, &["openai", "openrouter"]);
+            registry(&app, &["OpenAI", "OpenRouter", ACP, CUSTOM], "OpenRouter");
+        }
+    }
+
+    #[test]
+    fn refresh_in_the_method_chooser_reanchors_the_parked_service_list() {
+        let mut app = open(false);
+        registry(&app, &[ACP, CUSTOM], ACP);
+        local(&mut app, Key::Enter, WIDE);
+        at(&draw(&app, WIDE), 40, 6, "Connect Antigravity ACP");
+        load(&mut app, IDS);
+        at(&draw(&app, WIDE), 40, 6, "Connect Antigravity ACP");
+        local(&mut app, Key::Escape, WIDE);
+        registry(&app, LOADED, ACP);
+    }
+
+    #[test]
+    fn acp_and_oauth_remain_distinct_when_other_providers_arrive() {
+        let mut app = open(false);
+        load(&mut app, &["antigravity"]);
+        registry(&app, &[ACP, OAUTH, CUSTOM], ACP);
+        local(&mut app, Key::Down, WIDE);
+        registry(&app, &[ACP, OAUTH, CUSTOM], OAUTH);
+        load(&mut app, &["openai", "antigravity"]);
+        registry(&app, &["OpenAI", ACP, OAUTH, CUSTOM], OAUTH);
+        local(&mut app, Key::Up, WIDE);
+        registry(&app, &["OpenAI", ACP, OAUTH, CUSTOM], ACP);
+        load(&mut app, IDS);
+        registry(&app, LOADED, ACP);
+    }
+
+    #[test]
+    fn filtered_focus_survives_a_higher_ranked_match_then_falls_back_when_removed() {
+        let mut app = open(false);
+        type_text(&mut app, "openai", WIDE);
+        registry(&app, &[CUSTOM], CUSTOM);
+        load(&mut app, IDS);
+        registry(&app, &["OpenAI", CUSTOM], CUSTOM);
+        at(&draw(&app, WIDE), 43, 9, "openai");
+        local(&mut app, Key::Up, WIDE);
+        registry(&app, &["OpenAI", CUSTOM], "OpenAI");
+        load(&mut app, &["anthropic"]);
+        registry(&app, &[CUSTOM], CUSTOM);
+    }
+
+    #[test]
+    fn a_disappearing_second_match_selects_the_only_remaining_service() {
+        let mut app = open(false);
+        load(&mut app, &["antigravity"]);
+        type_text(&mut app, "antigravity", WIDE);
+        local(&mut app, Key::Down, WIDE);
+        registry(&app, &[ACP, OAUTH], OAUTH);
+        load(&mut app, IDS);
+        registry(&app, &[ACP], ACP);
+    }
+
+    #[test]
+    fn the_last_match_disappearing_leaves_no_card_or_enter_target_until_recovery() {
+        let mut app = open(false);
+        load(&mut app, &["antigravity"]);
+        type_text(&mut app, "antigravity oauth", WIDE);
+        registry(&app, &[OAUTH], OAUTH);
+        load(&mut app, IDS);
+        local(&mut app, Key::Enter, WIDE);
+        let empty = draw(&app, WIDE);
+        at(&empty, 43, 9, "antigravity oauth");
+        at(&empty, 43, 11, "No results found");
+        assert!(
+            !empty
+                .rows()
+                .iter()
+                .any(|line| line.contains("Manage accounts"))
+        );
+        load(&mut app, &["antigravity"]);
+        registry(&app, &[OAUTH], OAUTH);
     }
 }
 

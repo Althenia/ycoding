@@ -32,7 +32,7 @@ pub(super) fn draw(
         let chosen = index == selected;
         let ink = match node.row.bucket {
             "running" => SUCCESS,
-            "waiting" | "failed" | "blocked" => WARNING,
+            "waiting" | "paused" | "failed" | "blocked" => WARNING,
             _ => QUIET,
         };
         if chosen {

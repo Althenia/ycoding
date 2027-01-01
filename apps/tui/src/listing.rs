@@ -288,21 +288,36 @@ impl List {
         } else {
             next as usize
         };
+        self.reveal(spec, &layout, size);
+        Outcome::None
+    }
+
+    pub fn restore(&mut self, spec: &Spec, size: (usize, usize), index: Option<usize>) {
+        let layout = layout(spec, &self.filter.text(), size);
+        self.selected = layout
+            .order
+            .iter()
+            .position(|&at| Some(at) == index)
+            .unwrap_or_else(|| self.selected.min(layout.order.len().saturating_sub(1)));
+        self.reveal(spec, &layout, size);
+    }
+
+    fn reveal(&mut self, spec: &Spec, layout: &Layout, size: (usize, usize)) {
         let Some(row) = layout
             .rows
             .iter()
             .position(|row| *row == Row::Option(self.selected, 0))
         else {
-            return Outcome::None;
+            self.offset = 0;
+            return;
         };
-        let viewport = viewport(spec, &layout, size);
+        let viewport = viewport(spec, layout, size);
         let max = layout.rows.len().saturating_sub(viewport);
         self.offset = if self.selected == 0 {
             0
         } else {
             row.saturating_sub(viewport / 2).min(max)
         };
-        Outcome::None
     }
 
     pub fn focused(&self, spec: &Spec, size: (usize, usize)) -> Option<usize> {

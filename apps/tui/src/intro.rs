@@ -14,6 +14,7 @@ use std::{
 };
 
 const PERIOD: u64 = 12_000;
+const SIDEBAR_START: u64 = 1_200;
 pub(crate) const STEP: u64 = 100;
 const FOLD: u64 = 200;
 
@@ -69,23 +70,49 @@ impl Fold {
 }
 
 #[derive(Default)]
+struct Playback {
+    elapsed: Cell<u64>,
+    started: Cell<Option<u64>>,
+}
+impl Playback {
+    fn elapsed(&self, now: u64) -> u64 {
+        self.elapsed.get().saturating_add(
+            self.started
+                .get()
+                .map_or(0, |start| now.saturating_sub(start)),
+        )
+    }
+    fn play(&self, now: u64, running: bool) {
+        if running {
+            self.started.set(self.started.get().or(Some(now)));
+        } else {
+            self.elapsed.set(self.elapsed(now));
+            self.started.set(None);
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Motion {
     clock: Option<Instant>,
-    phase: Cell<u64>,
     sample: Cell<Option<u64>>,
-    playing: Cell<Option<u64>>,
+    sky: Playback,
+    team: [Playback; 2],
+    overlay: Cell<bool>,
     folds: [Option<Transition>; 3],
-    field: RefCell<Option<Arc<Field>>>,
+    field: RefCell<Option<Scene>>,
+    portrait: RefCell<Option<Scene>>,
     shown: Cell<Option<Area>>,
 }
-fn animate(app: &App) -> bool {
+pub(crate) fn animate(app: &App) -> bool {
     app.settings.animations()
         && app.settings.landscape("motion")
         && app.online
         && !app.terminal_hidden()
         && !app.transcript.still
+        && crate::ink::depth() != crate::ink::Depth::None
 }
-fn exposed(app: &App) -> bool {
+pub(crate) fn exposed(app: &App) -> bool {
     matches!(app.modal, Modal::None)
         && !app.finder_open()
         && !app.inspecting()
@@ -112,7 +139,7 @@ impl Motion {
     pub(crate) fn start(&mut self) {
         self.clock = Some(Instant::now());
     }
-    fn time(&self, app: &App) -> u64 {
+    pub(crate) fn time(&self, app: &App) -> u64 {
         self.sample
             .get()
             .unwrap_or_else(|| app.presentation_time.unwrap_or_default())
@@ -122,31 +149,36 @@ impl Motion {
             self.sample.set(Some(clock.elapsed().as_millis() as u64));
         }
     }
-    fn phase(&self, now: u64) -> u64 {
-        (self.phase.get()
-            + self
-                .playing
-                .get()
-                .map_or(0, |start| now.saturating_sub(start)))
-            % PERIOD
+    pub(crate) fn team_overlay(&self) {
+        self.overlay.set(true);
     }
-    fn play(&self, now: u64, running: bool) {
-        if running {
-            self.playing.set(self.playing.get().or(Some(now)));
-        } else {
-            self.phase.set(self.phase(now));
-            self.playing.set(None);
-        }
+    pub(crate) fn team_elapsed(&self, app: &App) -> u64 {
+        let elapsed = self.team[usize::from(self.overlay.get())].elapsed(self.time(app));
+        elapsed - elapsed % STEP
+    }
+    pub(crate) fn team_tick(&self, app: &App, visible_running: bool) -> Option<u64> {
+        let active = visible_running && crate::team_motion::enabled(app);
+        let overlay = self.overlay.get();
+        let playback = &self.team[usize::from(overlay)];
+        let now = self.time(app);
+        self.team[usize::from(!overlay)].play(now, false);
+        playback.play(now, active);
+        active.then(|| STEP - playback.elapsed(now) % STEP)
     }
     pub(crate) fn pause(&self, app: &App) {
         self.sample();
-        self.play(self.time(app), false);
+        let now = self.time(app);
+        self.sky.play(now, false);
+        for layer in &self.team {
+            layer.play(now, false);
+        }
     }
     pub(crate) fn begin(&self, app: &App) {
         self.sample();
         self.shown.set(None);
+        self.overlay.set(false);
         if !animate(app) || !exposed(app) {
-            self.play(self.time(app), false);
+            self.sky.play(self.time(app), false);
         }
     }
 }
@@ -173,7 +205,9 @@ impl App {
         let now = self.landscape.time(self);
         let moving = animate(self);
         if command == Command::LandscapeMotion {
-            self.landscape.play(now, moving);
+            if !moving {
+                self.landscape.pause(self);
+            }
             self.landscape.folds = [None; 3];
         }
         for fold in [Fold::Home, Fold::Sidebar, Fold::Index] {
@@ -228,7 +262,7 @@ impl App {
     pub(crate) fn sync_landscape(&self, size: (usize, usize)) -> Option<Animation> {
         let enabled = self.landscape_visible(size);
         let time = self.landscape.time(self);
-        self.landscape.play(time, enabled);
+        self.landscape.sky.play(time, enabled);
         if !enabled {
             if self.landscape.shown.get().is_none() {
                 self.landscape.field.borrow_mut().take();
@@ -236,9 +270,9 @@ impl App {
             return None;
         }
         let area = self.landscape.shown.get()?;
-        let field = self.landscape.field.borrow().clone()?;
+        let field = self.landscape.field.borrow().as_ref()?.field.clone();
         let now = Instant::now();
-        let phase = self.landscape.phase(time);
+        let phase = self.landscape.sky.elapsed(time) % PERIOD;
         Some(Animation {
             area,
             field,
@@ -264,6 +298,9 @@ pub(crate) struct Patch {
     dots: Vec<(char, Color)>,
 }
 impl Patch {
+    pub(crate) fn dot(&self, col: usize, row: usize) -> (char, Color) {
+        self.dots[row * self.area.width + col]
+    }
     pub(crate) fn screen(&self) -> (usize, usize) {
         self.area.screen
     }
@@ -305,6 +342,12 @@ struct Field {
     seeds: Vec<f64>,
     colors: [Color; 18],
     resolved: [Color; 18],
+}
+
+struct Scene {
+    field: Arc<Field>,
+    tick: u64,
+    patch: Arc<Patch>,
 }
 
 fn noise(x: usize, y: usize) -> f64 {
@@ -408,7 +451,14 @@ impl Dot {
 }
 
 impl Field {
-    fn prepare(app: &App, area: Area, height: usize) -> Arc<Self> {
+    fn render(
+        app: &App,
+        area: Area,
+        height: usize,
+        elapsed: u64,
+        slot: &RefCell<Option<Scene>>,
+    ) -> Arc<Patch> {
+        let tick = (elapsed - elapsed % STEP) % PERIOD;
         let width = area.width;
         let small = area.small;
         let (x, y) = app.pictures.cell_px;
@@ -417,10 +467,11 @@ impl Field {
         } else {
             (2. * f64::from(x) / f64::from(y)).clamp(0.5, 2.)
         };
-        let mut slot = app.landscape.field.borrow_mut();
+        let mut slot = slot.borrow_mut();
         let theme = crate::history::theme(app);
         let light = crate::ink::light(app);
-        if let Some(field) = slot.as_ref().filter(|f| {
+        if let Some(scene) = slot.as_mut().filter(|scene| {
+            let f = &scene.field;
             (
                 f.width,
                 f.height,
@@ -430,7 +481,11 @@ impl Field {
                 f.light,
             ) == (width, height, small, aspect, theme, light)
         }) {
-            return field.clone();
+            if scene.tick != tick || scene.patch.area != area {
+                scene.patch = Arc::new(scene.field.paint(area, tick, false));
+                scene.tick = tick;
+            }
+            return scene.patch.clone();
         }
         let colors = if theme == crate::theme::DEFAULT && !light {
             PALETTE.map(|hex| Color::Rgb {
@@ -457,14 +512,20 @@ impl Field {
             colors,
             resolved: colors.map(|ink| crate::theme::resolve(app, ink)),
         });
-        *slot = Some(field.clone());
-        field
+        let patch = Arc::new(field.paint(area, tick, false));
+        *slot = Some(Scene {
+            field,
+            tick,
+            patch: patch.clone(),
+        });
+        patch
     }
     fn paint(&self, area: Area, time: u64, resolved: bool) -> Patch {
         let (n, m) = (self.width * 2, self.height * 4);
-        let t = (time % PERIOD) as f64 / PERIOD as f64;
+        let start = if self.small { SIDEBAR_START } else { 0 };
+        let t = ((time % PERIOD + start) % PERIOD) as f64 / PERIOD as f64;
         let angle = t * TAU;
-        let sky_height = m as f64 * if self.small { 1.08 } else { 1. };
+        let sky_height = m as f64;
         let columns = n as f64;
         let sun = (
             0.643 * columns + sky_height * 0.025 * angle.sin(),
@@ -640,6 +701,18 @@ impl Field {
     }
 }
 
+pub(crate) fn portrait_sky(app: &App, width: usize, rows: usize, time: u64) -> Arc<Patch> {
+    let area = Area {
+        x: 0,
+        y: 0,
+        width,
+        rows,
+        small: true,
+        screen: (width, rows),
+    };
+    Field::render(app, area, rows, time, &app.landscape.portrait)
+}
+
 pub(crate) struct Landscape {
     pub left: usize,
     pub top: usize,
@@ -690,11 +763,15 @@ impl Landscape {
             screen,
         };
         app.landscape.shown.set(Some(area));
-        app.landscape
-            .play(app.landscape.time(app), app.landscape_visible(screen));
-        let field = Field::prepare(app, area, height);
-        let tick = app.landscape.phase(app.landscape.time(app));
-        let patch = field.paint(area, tick - tick % STEP, false);
+        let now = app.landscape.time(app);
+        app.landscape.sky.play(now, app.landscape_visible(screen));
+        let patch = Field::render(
+            app,
+            area,
+            height,
+            app.landscape.sky.elapsed(now),
+            &app.landscape.field,
+        );
         for (index, &(symbol, ink)) in patch.dots.iter().enumerate() {
             let x = index % width;
             let y = index / width;
@@ -709,10 +786,12 @@ impl Landscape {
                 );
             }
         }
-        let playing =
-            app.settings.animations() && app.settings.landscape("motion") && !app.transcript.still;
         let end = left + width;
-        if app.settings.animations() && !app.transcript.still {
+        if app.settings.animations()
+            && !app.transcript.still
+            && crate::ink::depth() != crate::ink::Depth::None
+        {
+            let playing = app.settings.landscape("motion");
             paper.text(
                 end - 6,
                 top,
@@ -733,5 +812,84 @@ impl Landscape {
             cols: end - 4..end - 1,
             intent: Intent::Run(Command::Landscape),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+
+    fn sidebar() -> (testing::Grid, Animation) {
+        let mut app = crate::browse::sample();
+        app.transcript.still = false;
+        app.system_light = false;
+        app.presentation_time = Some(0);
+        let mut paper = Canvas::filled((26, 7), chrome::CHROME);
+        Landscape {
+            left: 0,
+            top: 0,
+            width: 26,
+            height: 7,
+            rows: 7,
+            small: true,
+        }
+        .draw(&app, &mut paper, &mut Vec::new(), (130, 40), (0, 3));
+        let grid = testing::grid(&paper.frame(None));
+        (grid, app.sync_landscape((130, 40)).unwrap())
+    }
+
+    #[test]
+    fn team_sidebar_matches_the_preview_initial_sky_and_live_patch() {
+        let (grid, mut animation) = sidebar();
+        for (x, y, glyph, r, g, b) in [
+            (3, 1, "⠉", 255, 197, 104),
+            (9, 0, "⣠", 200, 188, 247),
+            (12, 0, "⠄", 190, 191, 234),
+            (21, 1, "⠡", 168, 184, 215),
+            (17, 2, "⣿", 248, 244, 237),
+            (12, 3, "⣠", 173, 204, 240),
+            (8, 4, "⣿", 196, 176, 242),
+            (12, 5, "⡪", 73, 71, 116),
+        ] {
+            let cell = &grid.row(y)[x];
+            assert_eq!(cell.symbol(), glyph, "initial sky at {x},{y}");
+            assert_eq!(cell.fg, iocraft::Color::Rgb { r, g, b }, "ink at {x},{y}");
+        }
+        let next = animation.tick(animation.origin + Duration::from_millis(100));
+        assert!(next.cells().any(|(x, y, glyph, ink)| {
+            (x, y, glyph, ink)
+                == (
+                    8,
+                    7,
+                    '⣿',
+                    Color::Rgb {
+                        r: 141,
+                        g: 130,
+                        b: 187,
+                    },
+                )
+        }));
+    }
+
+    #[test]
+    fn team_sidebar_loop_protects_the_controls_and_matches_the_first_frame() {
+        let (grid, mut animation) = sidebar();
+        assert_eq!(grid.row(0)[20].symbol(), "Ⅱ");
+        assert_eq!(grid.row(0)[23].symbol(), "⌃");
+        let first = animation.tick(animation.origin);
+        assert_eq!(first.cells().count(), 26 * 7 - 7);
+        for (x, y, glyph, ink) in first.cells() {
+            assert!(y > 3 || x < 19);
+            let cell = &grid.row(y - 3)[x];
+            assert_eq!(cell.symbol(), glyph.to_string(), "patch at {x},{y}");
+            if glyph != ' ' {
+                assert_eq!(cell.fg, testing::rgb(ink), "patch ink at {x},{y}");
+            }
+        }
+        for ms in [99, 100, 3000, 6000, 9000, 12000] {
+            let patch = animation.tick(animation.origin + Duration::from_millis(ms));
+            assert_eq!(patch == first, matches!(ms, 99 | 12000), "at {ms} ms");
+        }
     }
 }

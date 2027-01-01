@@ -172,6 +172,8 @@ pub(crate) const SCREENS: &[(&str, &str, &str)] = &[
 mod conversation;
 mod insights;
 mod meeting;
+#[cfg(test)]
+mod overlay_tests;
 mod preferences;
 pub(crate) use preferences::preference_id;
 mod presentation;
@@ -344,6 +346,17 @@ enum Field {
     Criteria,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Device {
+    Microphone,
+    Output,
+}
+
+enum Inspection {
+    Detail(String),
+    Device(Device),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Do {
     Open(&'static str),
@@ -355,7 +368,7 @@ enum Do {
     Finder,
     Back,
     Choose,
-    Inspect,
+    Inspect(Option<Device>),
     Edit(Field),
     Preference(&'static [&'static str], Value),
     Theme(&'static str, &'static str),
@@ -407,7 +420,7 @@ impl Row {
     }
 
     fn fact(label: impl Into<String>, value: impl Into<String>) -> Self {
-        Self::new(label, value, Do::Inspect)
+        Self::new(label, value, Do::Inspect(None))
     }
 
     fn describe(mut self, description: impl Into<String>) -> Self {
@@ -477,7 +490,7 @@ pub(crate) struct Detail {
     query: Editor,
     prefixed: Option<Instant>,
     notice: Option<(String, bool)>,
-    inspect: Option<String>,
+    inspect: Option<Inspection>,
     review: Option<Review>,
     sample: reference::Sample,
     transfer: transfer::State,
@@ -544,10 +557,18 @@ impl Detail {
     }
 
     pub(crate) fn editing(&self) -> bool {
-        self.edit.is_some()
-            || self.inspect.is_some()
-            || self.sample.overlay.is_some()
-            || self.transfer.owns_keys()
+        self.edit.is_some() || self.inspection_open() || self.transfer.owns_keys()
+    }
+
+    fn inspection_open(&self) -> bool {
+        self.inspect.is_some() || self.sample.overlay.is_some()
+    }
+
+    fn close_inspection(&mut self) {
+        self.inspect = None;
+        self.sample.overlay = None;
+        self.scroll = 0;
+        self.prefixed = None;
     }
 
     fn filtered(&self, app: &App) -> Content {
@@ -583,7 +604,7 @@ impl Detail {
     fn reset(&mut self) {
         self.select(&[], 0);
         self.edit = None;
-        self.inspect = None;
+        self.close_inspection();
     }
 
     fn fail(&mut self, message: impl Into<String>) {
@@ -828,6 +849,19 @@ impl App {
         Action::Usage(requests)
     }
 
+    pub(super) fn open_voice_input(&mut self) -> Action {
+        let action = self.show_destination("setvoice");
+        let input = Device::Microphone.row(self);
+        if let Modal::Tool(page) = &mut self.modal
+            && let Some(detail) = page.detail.as_deref_mut().filter(|d| d.id == "setvoice")
+        {
+            detail.selected_key = Some(input.identity);
+            detail.inspect = Some(Inspection::Device(Device::Microphone));
+            detail.scroll = 0;
+        }
+        action
+    }
+
     fn detail(&mut self, id: &'static str) -> Action {
         let mut page = Page::open(Kind::Destination(id));
         let mut detail = Detail::new(self, id);
@@ -849,7 +883,7 @@ impl App {
                 crate::interaction::invalidate(self, None);
                 Action::None
             }
-            "voice" => {
+            "voice" | "setvoice" => {
                 self.voice.output = ycoding_client::voice_device::output_device_name();
                 Action::None
             }
@@ -1037,16 +1071,16 @@ impl Detail {
             return Next::Stay;
         }
         if matches!(key, Key::Escape | Key::Ctrl('c') | Key::CtrlCPress) {
+            if self.inspection_open() {
+                self.close_inspection();
+                return Next::Stay;
+            }
             if self.edit.take().is_some() {
                 if let Some(previous) = self.previous.take() {
                     self.text = previous;
                 }
                 self.query.clear();
                 self.prefixed = None;
-                return Next::Stay;
-            }
-            if self.inspect.take().is_some() || self.sample.overlay.take().is_some() {
-                self.scroll = 0;
                 return Next::Stay;
             }
             if self.transfer.back() {
@@ -1066,7 +1100,7 @@ impl Detail {
         }
         if !self.origin.current(app) {
             self.transfer = Default::default();
-            self.inspect = None;
+            self.close_inspection();
             self.edit = None;
             self.review = None;
         }
@@ -1152,28 +1186,43 @@ impl Detail {
             }
             return Next::Stay;
         }
-        if self.sample.overlay.is_some() || self.inspect.is_some() {
-            match key {
-                Key::Up | Key::Wheel { up: true, .. } => {
-                    self.scroll = self.scroll.saturating_sub(1)
+        if self.inspection_open() {
+            if app.keymap.select_uses_leader() && app.keymap.leader(&key) {
+                self.prefixed = Some(Instant::now());
+                return Next::Stay;
+            }
+            let prefixed = self
+                .prefixed
+                .take()
+                .is_some_and(|time| time.elapsed() <= app.settings.leader_timeout());
+            let movement = match key {
+                Key::Wheel { up: true, .. } => Some(SelectAction::Previous),
+                Key::Wheel { up: false, .. } => Some(SelectAction::Next),
+                _ => app.keymap.select_in_scope(prefixed, &key),
+            };
+            if let Some(sheet) = self.overlay(app, (width, height)) {
+                if let Key::Click { row, col } = key {
+                    if sheet.dismiss(
+                        atelier::page_col(col, size),
+                        atelier::page_row(row, size, 0),
+                    ) {
+                        self.close_inspection();
+                    }
+                } else if let Some(action) = movement {
+                    let first = self.scroll.min(sheet.last());
+                    self.scroll = match action {
+                        SelectAction::Previous => first.saturating_sub(1),
+                        SelectAction::Next => (first + 1).min(sheet.last()),
+                        SelectAction::PageUp => first.saturating_sub(sheet.room),
+                        SelectAction::PageDown => (first + sheet.room).min(sheet.last()),
+                        SelectAction::Home => 0,
+                        SelectAction::End => sheet.last(),
+                        SelectAction::Submit => {
+                            self.close_inspection();
+                            return Next::Stay;
+                        }
+                    };
                 }
-                Key::Down | Key::Wheel { up: false, .. } => {
-                    self.scroll = self.scroll.saturating_add(1)
-                }
-                Key::PageUp => {
-                    self.scroll = self.scroll.saturating_sub(height.saturating_sub(5).max(1))
-                }
-                Key::PageDown => {
-                    self.scroll = self.scroll.saturating_add(height.saturating_sub(5).max(1))
-                }
-                Key::Home => self.scroll = 0,
-                Key::End => self.scroll = usize::MAX,
-                Key::Enter | Key::Click { .. } => {
-                    self.inspect = None;
-                    self.sample.overlay = None;
-                    self.scroll = 0;
-                }
-                _ => {}
             }
             return Next::Stay;
         }
@@ -1280,18 +1329,21 @@ impl Detail {
                     return Next::Stay;
                 };
                 self.select(rows, index);
-                if matches!(row.action, Do::Inspect) {
-                    self.inspect = Some(
-                        [
-                            row.label.as_str(),
-                            row.value.as_str(),
-                            row.description.as_str(),
-                        ]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                    );
+                if let Do::Inspect(device) = row.action {
+                    self.inspect = Some(match device {
+                        Some(device) => Inspection::Device(device),
+                        None => Inspection::Detail(
+                            [
+                                row.label.as_str(),
+                                row.value.as_str(),
+                                row.description.as_str(),
+                            ]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n\n"),
+                        ),
+                    });
                     return Next::Stay;
                 }
                 row.action.clone()

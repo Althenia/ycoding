@@ -297,17 +297,47 @@ impl Scope {
             && self.agent == other.agent
     }
 
-    pub(super) fn same(&self, other: &Self) -> bool {
+    pub(super) fn carries(&self, other: &Self) -> bool {
         self.same_request(other)
-            && self.step == other.step
-            && self.assistant == other.assistant
+            && self.step <= other.step
+            && self.end <= other.end
             && self.output_bytes == other.output_bytes
-            && self.end == other.end
             && match (&self.local, &other.local) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
                 _ => false,
             }
+    }
+
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.carries(other)
+            && self.step == other.step
+            && self.assistant == other.assistant
+            && self.end == other.end
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        id: session::Id,
+        assistant: session_message::Id,
+        step: i64,
+        request: i64,
+        research: bool,
+    ) -> Self {
+        Self {
+            id,
+            assistant,
+            step,
+            request,
+            research,
+            framing: 140,
+            local: None,
+            output_bytes: PAGE_BYTES,
+            input: None,
+            visibility: String::new(),
+            agent: "test".into(),
+            end: step,
+        }
     }
 }
 
@@ -318,23 +348,50 @@ pub(super) enum Query {
 
 impl Query {
     fn prepare(input: Earlier) -> Result<(Self, String), Failure> {
-        let (query, fields) = match input {
+        Ok(match input {
             Earlier::Search(text, before) => {
                 let needle = Needle::for_model(&text)
                     .ok_or_else(|| Failure::message("Supply a nonempty history phrase"))?;
-                let fields = ObjectEncoder::new()
-                    .field("search", needle.normalized().as_str())
-                    .optional("before", &before.as_deref().map(LosslessString::from));
-                (Self::Search(needle, before), fields)
+                let key = Self::search_key(&needle, before.as_deref());
+                (Self::Search(needle, before), key)
             }
             Earlier::At(message, offset) => {
-                let fields = ObjectEncoder::new()
-                    .field("messageID", &message)
-                    .field("offset", &(offset as f64));
-                (Self::At(message, offset), fields)
+                let key = Self::detail_key(&message, offset);
+                (Self::At(message, offset), key)
             }
-        };
-        Ok((query, sha256(&stringify_json(&fields.finish()))))
+        })
+    }
+
+    fn search_key(needle: &Needle, before: Option<&str>) -> String {
+        sha256(&stringify_json(
+            &ObjectEncoder::new()
+                .field("search", needle.normalized().as_str())
+                .optional("before", &before.map(LosslessString::from))
+                .finish(),
+        ))
+    }
+
+    fn detail_key(message: &session_message::Id, offset: u64) -> String {
+        sha256(&stringify_json(
+            &ObjectEncoder::new()
+                .field("messageID", message)
+                .field("offset", &(offset as f64))
+                .finish(),
+        ))
+    }
+
+    pub(super) fn continuation(&self, answer: &Answer) -> Option<String> {
+        if let Some((message, offset)) = answer.next_range() {
+            return Some(Self::detail_key(message, offset));
+        }
+        if let Self::Search(needle, before) = self
+            && answer.next() == Next::ContinueSearch
+            && let Some(cursor) = answer.before.as_ref().and_then(LosslessString::as_str)
+            && before.as_deref() != Some(cursor)
+        {
+            return Some(Self::search_key(needle, Some(cursor)));
+        }
+        None
     }
 
     fn scan(
@@ -425,17 +482,21 @@ impl Service {
             .await
             .map_err(failure)?;
         let id = &context.session_id;
-        let (mut decision, prepared) = source.plan(&query, &fingerprint, &context.history);
-        let (value, limit, answer, next) = if let Some(answer) = prepared {
+        let (lookup, prepared) = source.plan(&query, &fingerprint, &context.history);
+        let (decision, value, limit, answer, mut next) = if let Some(answer) = prepared {
             (
+                Decision::Reuse,
                 answer.value(id, true, None),
                 if search { SEARCH_BYTES } else { PAGE_BYTES },
                 None,
-                answer.next(),
+                match answer.next() {
+                    Next::MissingRange | Next::UseEvidence => Next::UseEvidence,
+                    _ => Next::Stop,
+                },
             )
         } else {
             let exhausted = spent
-                .map(|spend| spend.exhausted(&scope, search, &context.history))
+                .map(|spend| spend.exhausted(&scope, lookup, &context.history))
                 .transpose()
                 .map_err(failure)?
                 .unwrap_or(false);
@@ -444,31 +505,42 @@ impl Service {
             } else {
                 context
                     .history
-                    .reserve(&self.client, &scope, search, &context.cancellation)
+                    .reserve(&self.client, &scope, &source, lookup, &context.cancellation)
                     .await
                     .map_err(failure)?
             };
             match claim {
-                Claim::Stop(explain) => {
-                    decision = Decision::Stop;
-                    (excerpt::stop(id, explain), SEARCH_BYTES, None, Next::Stop)
-                }
-                Claim::Read(limit) => {
+                Claim::Stop(explain) => (
+                    Decision::Stop,
+                    excerpt::stop(id, explain),
+                    SEARCH_BYTES,
+                    None,
+                    Next::Stop,
+                ),
+                Claim::Read(limit, charged) => {
+                    source.consume(&fingerprint);
                     let caller = context.clone();
                     let expected = scope.clone();
                     let guard = source.clone();
-                    let (answer, value) = self
+                    let (query, answer, value) = self
                         .pipeline
                         .read_transcript(move |snapshot| {
                             if !expected.same(&Scope::read(&snapshot, &caller, spent)?) {
                                 return Err(changed());
                             }
-                            query.scan(&snapshot, &expected, &guard, &caller, expected.limit(limit))
+                            let (answer, value) = query.scan(
+                                &snapshot,
+                                &expected,
+                                &guard,
+                                &caller,
+                                expected.limit(limit),
+                            )?;
+                            Ok((query, answer, value))
                         })
                         .await
                         .map_err(failure)?;
-                    let next = answer.next();
-                    (value, limit, Some(answer), next)
+                    let next = charged.guidance(&scope, answer.next());
+                    (lookup.decision(), value, limit, Some((query, answer)), next)
                 }
             }
         };
@@ -491,8 +563,12 @@ impl Service {
             return Err(failure(changed()));
         }
         check(&context.cancellation).map_err(failure)?;
-        let receipt =
-            answer.and_then(|answer| source.insert(fingerprint, answer, &context.history));
+        let receipt = answer.and_then(|(query, answer)| {
+            source.insert(&query, fingerprint, answer, &context.history)
+        });
+        if receipt.is_none() && matches!(next, Next::MissingRange | Next::ContinueSearch) {
+            next = Next::Stop;
+        }
         context
             .history
             .returned(&source, decision, next, receipt, &value, encoded);

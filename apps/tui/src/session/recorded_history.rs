@@ -5,7 +5,11 @@ use super::{
 };
 use crate::{chrome, message::duration, terminal, wire::field};
 use serde_json::Value;
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    rc::Rc,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
@@ -24,7 +28,7 @@ impl State {
             Self::Done => "Completed",
             Self::Running => "Running",
             Self::Reused => "Reused",
-            Self::Budget => "Budget reached",
+            Self::Budget => "Limit reached",
             Self::Failed => "Failed",
             Self::Interrupted => "Interrupted",
             Self::Unknown => "Unknown",
@@ -33,6 +37,32 @@ impl State {
     fn separate(self) -> bool {
         matches!(self, Self::Failed | Self::Interrupted | Self::Unknown)
     }
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum NestedId {
+    Invocation(String),
+    Index(usize),
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) struct CallKey {
+    message: String,
+    part: String,
+    nested: Option<NestedId>,
+}
+
+const MAX_TERM_CELLS: usize = 256;
+const MAX_ID_CELLS: usize = 512;
+const MAX_DETAIL_CELLS: usize = 512;
+pub(super) const CACHE_BYTES: usize = 256 * 1024;
+
+fn bounded_text(raw: &str, max_cells: usize) -> String {
+    terminal::trim_cells(&terminal::safe(raw), max_cells)
+}
+
+fn opt_string_bytes(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
 }
 
 #[derive(Clone, Copy)]
@@ -44,60 +74,63 @@ struct Call<'a> {
     state: State,
     span: Option<(u64, u64)>,
 }
+
 impl Call<'_> {
-    fn provenance(&self) -> String {
-        let mut id = format!("{} / {}", self.message, self.part);
-        if let Some(index) = self.nested {
-            id.push_str(&format!(" / execute #{}", index + 1));
-            if let Some(call) = field(self.record, "id") {
-                id.push_str(" · ");
-                id.push_str(call);
-            }
-        }
-        id
+    fn search(&self) -> bool {
+        field(&self.record["input"], "search").is_some()
     }
-    fn term(&self) -> &str {
-        let input = &self.record["input"];
-        field(input, "search")
-            .or_else(|| field(input, "messageID"))
-            .unwrap_or("History")
+    fn nested_id(&self) -> Option<&str> {
+        self.nested.and_then(|_| field(self.record, "id"))
+    }
+    fn input_message_id(&self) -> Option<&str> {
+        field(&self.record["input"], "messageID")
+    }
+    fn term_raw(&self) -> &str {
+        field(&self.record["input"], "search").unwrap_or_default()
     }
     fn key(&self) -> String {
-        let mut key = if self.search() {
-            String::from("search:")
-        } else {
-            String::from("read:")
-        };
         if self.search() {
+            let mut key = String::from("search:");
             key.extend(
-                self.term()
+                self.term_raw()
                     .chars()
                     .flat_map(char::to_lowercase)
                     .map(|c| if c == 'ς' { 'σ' } else { c }),
             );
+            key
+        } else if let Some(msg_id) = self.input_message_id() {
+            format!("read:{msg_id}")
         } else {
-            key.push_str(self.term());
+            String::from("history:")
         }
-        key
-    }
-    fn search(&self) -> bool {
-        field(&self.record["input"], "search").is_some()
     }
     fn error(&self) -> Option<&str> {
         let error = &self.record["error"];
         field(error, "message").or_else(|| error.as_str())
     }
-    fn outcome(&self) -> &str {
+    fn outcome(&self) -> &'static str {
         let result = &self.record["structured"];
-        if self.state == State::Done {
-            match result["found"].as_bool() {
-                Some(true) => return "Found",
-                Some(false) if field(result, "before").is_some() => return "Unfinished",
-                Some(false) => return "No match",
-                None => {}
-            }
+        let has_before = field(result, "before").is_some();
+        match self.state {
+            State::Done => match result["found"].as_bool() {
+                Some(true) if !self.search() => "Message read",
+                Some(true) => "Found",
+                Some(false) if has_before => "Unfinished",
+                Some(false) => "No match",
+                None => "Completed",
+            },
+            State::Reused => match result["found"].as_bool() {
+                Some(true) => "Reused hit",
+                Some(false) if has_before => "Unfinished",
+                Some(false) => "Reused miss",
+                None => "Unknown",
+            },
+            State::Budget => "Limit reached",
+            State::Running => "Running",
+            State::Failed => "Failed",
+            State::Interrupted => "Interrupted",
+            State::Unknown => "Unknown",
         }
-        self.state.label()
     }
 }
 
@@ -113,6 +146,7 @@ fn nested_call(call: &Value) -> bool {
         ))
         && history_input(&call["input"])
 }
+
 fn display_state(record: &Value) -> State {
     match field(record, "status") {
         Some("completed") if record["structured"]["stop"] == "budget" => State::Budget,
@@ -229,6 +263,7 @@ pub(crate) struct Summary {
     read: bool,
     pub(crate) nested: Option<usize>,
 }
+
 impl Summary {
     fn add(&mut self, call: Call<'_>) {
         self.elapsed = match (self.elapsed, call.span) {
@@ -239,6 +274,8 @@ impl Summary {
         if self.count == 0 {
             self.nested = call.nested;
             self.read = !call.search();
+        } else {
+            self.read &= !call.search();
         }
         self.count += 1;
         self.running += usize::from(call.state == State::Running);
@@ -264,8 +301,19 @@ impl Summary {
                 chrome::ERROR,
             );
         }
-        let label = if self.read {
-            "Read session history"
+        let only_stopped = self.running == 0 && self.stopped == self.count && self.count > 0;
+        let label = if only_stopped {
+            if self.read {
+                "History lookup"
+            } else {
+                "History search"
+            }
+        } else if self.read {
+            if self.running > 0 {
+                "Reading session history"
+            } else {
+                "Read session history"
+            }
         } else if self.running > 0 {
             "Searching session history"
         } else {
@@ -276,9 +324,20 @@ impl Summary {
             name.push_str(&format!(" · {}", duration(end - start)));
         }
         let (mut status, ink) = if self.running > 0 {
-            ("Running".to_owned(), chrome::INFO)
+            let mut text = String::from("Running");
+            if self.stopped > 0 {
+                text.push_str(&format!(" · {} limited", self.stopped));
+            }
+            (text, chrome::INFO)
+        } else if only_stopped {
+            let text = if self.count == 1 {
+                "Limit reached".to_owned()
+            } else {
+                format!("{} limited", self.stopped)
+            };
+            (text, chrome::WARNING)
         } else if self.stopped > 0 {
-            (format!("{} budget stops", self.stopped), chrome::WARNING)
+            (format!("{} limited", self.stopped), chrome::WARNING)
         } else {
             ("Done".to_owned(), chrome::SUCCESS)
         };
@@ -356,144 +415,473 @@ fn total(n: usize, kind: &str) -> String {
     format!("{n} {kind}{}", if n == 1 { "" } else { "s" })
 }
 
-#[derive(Default)]
-pub(super) struct Reader {
-    pub(super) target: Option<(String, String, Option<usize>)>,
-    pub(super) term: Option<String>,
-    pub(super) detail: Option<String>,
+fn message_sig(message: Option<&Value>) -> u64 {
+    let Some(message) = message else {
+        return 0;
+    };
+    let mut hasher = DefaultHasher::new();
+    field(message, "id").hash(&mut hasher);
+    field(message, "type").hash(&mut hasher);
+    field(message, "finish").hash(&mut hasher);
+    let parts = message["content"].as_array();
+    parts.map(Vec::len).hash(&mut hasher);
+    if let Some(last) = parts.and_then(|items| items.last()) {
+        field(last, "id").hash(&mut hasher);
+        let state = &last["state"];
+        field(state, "status").hash(&mut hasher);
+        let structured = &state["structured"];
+        field(structured, "stop").hash(&mut hasher);
+        field(structured, "lookup").hash(&mut hasher);
+        structured["found"].as_bool().hash(&mut hasher);
+        structured["toolCalls"]
+            .as_array()
+            .map(Vec::len)
+            .hash(&mut hasher);
+    }
+    hasher.finish()
 }
-impl Reader {
-    pub(super) fn list(&self, app: &App) -> List {
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct SourceStamp {
+    transcript_revision: u64,
+    messages_len: usize,
+    first_sig: u64,
+    last_sig: u64,
+    recall_revision: u64,
+    recall_len: usize,
+    grouping: bool,
+}
+
+impl SourceStamp {
+    pub(super) fn capture(app: &App) -> Self {
+        let messages = &app.transcript.messages;
+        let entries = &app.recall.entries;
+        Self {
+            transcript_revision: app.transcript.revision(),
+            messages_len: messages.len(),
+            first_sig: message_sig(messages.first()),
+            last_sig: message_sig(messages.last()),
+            recall_revision: app.recall.revision(),
+            recall_len: entries.len(),
+            grouping: app.settings.grouping(),
+        }
+    }
+}
+
+struct Entry {
+    message: String,
+    part: String,
+    nested_index: Option<usize>,
+    nested_id: Option<String>,
+    is_search: bool,
+    term_display: String,
+    term_key: String,
+    input_message_id: Option<String>,
+    input_before: bool,
+    input_offset: Option<u64>,
+    state: State,
+    outcome: &'static str,
+    span: Option<(u64, u64)>,
+    matched_message_id: Option<String>,
+    role: Option<String>,
+    lookup: Option<String>,
+    stop: Option<String>,
+    reason: Option<String>,
+    structured_has_before: bool,
+    structured_next: Option<u64>,
+    error: Option<String>,
+}
+
+impl Entry {
+    fn from_call(call: Call<'_>) -> Self {
+        let input = &call.record["input"];
+        let result = &call.record["structured"];
+        Self {
+            message: bounded_text(call.message, MAX_ID_CELLS),
+            part: bounded_text(call.part, MAX_ID_CELLS),
+            nested_index: call.nested,
+            nested_id: call.nested_id().map(|id| bounded_text(id, MAX_ID_CELLS)),
+            is_search: call.search(),
+            term_display: bounded_text(call.term_raw(), MAX_TERM_CELLS),
+            term_key: fingerprint(call.key().as_bytes()),
+            input_message_id: call
+                .input_message_id()
+                .map(|id| bounded_text(id, MAX_ID_CELLS)),
+            input_before: field(input, "before").is_some(),
+            input_offset: input["offset"].as_u64(),
+            state: call.state,
+            outcome: call.outcome(),
+            span: call.span,
+            matched_message_id: field(result, "messageID").map(|id| bounded_text(id, MAX_ID_CELLS)),
+            role: field(result, "role").map(|role| bounded_text(role, MAX_ID_CELLS)),
+            lookup: field(result, "lookup").map(|lookup| bounded_text(lookup, MAX_ID_CELLS)),
+            stop: field(result, "stop").map(|stop| bounded_text(stop, MAX_ID_CELLS)),
+            reason: field(result, "reason").map(|reason| bounded_text(reason, MAX_DETAIL_CELLS)),
+            structured_has_before: field(result, "before").is_some(),
+            structured_next: result["next"].as_u64(),
+            error: call.error().map(|err| bounded_text(err, MAX_DETAIL_CELLS)),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.message.capacity()
+            + self.part.capacity()
+            + opt_string_bytes(&self.nested_id)
+            + self.term_display.capacity()
+            + self.term_key.capacity()
+            + opt_string_bytes(&self.input_message_id)
+            + opt_string_bytes(&self.matched_message_id)
+            + opt_string_bytes(&self.role)
+            + opt_string_bytes(&self.lookup)
+            + opt_string_bytes(&self.stop)
+            + opt_string_bytes(&self.reason)
+            + opt_string_bytes(&self.error)
+    }
+
+    fn call_key(&self) -> CallKey {
+        CallKey {
+            message: self.message.clone(),
+            part: self.part.clone(),
+            nested: self.nested_index.map(|index| match &self.nested_id {
+                Some(id) => NestedId::Invocation(id.clone()),
+                None => NestedId::Index(index),
+            }),
+        }
+    }
+
+    fn matches_key(&self, key: &CallKey) -> bool {
+        self.message == key.message
+            && self.part == key.part
+            && match (&key.nested, self.nested_index, &self.nested_id) {
+                (None, None, _) => true,
+                (Some(NestedId::Invocation(id)), Some(_), Some(actual)) => id == actual,
+                (Some(NestedId::Index(index)), Some(actual), None) => *index == actual,
+                _ => false,
+            }
+    }
+
+    fn overview_label(&self) -> &str {
+        if self.is_search {
+            if self.term_display.is_empty() {
+                "History search"
+            } else {
+                &self.term_display
+            }
+        } else if self.input_message_id.is_some() {
+            "Message lookup"
+        } else {
+            "History"
+        }
+    }
+
+    fn attempt_reference(&self) -> String {
+        let mut id = self.part.clone();
+        if let Some(index) = self.nested_index {
+            id.push_str(&format!(" · execute #{}", index + 1));
+        }
+        id
+    }
+}
+
+struct Group {
+    calls: Vec<Entry>,
+}
+
+pub(super) struct Snapshot {
+    groups: Vec<Group>,
+}
+
+impl Snapshot {
+    pub(super) fn scan(app: &App) -> Self {
         let sequence = crate::recall::Sequence::new(app);
         let messages = (0..sequence.len())
             .map(|n| sequence.get(n))
             .collect::<Vec<_>>();
-        let mut calls = Vec::new();
-        let mut start = 0;
-        let mut selected = None;
+        let mut groups: Vec<Group> = Vec::new();
         visit(
             &messages,
             |_, _, call, join| {
-                if !join {
-                    start = calls.len();
+                let entry = Entry::from_call(call);
+                if join && let Some(group) = groups.last_mut() {
+                    group.calls.push(entry);
+                } else {
+                    groups.push(Group { calls: vec![entry] });
                 }
-                if self.target.as_ref().is_some_and(|(id, part, nested)| {
-                    id == call.message && part == call.part && *nested == call.nested
-                }) {
-                    selected = Some(start);
-                }
-                calls.push((start, call));
             },
             app.settings.grouping(),
         );
-        let mut list = List::new("Session history");
-        let mut seen = BTreeMap::new();
-        let mut groups: Vec<Vec<Call<'_>>> = Vec::new();
-        for (_, call) in calls
+        Self { groups }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.groups.capacity() * size_of::<Group>()
+            + self
+                .groups
+                .iter()
+                .map(|group| {
+                    group.calls.capacity() * size_of::<Entry>()
+                        + group.calls.iter().map(Entry::bytes).sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
+    pub(super) fn latest_group_key(&self) -> Option<CallKey> {
+        self.groups
+            .last()
+            .and_then(|group| group.calls.first())
+            .map(Entry::call_key)
+    }
+
+    pub(super) fn resolve_raw_target(&self, raw: (String, String, Option<usize>)) -> CallKey {
+        let (message, part, nested) = raw;
+        let message = bounded_text(&message, MAX_ID_CELLS);
+        let part = bounded_text(&part, MAX_ID_CELLS);
+        let nested = nested.map(|index| {
+            self.groups
+                .iter()
+                .flat_map(|group| &group.calls)
+                .find(|entry| {
+                    entry.message == message
+                        && entry.part == part
+                        && entry.nested_index == Some(index)
+                })
+                .and_then(|entry| entry.nested_id.clone())
+                .map_or(NestedId::Index(index), NestedId::Invocation)
+        });
+        CallKey {
+            message,
+            part,
+            nested,
+        }
+    }
+
+    fn find_group(&self, key: &CallKey) -> Option<usize> {
+        self.groups
             .iter()
-            .filter(|(at, _)| *at == selected.unwrap_or(start))
-        {
-            let at = seen.entry(call.key()).or_insert_with(|| {
-                groups.push(Vec::new());
-                groups.len() - 1
+            .position(|group| group.calls.iter().any(|entry| entry.matches_key(key)))
+    }
+}
+
+fn aggregate_outcomes(entries: &[&Entry]) -> String {
+    let mut counts: Vec<(&'static str, usize)> = Vec::new();
+    for entry in entries {
+        if let Some((_, count)) = counts.iter_mut().find(|(label, _)| *label == entry.outcome) {
+            *count += 1;
+        } else {
+            counts.push((entry.outcome, 1));
+        }
+    }
+    let multiple = counts.len() > 1;
+    counts
+        .into_iter()
+        .map(|(label, count)| {
+            if multiple && count > 1 {
+                format!("{label} ×{count}")
+            } else {
+                label.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
+pub(super) struct Reader {
+    pub(super) target: Option<CallKey>,
+    pub(super) term: Option<String>,
+    pub(super) detail: Option<CallKey>,
+    pub(super) other_groups_open: bool,
+}
+
+impl Reader {
+    pub(super) fn inside(&self) -> bool {
+        self.term.is_some() || self.detail.is_some()
+    }
+
+    pub(super) fn list(&self, snapshot: &Snapshot) -> List {
+        let mut list = List::new("Session history");
+        let selected_index = match &self.target {
+            Some(target) => snapshot.find_group(target),
+            None => snapshot.groups.len().checked_sub(1),
+        };
+        let Some(selected_index) = selected_index else {
+            list.note = if self.target.is_some() {
+                "This recorded activity is no longer loaded.".into()
+            } else {
+                "No recorded history calls in this view.".into()
+            };
+            return list;
+        };
+        let selected = &snapshot.groups[selected_index];
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut terms: Vec<Vec<&Entry>> = Vec::new();
+        for entry in &selected.calls {
+            let at = *seen.entry(entry.term_key.as_str()).or_insert_with(|| {
+                terms.push(Vec::new());
+                terms.len() - 1
             });
-            groups[*at].push(*call);
+            terms[at].push(entry);
         }
-        if self.target.is_some() && selected.is_none() {
-            list.note = "This recorded activity is no longer loaded.".into();
-            return list;
-        }
-        if groups.is_empty() {
-            list.note = "No recorded history calls in this view.".into();
-            return list;
-        }
-        let count = groups.iter().map(Vec::len).sum();
-        let searches = groups.iter().filter(|group| group[0].search()).count();
-        list.note = format!(
-            "{} · {}",
-            total(count, "call"),
-            total(searches, "search term")
-        );
-        let mut terms = Vec::new();
-        for group in groups {
-            let first = group[0];
-            let key = fingerprint(first.key().as_bytes());
-            if let Some(current) = &self.term {
-                if current != &key {
-                    continue;
+
+        if let Some(current_term) = &self.term {
+            let Some(group) = terms
+                .iter()
+                .find(|group| group[0].term_key == *current_term)
+            else {
+                list.note = "This recorded activity is no longer loaded.".into();
+                return list;
+            };
+            if let Some(detail_key) = &self.detail {
+                let Some(entry) = group
+                    .iter()
+                    .copied()
+                    .find(|entry| entry.matches_key(detail_key))
+                else {
+                    list.note = "This recorded activity is no longer loaded.".into();
+                    return list;
+                };
+                list.note = format!("{} · {}", entry.overview_label(), entry.outcome);
+                if entry.state == State::Budget {
+                    list.items
+                        .push(Item::warning("History lookup limit reached"));
+                    list.items
+                        .push(Item::info("No new scan ran for this call."));
                 }
-                for call in group {
-                    let reference = call.provenance();
-                    if let Some(detail) = &self.detail {
-                        if detail != &reference {
-                            continue;
-                        }
-                        list.note = format!("{} · {}", call.term(), call.outcome());
-                        list.items.push(Item::info(reference));
-                        if let Some((from, to)) = call.span {
-                            list.items
-                                .push(Item::info(format!("Elapsed · {}", duration(to - from))));
-                        }
-                        let result = &call.record["structured"];
-                        for (field_name, label) in [
-                            ("messageID", "Message"),
-                            ("role", "Role"),
-                            ("lookup", "Lookup"),
-                            ("stop", "Stop"),
-                            ("reason", "Reason"),
-                        ] {
-                            if let Some(text) = field(result, field_name) {
-                                list.items.push(Item::info(format!("{label} · {text}")));
-                            }
-                        }
-                        if let Some(offset) = call.record["input"]["offset"].as_u64() {
-                            list.items
-                                .push(Item::info(format!("Offset · {offset} bytes")));
-                        }
-                        if let Some(error) = call.error() {
-                            list.items.push(Item::info(terminal::trim_cells(
-                                &terminal::safe(error),
-                                256,
-                            )));
-                        }
-                    } else {
-                        let page = if call.record["input"]["before"].is_string() {
-                            " · older"
-                        } else {
-                            ""
-                        };
-                        list.items.push(Item::new(
-                            format!("{} · {}{page} · {reference}", call.term(), call.outcome()),
-                            Pick::Call(reference),
-                        ));
+                list.items
+                    .push(Item::info(format!("Source message · {}", entry.message)));
+                list.items
+                    .push(Item::info(format!("Tool part · {}", entry.part)));
+                if let Some(index) = entry.nested_index {
+                    if let Some(call_id) = &entry.nested_id {
+                        list.items
+                            .push(Item::info(format!("Nested invocation · {call_id}")));
+                    }
+                    list.items
+                        .push(Item::info(format!("Execute call · #{}", index + 1)));
+                }
+                if let Some((from, to)) = entry.span {
+                    list.items
+                        .push(Item::info(format!("Elapsed · {}", duration(to - from))));
+                }
+                if let Some(msg_id) = &entry.input_message_id {
+                    list.items
+                        .push(Item::info(format!("Requested message · {msg_id}")));
+                }
+                if entry.input_before {
+                    list.items.push(Item::info("Page · older"));
+                }
+                if let Some(offset) = entry.input_offset {
+                    list.items
+                        .push(Item::info(format!("Offset · {offset} bytes")));
+                }
+                for (value, label) in [
+                    (entry.matched_message_id.as_deref(), "Message"),
+                    (entry.role.as_deref(), "Role"),
+                    (entry.lookup.as_deref(), "Lookup"),
+                    (entry.stop.as_deref(), "Stop"),
+                    (entry.reason.as_deref(), "Reason"),
+                ] {
+                    if let Some(text) = value {
+                        list.items.push(Item::info(format!("{label} · {text}")));
                     }
                 }
-                break;
+                if entry.structured_has_before {
+                    list.items.push(Item::info("Older page · available"));
+                }
+                if let Some(next) = entry.structured_next {
+                    list.items
+                        .push(Item::info(format!("Next offset · {next} bytes")));
+                }
+                if let Some(error) = &entry.error {
+                    list.items.push(Item::info(format!("Error · {error}")));
+                }
+                return list;
             }
-            terms.push(Item::new(
+            list.note = format!(
+                "{} · {} · {}",
+                group[0].overview_label(),
+                total(group.len(), "call"),
+                aggregate_outcomes(group)
+            );
+            for entry in group {
+                let page = if entry.input_before { " · older" } else { "" };
+                list.items.push(Item::new(
+                    format!(
+                        "{} · {}{page} · {}",
+                        entry.overview_label(),
+                        entry.outcome,
+                        entry.attempt_reference()
+                    ),
+                    Pick::Call(entry.call_key()),
+                ));
+            }
+            return list;
+        }
+
+        let count = selected.calls.len();
+        let searches = terms.iter().filter(|group| group[0].is_search).count();
+        let reads = terms
+            .iter()
+            .filter(|group| !group[0].is_search && group[0].input_message_id.is_some())
+            .count();
+        list.note = match (searches, reads) {
+            (0, r) if r > 0 => format!(
+                "Selected group · {} · {}",
+                total(count, "call"),
+                total(r, "message read")
+            ),
+            (s, r) if r > 0 => format!(
+                "Selected group · {} · {} · {}",
+                total(count, "call"),
+                total(s, "search term"),
+                total(r, "message read")
+            ),
+            (s, _) => format!(
+                "Selected group · {} · {}",
+                total(count, "call"),
+                total(s, "search term")
+            ),
+        };
+        for group in &terms {
+            let first = group[0];
+            list.items.push(Item::new(
                 format!(
-                    "{}  ·  {}  ·  {}",
-                    first.term(),
+                    "{} · {} · {}",
+                    first.overview_label(),
                     total(group.len(), "call"),
-                    first.outcome()
+                    aggregate_outcomes(group)
                 ),
-                Pick::Term(key),
+                Pick::Term(first.term_key.clone()),
             ));
         }
-        list.items.extend(terms);
-        if self.term.is_none() {
-            for (at, call) in calls
-                .iter()
-                .enumerate()
-                .rev()
-                .filter(|(i, (s, _))| *i == *s && *s != selected.unwrap_or(start))
-                .map(|(i, (_, c))| (i, c))
-            {
-                let number = calls[at..].iter().take_while(|(s, _)| *s == at).count();
-                list.items.push(Item::new(
-                    format!("Other burst · {} · {}", total(number, "call"), call.term()),
-                    Pick::Burst(call.message.into(), call.part.into(), call.nested),
-                ));
+        let other_count = snapshot.groups.len().saturating_sub(1);
+        if other_count > 0 {
+            let arrow = if self.other_groups_open { "▾" } else { "▸" };
+            list.items.push(Item::new(
+                format!("{arrow} Other groups · {other_count} · loaded"),
+                Pick::OtherGroups,
+            ));
+            if self.other_groups_open {
+                for (index, group) in snapshot.groups.iter().enumerate().rev() {
+                    if index == selected_index {
+                        continue;
+                    }
+                    let Some(first) = group.calls.first() else {
+                        continue;
+                    };
+                    let refs = group.calls.iter().collect::<Vec<_>>();
+                    list.items.push(Item::new(
+                        format!(
+                            "{} · {} · {}",
+                            first.overview_label(),
+                            total(group.calls.len(), "call"),
+                            aggregate_outcomes(&refs)
+                        ),
+                        Pick::Group(first.call_key()),
+                    ));
+                }
             }
         }
         list

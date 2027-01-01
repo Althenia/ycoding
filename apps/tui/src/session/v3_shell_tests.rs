@@ -978,7 +978,8 @@ fn compact_80x24_footer_preserves_keys_and_mandatory_safety_with_long_model_labe
     for expected in [
         "Approval: Auto",
         "Full Access",
-        "Context ━───────── 12%",
+        "⌘ ? subagents >_ ? shells",
+        "ctx 12%",
         "F1 Keys",
     ] {
         assert!(
@@ -987,7 +988,11 @@ fn compact_80x24_footer_preserves_keys_and_mandatory_safety_with_long_model_labe
         );
     }
     check_model(&app, (80, 24));
+    let (expanded, _) = atelier::footer(&app, (140, 42), None);
+    assert!(expanded[1].text.contains("Context ━───────── 12%"));
     for intent in [
+        Intent::Team(crate::team::Filter::Agents, None),
+        Intent::Team(crate::team::Filter::Shells, None),
         Intent::Run(Command::Agents),
         Intent::Run(Command::Approval),
         Intent::Run(Command::Sandbox),
@@ -1013,7 +1018,8 @@ fn compact_80x24_footer_preserves_keys_and_mandatory_safety_with_long_model_labe
     for expected in [
         "Approval: Mixed",
         "Full Access",
-        "Context ━━━━━━━━━─ 85%",
+        "⌘ ? subagents >_ ? shells",
+        "ctx 85%",
         "F1 Keys",
     ] {
         assert!(

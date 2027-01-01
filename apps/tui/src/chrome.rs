@@ -906,10 +906,10 @@ mod tests {
             app.draft.insert(text);
             app.rail.open = size.0 >= 120;
             let mut frame = view::session_frame(&app, size, "local", None, 0);
-            let track = view::track(&app, size);
             let area = view::composer_area(&app, size).expect("visible draft editor");
-            let editor =
-                crate::atelier::ComposerBox::new(track.start, area.top - 1, track.len(), 5);
+            let editor = view::editor(&app, size);
+            assert_eq!(editor.first(), area.top);
+            assert_eq!(editor.text_width(), area.width);
             app.slash = Some(selected);
             editor.completions(&app, &mut frame, &entries);
             let actual = encode(&frame, (0, 0, size.0, size.1));

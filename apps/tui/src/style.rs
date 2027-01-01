@@ -66,6 +66,8 @@ pub(crate) struct ContentStyle {
     pub background_color: Option<Color>,
     pub underline_color: Option<Color>,
     pub attributes: Attributes,
+    pub tint: u8,
+    pub backdrops: u8,
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-30T22:12:42+00:00'
+  at: '2026-12-31T05:51:08+00:00'
 verified: []
 ---
 
@@ -114,7 +114,7 @@ Unmerged branches, working-tree changes, plans and backlog files are not current
 
 When a commit becomes visible before skill cache invalidation, YCoding reads committed skill status without caching the result.[^runtime-doc]
 
-The terminal keeps its composer in place and reserves one row for live activity. Escape closes Find and returns the caret to the composer without moving the transcript or clearing the highlighted match. Focus shows the delivery mark below the user bubble. Web and Desktop show recorded steps inline and let users toggle Project context in place. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
+In terminal Chat the transcript and decision dock fill the pane left by the index, margins and docked panels. Prompts and replies reflow, while the composer stays centered with one row for live activity. When space permits, the speaker heading shows the recorded reply time once, including for failed or empty answers. Escape closes Find and returns the caret to the composer without moving the transcript or clearing the highlighted match. Web and Desktop Focus show the delivery mark below the user bubble. Both show recorded steps inline and let users toggle Project context in place. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
 
 YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] It changes what the model reads and deletes no message: requests start at the summary, while the transcript, search, copy and export keep every original on both sides of its boundary, and no client shows a compaction row.[^runtime-doc][^spec-v2] Messages that a version up to 0.4.6 removed stay removed, and the context page says that earlier ones are gone.[^runtime-doc][^spec-v2]
 
@@ -138,7 +138,7 @@ Visible text streams immediately, then in small batches. Incremental draft check
 
 ## Bounded History and retention
 
-`session_control history` reads only authorized text from its own Session. An ordinary request shares two scans and an 8 KiB evidence ceiling across Steps, retries and nested calls. A search fits 2 KiB including framing; an explicit page fits 8 KiB. A reused receipt avoids repeating text. A budget stop is not a miss, and opening a transcript starts no search.[^runtime-doc]
+`session_control history` reads only authorized text from its own Session. An ordinary request normally shares two fresh lookups and an 8 KiB evidence ceiling (reserving 1 KiB for framing) across Steps, retries and nested calls, admitting up to four total (and at most three broad searches) only for verified exact `next` offsets or one unfinished `before` continuation under normal pressure and remaining headroom. A search fits 2 KiB including framing; an explicit page fits 8 KiB. A reused receipt avoids repeating text. Legacy spend records deny extra broad scans conservatively, a budget stop is not a miss, and opening or inspecting recorded history starts no search.[^runtime-doc]
 
 The idle-family sweep and the finished-child sweep use the same global age cutoff. A managed task protects its family from whole-family deletion. A settled child can expire independently of recent parent activity. Both sweeps verify the backup and recheck eligibility in the deletion transaction.[^runtime-doc]
 

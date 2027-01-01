@@ -50,7 +50,7 @@ pub fn record(
     let seq = u64::try_from(entry.seq).map_err(|_| Unrepresentable("event seq"))?;
     let version = u32::try_from(entry.version).map_err(|_| Unrepresentable("event version"))?;
     let expected = match event.event_type.as_str() {
-        Some("session.recall.recorded") if version == 2 => 2,
+        Some("session.recall.recorded" | "session.task.updated") if version == 2 => 2,
         Some(
             "session.created"
             | "session.deleted"

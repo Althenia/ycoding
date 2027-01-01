@@ -20,12 +20,9 @@ pub(crate) fn moving(app: &App) -> bool {
     shown(app)
         && app.transcript.running
         && !app.transcript.waiting_for_space()
-        && !app.terminal_hidden()
-        && !app.inspecting()
-        && !app.finder_open()
-        && matches!(app.modal, crate::session::Modal::None)
-        && app.settings.animations()
-        && !app.transcript.still
+        && app.sheets.view == crate::sheet::View::Focus
+        && crate::intro::animate(app)
+        && crate::intro::exposed(app)
 }
 
 pub(crate) fn links() -> [(&'static str, Intent); 3] {
@@ -142,11 +139,22 @@ pub(crate) fn rows(app: &App, width: usize, hits: &mut Vec<Hotspot>) -> Vec<Line
     } else {
         "Background"
     };
-    let label = terminal::trim_cells(label, width - 5);
+    let signal = if running
+        && !app.transcript.waiting_for_space()
+        && app.settings.animations()
+        && app.settings.braille_wires()
+        && !app.transcript.still
+    {
+        crate::team_motion::signal(app)
+    } else {
+        "●".into()
+    };
+    let start = 4 + terminal::cell_width(&signal);
+    let label = terminal::trim_cells(label, width.saturating_sub(start));
     let inks = ink::shimmer(app, tone, label.chars().count(), motion);
     let mut spans = vec![
         (style(TEXT, BACKGROUND, false), "   ".into()),
-        (style(dot, BACKGROUND, false), "●".into()),
+        (style(dot, BACKGROUND, false), signal),
         (style(TEXT, BACKGROUND, false), " ".into()),
     ];
     spans.extend(
@@ -155,7 +163,7 @@ pub(crate) fn rows(app: &App, width: usize, hits: &mut Vec<Hotspot>) -> Vec<Line
             .zip(inks)
             .map(|(glyph, ink)| (style(ink, BACKGROUND, true), glyph.to_string())),
     );
-    let mut end = 5 + terminal::cell_width(&label);
+    let end = start + terminal::cell_width(&label);
     let mut right = width.saturating_sub(3).max(end);
     let interrupt = app
         .keymap
@@ -167,23 +175,6 @@ pub(crate) fn rows(app: &App, width: usize, hits: &mut Vec<Hotspot>) -> Vec<Line
         .filter(|text| terminal::cell_width(text) + end + 3 <= right);
     if let Some(text) = &interrupt {
         right -= terminal::cell_width(text) + 3;
-    }
-    let mut append = |text: String| {
-        let cells = terminal::cell_width(&text) + 3;
-        if end + cells <= right {
-            spans.push((style(LABEL, BACKGROUND, false), format!(" · {text}")));
-            end += cells;
-        }
-    };
-    let agents = crate::composer::active_agents(app);
-    if agents > 0 {
-        append(crate::sheet_view::plural(agents, "agent"));
-    }
-    if crate::composer::running(app) > 0 {
-        append(crate::sheet_view::noun(
-            &crate::composer::running_label(app),
-            "shell",
-        ));
     }
     hits.push(Hotspot {
         row: 0,

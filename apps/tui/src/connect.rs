@@ -8,7 +8,7 @@ use crate::{
     wire,
 };
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{cell::Cell, sync::Arc, time::Duration};
 use ycoding_client::{Client, Location, Scope};
 
 pub(crate) mod catalog;
@@ -31,6 +31,7 @@ pub(crate) struct Connect {
     pub ids: Option<Vec<String>>,
     pub catalog_failed: bool,
     pub stage: Stage,
+    pub registry_size: Cell<Option<(usize, usize)>>,
     pub model_origin: Option<u64>,
 }
 
@@ -240,6 +241,45 @@ enum Service<'a> {
     Integration(&'a Value),
     Antigravity,
     Custom,
+}
+
+impl Service<'_> {
+    fn id(&self) -> &str {
+        match self {
+            Self::Integration(integration) => wire::field(integration, "id").unwrap_or_default(),
+            Self::Antigravity => "antigravity-acp",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+fn load(connect: &mut Connect, integrations: Vec<Value>, ids: Vec<String>) {
+    let mut stage = std::mem::take(&mut connect.stage);
+    let registry = match &mut stage {
+        Stage::List(list)
+        | Stage::AntigravityMethods { services: list, .. }
+        | Stage::AntigravitySubscription { services: list, .. } => Some(list),
+        _ => None,
+    }
+    .zip(connect.registry_size.get());
+    let selected = registry.as_ref().and_then(|(list, size)| {
+        let rows = services(connect);
+        let items = list_items(&rows, connect.cli_connected);
+        let index = list.focused(&spec("Provider registry", &items), *size)?;
+        Some(rows[index].id().to_owned())
+    });
+    connect.integrations = integrations;
+    connect.ids = Some(ids);
+    connect.catalog_failed = false;
+    if let Some((list, size)) = registry {
+        let rows = services(connect);
+        let items = list_items(&rows, connect.cli_connected);
+        let index = rows
+            .iter()
+            .position(|row| Some(row.id()) == selected.as_deref());
+        list.restore(&spec("Provider registry", &items), size, index);
+    }
+    connect.stage = stage;
 }
 
 fn google(connect: &Connect) -> Option<&Value> {
@@ -710,6 +750,7 @@ fn advance(
 ) -> (Option<Stage>, Next) {
     match stage {
         Stage::List(mut list) => {
+            connect.registry_size.set(Some(size));
             let services = services(connect);
             let items = list_items(&services, connect.cli_connected);
             if key == Key::Ctrl('o') {
@@ -1154,6 +1195,7 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
         }
         Stage::Authorize(authorize) => crate::authorize::panel(authorize, size),
         Stage::List(list) => {
+            connect.registry_size.set(Some(size));
             let services = services(connect);
             let items = list_items(&services, connect.cli_connected);
             crate::listing::panel_with_card(
@@ -1392,9 +1434,7 @@ pub(crate) fn settle(app: &mut App, response: Response) {
         }
         Response::Loaded(Ok((integrations, ids))) => {
             if let Some(connect) = current(app) {
-                connect.integrations = integrations;
-                connect.ids = Some(ids);
-                connect.catalog_failed = false;
+                load(connect, integrations, ids);
             }
         }
         Response::Loaded(Err(message)) => {

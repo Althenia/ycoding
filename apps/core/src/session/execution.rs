@@ -203,7 +203,12 @@ impl Execution {
     pub fn wake(&self, id: &session::Id) -> Outcome {
         self.require(id)?;
         match recovery_gate(&self.store, id) {
-            Err(Error::Runner(error)) if error.r#type.as_str() == Some("recovery_required") => {
+            Err(Error::Runner(error))
+                if matches!(
+                    error.r#type.as_str(),
+                    Some("recovery_required" | "task_paused")
+                ) =>
+            {
                 return Ok(());
             }
             result => result?,
@@ -218,7 +223,12 @@ impl Execution {
     async fn wake_unconsumed(&self, id: &session::Id) -> Outcome {
         self.require(id)?;
         match recovery_gate(&self.store, id) {
-            Err(Error::Runner(error)) if error.r#type.as_str() == Some("recovery_required") => {
+            Err(Error::Runner(error))
+                if matches!(
+                    error.r#type.as_str(),
+                    Some("recovery_required" | "task_paused")
+                ) =>
+            {
                 return Ok(());
             }
             result => result?,
@@ -1125,11 +1135,14 @@ fn recovery_gate(store: &Service, id: &session::Id) -> Outcome {
             message: interrupted::INVALID_STEP.into(),
         }));
     }
-    if snapshot
-        .get::<TaskTable>(&super::key(id.as_lossless()))?
-        .is_none()
-    {
+    let Some(task) = snapshot.get::<TaskTable>(&super::key(id.as_lossless()))? else {
         return Ok(());
+    };
+    if task.state.as_str() == Some("paused") {
+        return Err(Error::Runner(session_error::Error {
+            r#type: "task_paused".into(),
+            message: "Resume the paused task in Team before continuing.".into(),
+        }));
     }
     if review_fold::fold(&snapshot, &[id.as_lossless().clone()])?
         .iter()
@@ -1511,7 +1524,9 @@ pub(super) async fn lifecycle(
         };
         if starting
             && let Some(task) = tx.get::<TaskTable>(&super::key(&event.aggregate_id))?
-            && (!ledger::locally_owned(&task) || interrupted::open(tx, &event.aggregate_id)?)
+            && (task.state.as_str() == Some("paused")
+                || !ledger::locally_owned(&task)
+                || interrupted::open(tx, &event.aggregate_id)?)
         {
             return Ok(false);
         }

@@ -136,6 +136,18 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn forget_tasks(&mut self) {
+        self.refresh_tasks();
+        self.page = None;
+        self.selected = None;
+        self.armed = None;
+        self.shell = None;
+        self.cache.clear();
+        self.recovery.clear();
+        self.removed.clear();
+        self.removed_shells.clear();
+    }
+
     pub(crate) fn refresh_tasks(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.dirty = true;
@@ -1503,6 +1515,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
             } else {
                 None
             };
+            app.reconcile_task_controls();
             app.reconcile_child_answers();
             app.refresh_child_answer();
             if app.id.as_deref() == Some(parent.as_str()) {
@@ -1913,14 +1926,11 @@ fn order(state: &str) -> u8 {
 }
 
 fn active(state: &str) -> bool {
-    matches!(
-        state,
-        "starting" | "running" | "waiting" | "cancelling" | "supervising"
-    )
+    crate::operations::active(state)
 }
 
 fn cancellable(state: &str) -> bool {
-    matches!(state, "starting" | "running" | "waiting" | "supervising")
+    active(state) && state != "cancelling"
 }
 
 fn entries(app: &App) -> Vec<Entry<'_>> {
@@ -2132,7 +2142,9 @@ pub(crate) fn panel(
     let preview = selected(app, &tasks).filter(|_| layout.body.len() >= 4 && inner >= 16);
     const MIN_ROSTER: usize = 69;
     const MIN_PREVIEW: usize = 32;
-    let split = preview.is_some() && inner >= MIN_ROSTER + MIN_PREVIEW && layout.body.len() >= 5;
+    let split = preview.is_some()
+        && width >= INSET + MIN_ROSTER + 1 + MIN_PREVIEW
+        && layout.body.len() >= 5;
     let list_width = if split {
         (inner * 2 / 3).max(MIN_ROSTER)
     } else {
@@ -2846,15 +2858,18 @@ fn subagent_row(app: &App, entry: &Entry, chosen: bool, width: usize, now: u64) 
         AGENT_WIDTH,
     );
     let available = width.saturating_sub(STATUS_WIDTH + terminal::cell_width(&agent));
-    let metadata = metadata(
-        app,
-        entry,
-        available.saturating_sub(TITLE_MIN_WIDTH + 4),
-        now,
-    );
+    let title = terminal::safe(&format!(
+        "· {}",
+        field(entry.task, "description").unwrap_or(entry.id)
+    ));
+    let reserve = if app.composer.cache.contains_key(entry.id) {
+        TITLE_MIN_WIDTH
+    } else {
+        terminal::cell_width(&title).clamp(TITLE_MIN_WIDTH, 16)
+    };
+    let metadata = metadata(app, entry, available.saturating_sub(reserve + 4), now);
     let room = available.saturating_sub(terminal::cell_width(&metadata));
-    let title = format!("· {}", field(entry.task, "description").unwrap_or(entry.id));
-    let title = terminal::trim_cells(&terminal::safe(&title), room.saturating_sub(4));
+    let title = terminal::trim_cells(&title, room.saturating_sub(4));
     let agent_color = if chosen || current { INFO } else { TEXT };
     let mut spans = vec![
         text(clip(&status, STATUS_WIDTH), status_color),
@@ -2881,15 +2896,7 @@ fn metadata(app: &App, entry: &Entry, budget: usize, now: u64) -> String {
         || "—".to_owned(),
         |ratio| format!("{}% step hit", (ratio * 100.0).round() as i64),
     );
-    let created = entry.task["time"]["created"].as_u64();
-    let end = if active(entry.state) && entry.recovery.is_none() {
-        Some(now)
-    } else {
-        entry.task["time"]["updated"].as_u64()
-    };
-    let elapsed = created
-        .zip(end)
-        .map(|(start, end)| duration(end.saturating_sub(start)));
+    let elapsed = crate::team::task_elapsed(entry.task, now).map(duration);
     let status =
         (entry.state == "running" && entry.recovery.is_none()).then(|| "attached".to_owned());
     let fields = [model, status, Some(cache), elapsed]
@@ -3585,6 +3592,52 @@ mod tests {
             !text.contains("Session reads") && !text.contains("Session writes"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn dock_times_use_the_current_run_and_freeze_held_work() {
+        let mut child = task("ses_clock", "running", 1_000);
+        child["run"] = json!(2);
+        child["runStartedAt"] = json!(42_000);
+        child["time"]["updated"] = json!(60_000);
+        for (state, start, duration) in [
+            ("running", Some(42_000), "33s"),
+            ("paused", Some(42_000), "18s"),
+            ("waiting", Some(42_000), "18s"),
+            ("completed", Some(42_000), "18s"),
+            ("running", None, "—"),
+        ] {
+            child["state"] = json!(state);
+            child["runStartedAt"] = json!(start);
+            let app = subagents_app(json!([child]));
+            let entries = entries(&app);
+            let information = metadata(&app, &entries[0], 100, 75_000);
+            assert_eq!(
+                information.rsplit(" · ").next(),
+                Some(duration),
+                "{state}: {information}"
+            );
+        }
+    }
+
+    #[test]
+    fn short_titles_remain_roster_targets_beside_the_same_preview() {
+        let app = subagents_app(json!([task("ses_child", "running", 10)]));
+        for size in [(109, 46), SIZE, ROOMY] {
+            let frame = view::frame(&app, size);
+            let grid = testing::grid(&frame);
+            let lines = grid.rows();
+            let row = row_of(&lines, "▸ running");
+            let (left, right) = lines[row]
+                .split_once("Task ses_child")
+                .expect("roster title");
+            assert!(right.contains("Task ses_child"), "{size:?}: {}", lines[row]);
+            let Some(terminal::Hit::SubagentTask { id, right }) = &frame.lines[row].hit else {
+                panic!("missing task")
+            };
+            assert_eq!(id, "ses_child");
+            assert!(terminal::cell_width(left) + terminal::cell_width("Task ses_child") <= *right);
+        }
     }
 
     #[test]
@@ -4846,6 +4899,38 @@ mod tests {
     }
 
     #[test]
+    fn child_preview_keeps_the_selected_roster_row_across_the_split_threshold() {
+        let mut app = subagents_app(json!([
+            task("ses_a", "completed", 1),
+            task("ses_b", "running", 2)
+        ]));
+        assert_eq!(app.react(Key::Down, SIZE), Some(Next::None));
+        app.draft.insert("parent draft");
+        for (cols, width, preview_col, roster_end) in
+            [(108, 104, 5, 102), (109, 105, 77, 74), (108, 104, 5, 102)]
+        {
+            let frame = view::frame(&app, (cols, 46));
+            let grid = testing::grid(&frame);
+            assert_eq!(dock_area(&grid), (2, 11, width, 26));
+            let lines = grid.rows();
+            let row = row_of(&lines, "· Task ses_a");
+            assert_eq!(grid.row(row)[3].symbol(), "▸");
+            assert_eq!(
+                frame.lines[row].hit,
+                Some(terminal::Hit::SubagentTask {
+                    id: "ses_a".into(),
+                    right: roster_end
+                })
+            );
+            let preview = row_of(&lines, "OUTPUT PREVIEW");
+            let (before, _) = lines[preview].split_once("OUTPUT PREVIEW").unwrap();
+            assert_eq!(terminal::cell_width(before), preview_col, "{cols} columns");
+            assert!(lines[preview + 1].contains("Task ses_a"));
+            assert_eq!(app.draft.text(), "parent draft");
+        }
+    }
+
+    #[test]
     fn signal_child_output_only_routes_the_left_roster() {
         let mut app = subagents_app(json!([
             task("ses_a", "completed", 1),
@@ -4919,12 +5004,16 @@ mod tests {
     #[test]
     fn every_dock_tab_shares_the_subagents_layout() {
         for (size, x, width, height, strip, body) in [
-            (ROOMY, 32, 108, 26, 3, 7),
+            (ROOMY, 33, 105, 26, 3, 7),
             (WIDE, 36, 83, 26, 3, 7),
             (NARROW, 2, 76, 11, 0, 2),
         ] {
             for (name, app) in dock_states() {
                 let grid = testing::grid(&view::session_frame(&app, size, "local", None, 0));
+                if size == ROOMY {
+                    assert_eq!(view::track(&app, size), 32..140);
+                    assert_eq!(view::transcript_columns(&app, size), 35..137);
+                }
                 assert_eq!(
                     dock_area(&grid),
                     (x, size.1 - 9 - height, width, height),

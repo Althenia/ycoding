@@ -19,6 +19,7 @@ pub struct ProjectSubagent {
     pub title: String,
     pub state: String,
     pub started_at: Option<u64>,
+    pub updated: Option<u64>,
     pub agent: Option<String>,
     pub model: Option<String>,
 }
@@ -157,6 +158,7 @@ pub enum PlannedTarget {
         root_id: String,
         session_id: String,
         stamp: StoppedTarget,
+        stopped_at: Option<u64>,
     },
     Shell {
         root_id: String,
@@ -260,6 +262,10 @@ pub fn parse_subagent_row(row: &Value, root_id: &str) -> Result<ProjectSubagent,
         .get("time")
         .and_then(|time| time.get("created"))
         .and_then(Value::as_u64);
+    let updated = row
+        .get("time")
+        .and_then(|time| time.get("updated"))
+        .and_then(Value::as_u64);
     let agent = row.get("agent").and_then(Value::as_str).map(str::to_owned);
     let model = row
         .get("model")
@@ -272,6 +278,7 @@ pub fn parse_subagent_row(row: &Value, root_id: &str) -> Result<ProjectSubagent,
         title,
         state,
         started_at,
+        updated,
         agent,
         model,
     })
@@ -298,6 +305,7 @@ pub fn plan_targets(
                             root_id: family.root_id.clone(),
                             session_id: task.session_id.clone(),
                             stamp: task.stamp(),
+                            stopped_at: task.updated.or(task.started_at),
                         });
                     }
                 }
@@ -335,6 +343,7 @@ pub fn plan_targets(
                             root_id: family.root_id.clone(),
                             session_id: task.session_id.clone(),
                             stamp,
+                            stopped_at: task.updated.or(task.started_at),
                         });
                     }
                 }

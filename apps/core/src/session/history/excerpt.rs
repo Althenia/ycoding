@@ -103,15 +103,15 @@ impl Answer {
         })
     }
 
-    pub(super) fn continues(&self, id: &session_message::Id, offset: u64) -> bool {
-        self.hit
-            .as_ref()
-            .is_some_and(|hit| &hit.message == id && hit.range.end == offset && offset < hit.total)
+    pub(super) fn next_range(&self) -> Option<(&session_message::Id, u64)> {
+        let hit = self.hit.as_ref()?;
+        (!hit.range.is_empty() && hit.range.end < hit.total)
+            .then_some((&hit.message, hit.range.end))
     }
 
     pub(super) fn next(&self) -> Next {
         match &self.hit {
-            Some(hit) if hit.range.end < hit.total => Next::MissingRange,
+            Some(_) if self.next_range().is_some() => Next::MissingRange,
             Some(hit) if !hit.range.is_empty() => Next::UseEvidence,
             None if self.before.is_some() => Next::ContinueSearch,
             _ => Next::Stop,

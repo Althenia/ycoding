@@ -187,7 +187,7 @@ fn within(data: &UsageData, member: &LosslessString, ancestor: &LosslessString) 
 fn active_task(state: &LosslessString) -> bool {
     matches!(
         state.as_str(),
-        Some("starting" | "running" | "waiting" | "cancelling")
+        Some("starting" | "running" | "waiting" | "paused" | "cancelling")
     )
 }
 

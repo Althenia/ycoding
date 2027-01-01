@@ -69,6 +69,11 @@ pub fn apply(
     let path = JsonPath::default();
     let object = ObjectDecoder::new(&data, &path).map_err(record_error)?;
     let change: Change = object.field("change").map_err(record_error)?;
+    if matches!(change, Change::Paused | Change::Unpaused)
+        != (event.type_.as_str() == Some("session.task.updated.2"))
+    {
+        return Err(Error::Rejected("Invalid task change version"));
+    }
     let owner = ledger::current_owner();
     if let Change::Launched {
         parent_id,
@@ -207,8 +212,24 @@ pub fn apply(
             row.owner_started = owner.map(|owner| owner.started.clone().into());
             notify = Some((NotificationType::Resumed, Some(RESUMED_EXCERPT.into())));
         }
+        Change::Paused => {
+            if state != "running" || row.attempt_started != 0 || row.question_id.is_some() {
+                return Err(invalid);
+            }
+            row.state = "paused".into();
+        }
+        Change::Unpaused => {
+            if state != "paused" || row.attempt_started != 0 || row.question_id.is_some() {
+                return Err(invalid);
+            }
+            row.state = "running".into();
+            row.owner_pid = owner.map(|owner| i64::from(owner.pid));
+            row.owner_started = owner.map(|owner| owner.started.clone().into());
+        }
         Change::CancelRequested => {
-            if !["starting", "running", "waiting", "supervising"].contains(&state.as_str()) {
+            if !["starting", "running", "waiting", "paused", "supervising"]
+                .contains(&state.as_str())
+            {
                 return Err(invalid);
             }
             row.state = "cancelling".into();

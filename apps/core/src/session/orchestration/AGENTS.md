@@ -15,6 +15,7 @@ It does not own the `subagent`, `subagent_control` and `subagent_report` tool de
 | Path | Responsibility |
 | --- | --- |
 | `service.rs` | `Service`: launch, send, answer, cancel, resume, switch model, question reconsideration. Large; add concerns in siblings. |
+| `control.rs` | [Local controls](../../../../../specs/session.md#controlling-a-child-run), selected-run and revision checks, Step-boundary pause and same-run resume. |
 | `preflight.rs` | `authorize` (permission), `reserve` (guardrail reservation), route and model validation. |
 | `ceiling.rs` | `inherit` (deny-only union) and `effective_denies`. |
 | `identity.rs`, `projection.rs` | Deterministic launch and message IDs; applying changes to store rows. |
@@ -26,6 +27,7 @@ It does not own the `subagent`, `subagent_control` and `subagent_report` tool de
 - Task states and notification types are defined in `apps/schema/src/session_orchestration.rs`; change them there first.
 - Each notification is recorded once per task revision and delivered with a deterministic message ID, so redelivery after a restart adds no duplicate. Every live notification type delivered by the outbox (including `handback` and `progress`) wakes the parent; only restart-loss notifications (`lost` after restart) are admitted without a wake.
 - Only the managed service recovers child tasks; other startups mark dead-owner tasks `lost`. A child with uncertain dispatched tools waits for a typed Continue or Stop on its `recovery` review item.
+- A `paused` task is active but does not run. Neither ordinary wakes nor startup may advance its run or consume its pending inputs.
 - A child that owns Project members settles to `supervising`, not `completed`; ownership rules live in `../../coordination`.
 - Change `ceiling.rs` only with `child_permission_inheritance` passing.
 

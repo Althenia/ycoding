@@ -929,6 +929,7 @@ mod mac_background {
             (Ok(json!([window(TARGET), window(TARGET)])), None),
             (Err(Error("uncertain")), None),
         ] {
+            let uncertain = launched == Err(Error("uncertain"));
             let case = Case::new(
                 ToolFixture::new(),
                 Helper {
@@ -940,6 +941,11 @@ mod mac_background {
             assert_eq!(case.helper.calls(), ["windows", "launch"]);
             if let Some(windows) = expected {
                 assert_eq!(result.unwrap(), json!({"type":"windows","windows":windows}));
+            } else if uncertain {
+                assert_eq!(
+                    result.unwrap_err(),
+                    Failure::message("Mac app launch outcome unknown; do not retry")
+                );
             } else {
                 assert!(result.is_err(), "{result:?}");
             }

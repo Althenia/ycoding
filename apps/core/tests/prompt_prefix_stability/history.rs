@@ -112,13 +112,27 @@ async fn direct_and_nested_history_keep_one_bounded_result_through_retry_and_reo
             .as_str()
             .is_some_and(|key| !key.is_empty())
     );
-    assert!(first["tools"].as_array().unwrap().iter().any(|tool| {
-        tool["name"] == "session_control"
-            && tool["description"]
-                .as_str()
-                .unwrap()
-                .contains("two lookups")
-    }));
+    let description = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "session_control")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("Normally two fresh lookups"));
+    assert!(description.contains("exact next") && description.contains("unfinished search"));
+    assert!(description.contains("stop:budget") && !description.contains("four lookups"));
+    for request in [&direct, &nested, &retry, &next] {
+        assert!(
+            first["tools"] == request["tools"],
+            "tool definitions changed"
+        );
+        assert!(
+            first["prompt_cache_key"] == request["prompt_cache_key"],
+            "cache key changed"
+        );
+    }
     let mut bytes = 0;
     for (before, after, name, call_id) in [
         (&first, &direct, "session_control", "call_earlier"),

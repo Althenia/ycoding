@@ -737,7 +737,9 @@ fn fold_decoded(
             object.optional("rating").map_err(record_error)?,
         )?,
         Some("session.scenario.saved.1") => super::scenario::apply(tx, event)?,
-        Some("session.task.updated.1") => super::orchestration::apply(tx, event, &decoded.0)?,
+        Some("session.task.updated.1" | "session.task.updated.2") => {
+            super::orchestration::apply(tx, event, &decoded.0)?
+        }
         Some("session.deleted.2") => {
             let id = ycoding_schema::session::Id::new(event.aggregate_id.clone())
                 .map_err(record_error)?;

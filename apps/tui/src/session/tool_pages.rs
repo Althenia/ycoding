@@ -1114,7 +1114,12 @@ mod detail_acceptance {
                     .iter()
                     .any(|r| r.contains(title) && r.contains("Esc Close"))
             );
-            assert!(result.iter().any(|r| r.contains("Running shells")));
+            assert!(
+                result
+                    .iter()
+                    .any(|r| r.contains("Active ") && r.contains("Finished "))
+            );
+            assert!(result.iter().any(|r| r.contains("Find a task")));
             assert!(result.iter().any(|r| r.contains("Finished")));
             assert!(app.page_spots.borrow().is_empty());
             return result;
@@ -1320,7 +1325,8 @@ mod detail_acceptance {
                 let rows = heading(&app, title, size);
                 assert!(
                     if id == "team" {
-                        rows.iter().any(|r| r.contains("Esc Back"))
+                        rows.iter()
+                            .any(|r| r.contains("Details") && r.contains("Esc Close"))
                     } else {
                         rows[size.1 - 3].contains("F1 Keys")
                             && rows[size.1 - 2].chars().skip(39).all(char::is_whitespace)

@@ -767,6 +767,7 @@ fn task_states_use_one_retained_durable_row_across_updates_deletion_and_restart(
                 ("s3", "completed", 9),
                 ("s4", "failed", 21),
                 ("s5", "lost", 15),
+                ("s6", "paused", 16),
             ] {
                 if tx.get::<session::SessionTable>(&key(id))?.is_none() {
                     session::SessionTable::insert(tx, &session_row(id))?;
@@ -819,8 +820,8 @@ fn task_states_use_one_retained_durable_row_across_updates_deletion_and_restart(
         reports::TaskReport {
             generated_at_ms: 20,
             window_start_ms: 10,
-            samples: 3,
-            nonterminal: 1,
+            samples: 4,
+            nonterminal: 2,
             completed: 0,
             failed: 0,
             cancelled: 0,
@@ -846,9 +847,11 @@ fn task_states_use_one_retained_durable_row_across_updates_deletion_and_restart(
             updated.samples,
             updated.nonterminal,
             updated.completed,
-            updated.failed
+            updated.failed,
+            updated.lost,
+            updated.unknown,
         ),
-        (3, 0, 1, 0)
+        (4, 1, 1, 0, 1, 1)
     );
     let snapshot = store.snapshot().unwrap();
     let fence = snapshot.analytics_privacy_fence().unwrap();
@@ -864,11 +867,12 @@ fn task_states_use_one_retained_durable_row_across_updates_deletion_and_restart(
     assert_eq!(
         (
             deleted.samples,
+            deleted.nonterminal,
             deleted.completed,
             deleted.lost,
             deleted.unknown
         ),
-        (2, 1, 1, 0)
+        (3, 1, 1, 1, 0)
     );
     engine.shutdown().unwrap();
     store
@@ -885,8 +889,11 @@ fn task_states_use_one_retained_durable_row_across_updates_deletion_and_restart(
     let store = root.open();
     let engine = root.engine(&store);
     let replayed = reports::TaskReport {
+        samples: 3,
+        nonterminal: 1,
         completed: 0,
         lost: 2,
+        unknown: 0,
         ..deleted
     };
     assert_eq!(count(&engine), replayed);

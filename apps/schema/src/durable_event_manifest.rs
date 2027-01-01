@@ -45,6 +45,7 @@ pub const DURABLE: &[&str] = &[
     "session.instructions.updated.2",
     "session.context.observed.1",
     "session.task.updated.1",
+    "session.task.updated.2",
     "session.synthetic.1",
     "session.skill.activated.1",
     "session.skill.deactivated.1",

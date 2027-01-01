@@ -25,9 +25,10 @@ fn apply_event(board: &mut Value, event: &Value) -> Option<bool> {
             Some("waiting")
         }
         "session.task.updated" => match event["data"]["change"]["type"].as_str() {
-            Some("started" | "resumed" | "question_answered" | "question_timed_out") => {
-                Some("running")
-            }
+            Some(
+                "started" | "resumed" | "unpaused" | "question_answered" | "question_timed_out",
+            ) => Some("running"),
+            Some("paused") => Some("paused"),
             Some("question_asked") => Some("waiting"),
             Some("supervising") => Some("supervising"),
             Some("cancel_requested") => Some("cancelling"),
@@ -336,8 +337,8 @@ pub(crate) struct RailRow<'a> {
     pub detail: Option<&'a str>,
 }
 
-pub(crate) const SWARM_BUCKETS: [&str; 6] = [
-    "running", "waiting", "idle", "failed", "blocked", "finished",
+pub(crate) const SWARM_BUCKETS: [&str; 7] = [
+    "running", "waiting", "paused", "idle", "failed", "blocked", "finished",
 ];
 
 fn contains_node(board: &Value, id: &str) -> bool {
@@ -381,6 +382,7 @@ pub(crate) fn rail_rows(board: &Value) -> Vec<RailRow<'_>> {
         let bucket = match state {
             "starting" | "running" | "supervising" | "cancelling" => "running",
             "waiting" => "waiting",
+            "paused" => "paused",
             "failed" | "lost" => "failed",
             "completed" | "cancelled" => "finished",
             "blocked" => "blocked",
@@ -411,6 +413,36 @@ pub(crate) fn rail_rows(board: &Value) -> Vec<RailRow<'_>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pause_and_resume_refresh_the_correct_node_without_implying_completion() {
+        let mut board = json!({"nodes":[{"sessionID":"ses_child","state":"running"},{"sessionID":"ses_other","state":"waiting"}]});
+        for (change, state) in [
+            ("paused", "paused"),
+            ("unpaused", "running"),
+            ("paused", "paused"),
+            ("cancelled", "cancelled"),
+        ] {
+            assert_eq!(
+                apply_event(
+                    &mut board,
+                    &json!({"type":"session.task.updated","data":{"sessionID":"ses_child","change":{"type":change}}})
+                ),
+                Some(true)
+            );
+            let rows = rail_rows(&board);
+            assert_eq!(rows[0].state, state);
+            assert_eq!(
+                rows[0].bucket,
+                if state == "cancelled" {
+                    "finished"
+                } else {
+                    state
+                }
+            );
+            assert_eq!(rows[1].state, "waiting");
+        }
+    }
 
     #[test]
     fn swarm_retains_only_verified_same_epoch_blockers_across_routes_and_reconnect() {

@@ -15,7 +15,7 @@ pub(crate) use side::{Tab, tab_at};
 
 const BORDER: Color = crate::chrome::BORDER;
 const PANEL: Color = crate::dialog::PANEL;
-pub(crate) const OVERLAY_ALPHA: u16 = 70;
+const OVERLAY_ALPHA: u8 = 70;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Section {
@@ -54,6 +54,9 @@ pub(crate) struct State {
     pub wide: bool,
     pub scroll: usize,
     pub tab: Tab,
+    pub fold_agents: bool,
+    pub fold_shells: bool,
+    pub running_visible: std::cell::Cell<bool>,
 }
 
 impl Default for State {
@@ -70,6 +73,9 @@ impl Default for State {
             wide: false,
             scroll: 0,
             tab: Tab::default(),
+            fold_agents: false,
+            fold_shells: false,
+            running_visible: std::cell::Cell::new(false),
         }
     }
 }
@@ -137,13 +143,7 @@ pub(crate) fn placement(app: &App, total: usize) -> Option<Placement> {
 }
 
 pub(crate) fn join_left(base: &Line, rail: Line, width: usize, cols: usize) -> Line {
-    let mut spans = rail.spans;
-    spans.extend(terminal::cells(base, width).into_iter().skip(cols));
-    let mut line = base.clone();
-    line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
-    line.spans = spans;
-    line.links.retain(|link| link.cols.start >= cols);
-    line
+    crate::dialog::replace_row(base, width, 0..cols, &rail, None)
 }
 
 pub(crate) fn toggle_panel(app: &mut App) {
@@ -264,6 +264,10 @@ pub(crate) enum Target {
     Section(Section),
     Child(String),
     TaskPage { older: bool },
+    TaskGroup(bool),
+    Task(usize, usize),
+    Inspect(crate::operations::Target, bool),
+    Finished,
     Run(crate::palette::Command),
     Tab(Tab),
 }
@@ -775,12 +779,15 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
         rows: Vec::new(),
         targets: Vec::new(),
     };
+    let roster = matches!(app.rail.tab, Tab::Running | Tab::Activity)
+        .then(|| crate::team::Roster::read(app));
     if app.rail.tab == Tab::Changes {
         sections(&mut builder, app);
     } else {
-        side::fill(&mut builder, app, app.rail.tab);
+        side::fill(&mut builder, app, app.rail.tab, roster.as_ref());
     }
-    let viewport = rows.saturating_sub(2);
+    let foot = (rows > 3).then_some(roster.as_ref()).flatten();
+    let viewport = rows.saturating_sub(2 + usize::from(foot.is_some()));
     let max_scroll = builder.rows.len().saturating_sub(viewport);
     let offset = app.rail.scroll.min(max_scroll);
     let overflow = max_scroll > 0;
@@ -790,6 +797,32 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
         .skip(offset)
         .take(viewport)
         .collect::<Vec<_>>();
+    let mut targets = Vec::new();
+    for (row, target) in builder.targets {
+        let Some(at) = row.checked_sub(offset).filter(|&r| r < viewport) else {
+            continue;
+        };
+        let target = if let Target::Task(index, part) = target {
+            let Some(entry) = roster.as_ref().and_then(|r| r.entries.get(index)) else {
+                continue;
+            };
+            if part == 0 || at == 0 {
+                let mut paper = crate::projects::Canvas::filled((cols, 2), PANEL);
+                entry.paint(app, &mut paper, (1, 0, cols.saturating_sub(1)), false);
+                for (row, line) in canvases[at..]
+                    .iter_mut()
+                    .zip(paper.frame(None).lines.into_iter().skip(part))
+                {
+                    row.cells = terminal::cells(&line, cols);
+                    row.put(0, "│", BORDER, false);
+                }
+            }
+            Target::Inspect(entry.target.clone(), entry.running)
+        } else {
+            target
+        };
+        targets.push((at + 2, target));
+    }
     if overflow
         && let Some(cell) = canvases
             .first_mut()
@@ -800,7 +833,12 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     }
     let mut lines = canvases.into_iter().map(Canvas::line).collect::<Vec<_>>();
     let mut header = Canvas::band(cols);
-    header.put(2, app.rail.tab.title(), INFO, true);
+    if app.rail.tab == Tab::Running {
+        header.put(2, "Team & shells", TEXT, true);
+        targets.push((0, Target::Run(crate::palette::Command::Team)));
+    } else {
+        header.put(2, app.rail.tab.title(), INFO, true);
+    }
     if app.rail.tab == Tab::Changes && cols >= 29 {
         header.put(cols - 18, "Diff ›", INFO, true);
     }
@@ -812,15 +850,10 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     while lines.len() < rows {
         lines.push(Canvas::new(cols).line());
     }
-    let targets = builder
-        .targets
-        .into_iter()
-        .filter_map(|(row, section)| {
-            row.checked_sub(offset)
-                .filter(|row| *row < viewport)
-                .map(|row| (row + 2, section))
-        })
-        .collect();
+    if let Some(roster) = foot {
+        lines[rows - 1] = side::finished(cols, roster).line();
+        targets.push((rows - 1, Target::Finished));
+    }
     Rendered {
         lines,
         targets,
@@ -2033,50 +2066,13 @@ pub(crate) fn join(mut left: Line, right: Line, main: usize) -> Line {
 }
 
 pub(crate) fn cover(base: &Line, width: usize, rail: Line, cols: usize) -> Line {
-    let mut spans: Vec<(ContentStyle, String)> = Vec::new();
-    for (cell, text) in terminal::cells(base, width.saturating_sub(cols)) {
-        let cell = crate::dialog::dim_by(cell, OVERLAY_ALPHA);
-        match spans.last_mut() {
-            Some((last, value)) if *last == cell => value.push_str(&text),
-            _ => spans.push((cell, text)),
-        }
-    }
-    spans.extend(rail.spans);
-    let mut line = Line::new(
-        spans
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .collect::<String>(),
-        base.ink,
-    );
-    line.spans = spans;
-    line.hit = base.hit.clone();
-    let visible = width.saturating_sub(cols);
-    line.links = base
-        .links
-        .iter()
-        .filter_map(|link| {
-            let end = link.cols.end.min(visible);
-            (link.cols.start < end).then(|| terminal::LinkSpan {
-                cols: link.cols.start..end,
-                url: link.url.clone(),
-            })
-        })
-        .collect();
-    line.selectable = match &base.selectable {
-        terminal::SelectionArea::Text(range) => {
-            let end = range.end.min(width.saturating_sub(cols));
-            terminal::SelectionArea::Text(range.start.min(end)..end)
-        }
-        other => other.clone(),
-    };
-    line.skill_dollars = base
-        .skill_dollars
-        .iter()
-        .copied()
-        .filter(|column| *column < width.saturating_sub(cols))
-        .collect();
-    line
+    crate::dialog::replace_row(
+        base,
+        width,
+        width.saturating_sub(cols)..width,
+        &rail,
+        Some(OVERLAY_ALPHA),
+    )
 }
 
 #[cfg(test)]
@@ -2180,7 +2176,22 @@ mod tests {
             .iter()
             .map(|line| line.text.clone())
             .collect::<String>();
-        assert!(footer.contains("subagents 1"), "{footer}");
+        assert!(
+            footer.contains("1 subagent") && !footer.contains("2 subagents"),
+            "{footer}"
+        );
+        let at = frame.lines[37]
+            .text
+            .find("1 subagent")
+            .expect("footer subagent control");
+        let col = terminal::cell_width(&frame.lines[37].text[..at]);
+        assert_eq!(
+            crate::atelier::at(&app.page_spots.borrow(), 37, col),
+            Some(&crate::atelier::Intent::Team(
+                crate::team::Filter::Agents,
+                None
+            ))
+        );
     }
 
     #[test]
@@ -2212,6 +2223,21 @@ mod tests {
     }
 
     #[test]
+    fn overlay_edges_right_drawer_drops_a_link_on_the_erased_half_of_a_wide_character() {
+        let mut parent = Line::new("abcde界xyz", Ink::Normal);
+        parent.links.push(terminal::LinkSpan {
+            cols: 1..9,
+            url: "https://example.org/visible".into(),
+        });
+        parent.selectable = terminal::SelectionArea::Text(1..9);
+        let shown = cover(&parent, 10, Canvas::new(4).line(), 4);
+        assert_eq!(terminal::cells(&shown, 10)[5].1, " ");
+        assert_eq!(shown.link_at(4), parent.link_at(4));
+        assert!(shown.link_at(5).is_none());
+        assert_eq!(shown.selectable, terminal::SelectionArea::Text(1..5));
+    }
+
+    #[test]
     fn overlay_cover_does_not_split_wide_text() {
         let mut left = Line::new("abcde界z", Ink::Normal);
         left.spans = vec![
@@ -2224,6 +2250,99 @@ mod tests {
         let cells = terminal::cells(&joined, 10);
         assert_eq!(cells[5].1, " ");
         assert_eq!(cells[6].1, "│");
+    }
+
+    #[test]
+    fn overlay_edges_left_drawer_repairs_the_split_cell_without_moving_the_tail() {
+        use crate::{style::Attribute, terminal::Frame, testing};
+
+        let tail = style(WARNING, BAND, true);
+        let mut expected = Line::new("│界ก้   zก้🪷R", Ink::Normal);
+        expected.spans = vec![
+            (style(BORDER, PANEL, false), "│".into()),
+            (style(INFO, PANEL, true), "界ก้".into()),
+            (style(TEXT, PANEL, false), "  ".into()),
+            (
+                ContentStyle {
+                    background_color: Some(BAND),
+                    ..Default::default()
+                },
+                " ".into(),
+            ),
+            (tail, "zก้🪷R".into()),
+        ];
+        let mut lines = vec![expected];
+        for (prefix, tone) in [("12345界", ERROR), ("pqrst🪷", SUCCESS)] {
+            let mut under = style(tone, BAND, true);
+            under.attributes.set(Attribute::Reverse);
+            let mut base = Line::new(format!("{prefix}zก้🪷R"), Ink::Normal);
+            base.spans = vec![(under, prefix.into()), (tail, "zก้🪷R".into())];
+            assert_eq!(terminal::cells(&base, 12)[6].1, "");
+            let mut drawer = Canvas::new(6);
+            drawer.put(1, "界ก้", INFO, true);
+            lines.push(join_left(&base, drawer.line(), 12, 6));
+        }
+        let frame = Frame {
+            width: 12,
+            lines,
+            cursor: None,
+        };
+        let grid = testing::grid(&frame);
+        for y in 1..=2 {
+            assert_eq!(grid.rows()[y], "│界ก้   zก้🪷R");
+            assert_eq!(grid.row(y), grid.row(0));
+            assert_eq!(
+                terminal::cells(&frame.lines[y], 12),
+                terminal::cells(&frame.lines[0], 12)
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_edges_left_drawer_masks_only_covered_link_and_copy_positions() {
+        use crate::terminal::{Frame, LinkSpan};
+
+        let mut base = Line::new("1@345界z@abC", Ink::Normal);
+        base.links = vec![
+            LinkSpan {
+                cols: 0..9,
+                url: "https://example.org/span".into(),
+            },
+            LinkSpan {
+                cols: 9..12,
+                url: "https://example.org/tail".into(),
+            },
+        ];
+        base.skill_dollars = vec![1, 8];
+        let mut frame = Frame {
+            width: 12,
+            lines: vec![base],
+            cursor: None,
+        };
+        crate::image_view::brand_mark(&mut frame, 0, true);
+        let parent = &frame.lines[0];
+        assert!(parent.mark.is_some());
+        let joined = join_left(parent, Canvas::new(6).line(), 12, 6);
+        for col in 0..12 {
+            let visible = if col < 7 { None } else { parent.link_at(col) };
+            assert_eq!(joined.link_at(col), visible, "link at {col}");
+        }
+        assert_eq!(joined.skill_dollars, [8]);
+        assert!(joined.mark.is_none());
+        frame.lines[0] = joined;
+        let mut selected = crate::text_selection::Selection::new(frame, 0, 7, false);
+        selected.update(0, 11);
+        assert_eq!(selected.text(), "z$abC");
+    }
+
+    #[test]
+    fn overlay_edges_left_drawer_never_exposes_a_fully_hidden_row_action() {
+        let base = Line::new("change", Ink::Normal).action(terminal::Hit::Change {
+            message: "msg_under".into(),
+            path: None,
+        });
+        assert_eq!(join_left(&base, Canvas::new(0).line(), 6, 0).hit, base.hit);
+        assert!(join_left(&base, Canvas::new(6).line(), 6, 6).hit.is_none());
     }
 
     #[test]

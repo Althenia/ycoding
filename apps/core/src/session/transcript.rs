@@ -524,9 +524,15 @@ impl Cache {
         }
     }
 
-    pub(super) fn observe(&self, position: u64, tables: &[&str], keys: &[(&str, Vec<u8>)]) {
+    pub(super) fn observe(
+        &self,
+        position: u64,
+        tables: &[&str],
+        keys: &[(&str, Vec<u8>)],
+        events: &[Event],
+    ) {
         self.recount(tables, keys);
-        self.evidence.observe(position, tables, keys);
+        self.evidence.observe(position, tables, keys, events);
         let mut windows = self
             .windows
             .lock()
@@ -2021,7 +2027,7 @@ mod tests {
         .unwrap();
         let snapshot = store.client().transcript_snapshot().unwrap();
         let cache = Cache::default();
-        cache.observe(snapshot.projection_position().unwrap(), &[], &[]);
+        cache.observe(snapshot.projection_position().unwrap(), &[], &[], &[]);
         let bytes = || {
             BudgetRegistry::global()
                 .owner_usage(CacheOwner::HistoricalTranscriptWindows)

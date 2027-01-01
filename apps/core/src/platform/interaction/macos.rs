@@ -2091,6 +2091,7 @@ impl Link {
                 let args = vec![
                     "-n".into(),
                     "-g".into(),
+                    "-j".into(),
                     "-a".into(),
                     application.into_os_string(),
                     "--args".into(),
@@ -2432,12 +2433,7 @@ impl Link {
                                     Err(ConsentError(text(&reply, "code").into()))
                                 }
                                 _ => {
-                                    let _ = sender.send(Err(Error(if op == "perform" {
-                                        "uncertain"
-                                    } else {
-                                        "unavailable"
-                                    })
-                                    .into()));
+                                    let _ = sender.send(Err(lost_reply(&op).into()));
                                     break;
                                 }
                             };
@@ -2450,12 +2446,7 @@ impl Link {
                 let _ = line_task.await;
                 let result = cleanup.await;
                 for (_, (op, sender)) in waiting {
-                    let _ = sender.send(Err(Error(if op == "perform" {
-                        "uncertain"
-                    } else {
-                        "unavailable"
-                    })
-                    .into()));
+                    let _ = sender.send(Err(lost_reply(&op).into()));
                 }
                 let _ = ended.send_replace(true);
                 event(json!({"state":"disconnected","lease":lease}));
@@ -2496,7 +2487,7 @@ impl Link {
                         .send(request)
                         .await
                         .map_err(|_| Error("unavailable"))?;
-                    receive.await.map_err(|_| Error("unavailable"))?
+                    receive.await.map_err(|_| lost_reply(operation))?
                 }
                 .fuse()
             );
@@ -2520,12 +2511,7 @@ impl Link {
                     }
                     Err(Error("stopped").into())
                 }
-                _ = life_fut => Err(Error(if operation == "perform" {
-                    "uncertain"
-                } else {
-                    "unavailable"
-                })
-                .into()),
+                _ = life_fut => Err(lost_reply(operation).into()),
                 () = timeout_fut => {
                     self.close();
                     Err(Error("uncertain").into())
@@ -2662,6 +2648,13 @@ fn label(value: &str) -> String {
         .take(256)
         .collect()
 }
+fn lost_reply(operation: &str) -> Error {
+    match operation {
+        "perform" | "launch" => Error("uncertain"),
+        _ => Error("unavailable"),
+    }
+}
+
 impl From<ConsentError> for Error {
     fn from(error: ConsentError) -> Self {
         Self(native_code(&error.0))
@@ -2669,6 +2662,7 @@ impl From<ConsentError> for Error {
 }
 fn native_code(code: &str) -> &'static str {
     match code {
+        "uncertain" => "uncertain",
         "staleRevision" | "staleIntent" => "staleRevision",
         "staleInputContext" => "staleInputContext",
         "stopped" => "stopped",
@@ -2739,20 +2733,7 @@ mod tests {
                 Arc::new(|_| {}),
                 super::super::signal(),
                 move |args| async move {
-                    assert_eq!(args.len(), 8);
-                    assert_eq!(
-                        args[..6],
-                        [
-                            "-n",
-                            "-g",
-                            "-a",
-                            "/synthetic/YCoding Interaction.app",
-                            "--args",
-                            "--interaction"
-                        ]
-                    );
-                    assert_eq!(args[7].to_str().unwrap(), std::process::id().to_string());
-                    let path = PathBuf::from(&args[6]);
+                    let path = PathBuf::from(&args[args.len() - 2]);
                     let directory = path.parent().unwrap().to_owned();
                     assert_eq!(
                         crate::exec::fs::metadata(&directory)
@@ -2768,12 +2749,12 @@ mod tests {
                     } else {
                         None
                     };
-                    send.send((directory, stream)).unwrap();
+                    send.send((directory, stream, args)).unwrap();
                     success
                 },
             )
             .await;
-            let (directory, stream) = receive.await.unwrap();
+            let (directory, stream, args) = receive.await.unwrap();
             assert_eq!(
                 crate::exec::fs::metadata(&directory)
                     .await
@@ -2781,6 +2762,21 @@ mod tests {
                     .kind(),
                 std::io::ErrorKind::NotFound
             );
+            assert_eq!(args.len(), 9);
+            assert_eq!(
+                args[..7],
+                [
+                    "-n",
+                    "-g",
+                    "-j",
+                    "-a",
+                    "/synthetic/YCoding Interaction.app",
+                    "--args",
+                    "--interaction"
+                ]
+            );
+            assert_eq!(PathBuf::from(&args[7]), directory.join("interaction.sock"));
+            assert_eq!(args[8].to_str().unwrap(), std::process::id().to_string());
             let Some(mut stream) = stream else {
                 assert!(matches!(result, Err(Error("unavailable"))));
                 continue;
@@ -2815,6 +2811,34 @@ mod tests {
                 .unwrap();
         }
     }
+    #[compio::test]
+    async fn a_launch_that_loses_focus_or_its_reply_is_uncertain_not_invalid() {
+        for response in [
+            r#"printf '{"id":1,"generation":"%s","state":"uncertain","code":"uncertain"}\n' "$generation""#,
+            r#"printf '{"id":1,"generation":"%s","state":"bad"}\n' "$generation""#,
+            "exit 0",
+        ] {
+            let executable = executable(&format!(
+                r#"IFS= read -r line || exit 1
+case "$line" in *'"operation":"launch"'*) ;; *) exit 1;; esac
+generation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"generation":"\([^"]*\)".*/\1/p')
+{response}"#
+            ));
+            let link = Link::start(&executable, Arc::new(|_| {})).await.unwrap();
+            let reply = link
+                .request(
+                    "launch",
+                    json!({"bundleID":"local.synthetic.Example"}),
+                    super::super::signal(),
+                )
+                .await;
+            link.close();
+            link.join().await.unwrap();
+            crate::exec::fs::remove_file(&executable).await.unwrap();
+            assert_eq!(reply.map_err(Error::from), Err(Error("uncertain")));
+        }
+    }
+
     #[compio::test]
     async fn unsolicited_takeover_pauses_only_the_attached_window() {
         let executable = executable(

@@ -1854,6 +1854,16 @@ impl Local {
             if session.location != services.location {
                 return Err(error("location", "Session belongs to another Location"));
             }
+            if session.parent_id.is_some() && orchestration::paused(&services.store, &session.id)? {
+                let guard = step_guard.take().expect("Step boundary held");
+                let wait = guard.wait_while(|| orchestration::paused(&services.store, &session.id));
+                if let Some(owner) = execution::Execution::for_store(&services.store) {
+                    owner.coordinator().park(&session.id, wait).await?;
+                } else {
+                    wait.await?;
+                }
+                continue;
+            }
             if let Some(state) = local.0.standalone.clone() {
                 let owner = session.id.clone();
                 local.off_reactor(move |_| state.session(&owner)).await?;

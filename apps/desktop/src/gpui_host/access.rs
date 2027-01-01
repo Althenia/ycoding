@@ -101,6 +101,21 @@ fn helper_application() -> Option<PathBuf> {
     application.is_dir().then_some(application)
 }
 
+fn helper_command(
+    application: &std::path::Path,
+    output: &std::path::Path,
+    arguments: &[&str],
+) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command
+        .args(["-n", "-g", "-j", "-W", "--stdout"])
+        .arg(output)
+        .arg(application)
+        .arg("--args")
+        .args(arguments);
+    command
+}
+
 fn ask_helper(arguments: &[&str]) -> Option<String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let application = helper_application()?;
@@ -109,12 +124,7 @@ fn ask_helper(arguments: &[&str]) -> Option<String> {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut child = std::process::Command::new("/usr/bin/open")
-        .args(["-n", "-g", "-W", "--stdout"])
-        .arg(&output)
-        .arg(&application)
-        .arg("--args")
-        .args(arguments)
+    let mut child = helper_command(&application, &output, arguments)
         .spawn()
         .ok()?;
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -1738,6 +1748,26 @@ mod mac_access_tests {
         read.join().unwrap();
         assert_eq!(access.label(Capability::ScreenRecording), "Off");
         assert!(reads.try_recv().is_err());
+    }
+
+    #[test]
+    fn permission_check_starts_hidden_and_leaves_prompts_to_explicit_requests() {
+        let app = std::path::Path::new("/synthetic/YCoding Interaction.app");
+        let output = std::path::Path::new("/synthetic/report");
+        for arguments in [
+            &["--permission-report"][..],
+            &["--permission-request", "accessibility"],
+            &["--permission-request", "screenRecording"],
+        ] {
+            let command = helper_command(app, output, arguments);
+            assert_eq!(command.get_program(), "/usr/bin/open");
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args[..5], ["-n", "-g", "-j", "-W", "--stdout"]);
+            assert_eq!(args[5], output);
+            assert_eq!(args[6], app);
+            assert_eq!(args[7], "--args");
+            assert_eq!(&args[8..], arguments);
+        }
     }
 
     #[test]

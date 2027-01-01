@@ -757,11 +757,7 @@ pub(crate) fn panel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        launch::Selection,
-        testing::{compare, encode, fixture},
-        view,
-    };
+    use crate::{launch::Selection, testing::encode, view};
     use ycoding_client::Location;
 
     fn app() -> App {
@@ -816,11 +812,7 @@ mod tests {
 
     fn check(name: &str, app: &App, size: (usize, usize)) -> Option<String> {
         let label = format!("commands-{name}-{}x{}", size.0, size.1);
-        compare(
-            &label,
-            &fixture(&format!("{label}.panel")),
-            &render(app, size),
-        )
+        crate::testing::shell::check(&label, &render(app, size))
     }
 
     fn palette(app: &mut App, title: &str, size: (usize, usize)) {
@@ -905,7 +897,7 @@ mod tests {
                 let mut times = 0;
                 let mut thumbs = 0;
                 for (y, row) in rows.iter().enumerate() {
-                    if row.contains("▰  You") || row.contains("✦  YCoding") {
+                    if row.contains("▏♙ You") || row.contains("✦  YCoding") {
                         assert!(row.contains("00:00"), "{size:?} {title}: {row}");
                         times += 1;
                     }

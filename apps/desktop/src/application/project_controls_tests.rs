@@ -662,3 +662,167 @@ async fn project_open_team_switches_to_actual_family_root_loads_shells_and_filte
     assert_eq!(jump.group_id, "cgrp_x");
     assert_eq!(jump.root_session_id, "ses_b");
 }
+
+#[compio::test]
+async fn project_controls_restart_uses_deterministic_message_id_per_stop() {
+    use workspace_support::{operation, success};
+
+    let task_state = Arc::new(Mutex::new(("running".to_owned(), 100u64)));
+    let fail_next_message = Arc::new(AtomicUsize::new(1));
+    let message_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let task_state_cb = task_state.clone();
+    let fail_next_cb = fail_next_message.clone();
+    let message_ids_cb = message_ids.clone();
+
+    let client = workspace_support::Script::new(move |request| {
+        let task_state = task_state_cb.clone();
+        let fail_next = fail_next_cb.clone();
+        let message_ids = message_ids_cb.clone();
+        Box::pin(async move {
+            let op = operation(&request).diagnostic_name.as_str();
+            let result = match op {
+                "coordination.get" => {
+                    json!({"data": group_json("cgrp_x", "Project X", 4, "ses_a", &[])})
+                }
+                "session.subagent.list" => {
+                    let (state, updated) = task_state.lock().unwrap().clone();
+                    json!({
+                        "data": {
+                            "data": [{
+                                "sessionID": "ses_sub_a",
+                                "parentID": "ses_a",
+                                "description": "Build worker",
+                                "agent": "worker",
+                                "model": {"providerID": "openai", "id": "gpt-5"},
+                                "background": true,
+                                "state": state,
+                                "revision": 1,
+                                "time": {"created": 100, "updated": updated}
+                            }],
+                            "summary": {"total": 1, "active": 0, "running": 0, "waiting": 0},
+                            "cursor": {}
+                        }
+                    })
+                }
+                "session.team.shell.list" => json!({"data": [], "truncated": false}),
+                "session.subagent.cancel" => {
+                    let mut state = task_state.lock().unwrap();
+                    let next_updated = if state.1 < 150 { 150 } else { 250 };
+                    *state = ("cancelled".to_owned(), next_updated);
+                    json!({"data": task_json("ses_sub_a", "ses_a", "Build worker", "cancelled", 100)})
+                }
+                "session.subagent.message" => {
+                    let data = request_json(&request);
+                    let id = data["payload"]["messageID"].as_str().unwrap().to_owned();
+                    message_ids.lock().unwrap().push(id);
+                    if fail_next.swap(0, Ordering::SeqCst) == 1 {
+                        let op = operation(&request);
+                        let payload = ycoding_protocol::domain_json::encode(
+                            "ycoding.v5.ConflictError",
+                            &workspace_support::json_domain(json!({
+                                "_tag": "ConflictError",
+                                "message": "simulated transient conflict",
+                            })),
+                            4096,
+                        )
+                        .unwrap();
+                        return Ok(ycoding_protocol::v5::Result {
+                            request_id: request.request_id,
+                            operation_id: op.operation_id,
+                            settlement: op.settlement,
+                            outcome: Some(ycoding_protocol::v5::result::Outcome::Error(
+                                ycoding_protocol::v5::TypedPayload {
+                                    type_name: "ycoding.v5.ConflictError".into(),
+                                    payload,
+                                },
+                            )),
+                        });
+                    }
+                    let mut state = task_state.lock().unwrap();
+                    state.0 = "running".to_owned();
+                    json!({"data": task_json("ses_sub_a", "ses_a", "Build worker", "running", 100)})
+                }
+                other => panic!("unexpected operation {other}"),
+            };
+            Ok(success(request, result))
+        })
+    });
+
+    let workspace = Workspace::default();
+    workspace.connect(2, client).unwrap();
+    let group_x = project_group("cgrp_x", "Project X", 4, "ses_a", &[]);
+    let snapshot = ready_projects_snapshot(2, vec![group_x]);
+
+    assert_eq!(
+        control_project_tasks(
+            &workspace,
+            &snapshot,
+            2,
+            "cgrp_x",
+            4,
+            ProjectTaskAction::Stop
+        )
+        .await,
+        Ok(())
+    );
+    assert!(
+        control_project_tasks(
+            &workspace,
+            &snapshot,
+            2,
+            "cgrp_x",
+            4,
+            ProjectTaskAction::Restart
+        )
+        .await
+        .is_err(),
+        "simulated drop should fail the first restart attempt so the retry reuses the same stop"
+    );
+    assert_eq!(
+        control_project_tasks(
+            &workspace,
+            &snapshot,
+            2,
+            "cgrp_x",
+            4,
+            ProjectTaskAction::Restart
+        )
+        .await,
+        Ok(())
+    );
+
+    assert_eq!(
+        control_project_tasks(
+            &workspace,
+            &snapshot,
+            2,
+            "cgrp_x",
+            4,
+            ProjectTaskAction::Stop
+        )
+        .await,
+        Ok(())
+    );
+    assert_eq!(
+        control_project_tasks(
+            &workspace,
+            &snapshot,
+            2,
+            "cgrp_x",
+            4,
+            ProjectTaskAction::Restart
+        )
+        .await,
+        Ok(())
+    );
+
+    let ids = message_ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 3);
+    let expected_first = workspace::restart_message_id("ses_sub_a", Some(150));
+    let expected_second = workspace::restart_message_id("ses_sub_a", Some(250));
+    assert_eq!(ids[0], expected_first);
+    assert_eq!(ids[1], expected_first);
+    assert_eq!(ids[2], expected_second);
+    assert_ne!(expected_first, expected_second);
+}

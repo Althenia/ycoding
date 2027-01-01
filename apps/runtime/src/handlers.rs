@@ -214,6 +214,7 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("session.autonomy.get", session_autonomy::get)?;
     dispatcher.handle("session.autonomy.set", session_autonomy::set)?;
     dispatcher.handle("session.subagent.list", session_subagent::list)?;
+    dispatcher.handle("session.subagent.control", session_subagent::control)?;
     dispatcher.handle(
         "session.subagent.removeFinished",
         session_subagent::remove_finished,

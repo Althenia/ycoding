@@ -435,6 +435,8 @@ cue_profile '{"action":"status"}'
 
 Staging checks the reports, installed pins and live snapshot, builds a separate scoped generation off the Session core, verifies persisted membership and rechecks the source and preference before commit. `stagedProfile` and `restartRequired: true` mean **pending**, not active. Keep the proofs and both profiles. When an authorized maintenance window permits interruption, use `ycoding service restart` for the managed runtime only, or restart the same private runtime with its own supervisor. Do not restart an unrelated service.
 
+Staging writes the initial vectors twice: the serving journal and an independent checkpoint in the same authorized scope. A new generation must match both copies before activation. Indexing can then update the journal without changing the checkpoint. Rollback verifies the checkpoint, not the current set of passages. It does not copy old vectors into the serving journal or restore deleted sources. A missing or damaged checkpoint cannot authorize a rollback.
+
 On startup the runtime checks the staged generation, verifies switch evidence and loads the target offline. Read status again. Require the intended `model`, matching `loadedRevision`, no pending restart and valid coverage after a permitted lookup. `profileFallback: activation_failed` means the previous selection was retained. `selection_unavailable` means the persisted choice could not be read; do not guess a digest. Keep lexical retrieval available and diagnose before issuing another change. Use [rollback](#profile-controls) to cancel a stage or return to a retained selection.
 
 ### Synthetic regression controls

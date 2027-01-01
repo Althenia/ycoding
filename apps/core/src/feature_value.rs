@@ -283,17 +283,11 @@ impl Sources {
     }
 }
 
-struct Publication {
+pub(crate) struct Publication {
     report: Report,
     privacy: AnalyticsPrivacyFence,
     learning: Learning,
     base: Option<Report>,
-}
-
-pub(crate) enum PublishOutcome {
-    Published,
-    Unavailable,
-    Retry,
 }
 
 #[derive(Default)]
@@ -345,13 +339,32 @@ impl Cache {
             .then_some(report)
     }
 
-    pub(crate) fn publish(
+    pub(crate) fn get_for(
+        &self,
+        client: &Client,
+        revision: &LosslessString,
+        as_of: NonNegativeInt,
+    ) -> Option<Report> {
+        let cached = self.0.load();
+        let value = cached
+            .iter()
+            .find(|value| &value.report.revision == revision && value.report.as_of == as_of)?;
+        let report = value.report.clone();
+        if !value.learning.current() {
+            return None;
+        }
+        client
+            .analytics_privacy_current(&value.privacy)
+            .then_some(report)
+    }
+
+    pub(crate) fn stage(
         &self,
         client: &Client,
         data: &UsageData,
         candidate: Candidate,
         reused: Option<Report>,
-    ) -> PublishOutcome {
+    ) -> Option<Option<Arc<Vec<Arc<Publication>>>>> {
         let Candidate {
             privacy,
             versions,
@@ -360,7 +373,7 @@ impl Cache {
             checked: _,
         } = candidate;
         if !client.versions_current(&versions) || !client.analytics_privacy_current(&privacy) {
-            return PublishOutcome::Retry;
+            return None;
         }
         let report = match reused {
             Some(report) => Report {
@@ -370,7 +383,7 @@ impl Cache {
             },
             None => {
                 let Some(report) = projection.finish(data) else {
-                    return PublishOutcome::Unavailable;
+                    return Some(None);
                 };
                 report
             }
@@ -385,13 +398,16 @@ impl Cache {
             base,
         })];
         if let Some(last) = previous.first()
-            && last.report.revision != data.revision
+            && (last.report.revision != data.revision || last.report.as_of != data.as_of)
             && client.analytics_privacy_current(&last.privacy)
         {
             publications.push(last.clone());
         }
-        self.0.store(Arc::new(publications));
-        PublishOutcome::Published
+        Some(Some(Arc::new(publications)))
+    }
+
+    pub(crate) fn commit(&self, publications: Arc<Vec<Arc<Publication>>>) {
+        self.0.store(publications);
     }
 }
 

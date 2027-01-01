@@ -289,6 +289,11 @@ impl Comparison {
                 self.problem = None;
                 return;
             }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.report = None;
+                self.problem = None;
+                return;
+            }
             Ok(_) => Err("The dashboard is unavailable."),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 Err("Access to this dashboard was denied.")

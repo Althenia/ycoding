@@ -200,6 +200,8 @@ pub(super) fn change(json: J) -> R<v5::SessionLogItemValue24DataChange> {
             question_id: text(json, "questionID")?,
         }),
         Some("resumed") => Kind::Value13(v5::SessionLogItemValue24DataChangeValue13 { r#type: 1 }),
+        Some("paused") => Kind::Value15(v5::SessionLogItemValue24DataChangeValue15 { r#type: 1 }),
+        Some("unpaused") => Kind::Value16(v5::SessionLogItemValue24DataChangeValue16 { r#type: 1 }),
         _ => return Err(Unrepresentable("task change")),
     };
     Ok(v5::SessionLogItemValue24DataChange { kind: Some(kind) })

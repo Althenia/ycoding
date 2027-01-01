@@ -341,6 +341,7 @@ impl Transcript {
         std::mem::swap(&mut self.older, &mut rows.older);
         std::mem::swap(&mut self.marks, &mut rows.marks);
         std::mem::swap(&mut self.loaded, &mut rows.loaded);
+        self.bump_revision();
     }
 
     fn take_rows(&mut self) -> Rows {
@@ -672,6 +673,7 @@ impl Transcript {
             return;
         };
         self.messages.remove(index);
+        self.bump_revision();
         self.older.remove(id);
         self.promoted.remove(id);
         self.loaded.remove(id);

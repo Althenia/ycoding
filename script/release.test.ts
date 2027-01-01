@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
+import { inflateSync } from "node:zlib"
 
 const workflow = await Bun.file(path.join(import.meta.dir, "../.github/workflows/release.yml")).text()
 const testWorkflow = await Bun.file(path.join(import.meta.dir, "../.github/workflows/test.yml")).text()
@@ -170,6 +171,57 @@ test("release workflow packages and checksums the Apple Silicon CLI and Desktop 
   expect(build.indexOf("Create and validate native archive")).toBeLessThan(build.indexOf("Upload native archive"))
   expect(workflowJob(workflow, "finalize-release")).toContain('bun script/release-archive.ts finalize "$RELEASE_VERSION" downloaded release')
 })
+
+function dockPixels(png: Buffer, size: number) {
+  expect(png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a")
+  expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([size, size])
+  expect([...png.subarray(24, 29)]).toEqual([8, 6, 0, 0, 0])
+  const chunks: Buffer[] = []
+  for (let pos = 8; pos < png.length; pos += 12 + png.readUInt32BE(pos)) {
+    if (png.toString("ascii", pos + 4, pos + 8) === "IDAT") chunks.push(png.subarray(pos + 8, pos + 8 + png.readUInt32BE(pos)))
+  }
+  const rows = inflateSync(Buffer.concat(chunks))
+  const stride = 4 * size + 1
+  expect(rows.length).toBe(size * stride)
+  for (let row = 0; row < rows.length; row += stride) {
+    const filter = rows[row]!
+    if (filter === 0) continue
+    for (let i = row + 1; i < row + stride; i++) {
+      const left = i > row + 4 ? rows[i - 4]! : 0
+      const up = row ? rows[i - stride]! : 0
+      const corner = row && i > row + 4 ? rows[i - stride - 4]! : 0
+      const pa = Math.abs(up - corner)
+      const pb = Math.abs(left - corner)
+      const pc = Math.abs(left + up - 2 * corner)
+      const paeth = pa <= pb && pa <= pc ? left : pb <= pc ? up : corner
+      rows[i] = rows[i]! + [0, left, up, (left + up) >> 1, paeth][filter]!
+    }
+  }
+  return (x: number, y: number) => rows.readUInt32BE(y * stride + 1 + x * 4)
+}
+
+test("the Desktop Dock icon comes from the packaged macOS iconset", () => {
+  const build = fs.readFileSync(path.join(import.meta.dir, "build-desktop-release.sh"), "utf8")
+  expect(build).toContain('iconutil -c icns -o "$resources/AppIcon.icns" "$here/desktop-release/icon.iconset"')
+  expect(build).toContain("<key>CFBundleIconFile</key><string>AppIcon.icns</string>")
+})
+
+test.each([16, 32, 128, 256, 512].flatMap((points) => [1, 2].map((scale) => [points, scale] as const)))(
+  "the Desktop Dock icon uses the mint header pixel Y at %dpt × %d",
+  (points, scale) => {
+    const name = `icon_${points}x${points}${scale === 2 ? "@2x" : ""}.png`
+    const size = points * scale
+    const pixel = dockPixels(fs.readFileSync(path.join(import.meta.dir, "desktop-release/icon.iconset", name)), size)
+    const at = (v: number) => Math.floor(size / 4 + (v - 40) * size / 352)
+    const mark = [56, 88, 108, 128, 160, 180, 200].map((y) => [56, 88, 128, 168, 200].map((x) => {
+      const ink = pixel(at(x), at(y))
+      return ink === 0x73e3bdff ? "Y" : ink === 0x24282fff ? "." : "?"
+    }).join(""))
+    expect(mark).toEqual(["Y...Y", "Y...Y", ".....", "YY.YY", ".Y.Y.", ".....", "..Y.."])
+    expect(pixel(0, 0) & 255).toBe(0)
+    expect(pixel(size - 1, size - 1) & 255).toBe(0)
+  },
+)
 
 test("the Apple Silicon release compiles both native launchers from the checked-out lockfile", () => {
   const compile = darwinStep("Compile native release launchers")

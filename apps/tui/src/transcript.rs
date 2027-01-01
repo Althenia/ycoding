@@ -126,6 +126,7 @@ pub(crate) struct Transcript {
     missed: bool,
     grown: usize,
     reread: Option<Instant>,
+    revision: u64,
 }
 
 #[derive(Default)]
@@ -157,6 +158,14 @@ pub(crate) fn belongs_to(session: &str, event: &Value) -> bool {
 }
 
 impl Transcript {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub(crate) fn belongs_to(&self, session: &str, epoch: &str) -> bool {
         self.session == session && self.epoch == epoch && !epoch.is_empty()
     }
@@ -533,6 +542,7 @@ impl Transcript {
                 line: 0,
             });
         }
+        self.bump_revision();
         Ok(())
     }
 
@@ -618,6 +628,7 @@ impl Transcript {
         if page.through != self.through {
             self.head_token = None;
         }
+        self.bump_revision();
         Ok(true)
     }
 
@@ -744,6 +755,9 @@ impl Transcript {
             self.note(session, seq, event);
         }
         let result = self.live(|live| live.apply(session, epoch, event));
+        if result != Event::Ignored {
+            self.bump_revision();
+        }
         if !self.running {
             self.last_progress = None;
             self.execution_started = None;
@@ -790,12 +804,17 @@ impl Transcript {
                     let Some(id) = id.as_str() else { continue };
                     self.changes.edited(id, seq);
                     if behind && self.outdated(id, seq) {
+                        let mut changed = false;
                         if let Some(message) = self
                             .messages
                             .iter_mut()
                             .find(|message| field(message, "id") == Some(id))
                         {
                             message["time"]["consumed"] = event["created"].clone();
+                            changed = true;
+                        }
+                        if changed {
+                            self.bump_revision();
                         }
                         self.loaded.insert(id.to_owned(), seq);
                     }
@@ -811,12 +830,17 @@ impl Transcript {
                 }
                 match kind {
                     "session.step.ended" | "session.step.failed" => {
+                        let mut changed = false;
                         if let Some(message) = self
                             .messages
                             .iter_mut()
                             .find(|message| field(message, "id") == Some(id))
                         {
                             message["time"]["completed"] = event["created"].clone();
+                            changed = true;
+                        }
+                        if changed {
+                            self.bump_revision();
                         }
                     }
                     kind if kind.starts_with("session.text.")
@@ -824,6 +848,7 @@ impl Transcript {
                         || kind.starts_with("session.tool.") =>
                     {
                         self.part(session, kind, data);
+                        self.bump_revision();
                     }
                     _ => {}
                 }

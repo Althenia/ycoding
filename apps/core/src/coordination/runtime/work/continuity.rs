@@ -214,7 +214,7 @@ fn live_supervisor(
             .is_none_or(|task| {
                 !matches!(
                     task.state.as_str(),
-                    Some("starting" | "running" | "supervising" | "waiting")
+                    Some("starting" | "running" | "supervising" | "waiting" | "paused")
                 )
             })
     {

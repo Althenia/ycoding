@@ -985,25 +985,7 @@ impl Service {
         let caused_by = self
             .dispatch_anchor(parent_id.as_lossless(), attribution)
             .await?;
-        let input = synthetic(
-            format!(
-                "Parent message:\n{}",
-                json_text(
-                    &ObjectEncoder::new()
-                        .field("text", text)
-                        .field("delivery", delivery)
-                        .finish()
-                )
-            ),
-            "Parent subagent message",
-            ObjectEncoder::new()
-                .field("source", "subagent_parent")
-                .field("parentID", parent_id)
-                .field("childID", child_id)
-                .field("kind", "message")
-                .finish(),
-            delivery,
-        )?;
+        let input = parent_message(parent_id, child_id, text, delivery)?;
         let wake = self.admit(child_id, message_id, input, caused_by).await?;
         if state == "running" {
             if wake && ledger::locally_owned(&row) {
@@ -1912,7 +1894,7 @@ impl Service {
         if state == "cancelled" {
             return self.present(&row);
         }
-        if !["starting", "running", "waiting", "supervising"].contains(&state.as_str()) {
+        if !["starting", "running", "waiting", "paused", "supervising"].contains(&state.as_str()) {
             return Err(Error::Conflict(format!("Cannot cancel task in {state}")));
         }
         self.request_cancel(child_id).await?;
@@ -2286,7 +2268,9 @@ impl Service {
                     }
                     return Ok(rows);
                 }
-                super::recovery::registered_tasks(&sessions, false)
+                let mut rows = super::recovery::registered_tasks(&sessions, false)?;
+                rows.retain(|row| ACTIVE.contains(&state_of(row).as_str()));
+                Ok(rows)
             },
         )
         .await
@@ -2894,6 +2878,33 @@ enum Gate {
         fingerprint: LosslessString,
         gate: crate::dots::authority::Gate,
     },
+}
+
+pub(super) fn parent_message(
+    parent_id: &session::Id,
+    child_id: &session::Id,
+    text: &str,
+    delivery: &str,
+) -> Result<session_pending::Message, Error> {
+    synthetic(
+        format!(
+            "Parent message:\n{}",
+            json_text(
+                &ObjectEncoder::new()
+                    .field("text", text)
+                    .field("delivery", delivery)
+                    .finish()
+            )
+        ),
+        "Parent subagent message",
+        ObjectEncoder::new()
+            .field("source", "subagent_parent")
+            .field("parentID", parent_id)
+            .field("childID", child_id)
+            .field("kind", "message")
+            .finish(),
+        delivery,
+    )
 }
 
 pub(super) fn synthetic(

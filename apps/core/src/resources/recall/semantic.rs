@@ -405,6 +405,10 @@ impl Semantic {
         })
     }
 
+    pub(crate) fn checkpoint_path(&self, scope: &str) -> Option<PathBuf> {
+        Some(self.vector_path(scope)?.with_added_extension("checkpoint"))
+    }
+
     pub(crate) fn try_control(&self) -> Option<async_lock::MutexGuardArc<()>> {
         self.shared.control.try_lock_arc()
     }

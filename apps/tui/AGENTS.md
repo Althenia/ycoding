@@ -20,6 +20,9 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 | `src/session/destinations.rs`, `src/session/destinations/` | Screen identities, contextual targets and actions for the terminal finder |
 | `src/switcher.rs` | Session library, pin and search results, archive, workspace removal and permanent deletion across entry points |
 | `src/session.rs` | The `App` state, the event loop, reconnect and prompt submission |
+| `src/team.rs`, `src/team_motion.rs` | One current-run roster for the footer, Activity, Running and Team, and its clock-driven figures and state marks |
+| `src/session/inspection.rs`, `src/session/inspection/team.rs`, `src/session/inspection/team/panel.rs` | Recorded searches and the Team & shells dialog, including focus, responsive layout and hit targets |
+| `src/session/task_control.rs`, `src/session/retirement.rs` | Selected-run actions, pending and uncertain outcomes, and confirmation and receipt checks for finished agents |
 | `src/projects.rs`, `src/project_home.rs`, `src/project_views.rs`, `src/project_members.rs`, `src/project_form.rs` | Projects list, selected Project’s outcome brief, Master conversation navigation, roster, settings and creation forms |
 | `src/session/member_execution.rs` | Local Master `/sandbox members full_access` and `/sandbox members sandboxed` commands, fresh Project resolution and per-member execution readback |
 | `src/meeting.rs`, `src/meeting/` | Meetings (`/meetings`, `/meeting`): `meeting.capabilities` readiness gating for Voice and Meeting, single-Start capture, host and Session activity, cited evidence and explicit speech review. Use the current Location and existing Session composer, not a separate chat or audio client. |
@@ -32,10 +35,10 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 | `src/spine.rs` | The Focus Sheet spine: nodes on event rows, the solid thread between them and the flowing live segment, and subagent twigs, painted over blank gutter cells of the visible transcript |
 | `src/river.rs` | The Timeline: the ribbon of prompt units (segment widths, state colours, now-cursor) and the selected unit's git-graph lanes (forks, merges, failed caps, nodes, cards), drawn on the desk canvas with one hotspot per segment and node |
 | `src/farewell.rs` | The exit banner printed to a terminal stdout after the TUI closes: the wordmark and the `ycoding --session <id>` command that reopens the Session that was open |
-| `src/intro.rs` | The still Braille landscape on the landing page, sized to its pane and cached by dimensions |
+| `src/intro.rs` | The landing and sidebar landscapes, animation and motion controls |
 | `src/atelier.rs`, `src/home.rs` | Terminal header, index, footer, common page and composer geometry, pointer targets and landing view |
 | `src/answer.rs` | Interactive answers (`ycoding-ui` v1 and v2): readable in-place block rows for the transcript, the Explore sheet with keyboard controls, presets, chart summaries and tables, parts, baseline comparison, saved scenarios and undo, and the companion link that opens the exact block on the Web |
-| `src/live.rs` | The Focus Sheet's single live row: execution or background work, elapsed time, interrupt key, subagents and cost, and the current step |
+| `src/live.rs` | The single work line above the composer and its effective interrupt action. Running counts belong in the footer. |
 | `src/ink.rs` | Colour depth tiers (`NO_COLOR`, 16, 256, truecolour) and their quantization, OKLCH blends, gradients, the shimmer band, the eight subagent hues and eased counters |
 | `src/text_selection.rs`, `src/message_menu.rs` | Content-anchored transcript selection and canonical copy, and the message action menu |
 | `src/terminal.rs`, `src/terminal_text.rs`, `src/style.rs`, `src/theme.rs` | The `Frame` cell model and input decoder, escaping of untrusted text, cell style types, theme resolution |
@@ -73,6 +76,7 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 - Pass every runtime-provided string through `terminal_text::safe` or `safe_multiline` before it reaches a `Frame`, so control and bidirectional characters are shown as `\u{..}` escapes.
 - A pending permission, guardrail or question wait lives in the client process only. Prompt, command, skill and Cloud Dot thread sends enter a per-session outbox with stable idempotent input IDs, reconcile against reloaded state and retry automatically until admitted; non-idempotent mutations never replay automatically when their outcome is unknown.
 - Clean screen switches (`Switch`, `Home`, `Landing`, `Resume`) run in place on the live `Client` and `EventFeed` (`set_sessions` updates only the active/focused `session/<id>/live` tracks while `index` stays subscribed); reconnects preserve last-confirmed execution, project, swarm, branch and usage state while revalidating.
+- Opaque overlays replace cells, including their padding. Use `Canvas::opaque` on a populated canvas or the row compositor in `dialog.rs` for a `Frame`. Preserve the visible halves of links, not fragments of wide characters. `Canvas::band` is a tint, not an eraser.
 - A task index notice updates the swarm board and invalidates the composer listing for its recorded parent. A question transition alone is not a decision request; use the authoritative task read for its contents.
 - The command count follows a verified family's shell notices at once. Coalesce `session.team.shell.list` confirmations after 750 ms of quiet, with at most ten seconds of deferral. Allow one list read in flight and at least 1,010 ms after settlement before the next. Space ordinary refreshes at least 125 ms apart for the first eight seconds after reconnecting. A reply never brings back an ended or deleted command (`src/shell.rs`).
 - Show the observed cause of a failed read (`ycoding_client::Error` text: close code, settlement, or refusal type with its typed server `message`), never only `<operation> was not available`. A transient track end or `PUBLISH_DONE` resubscribes only that track (`index` or `session/<id>/live`) on the same connection with bounded backoff on repeated failures while sibling tracks keep delivering; terminal or rejected session tracks (`TrackEnded`, `Unauthorized`, `Rejected`) and per-session stream/subscription errors isolate to that session without resubscribe storms or connection teardown. Only connection loss or a source epoch change shows `Reconnecting…` ([Connections and streams](../../AGENTS.md#connections-and-streams)).
@@ -112,6 +116,7 @@ cargo test --locked -p ycoding-tui --bin ycoding-tui session::decision_dock_desi
 cargo test --locked -p ycoding-tui --bin ycoding-tui -- member_execution member_sandbox sandbox_command_autonomous
 cargo test --locked -p ycoding-tui --bin ycoding-tui remote_cli
 cargo test --locked -p ycoding-tui --bin ycoding-tui account
+cargo test --locked -p ycoding-tui --bin ycoding-tui -- session::team_tests:: session::retirement_tests:: session::recorded_history_tests:: overlay_edges_ team_motion::
 cargo test --locked -p ycoding-tui --bin ycoding-tui -- controls meeting::tests saved_machine attention::tests session::tests::notifications_selector
 cargo test --locked -p ycoding-tui --test operator_cli
 cargo test --locked -p ycoding-tui --test operator_peer

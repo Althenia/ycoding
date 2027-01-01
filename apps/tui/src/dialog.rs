@@ -1127,54 +1127,144 @@ pub(crate) fn sheet(frame: &mut Frame, panel: Panel) {
     lay(frame, panel, false);
 }
 
+pub(crate) fn repair_edges(
+    cells: &mut [(ContentStyle, String)],
+    area: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let mut erased = area.clone();
+    while erased.start > 0 && cells[erased.start].1.is_empty() {
+        erased.start -= 1;
+    }
+    while cells
+        .get(erased.end)
+        .is_some_and(|(_, text)| text.is_empty())
+    {
+        erased.end += 1;
+    }
+    for edge in [erased.start..area.start, area.end..erased.end] {
+        for (ink, text) in &mut cells[edge] {
+            *ink = ContentStyle {
+                background_color: ink.background_color,
+                tint: ink.tint,
+                backdrops: ink.backdrops,
+                ..ContentStyle::default()
+            };
+            *text = " ".into();
+        }
+    }
+    erased
+}
+
+pub(crate) fn overlaps(slice: &crate::graphics::Slice, area: &std::ops::Range<usize>) -> bool {
+    let start = usize::from(slice.col);
+    start < area.end && start + usize::from(slice.cols) > area.start
+}
+
+pub(crate) fn replace_row(
+    base: &Line,
+    width: usize,
+    area: std::ops::Range<usize>,
+    overlay: &Line,
+    tint: Option<u8>,
+) -> Line {
+    let end = area.end.min(width);
+    if area.start >= end {
+        return base.clone();
+    }
+    let mut cells = terminal::cells(base, width);
+    if let Some(alpha) = tint {
+        for (ink, _) in &mut cells {
+            ink.tint = alpha;
+        }
+    }
+    let erased = repair_edges(&mut cells, area.start..end);
+    terminal::visit_cells(overlay, end - area.start, |offset, ink, text| {
+        cells[area.start + offset] = (ink, text.to_owned());
+    });
+    let mut line = from_cells(base, cells);
+    line.links = line
+        .links
+        .drain(..)
+        .flat_map(|link| {
+            let left = link.cols.start..link.cols.end.min(erased.start);
+            let right = link.cols.start.max(erased.end)..link.cols.end;
+            [left, right]
+                .into_iter()
+                .filter(|cols| !cols.is_empty())
+                .map(move |cols| terminal::LinkSpan {
+                    cols,
+                    url: link.url.clone(),
+                })
+        })
+        .collect();
+    line.images.retain(|slice| !overlaps(slice, &erased));
+    line.mark = line.mark.filter(|mark| !overlaps(mark, &erased));
+    line.skill_dollars
+        .retain(|col| *col < width && !erased.contains(col));
+    if erased.start == 0 && erased.end == width {
+        line.hit = None;
+        line.node = None;
+    }
+    if let terminal::SelectionArea::Text(range) = &mut line.selectable {
+        if range.start >= erased.start && range.start < erased.end {
+            range.start = erased.end.min(range.end);
+        } else if range.start < erased.start && range.end > erased.start {
+            range.end = erased.start;
+        }
+    }
+    if !matches!(base.copy, terminal::CopyMeta::Normal)
+        && erased.start < terminal::cell_width(&base.text)
+    {
+        line.copy = terminal::CopyMeta::Normal;
+    }
+    line
+}
+
+pub(crate) fn cover_row(line: &mut Line, width: usize, x: usize, overlay: &Line, cols: usize) {
+    if cols == 0 || x >= width {
+        return;
+    }
+    *line = replace_row(line, width, x..x.saturating_add(cols), overlay, None);
+    line.node = None;
+    line.hit = None;
+    line.copy = terminal::CopyMeta::Normal;
+    line.selectable = terminal::SelectionArea::None;
+}
+
 fn lay(frame: &mut Frame, panel: Panel, backdrop: bool) {
     let width = frame.width;
     for (index, line) in frame.lines.iter_mut().enumerate() {
-        let mut cells = terminal::cells(line, width)
-            .into_iter()
-            .map(|(style, text)| (if backdrop { dim(style) } else { style }, text))
-            .collect::<Vec<_>>();
+        if backdrop {
+            if line.spans.is_empty() {
+                line.spans = terminal::cells(line, width);
+            }
+            for (ink, _) in &mut line.spans {
+                ink.backdrops = ink.backdrops.saturating_add(1);
+            }
+        }
+        line.hit = None;
+        line.images.clear();
+        line.mark = None;
         if let Some(panel_line) = index
             .checked_sub(panel.y)
             .and_then(|at| panel.lines.get(at))
         {
-            let start = panel.x.min(cells.len());
-            let end = panel.x.saturating_add(panel.width).min(cells.len());
-            if start > 0 && cells.get(start).is_some_and(|(_, text)| text.is_empty()) {
-                cells[start - 1].1 = " ".into();
-            }
-            if let Some((_, text)) = cells.get_mut(end)
-                && text.is_empty()
-            {
-                *text = " ".into();
-            }
-            let over = terminal::cells(panel_line, panel.width);
-            for (offset, cell) in over.into_iter().enumerate() {
-                if let Some(slot) = cells.get_mut(panel.x + offset) {
-                    *slot = cell;
-                }
-            }
+            cover_row(line, width, panel.x, panel_line, panel.width);
         }
-        let mut spans: Vec<(ContentStyle, String)> = Vec::new();
-        for (style, text) in cells {
-            match spans.last_mut() {
-                Some((last, value)) if *last == style => value.push_str(&text),
-                _ => spans.push((style, text)),
-            }
-        }
-        line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
-        line.spans = spans;
-        line.hit = None;
-        line.images.clear();
-        line.mark = None;
     }
-    frame.cursor = panel
-        .cursor
-        .map(|(column, row)| (column as u16, row as u16));
+    frame.cursor = panel.cursor.and_then(|(column, row)| {
+        (column < width && row < frame.lines.len()).then_some((column as u16, row as u16))
+    });
 }
 
-fn dim(style: ContentStyle) -> ContentStyle {
-    dim_by(style, BACKDROP_ALPHA)
+pub(crate) fn shaded(mut style: ContentStyle) -> ContentStyle {
+    if style.tint != 0 {
+        style = dim_by(style, u16::from(style.tint));
+    }
+    for _ in 0..style.backdrops {
+        style = dim_by(style, BACKDROP_ALPHA);
+    }
+    style
 }
 
 pub(crate) fn dim_by(mut style: ContentStyle, alpha: u16) -> ContentStyle {
@@ -2109,7 +2199,7 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for (name, source, size, keys) in cases {
-            let expected = fixture(&format!("palette-{name}.panel"));
+            let expected = crate::testing::selection_fixture(&format!("palette-{name}.panel"));
             let actual = render(source, size, &keys);
             failures.extend(crate::testing::compare(name, &expected, &actual));
         }
@@ -2246,6 +2336,52 @@ mod tests {
             .join("\n");
         assert!(rendered.contains("hello"));
         assert!(rendered.contains("line 2"));
+    }
+
+    #[test]
+    fn overlay_blocks_covered_metadata() {
+        use crate::terminal::{CopyMeta, Hit, LinkSpan, SelectionArea};
+
+        for compose in [overlay, sheet] {
+            let mut base = Line::new("ab界xxxxx界xyz", Ink::Normal).action(Hit::Change {
+                message: "msg_under".into(),
+                path: None,
+            });
+            base.links = [0..2, 2..4, 4..9, 9..11, 11..14]
+                .into_iter()
+                .map(|cols| LinkSpan {
+                    cols,
+                    url: "https://example.org".into(),
+                })
+                .collect();
+            base.copy = CopyMeta::SoftWrap { space: true };
+            base.skill_dollars = vec![6];
+            let mut frame = Frame {
+                width: 14,
+                lines: vec![base],
+                cursor: Some((5, 0)),
+            };
+            compose(
+                &mut frame,
+                Panel {
+                    x: 3,
+                    y: 0,
+                    width: 7,
+                    lines: vec![row(7, vec![(1, "Done".into(), style(TEXT, PANEL, true))])],
+                    cursor: None,
+                },
+            );
+            let line = &frame.lines[0];
+            assert_eq!(line.text, "ab  Done   xyz");
+            assert!(line.hit.is_none() && frame.cursor.is_none());
+            assert!((2..11).all(|x| line.link_at(x).is_none()));
+            for x in [0, 13] {
+                assert_eq!(line.link_at(x), Some("https://example.org"));
+            }
+            assert!(line.skill_dollars.is_empty());
+            assert_eq!(line.copy, CopyMeta::Normal);
+            assert_eq!(line.selectable, SelectionArea::None);
+        }
     }
 
     #[test]

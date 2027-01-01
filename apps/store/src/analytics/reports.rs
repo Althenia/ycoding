@@ -475,7 +475,9 @@ fn request(row: resources::Request) -> Result<SourceRow, Error> {
 
 fn task(row: session::Task) -> Result<SourceRow, Error> {
     let state = match row.state.as_str() {
-        Some("starting" | "running" | "waiting" | "supervising" | "cancelling") => "nonterminal",
+        Some("starting" | "running" | "waiting" | "paused" | "supervising" | "cancelling") => {
+            "nonterminal"
+        }
         Some(state @ ("completed" | "failed" | "cancelled" | "lost")) => state,
         _ => "unknown",
     };

@@ -352,6 +352,7 @@ async fn request_window(
     let Some(driver) = driver else {
         return Ok(json!({"type":"status","status":{"state":"unavailable"}}));
     };
+    const UNKNOWN_LAUNCH: &str = "Mac app launch outcome unknown; do not retry";
     let inventory = async |purpose: &str| -> Result<Vec<Value>, String> {
         let discovery =
             json!({"purpose":purpose,"selection":{"platform":"macos","bundleID":bundle}});
@@ -362,12 +363,18 @@ async fn request_window(
         .await
         .map_err(|_| {
             if purpose == "launch" {
-                "Mac app launch outcome unknown; do not retry"
+                UNKNOWN_LAUNCH
             } else {
                 "Mac window discovery timed out"
             }
         })?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            if purpose == "launch" && e.0 == "uncertain" {
+                UNKNOWN_LAUNCH.to_owned()
+            } else {
+                e.to_string()
+            }
+        })?;
         let state = authority.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed
             || !state

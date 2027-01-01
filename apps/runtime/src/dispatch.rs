@@ -1731,6 +1731,7 @@ async fn session_exists(
                         | "session.unarchive"
                         | "session.team.shell.control"
                         | "session.remove"
+                        | "session.subagent.control"
                         | "session.subagent.removeFinished"
                         | "session.interrupt"
                         | "session.turn.interrupt"

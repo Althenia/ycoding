@@ -154,7 +154,7 @@ impl MarkdownCache {
             self.parts[index] = Some((
                 text.to_owned(),
                 live,
-                layout_markdown(text, width.min(140), theme, Some(width), live),
+                layout_markdown(text, width, theme, true, live),
             ));
             #[cfg(test)]
             {
@@ -905,7 +905,7 @@ fn render_quote(
     text: &str,
     width: usize,
     tables: &mut usize,
-    table_width: Option<usize>,
+    expand_tables: bool,
 ) -> Vec<MarkdownRow> {
     let mut rows = Vec::new();
     for part in quote_parts(text) {
@@ -918,11 +918,7 @@ fn render_quote(
             QuotePart::Table(depth, table) => {
                 let prefix = glyphs(&"│ ".repeat(depth), TEXT, false);
                 let shift = glyph_width(&prefix);
-                for row in render_table(
-                    &table,
-                    table_width.unwrap_or(width).saturating_sub(shift),
-                    table_width.is_some(),
-                ) {
+                for row in render_table(&table, width.saturating_sub(shift), expand_tables) {
                     rows.push(MarkdownRow {
                         glyphs: [prefix.as_slice(), row.glyphs.as_slice()].concat(),
                         table: Some(*tables),
@@ -1731,7 +1727,7 @@ fn blocks(text: &str) -> Vec<Block> {
 }
 
 fn markdown_rows(text: &str, width: usize, theme: &str) -> Vec<MarkdownRow> {
-    layout_markdown(text, width, theme, None, false)
+    layout_markdown(text, width, theme, false, false)
 }
 
 fn answer_row(spans: &[crate::answer::Span]) -> Vec<Glyph> {
@@ -1745,12 +1741,12 @@ fn layout_markdown(
     text: &str,
     width: usize,
     theme: &str,
-    table_width: Option<usize>,
+    expand_tables: bool,
     live: bool,
 ) -> Vec<MarkdownRow> {
     use ycoding_schema::atelier::Segment;
     let Some(compiled) = crate::answer::compiled(text, live) else {
-        return layout_plain(text, width, theme, table_width);
+        return layout_plain(text, width, theme, expand_tables);
     };
     let mut rows = Vec::new();
     let mut tables = 0;
@@ -1764,7 +1760,7 @@ fn layout_markdown(
         let spans = match segment {
             Segment::Text(text) => {
                 let mut seen = 0;
-                for mut row in layout_plain(text, width, theme, table_width) {
+                for mut row in layout_plain(text, width, theme, expand_tables) {
                     if let Some(table) = row.table {
                         seen = seen.max(table + 1);
                         row.table = Some(tables + table);
@@ -1831,12 +1827,7 @@ fn layout_markdown(
     rows
 }
 
-fn layout_plain(
-    text: &str,
-    width: usize,
-    theme: &str,
-    table_width: Option<usize>,
-) -> Vec<MarkdownRow> {
+fn layout_plain(text: &str, width: usize, theme: &str, expand_tables: bool) -> Vec<MarkdownRow> {
     let mut rows = Vec::new();
     let plain_row = MarkdownRow::plain;
     let mut tables = 0;
@@ -1858,7 +1849,7 @@ fn layout_plain(
                 }
             }
             Block::Quote(quote) => {
-                rows.extend(render_quote(&quote, width, &mut tables, table_width))
+                rows.extend(render_quote(&quote, width, &mut tables, expand_tables))
             }
             Block::Rule => rows.push(MarkdownRow {
                 decoration: true,
@@ -1866,7 +1857,7 @@ fn layout_plain(
             }),
             Block::Table(table) => {
                 rows.extend(
-                    render_table(&table, table_width.unwrap_or(width), table_width.is_some())
+                    render_table(&table, width, expand_tables)
                         .into_iter()
                         .map(|row| MarkdownRow {
                             table: Some(tables),
@@ -1903,19 +1894,20 @@ fn layout_plain(
                         .collect(),
                 };
                 for code in lines {
-                    if code.is_empty() {
-                        rows.push(plain_row(Vec::new()));
+                    let mut row = plain_row(Vec::new());
+                    let mut used = 0;
+                    for glyph in code {
+                        let cells = glyph.0.width();
+                        if used > 0 && used + cells > width {
+                            rows.push(row);
+                            row = plain_row(Vec::new());
+                            row.copy = terminal::CopyMeta::SoftWrap { space: false };
+                            used = 0;
+                        }
+                        row.glyphs.push(glyph);
+                        used += cells;
                     }
-                    for (index, chunk) in code.chunks(width.max(1)).enumerate() {
-                        rows.push(MarkdownRow {
-                            copy: if index == 0 {
-                                terminal::CopyMeta::Normal
-                            } else {
-                                terminal::CopyMeta::SoftWrap { space: false }
-                            },
-                            ..plain_row(chunk.to_vec())
-                        });
-                    }
+                    rows.push(row);
                 }
             }
         }
@@ -2514,7 +2506,7 @@ pub(crate) fn user_as(
         frame.blank();
     }
     let cap = if focus {
-        frame.span().clamp(1, 140)
+        width.saturating_sub(2).max(1)
     } else {
         ((width * 6 / 10).saturating_sub(4)).max(20)
     };
@@ -5711,6 +5703,7 @@ fn answer_heading(frame: &mut Frame, app: &App, root: bool, message: &Value) {
         );
     }
     let mut line = heading.line();
+    line.node = Some(Node::Reply);
     line.selectable = terminal::SelectionArea::None;
     frame.lines.push(line);
 }
@@ -5834,8 +5827,7 @@ pub(crate) fn assistant_rows(
     for (row_index, row) in rows.into_iter().enumerate() {
         let before = frame.lines.len();
         let node = match &row {
-            Row::Text(..) => Some(Node::Reply),
-            Row::Reasoning(_) => None,
+            Row::Text(..) | Row::Reasoning(_) => None,
             Row::Explore(..) => Some(Node::Tool),
             Row::History(part, _) => Some(tool_node(part)),
             Row::Tool(part) => Some(tool_node(part)),
@@ -5893,10 +5885,7 @@ pub(crate) fn assistant_rows(
                     }
                     if let Some(block) = &row.block {
                         if row.explore {
-                            for line in wrap(
-                                &answer_row(&crate::answer::hint(context.app)),
-                                room.min(140),
-                            ) {
+                            for line in wrap(&answer_row(&crate::answer::hint(context.app)), room) {
                                 frame.linked_row(
                                     0,
                                     &MarkdownRow {
@@ -7641,7 +7630,7 @@ mod tests {
     use crate::{
         session::App,
         terminal::Key,
-        testing::{compare, encode, fixture},
+        testing::{encode, shell},
         view,
     };
     use serde_json::{Value, json};
@@ -8568,6 +8557,42 @@ width boundary|t14
     }
 
     #[test]
+    fn reply_time_stays_on_the_byline_across_tools_and_continuations() {
+        for size in [(80, 50), (110, 50), (209, 58)] {
+            let mut messages = exploring();
+            messages[1]["time"] = json!({"created": 7_500_000, "completed": 7_503_000});
+            let app = app(messages);
+            let rows = crate::testing::grid(&view::frame(&app, size)).rows();
+            let header = row(&rows, "✦  YCoding   build  02:05").unwrap();
+            assert!(header < row(&rows, "Found it.").unwrap());
+            let last = row(&rows, "One more.").unwrap();
+            assert!(row(&rows, "coldStart").unwrap() < last);
+            assert_eq!(
+                rows.iter().filter(|line| line.contains("02:05")).count(),
+                1,
+                "{}",
+                rows[last]
+            );
+        }
+    }
+
+    #[test]
+    fn reply_time_uses_only_a_reported_time_on_failed_and_empty_answers() {
+        for mut messages in [provider(), thought_and_tools(json!("stop"))] {
+            for (created, suffix) in [(Value::Null, ""), (json!(1_000), "  00:00")] {
+                messages[1]["time"]["created"] = created;
+                let rows = transcript_rows(messages.clone(), false);
+                let headings = rows
+                    .iter()
+                    .filter(|line| line.contains("✦  YCoding"))
+                    .collect::<Vec<_>>();
+                assert_eq!(headings.len(), 1);
+                assert_eq!(headings[0], &format!("  ✦  YCoding   build{suffix}"));
+            }
+        }
+    }
+
+    #[test]
     fn settled_reasoning_and_tools_only_response_ends_with_the_answer_header() {
         let rows = transcript_rows(thought_and_tools(json!("stop")), false);
         let header = row(&rows, "✦  YCoding   build").unwrap_or_else(|| panic!("{rows:#?}"));
@@ -8595,10 +8620,12 @@ width boundary|t14
             let rows = transcript_rows(messages.clone(), running);
             let header = row(&rows, "✦  YCoding   build").unwrap_or_else(|| panic!("{rows:#?}"));
             assert_eq!(
-                rows.iter().filter(|row| row.contains("▰  You")).count(),
+                rows.iter().filter(|row| row.contains("▏♙ You")).count(),
                 1,
                 "{rows:#?}"
             );
+            assert_eq!(rows[5], "  ▏♙ You  00:00  ✓✓");
+            assert_eq!(rows[7], "  ▏· Audit it");
             let body = row(&rows, cause).unwrap_or_else(|| panic!("{rows:#?}"));
             let footer = row(&rows, "Test Model").unwrap_or_else(|| panic!("{rows:#?}"));
             assert!(header < body && body < footer, "{rows:#?}");
@@ -9233,9 +9260,8 @@ width boundary|t14
                 }
                 let frame = view::session_frame(&app, size, "local", None, 0);
                 let label = format!("transcript-{name}-{}x{}", size.0, size.1);
-                failures.extend(compare(
+                failures.extend(shell::check(
                     &label,
-                    &fixture(&format!("{label}.panel")),
                     &encode(&frame, (0, 0, size.0, size.1)),
                 ));
             }
@@ -9409,9 +9435,8 @@ width boundary|t14
             app.transcript.before = Some("cursor_older".into());
             let frame = view::session_frame(&app, size, "local", None, 0);
             let label = format!("transcript-history-{}x{}", size.0, size.1);
-            failures.extend(compare(
+            failures.extend(shell::check(
                 &label,
-                &fixture(&format!("{label}.panel")),
                 &encode(&frame, (0, 0, size.0, size.1)),
             ));
         }
@@ -9445,9 +9470,8 @@ width boundary|t14
                 app.transcript.still = true;
                 let frame = view::session_frame(&app, size, "local", None, 0);
                 let label = format!("transcript-{name}-{}x{}", size.0, size.1);
-                failures.extend(compare(
+                failures.extend(shell::check(
                     &label,
-                    &fixture(&format!("{label}.panel")),
                     &encode(&frame, (0, 0, size.0, size.1)),
                 ));
             }
@@ -9503,9 +9527,8 @@ width boundary|t14
                 app.transcript.still = true;
                 let frame = view::session_frame(&app, size, "local", None, 0);
                 let label = format!("transcript-{name}-{}x{}", size.0, size.1);
-                failures.extend(compare(
+                failures.extend(shell::check(
                     &label,
-                    &fixture(&format!("{label}.panel")),
                     &encode(&frame, (0, 0, size.0, size.1)),
                 ));
             }
@@ -9524,11 +9547,7 @@ width boundary|t14
         let size = (110, 50);
         let frame = view::session_frame(&app, size, "local", None, 0);
         let label = "transcript-ungrouped-110x50";
-        let failure = compare(
-            label,
-            &fixture(&format!("{label}.panel")),
-            &encode(&frame, (0, 0, size.0, size.1)),
-        );
+        let failure = shell::check(label, &encode(&frame, (0, 0, size.0, size.1)));
         assert!(failure.is_none(), "{}", failure.unwrap_or_default());
     }
 

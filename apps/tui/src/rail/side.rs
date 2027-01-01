@@ -118,17 +118,33 @@ pub(super) fn tab_row(current: Tab, cols: usize) -> Canvas {
     let mut row = Canvas::new(cols);
     for (start, tab, label) in header_tabs(current, cols) {
         let on = tab == current;
-        row.put(start, label, if on { INFO } else { SUBDUED }, on);
+        row.put(start, label, if on { SUCCESS } else { SUBDUED }, on);
+        if on {
+            for (style, _) in &mut row.cells[start..start + label.len()] {
+                style.attributes.set(crate::style::Attribute::Underlined);
+            }
+        }
     }
     row
 }
 
-pub(super) fn fill(builder: &mut Builder, app: &App, tab: Tab) {
+pub(super) fn fill(
+    builder: &mut Builder,
+    app: &App,
+    tab: Tab,
+    roster: Option<&crate::team::Roster>,
+) {
     builder.blank();
     match tab {
         Tab::Changes => {}
-        Tab::Activity => activity(builder, app),
-        Tab::Running => running(builder, app),
+        Tab::Activity | Tab::Running => {
+            if tab == Tab::Activity {
+                activity(builder, app);
+            }
+            if let Some(roster) = roster {
+                tasks(builder, app, roster, tab == Tab::Running);
+            }
+        }
         Tab::Context => context(builder, app, true),
         Tab::Usage => usage(builder, app),
         Tab::Settings => settings(builder, app),
@@ -330,69 +346,100 @@ fn activity(builder: &mut Builder, app: &App) {
     }
     builder.blank();
     line(builder, "BACKGROUND TASKS", INFO, true);
-    tasks(builder, app);
 }
 
-fn running(builder: &mut Builder, app: &App) {
-    let subagents = crate::composer::active_agents(app);
-    let title = field(&app.transcript.info, "title").unwrap_or_default();
-    if crate::live::shown(app) {
-        let room = width(builder);
-        let (stars, sun) = sky(room);
-        let mut row = Canvas::new(builder.cols);
-        row.put(3, &stars, INFO, false);
-        row.put(3 + sun, "☀", WARNING, true);
-        builder.rows.push(row);
-        line(builder, &landscape(room), INFO, false);
+fn tasks(builder: &mut Builder, app: &App, roster: &crate::team::Roster, grouped: bool) {
+    use crate::operations::Kind;
+    if let Some(issue) = &roster.issue {
+        line(builder, issue, WARNING, true);
+    } else if roster.stale {
+        line(builder, "Last known · stale", WARNING, true);
     }
-    line(builder, &format!("YCODING / {title}"), SUCCESS, true);
-    line(
-        builder,
-        &format!(
-            "{} · {} · {}",
-            crate::sheet_view::noun(
-                &crate::composer::active_label(app, subagents),
-                "active task"
-            ),
-            crate::sheet_view::plural(subagents, "subagent"),
-            crate::sheet_view::noun(&crate::composer::running_label(app), "shell")
+    if roster.active == "0" {
+        line(builder, "No active work", TEXT, true);
+        return;
+    }
+    if roster.entries.is_empty() && roster.active == "?" && roster.issue.is_none() {
+        line(builder, "Waiting for task data…", LABEL, false);
+    }
+    for (kind, group, count, folded) in [
+        (
+            Kind::Agent,
+            "Subagents",
+            &roster.running_agents,
+            app.rail.fold_agents,
         ),
-        TEXT,
-        false,
-    );
-    if app.transcript.running {
-        if let Some(at) = app.transcript.last_progress {
-            line(
+        (
+            Kind::Shell,
+            "Shells",
+            &roster.running_shells,
+            app.rail.fold_shells,
+        ),
+    ] {
+        if grouped {
+            let arrow = if folded { "▸" } else { "▾" };
+            builder
+                .targets
+                .push((builder.rows.len(), Target::TaskGroup(kind == Kind::Shell)));
+            fitted(
                 builder,
-                &format!(
-                    "Last execution progress: {} ms ago",
-                    at.elapsed().as_millis()
-                ),
-                SUBDUED,
-                false,
+                &format!("{arrow} {group}"),
+                &format!("{count} running"),
+                INFO,
             );
+            builder.blank();
+            if folded {
+                continue;
+            }
         }
-        let messages = app.transcript.newest().iter().collect::<Vec<_>>();
-        if let Some(live) = crate::sheet::live(&messages) {
-            line(
-                builder,
-                &format!(
-                    "{} · {}",
-                    live.current,
-                    crate::sheet_view::plural(live.steps, "step")
-                ),
-                LABEL,
-                false,
-            );
+        for (index, _) in roster
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.active && e.target.kind == kind)
+        {
+            for part in 0..2 {
+                builder
+                    .targets
+                    .push((builder.rows.len(), Target::Task(index, part)));
+                builder.blank();
+            }
+            builder.blank();
+        }
+        if kind == Kind::Agent
+            && let Some(page) = subagent_page(app)
+        {
+            for (older, label) in [(false, "Newer subagents"), (true, "Older subagents")] {
+                if page.has_page(older) {
+                    builder
+                        .targets
+                        .push((builder.rows.len(), Target::TaskPage { older }));
+                    line(builder, label, INFO, true);
+                }
+            }
         }
     }
-    link(builder, "↳ Team", Command::Swarm);
-    link(builder, "↳ Review", Command::Reviews);
-    builder.blank();
-    tasks(builder, app);
-    builder.blank();
-    link(builder, "View team", Command::Swarm);
-    link(builder, "View projects", Command::Projects);
+}
+
+pub(super) fn finished(cols: usize, roster: &crate::team::Roster) -> Canvas {
+    let mut row = Canvas::band(cols);
+    row.put(2, "▸ Finished", TEXT, true);
+    row.put(13, &roster.finished, LABEL, false);
+    let failed = format!("{} failed", roster.failed);
+    let where_ = cols.saturating_sub(failed.len() + 2);
+    if where_ > 13 + roster.finished.len() {
+        row.put(
+            where_,
+            &failed,
+            if roster.failed == "0" || roster.failed == "?" {
+                LABEL
+            } else {
+                chrome::ERROR
+            },
+            false,
+        );
+    }
+    row
 }
 
 pub(crate) enum Summary {
@@ -550,87 +597,7 @@ pub(crate) fn landscape(width: usize) -> String {
 }
 
 fn live(task: &Value) -> bool {
-    matches!(
-        field(task, "state"),
-        Some("starting" | "running" | "waiting" | "cancelling" | "supervising")
-    )
-}
-
-fn timed(builder: &mut Builder, title: &str, elapsed: &str, color: crate::style::Color) {
-    let end = builder.cols.saturating_sub(3);
-    let room = width(builder);
-    let text = terminal::safe(title);
-    let right = terminal::cell_width(elapsed);
-    let lines = crate::projects::wrap(&text, room.saturating_sub(right + 1).max(2));
-    for (index, part) in lines.iter().enumerate() {
-        let mut row = Canvas::new(builder.cols);
-        row.put(3, part, color, false);
-        if index == 0 {
-            row.put(end.saturating_sub(right), elapsed, SUBDUED, false);
-        }
-        builder.rows.push(row);
-    }
-}
-
-fn tasks(builder: &mut Builder, app: &App) {
-    let now = app.presentation_time();
-    let tasks = subagent_page(app).map_or(&[][..], |page| page.tasks.as_slice());
-    fitted(
-        builder,
-        &format!("SUBAGENTS {}", tasks.len()),
-        "ELAPSED",
-        INFO,
-    );
-    for task in tasks {
-        let child = field(task, "sessionID").unwrap_or_default();
-        let start = builder.rows.len();
-        let agent = field(task, "agent").unwrap_or("Agent");
-        let name = field(task, "description").unwrap_or(child);
-        timed(
-            builder,
-            &format!("▙▟ {agent} · {name}"),
-            &age(task, now),
-            TEXT,
-        );
-        let state = field(task, "state").unwrap_or(NOT_REPORTED);
-        builder.text(
-            &format!("{} · {}", terminal::safe(state), place(app, child, None)),
-            SUBDUED,
-            false,
-            width(builder),
-        );
-        if !child.is_empty() {
-            builder
-                .targets
-                .extend((start..builder.rows.len()).map(|n| (n, Target::Child(child.to_owned()))));
-        }
-    }
-    builder.blank();
-    fitted(
-        builder,
-        &format!("SHELLS {}", crate::composer::running_label(app)),
-        "ELAPSED",
-        INFO,
-    );
-    for shell in app
-        .shells
-        .iter()
-        .filter(|shell| shell.status() == "running")
-    {
-        let command = field(&shell.info, "command").unwrap_or(&shell.id);
-        timed(
-            builder,
-            &format!(">_ {command}"),
-            &crate::shell::elapsed(&shell.info, now),
-            TEXT,
-        );
-        let label = format!(
-            "{} / {}",
-            place(app, &shell.owner, Some(shell)),
-            terminal::safe(&shell.label)
-        );
-        builder.text(&label, SUBDUED, false, width(builder));
-    }
+    field(task, "state").is_some_and(crate::operations::active)
 }
 
 fn age(task: &Value, now: u64) -> String {

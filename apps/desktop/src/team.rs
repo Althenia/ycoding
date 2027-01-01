@@ -142,10 +142,7 @@ impl StateFilter {
     pub fn matches_child(self, status: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Active => matches!(
-                status,
-                "running" | "starting" | "supervising" | "cancelling"
-            ),
+            Self::Active => status != "waiting" && is_child_unfinished(status),
             Self::Waiting => status == "waiting",
             Self::Failed => matches!(status, "failed" | "lost"),
             Self::Completed => matches!(status, "completed" | "cancelled"),
@@ -393,6 +390,10 @@ pub fn is_child_active(status: &str) -> bool {
     )
 }
 
+pub(crate) fn is_child_unfinished(status: &str) -> bool {
+    is_child_active(status) || status == "paused"
+}
+
 pub fn running_unlisted(reply: &Value) -> bool {
     reply["running_truncated"]
         .as_bool()
@@ -540,7 +541,7 @@ pub(crate) fn running_for_scope<'a>(
     let mut scope = ops.clone();
     scope.filters.state = StateFilter::All;
     let mut active_children = filter_children(team, &scope, project_sessions, active_machine_id);
-    active_children.retain(|child| is_child_active(&child.status));
+    active_children.retain(|child| is_child_unfinished(&child.status));
     let mut active_shells = filter_shells(team, &scope, project_sessions, active_machine_id);
     active_shells.retain(|shell| is_shell_running(&shell.status));
     (active_children, active_shells)
@@ -1177,6 +1178,31 @@ mod tests {
         );
         assert_eq!(ops_jump_for_screen(7), None);
         assert_eq!(ops_jump_for_screen(82), None);
+    }
+
+    #[test]
+    fn paused_task_matches_only_the_active_child_filter() {
+        assert!(StateFilter::All.matches_child("paused"));
+        assert!(!StateFilter::Waiting.matches_child("paused"));
+        assert!(!StateFilter::Failed.matches_child("paused"));
+        assert!(!StateFilter::Completed.matches_child("paused"));
+        assert!(!StateFilter::Active.matches_shell("paused"));
+        assert!(!StateFilter::Active.matches_child("unpaused"));
+        assert!(StateFilter::Active.matches_child("paused"));
+    }
+
+    #[test]
+    fn paused_task_stays_in_the_active_inventory_without_becoming_a_blocker() {
+        let mut team = team();
+        team.children[0].status = "paused".into();
+        let paused = &team.children[0];
+        let waiting = &team.children[1];
+        assert_eq!(state_label(&paused.status), "Paused");
+        assert_eq!(blockers(&team), [waiting, &team.children[3]]);
+        assert_eq!(
+            running_groups(&team, &OpsState::default()).0,
+            [paused, waiting]
+        );
     }
 
     #[test]

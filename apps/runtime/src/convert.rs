@@ -228,6 +228,7 @@ pub fn task(task: &Task) -> Result<v5::SessionOrchestrationTask, DecodeError> {
     let count = |value: ycoding_core::ycoding_schema::schema::NonNegativeInt| value.get() as u64;
     Ok(v5::SessionOrchestrationTask {
         run: None,
+        run_started_at: None,
         retirement: None,
         session_id: wire(task.session_id.as_lossless()),
         parent_id: wire(task.parent_id.as_lossless()),
@@ -240,6 +241,7 @@ pub fn task(task: &Task) -> Result<v5::SessionOrchestrationTask, DecodeError> {
             State::Running => Wire::SessionorchestrationTaskStateRunning,
             State::Waiting => Wire::SessionorchestrationTaskStateWaiting,
             State::Supervising => Wire::SessionorchestrationTaskStateSupervising,
+            State::Paused => Wire::SessionorchestrationTaskStatePaused,
             State::Cancelling => Wire::SessionorchestrationTaskStateCancelling,
             State::Cancelled => Wire::SessionorchestrationTaskStateCancelled,
             State::Completed => Wire::SessionorchestrationTaskStateCompleted,

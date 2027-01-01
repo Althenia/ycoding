@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 4000 last: 4136 };
+option (ycoding.v5.operation_range) = { first: 4000 last: 4137 };
 
 enum Decision_Item_kind {
   DECISION_ITEM_KIND_PERMISSION = 1 [(ycoding.v5.domain_label) = "permission"];
@@ -967,6 +967,7 @@ enum SessionOrchestration_Task_state {
   SESSIONORCHESTRATION_TASK_STATE_COMPLETED = 6 [(ycoding.v5.domain_label) = "completed"];
   SESSIONORCHESTRATION_TASK_STATE_FAILED = 7 [(ycoding.v5.domain_label) = "failed"];
   SESSIONORCHESTRATION_TASK_STATE_LOST = 8 [(ycoding.v5.domain_label) = "lost"];
+  SESSIONORCHESTRATION_TASK_STATE_PAUSED = 10 [(ycoding.v5.domain_label) = "paused"];
 }
 
 enum SessionSubagentMessage_delivery {
@@ -1573,6 +1574,14 @@ enum SessionLogItemValue24_data_changeValue3_type {
 
 enum SessionLogItemValue24_data_changeValue14_type {
   SESSIONLOGITEMVALUE24_DATA_CHANGEVALUE14_TYPE_SUPERVISING = 1 [(ycoding.v5.domain_label) = "supervising"];
+}
+
+enum SessionLogItemValue24_data_changeValue15_type {
+  SESSIONLOGITEMVALUE24_DATA_CHANGEVALUE15_TYPE_PAUSED = 1 [(ycoding.v5.domain_label) = "paused"];
+}
+
+enum SessionLogItemValue24_data_changeValue16_type {
+  SESSIONLOGITEMVALUE24_DATA_CHANGEVALUE16_TYPE_UNPAUSED = 1 [(ycoding.v5.domain_label) = "unpaused"];
 }
 
 enum SessionLogItemValue24_data_changeValue4_type {
@@ -6228,6 +6237,7 @@ message SessionOrchestration_Task {
   optional SessionOrchestration_Task_stoppedRecovery stoppedRecovery = 13;
   optional uint64 run = 14 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
   optional SessionSubagentRetirement retirement = 15;
+  optional uint64 runStartedAt = 16 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message SessionSubagentRetirement {
@@ -6323,6 +6333,8 @@ message SessionOrchestration_Summary {
   required uint64 active = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-orchestration.ts#SessionOrchestration.Summary" integer_min: "0" integer_max: "9007199254740991" }];
   required uint64 running = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-orchestration.ts#SessionOrchestration.Summary" integer_min: "0" integer_max: "9007199254740991" }];
   required uint64 waiting = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-orchestration.ts#SessionOrchestration.Summary" integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 paused = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 failed = 6 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message SessionOrchestration_Page_cursor {
@@ -6392,6 +6404,35 @@ message cue_profile_Request {
 
 message cue_profile_Result {
   required Value data = 1;
+}
+
+enum SessionSubagentControlAction {
+  SESSION_SUBAGENT_CONTROL_ACTION_PAUSE = 1 [(ycoding.v5.domain_label) = "pause"];
+  SESSION_SUBAGENT_CONTROL_ACTION_RESUME = 2 [(ycoding.v5.domain_label) = "resume"];
+  SESSION_SUBAGENT_CONTROL_ACTION_STEER = 3 [(ycoding.v5.domain_label) = "steer"];
+  SESSION_SUBAGENT_CONTROL_ACTION_RETRY = 4 [(ycoding.v5.domain_label) = "retry"];
+}
+
+message session_subagent_control_Request_params {
+  required LosslessString parentID = 1 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+  required LosslessString childID = 2 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+  required uint64 expectedRun = 3 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
+  required uint64 expectedRevision = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+}
+
+message session_subagent_control_Request_payload {
+  required SessionSubagentControlAction action = 1;
+  optional LosslessString text = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 65536 }];
+  optional LosslessString messageID = 3 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+}
+
+message session_subagent_control_Request {
+  required session_subagent_control_Request_params params = 1;
+  required session_subagent_control_Request_payload payload = 2;
+}
+
+message session_subagent_control_Result {
+  required SessionOrchestration_Task data = 1;
 }
 
 message session_subagent_removeFinished_Request_params {
@@ -8850,6 +8891,8 @@ message SessionLogItemValue24_data_change {
     SessionLogItemValue24_data_changeValue10 value_10 = 10;
     SessionLogItemValue24_data_changeValue11 value_11 = 11;
     SessionLogItemValue24_data_changeValue13 value_13 = 13;
+    SessionLogItemValue24_data_changeValue15 value_15 = 15;
+    SessionLogItemValue24_data_changeValue16 value_16 = 16;
   }
 }
 
@@ -8879,6 +8922,14 @@ message SessionLogItemValue24_data_changeValue3 {
 
 message SessionLogItemValue24_data_changeValue14 {
   required SessionLogItemValue24_data_changeValue14_type type = 1;
+}
+
+message SessionLogItemValue24_data_changeValue15 {
+  required SessionLogItemValue24_data_changeValue15_type type = 1;
+}
+
+message SessionLogItemValue24_data_changeValue16 {
+  required SessionLogItemValue24_data_changeValue16_type type = 1;
 }
 
 message SessionLogItemValue24_data_changeValue4 {
@@ -11594,6 +11645,25 @@ service server_session {
       roles: LOCAL_CLIENT
       roles: REMOTE_CLIENT
       roles: RELAY
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc session_subagent_control(session_subagent_control_Request) returns (session_subagent_control_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4137
+      diagnostic_name: "session.subagent.control"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.ForbiddenError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED

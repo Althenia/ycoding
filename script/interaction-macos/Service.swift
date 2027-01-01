@@ -510,12 +510,12 @@ final class Service {
                 if let lease = command.lease {
                     guard let active = binding, active.lease == lease, active.generation == command.generation else { throw Refusal.stopped }
                 }
-                let shown = ensurePill()
+                let shown = try ensurePill()
                 shown.apply(status)
                 if status.phase != .idle { shown.reveal() }
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: command.lease))
             case .reveal:
-                ensurePill().reveal()
+                try ensurePill().reveal()
                 output.send(Response(id: command.id, generation: command.generation, state: "ok"))
             case .metrics:
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", visual: meter.counts))
@@ -603,7 +603,8 @@ final class Service {
     }
 
     func shortcut() {
-        ensurePill().reveal()
+        guard let panel = try? ensurePill() else { return }
+        panel.reveal()
         if binding == nil, let connection {
             output.send(Response(generation: connection, state: "shortcut"))
         }
@@ -611,8 +612,9 @@ final class Service {
 
     private var pillVisible: Bool { pill?.visible == true }
 
-    private func ensurePill() -> LivePill {
+    private func ensurePill() throws -> LivePill {
         if let pill { return pill }
+        try HelperMain.preparePanels()
         let created = LivePill(actions: LivePill.Actions(
             stop: { [weak self] in self?.stopFromPill() },
             pause: { [weak self] in self?.pauseFromPill() },
@@ -706,7 +708,10 @@ final class Service {
             _ = isolated.stop()
             return .denied
         }
-        let panel = ensurePill()
+        guard let panel = try? ensurePill() else {
+            _ = isolated.stop()
+            return .denied
+        }
         isolatedPill = true
         panel.bind(.background)
         let shown = await panel.show()
@@ -748,41 +753,47 @@ final class Service {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle),
               url.isFileURL, url.pathExtension == "app", Bundle(url: url)?.bundleIdentifier == bundle,
               let focus = try? FocusBaseline(pid: nil) else { throw Refusal.unavailable }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false
-        configuration.hides = true
-        configuration.addsToRecentItems = false
-        configuration.promptsUserIfNeeded = false
+        let configuration = FocusBaseline.hiddenLaunch()
+        configuration.allowsRunningApplicationSubstitution = false
         guard focus.intact, WindowHost.awake(), !Task.isCancelled else { throw Refusal.stopped }
         let application: NSRunningApplication
         do { application = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration) }
         catch { throw Refusal.uncertain }
         let until = ContinuousClock.now.advanced(by: .seconds(3))
-        repeat {
-            guard application.bundleIdentifier == bundle, application.bundleURL?.standardizedFileURL == url.standardizedFileURL,
-                  !application.isTerminated, !application.isActive, focus.intact, WindowHost.awake() else { throw Refusal.uncertain }
-            let labels = try await Task.detached { try WindowHost.inventory(bundleID: bundle) }.value
-                .filter { $0.target.pid == application.processIdentifier }
-            guard focus.intact, !application.isActive else { throw Refusal.uncertain }
-            if !labels.isEmpty && application.isHidden { return labels }
-            try await Task.sleep(for: .milliseconds(60))
-        } while ContinuousClock.now < until
-        guard application.isHidden else { throw Refusal.uncertain }
-        return []
+        let settled = ContinuousClock.now.advanced(by: .milliseconds(250))
+        do {
+            while true {
+                guard application.bundleIdentifier == bundle, application.bundleURL?.standardizedFileURL == url.standardizedFileURL,
+                      !application.isTerminated, !application.isActive, focus.intact, WindowHost.awake(), AXIsProcessTrusted(),
+                      !Task.isCancelled else { throw Refusal.uncertain }
+                if application.isFinishedLaunching && application.isHidden && ContinuousClock.now >= settled {
+                    let labels = try await Task.detached { try WindowHost.inventory(bundleID: bundle) }.value
+                        .filter { $0.target.pid == application.processIdentifier }
+                    guard focus.intact, !application.isActive, application.isHidden, !application.isTerminated,
+                          !Task.isCancelled, WindowHost.awake(), AXIsProcessTrusted() else { throw Refusal.uncertain }
+                    if !labels.isEmpty || ContinuousClock.now >= until { return labels }
+                }
+                guard ContinuousClock.now < until else { throw Refusal.uncertain }
+                try await Task.sleep(for: .milliseconds(60))
+            }
+        } catch { throw Refusal.uncertain }
     }
 
     private func attach(_ target: InteractionTarget, command: Command, mode: ControlMode) async throws {
         try WindowHost.verifyTarget(target)
         guard AXIsProcessTrusted() else { throw Refusal.permissionMissing }
+        let focus = mode == .background ? try FocusBaseline(pid: nil) : nil
+        let watch = ForegroundWatch(target)
         let lease = try fence.begin(target)
         do {
-            let panel = ensurePill()
+            let panel = try ensurePill()
             panel.bind(mode)
             guard await panel.show() else {
                 panel.unbind(announce: false)
                 throw Refusal.notAuthorized
             }
             do {
+                guard focus?.intact != false else { throw Refusal.foregroundRequired }
                 try WindowHost.verifyTarget(target)
                 try fence.activate(lease, target: target, visible: panel.visible)
             } catch {
@@ -806,7 +817,7 @@ final class Service {
                     self?.inputEffect(lease, effect)
                 }
             }
-            binding = Binding(lease: lease, target: target, generation: command.generation, watch: ForegroundWatch(target),
+            binding = Binding(lease: lease, target: target, generation: command.generation, watch: watch,
                               mode: mode, barrier: barrier,
                               attended: mode == .background ? nil : AttendedSession(target: target, mode: mode, barrier: barrier,
                                                                                     intents: intents, guard: inputGuard),
@@ -903,6 +914,24 @@ final class Service {
 
 enum HelperMain {
     @MainActor
+    static func startInBackground(_ app: NSApplication) -> Bool {
+        if app.activationPolicy() != .prohibited { _ = app.setActivationPolicy(.prohibited) }
+        return app.activationPolicy() == .prohibited && !app.isActive
+    }
+
+    @MainActor
+    static func preparePanels() throws {
+        let app = NSApplication.shared
+        if app.activationPolicy() == .prohibited {
+            _ = app.setActivationPolicy(.accessory)
+            guard app.activationPolicy() == .accessory else { throw Refusal.unavailable }
+            if app.isHidden { app.unhideWithoutActivation() }
+        }
+        guard app.activationPolicy() == .accessory else { throw Refusal.unavailable }
+        guard !app.isActive else { throw Refusal.foregroundRequired }
+    }
+
+    @MainActor
     static func run(authentication: OwnerAuthentication, picking: WindowPicking) -> Never {
         let arguments = CommandLine.arguments.dropFirst()
         if arguments.first == "--computer-control" {
@@ -926,8 +955,7 @@ enum HelperMain {
         connectOwner(path, ownerPID: ownerPID)
         signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
-        _ = app.setActivationPolicy(.accessory)
-        guard app.activationPolicy() == .accessory else { _exit(1) }
+        guard startInBackground(app) else { _exit(1) }
         let fence = InteractionFence()
         let output = Output()
         let gate = LiveGate()

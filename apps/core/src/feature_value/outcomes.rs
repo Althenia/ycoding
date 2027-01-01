@@ -107,7 +107,7 @@ impl Projection {
         match task.state.as_str() {
             Some("failed") => totals.failed += 1,
             Some("cancelled") => totals.cancelled += 1,
-            Some("starting" | "running" | "waiting" | "supervising" | "cancelling") => {
+            Some("starting" | "running" | "waiting" | "paused" | "supervising" | "cancelling") => {
                 totals.pending += 1
             }
             Some("completed") => {}
@@ -278,6 +278,63 @@ mod tests {
             unreachable!()
         };
         action_id(tool, &state)
+    }
+
+    #[test]
+    fn paused_delegation_is_pending_not_unknown_or_finished() {
+        use ycoding_schema::parse_json;
+        use ycoding_store::session::Document;
+
+        let mut projection = Projection::default();
+        projection.task(&Task {
+            session_id: "ses_child".into(),
+            parent_id: "ses_parent".into(),
+            parent_assistant_message_id: Some("msg_source".into()),
+            tool_call_id: Some("call_launch".into()),
+            source: Some(
+                Document::new(
+                    parse_json(
+                        r#"{"type":"tool","messageID":"msg_source","callID":"call_launch"}"#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            ),
+            invocation_id: Some("call_launch".into()),
+            input_id: "msg_work".into(),
+            description: "Review".into(),
+            agent: "build".into(),
+            model: Document::new(parse_json(r#"{"providerID":"test","id":"test"}"#).unwrap())
+                .unwrap(),
+            prompt_digest: "0".repeat(64).into(),
+            background: 1,
+            delivery: "steer".into(),
+            state: "paused".into(),
+            progress: None,
+            progress_time: None,
+            question_id: None,
+            question: None,
+            question_data: None,
+            question_time: None,
+            usage_anchor: None,
+            attempt_started: 0,
+            owner_pid: None,
+            owner_started: None,
+            revision: 3,
+            time_created: 1,
+            time_updated: 2,
+        });
+        let mut rows = Vec::new();
+        projection.outcomes.append(&mut rows).unwrap();
+        assert_eq!(rows.len(), 1);
+        let child = &rows[0];
+        assert_eq!(child.id.as_str(), Some("team.delegation"));
+        assert_eq!(child.observations, count(1));
+        assert_eq!(child.pending, count(1));
+        assert_eq!(child.unknown, count(0));
+        assert_eq!(child.cancelled, count(0));
+        assert_eq!(child.failed, count(0));
+        assert_eq!(child.verified, None);
     }
 
     #[test]

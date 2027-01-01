@@ -1130,26 +1130,18 @@ fn paste(frame: &mut Frame, x: usize, y: usize, rows: Vec<Vec<(ContentStyle, Str
         let Some(line) = frame.lines.get_mut(y + offset) else {
             break;
         };
-        let mut cells = terminal::cells(line, width);
-        let mut at = x;
-        for (style, text) in row {
-            for part in unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true) {
-                if let Some(slot) = cells.get_mut(at) {
-                    *slot = (style, part.to_owned());
-                }
-                at += terminal::cell_width(part).max(1);
-            }
+        let cols = row
+            .iter()
+            .map(|(_, text)| terminal::cell_width(text))
+            .sum::<usize>()
+            .min(width.saturating_sub(x));
+        let over = crate::chrome::line(row, cols, OVERLAY);
+        dialog::cover_row(line, width, x, &over, cols);
+        if frame.cursor.is_some_and(|(col, row)| {
+            usize::from(row) == y + offset && (x..x + cols).contains(&usize::from(col))
+        }) {
+            frame.cursor = None;
         }
-        let mut spans: Vec<(ContentStyle, String)> = Vec::new();
-        for (style, text) in cells {
-            match spans.last_mut() {
-                Some((last, value)) if *last == style => value.push_str(&text),
-                _ => spans.push((style, text)),
-            }
-        }
-        line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
-        line.spans = spans;
-        line.hit = None;
     }
 }
 
@@ -2166,6 +2158,23 @@ mod tests {
         app.actions.toast = None;
         typed(&mut app, "/goal", size);
         assert!(app.actions.toast.is_none());
+    }
+
+    #[test]
+    fn toast_replaces_complete_cells() {
+        let mut frame = Frame {
+            width: 14,
+            lines: vec![terminal::Line::new("ab界xxxxx界xyz", terminal::Ink::Normal)],
+            cursor: None,
+        };
+        let ink = style(TEXT, OVERLAY, false);
+        paste(&mut frame, 3, 0, vec![vec![(ink, " 界abc ".into())]]);
+        assert_eq!(frame.lines[0].text, "ab  界abc  xyz");
+        let cells = terminal::cells(&frame.lines[0], 14);
+        assert_eq!(cells[4], (ink, "界".into()));
+        assert_eq!(cells[5], (ink, String::new()));
+        assert_eq!(cells[6].1, "a");
+        assert_eq!(crate::testing::grid(&frame).row(0)[11].symbol(), "x");
     }
 
     #[test]

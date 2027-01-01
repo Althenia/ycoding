@@ -79,10 +79,7 @@ impl Service {
         domain::Info::Ready(Box::new(domain::Ready {
             as_of: prepared.as_of,
             backfilling: prepared.backfilling.then_some(true),
-            features: self
-                .views
-                .features(&prepared.revision)
-                .filter(|report| report.as_of == prepared.as_of),
+            features: self.views.features_for(&prepared.revision, prepared.as_of),
             revision: prepared.revision,
             summary: prepared.summary,
             quota,

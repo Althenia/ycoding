@@ -235,14 +235,20 @@ pub(crate) struct Placed {
     pub width: usize,
     pub items: Vec<Item>,
     pub selected: usize,
+    window: std::ops::Range<usize>,
 }
 
 impl Placed {
+    pub(crate) fn visible(&self) -> &[Item] {
+        &self.items[self.window.clone()]
+    }
+
     pub(crate) fn item_at(&self, row: usize, col: usize) -> Option<(usize, Item)> {
-        let index = row.checked_sub(self.y)?;
-        ((self.x..self.x + self.width).contains(&col))
-            .then(|| self.items.get(index).map(|item| (index, *item)))
-            .flatten()
+        let offset = row.checked_sub(self.y)?;
+        let item = *self.visible().get(offset)?;
+        (self.x..self.x + self.width)
+            .contains(&col)
+            .then_some((self.window.start + offset, item))
     }
 }
 
@@ -257,7 +263,9 @@ pub(crate) fn place(app: &App, size: (usize, usize)) -> Option<Placed> {
         .map(|item| item.label(&menu.context).width() + 2)
         .fold(MIN_WIDTH, usize::max)
         .min(size.0);
-    let height = items.len();
+    let selected = menu.selected.min(items.len() - 1);
+    let height = items.len().min(size.1);
+    let first = (selected + 1).saturating_sub(height);
     let (top, bottom) = crate::view::transcript_viewport(app, size)
         .map_or((0, size.1), |viewport| {
             (viewport.top, viewport.top + viewport.rows)
@@ -272,7 +280,8 @@ pub(crate) fn place(app: &App, size: (usize, usize)) -> Option<Placed> {
         x: col.min(size.0 - width),
         y: y.min(size.1.saturating_sub(height)),
         width,
-        selected: menu.selected.min(items.len() - 1),
+        selected,
+        window: first..first + height,
         items,
     })
 }
@@ -282,11 +291,11 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
         return;
     };
     let width = frame.width;
-    for (index, item) in placed.items.iter().enumerate() {
+    for (index, item) in placed.visible().iter().enumerate() {
         let Some(line) = frame.lines.get_mut(placed.y + index) else {
             continue;
         };
-        let style = if index == placed.selected {
+        let style = if placed.window.start + index == placed.selected {
             dialog::style(dialog::INFO, dialog::SELECTED, true)
         } else {
             dialog::style(dialog::TEXT, dialog::PANEL, false)
@@ -297,28 +306,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             pad = placed.width.saturating_sub(1)
         );
         let row = dialog::row(placed.width, vec![(0, label, style)]);
-        let mut cells = terminal::cells(line, width);
-        let end = (placed.x + placed.width).min(cells.len());
-        if placed.x > 0 && cells.get(placed.x).is_some_and(|cell| cell.1.is_empty()) {
-            cells[placed.x - 1].1 = " ".into();
-        }
-        if cells.get(end).is_some_and(|cell| cell.1.is_empty()) {
-            cells[end].1 = " ".into();
-        }
-        for (offset, cell) in terminal::cells(&row, placed.width).into_iter().enumerate() {
-            if let Some(slot) = cells.get_mut(placed.x + offset) {
-                *slot = cell;
-            }
-        }
-        line.text = cells.iter().map(|(_, text)| text.as_str()).collect();
-        line.spans = cells;
-        line.links
-            .retain(|link| link.cols.end <= placed.x || link.cols.start >= end);
-        line.images.retain(|slice| {
-            let start = usize::from(slice.col);
-            start + usize::from(slice.cols) <= placed.x || start >= end
-        });
-        line.hit = None;
+        dialog::cover_row(line, width, placed.x, &row, placed.width);
     }
 }
 
@@ -326,6 +314,61 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
 mod tests {
     use super::*;
     use crate::terminal::{Ink, LinkSpan};
+
+    #[test]
+    fn overlay_masks_only_covered_targets() {
+        use crate::terminal::{CopyMeta, SelectionArea};
+
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        let size = (24, 8);
+        let mut base = Line::new("ab界xxxxxxxxx界z", Ink::Normal);
+        base.links.push(LinkSpan {
+            cols: 0..16,
+            url: "https://example.org/".into(),
+        });
+        base.skill_dollars.push(7);
+        base.copy = CopyMeta::SoftWrap { space: true };
+        app.message_menu = Some(Menu {
+            id: String::new(),
+            at: (0, 3),
+            selected: 0,
+            context: Context::row(&base, 7),
+        });
+        let mut frame = Frame {
+            width: size.0,
+            lines: vec![base; size.1],
+            cursor: None,
+        };
+        crate::image_view::brand_mark(&mut frame, 0, true);
+        let placed = place(&app, size).unwrap();
+        assert_eq!((placed.x, placed.y, placed.width), (3, 1, 11));
+        assert!(frame.lines[1].mark.is_some());
+        overlay(&app, &mut frame, size);
+        let grid = crate::testing::grid(&frame);
+        assert_eq!(grid.rows()[1].trim_end(), "ab  Open link  z");
+        assert!(
+            grid.row(1)[3..14]
+                .iter()
+                .all(|cell| cell.bg == crate::testing::rgb(dialog::SELECTED))
+        );
+        let row = &frame.lines[1];
+        assert!(row.mark.is_none());
+        assert_eq!(row.copy, CopyMeta::Normal);
+        assert_eq!(row.selectable, SelectionArea::None);
+        assert!(row.skill_dollars.is_empty());
+        assert!((2..15).all(|col| row.link_at(col).is_none()));
+        for col in [0, 15] {
+            assert_eq!(row.link_at(col), Some("https://example.org/"));
+        }
+        assert!(frame.lines[0].mark.is_some());
+        assert!(frame.lines[0].link_at(7).is_some());
+    }
 
     #[test]
     fn context_keeps_only_allowed_link_targets() {

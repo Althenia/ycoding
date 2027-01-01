@@ -8,6 +8,7 @@ export function durableManifestGolden() {
     throw new Error("Invalid legacy provider-request versions in the durable golden input")
   return legacyDurable.flatMap((key) => {
     if (key === "session.revert.committed.1") return [key, "session.message.rated.1", "session.scenario.saved.1"]
+    if (key === "session.task.updated.1") return [key, "session.task.updated.2"]
     if (key === "session.recall.recorded.1") return [key, "session.recall.recorded.2"]
     if (key === predecessor) return [key, covered, current]
     if (key === "session.guardrail.approved.1") return [key, "session.guardrail.approved.2"]

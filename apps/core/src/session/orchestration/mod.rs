@@ -1,4 +1,5 @@
 mod ceiling;
+mod control;
 mod identity;
 mod notifier;
 pub(super) mod page;
@@ -10,6 +11,8 @@ mod service;
 mod view;
 
 pub use ceiling::{effective_denies, inherit as inherit_permission_ceiling};
+pub use control::LocalAction;
+pub(super) use control::paused;
 pub use identity::{Launch, send as send_message_id};
 pub use notifier::Notice;
 pub use page::Listing;

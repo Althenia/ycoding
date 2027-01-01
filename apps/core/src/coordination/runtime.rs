@@ -3084,6 +3084,7 @@ impl Runtime {
                 "starting",
                 "running",
                 "waiting",
+                "paused",
                 "supervising",
                 "cancelling",
             ] {

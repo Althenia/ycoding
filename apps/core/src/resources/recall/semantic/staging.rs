@@ -72,6 +72,12 @@ impl Semantic {
         {
             return Err(Error::Busy);
         }
-        Ok(work.cache.checkpoint(path)?)
+        let seal = work.cache.checkpoint(path)?;
+        ensure()?;
+        let checkpoint = self.checkpoint_path(revision).ok_or(Error::Busy)?;
+        if work.cache.checkpoint(checkpoint)? != seal {
+            return Err(Error::Busy);
+        }
+        Ok(seal)
     }
 }

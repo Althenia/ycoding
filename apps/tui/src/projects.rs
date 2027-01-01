@@ -126,6 +126,22 @@ impl Canvas {
         }
     }
 
+    pub(crate) fn opaque(&mut self, (x, y, w, h): (usize, usize, usize, usize), bg: Color) {
+        let right = x.saturating_add(w).min(self.width);
+        let bottom = y.saturating_add(h).min(self.rows.len());
+        if x >= right || y >= bottom {
+            return;
+        }
+        self.layout = Layout::default();
+        self.images.retain(|(row, slice)| {
+            !(y..bottom).contains(row) || !crate::dialog::overlaps(slice, &(x..right))
+        });
+        for row in &mut self.rows[y..bottom] {
+            crate::dialog::repair_edges(row, x..right);
+            row[x..right].fill((style(TEXT, bg, false), " ".into()));
+        }
+    }
+
     pub(crate) fn hit(&mut self, row: usize, columns: Range<usize>, target: Target) {
         if row < self.rows.len() && !columns.is_empty() && columns.end <= self.width {
             self.layout.hits.push((row, columns, target));
@@ -284,21 +300,13 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
         if !line.is_empty() {
             lines.push(line.trim_end().to_owned());
         }
-        let mut rest = word;
-        while rest.trim_end().width() > width {
-            let mut head = String::new();
-            let mut used = 0;
-            for part in rest.graphemes(true) {
-                if used + part.width() > width {
-                    break;
-                }
-                used += part.width();
-                head.push_str(part);
-            }
-            rest = rest[head.len()..].to_owned();
-            lines.push(head);
+        if word.trim_end().width() > width {
+            let mut parts = crate::terminal::wrap(&word, width);
+            line = parts.pop().unwrap_or_default();
+            lines.extend(parts);
+        } else {
+            line = word;
         }
-        line = rest;
     }
     if !line.trim_end().is_empty() || lines.is_empty() {
         lines.push(line.trim_end().to_owned());

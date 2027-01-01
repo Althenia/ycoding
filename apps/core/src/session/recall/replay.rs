@@ -58,6 +58,7 @@ pub(crate) struct Restored {
 pub(crate) struct RestoredBlock {
     pub message: llm::Message,
     pub memories: Vec<(String, String)>,
+    pub(super) memory_check: Option<std::sync::Arc<super::MemoryCheck>>,
     pub assigned: Vec<Assignment>,
     pub parts: Vec<exposure::Part>,
     pub admission: usize,
@@ -389,27 +390,27 @@ impl Resolved {
                 continue;
             }
             self.dropped = self.dropped.saturating_sub(sources.len() as u32);
-            let memories = sources
+            let memory_check = memory.as_ref().and_then(|state| {
+                recall.memory_check(
+                    &context.child.id,
+                    context.agent,
+                    state,
+                    &sources,
+                    block
+                        .delegation
+                        .map(|binding| (context.store.clone(), binding)),
+                )
+            });
+            let memories = memory_check
                 .iter()
-                .filter(|source| source["kind"] == "memory")
-                .flat_map(|source| {
-                    let digest = source["sha256"].as_str().unwrap_or_default();
-                    source["matches"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(move |matched| {
-                            Some((
-                                matched["id"].as_str()?.to_owned(),
-                                format!("sha256:{digest}"),
-                            ))
-                        })
-                })
+                .flat_map(|check| &check.revisions)
+                .map(|(id, digest)| (id.clone(), format!("sha256:{digest}")))
                 .collect();
             let (admission, parts) = exposure::parts(&sources, delegated, block.notice);
             blocks.push(RestoredBlock {
                 message: message(delegated, &sources),
                 memories,
+                memory_check,
                 assigned,
                 admission,
                 parts,
@@ -753,6 +754,7 @@ pub(crate) mod telemetry_exposure {
         harness::{Draft, Ledger},
         resources::{
             config::{Configuration, LoadOptions},
+            domain_state::DomainState,
             recall::event::{Event, Kind, Lesson, Transport},
         },
         session::recall::{MEMORY_TOKEN_LIMIT, Step},
@@ -864,6 +866,7 @@ pub(crate) mod telemetry_exposure {
         pub(crate) configuration: Arc<Configuration>,
         pub(crate) guardrails: crate::process::guardrails::Guardrails,
         pub(crate) events: crate::event_feed::Feed,
+        agents: DomainState<crate::resources::agent::Service>,
         tool: llm::ToolDefinition,
         _database: ycoding_store::Store,
         _root: Root,
@@ -981,10 +984,13 @@ pub(crate) mod telemetry_exposure {
             let agents = agent::Service::new(
                 agent::builtin::catalog(&roots, session::Scope::Bound).unwrap(),
             );
+            let catalog = DomainState::new(agents);
+            let agents = catalog.clone();
             let authority = Authority {
                 store: database.client(),
                 agents: Arc::new(move |id| {
                     agents
+                        .snapshot()
                         .resolve(id)
                         .map(|agent| (agent.id.clone(), agent.permissions.clone()))
                 }),
@@ -1027,6 +1033,7 @@ pub(crate) mod telemetry_exposure {
                 session,
                 guardrails,
                 events,
+                agents: catalog,
                 tool,
                 configuration,
                 _database: database,
@@ -1165,6 +1172,181 @@ pub(crate) mod telemetry_exposure {
             assert_eq!(trials.len(), 1);
             trials[trial]["attempts"].as_object().unwrap().clone()
         }
+    }
+
+    const PACKAGE: &str = "facts/package";
+    const CLAIM: &str = "begins with a package table";
+
+    impl Workspace {
+        fn deny_memory_read(&self) {
+            let mut agents = (*self.agents.snapshot()).clone();
+            agents.update(self.session.agent.clone().unwrap(), |agent| {
+                agent.permissions.push(ycoding_schema::permission::Rule {
+                    action: "memory_read".into(),
+                    resource: "*".into(),
+                    effect: ycoding_schema::permission::Effect("deny".into()),
+                });
+            });
+            self.agents.publish(agents);
+            let state = self.recall.memory.status(Scope::Repository).unwrap();
+            let resource = state.root.to_str().unwrap().into();
+            assert_eq!(
+                self.recall
+                    .permissions
+                    .evaluate_effective(
+                        &self.session.id,
+                        self.session.agent.as_ref(),
+                        &"memory_read".into(),
+                        &resource,
+                    )
+                    .unwrap(),
+                crate::tools::policy::Effect::Deny
+            );
+        }
+
+        async fn package_prompt(&self) -> (llm::Request, Appended) {
+            let user = session_message::Info::User(session_message::User {
+                id: session_message::Id::from_event(
+                    &crate::session::projector::random_event_id().unwrap(),
+                ),
+                time: session_message::UserTime {
+                    created: self.session.time.created,
+                    consumed: None,
+                },
+                text: PACKAGE.into(),
+                metadata: None,
+                files: None,
+                agents: None,
+            });
+            let mut request = self.request();
+            request.messages[0] = llm::Message::user(PACKAGE);
+            let appended = self
+                .recall
+                .append(
+                    &self.session.id,
+                    self.session.agent.as_ref().unwrap(),
+                    &[user],
+                    &mut request,
+                    super::super::Window {
+                        input_limit: i64::MAX,
+                        automatic_budget: MEMORY_TOKEN_LIMIT,
+                    },
+                    &[],
+                )
+                .await;
+            (request, appended)
+        }
+
+        async fn package_attempt(&self) -> (llm::Request, exposure::Exposure) {
+            self.remember_manifest().await;
+            let (mut request, mut appended) = self.package_prompt().await;
+            assert!(appended.injected);
+            assert!(appended.assigned.is_empty());
+            assert_eq!(appended.items.len(), 1);
+            let item = &appended.items[0];
+            assert_eq!(item.id.as_str(), Some(PACKAGE));
+            assert_eq!(item.stage, ycoding_schema::recall::Stage::Injected);
+            let read = self.recall.memory.read(Scope::Repository, PACKAGE).unwrap();
+            assert_eq!(
+                item.source.revision,
+                format!("sha256:{}", read.digest).into()
+            );
+            let mut plan = exposure::Plan::new(None);
+            plan.appended(&mut request, &mut appended, exposure::Kind::Memory);
+            let prepared = request.model.route.prepare(&request).unwrap();
+            assert!(prepared.encoded_body.contains(CLAIM));
+            let evidence = plan.effective(&prepared.input_context());
+            assert_eq!(evidence.memory.fresh, 1);
+            assert_eq!(evidence.harness, Some(false));
+            (request, exposure::Exposure::new(plan))
+        }
+    }
+
+    async fn rejects_stale_memory(handoff: &ycoding_ai::route::Handoff) {
+        let error = handoff.validate().await.expect_err("stale memory accepted");
+        assert_eq!(
+            error.reason,
+            ycoding_ai::provider_error::Reason::InvalidRequest
+        );
+        assert_eq!(error.message, "Provider context authorization changed");
+        assert!(error.http.is_none());
+        assert_eq!(handoff.state().sends, 0);
+    }
+
+    #[compio::test]
+    async fn ordinary_memory_handoff_accepts_unchanged_source() {
+        let workspace = Workspace::new().await;
+        let (request, exposure) = workspace.package_attempt().await;
+        let handoff = exposure.begin(&request, false);
+        handoff.validate().await.unwrap();
+        handoff.validate().await.unwrap();
+        assert_eq!(handoff.state().sends, 0);
+    }
+
+    #[compio::test]
+    async fn ordinary_memory_handoff_rejects_an_edit_after_assembly() {
+        let workspace = Workspace::new().await;
+        let (request, exposure) = workspace.package_attempt().await;
+        let handoff = exposure.begin(&request, false);
+        let memory = &workspace.recall.memory;
+        let before = memory.read(Scope::Repository, PACKAGE).unwrap();
+        let changed = before.content.replace(CLAIM, "starts with a package table");
+        assert!(changed != before.content);
+        assert_eq!(changed.len(), before.content.len());
+        let result = memory
+            .write_managed(
+                Scope::Repository,
+                PACKAGE,
+                &changed,
+                Some(&before.digest),
+                false,
+            )
+            .await
+            .unwrap();
+        let after = memory.read(Scope::Repository, PACKAGE).unwrap();
+        assert_ne!(before.digest, after.digest);
+        assert_eq!(result.digest, after.digest);
+        assert!(!after.content.contains(CLAIM));
+        assert!(current_memory(PACKAGE, &after.content, memory));
+        rejects_stale_memory(&handoff).await;
+    }
+
+    #[compio::test]
+    async fn ordinary_memory_handoff_rechecks_read_on_the_next_attempt() {
+        let workspace = Workspace::new().await;
+        let (request, exposure) = workspace.package_attempt().await;
+        let first = exposure.begin(&request, false);
+        first.validate().await.unwrap();
+        assert_eq!(first.state().sends, 0);
+        workspace.deny_memory_read();
+        let next = exposure.begin(&request, false);
+        rejects_stale_memory(&next).await;
+    }
+
+    #[compio::test]
+    async fn ordinary_memory_handoff_permits_a_request_that_withheld_denied_memory() {
+        let workspace = Workspace::new().await;
+        workspace.remember_manifest().await;
+        workspace.deny_memory_read();
+        let (mut request, mut appended) = workspace.package_prompt().await;
+        assert!(!appended.injected);
+        assert_eq!(
+            appended.abstention,
+            Some(ycoding_schema::recall::Abstention::Denied)
+        );
+        let mut plan = exposure::Plan::new(None);
+        plan.appended(&mut request, &mut appended, exposure::Kind::Memory);
+        let prepared = request.model.route.prepare(&request).unwrap();
+        assert!(!prepared.encoded_body.contains(CLAIM));
+        assert_eq!(
+            plan.effective(&prepared.input_context()).recall,
+            Some(false)
+        );
+        assert_eq!(request.messages.len(), 1);
+        let handoff = exposure::Exposure::new(plan).begin(&request, false);
+        handoff.validate().await.unwrap();
+        assert_eq!(handoff.state().sends, 0);
+        assert!(workspace.recall.permissions.list().is_empty());
     }
 
     #[compio::test]

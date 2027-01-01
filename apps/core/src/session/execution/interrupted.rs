@@ -345,7 +345,7 @@ pub(crate) fn open(tx: &mut Write<'_>, aggregate: &LosslessString) -> Result<boo
         .is_some_and(|event| event.type_.as_str() == Some("session.execution.started.1")))
 }
 
-fn latest(
+pub(in crate::session) fn latest(
     tx: &mut Write<'_>,
     aggregate: &LosslessString,
     types: &[&str],

@@ -1033,12 +1033,28 @@ fn live_session_destinations_keep_the_visible_finder_and_return_to_chat() {
             checked += 1;
             if id == "team" {
                 let overlay = grid.rows().join("\n");
-                for label in ["Team & shells", "Esc Close", "Finished", "Running shells"] {
+                for label in [
+                    "Team & shells",
+                    "Esc Close",
+                    "Active ",
+                    "Finished ",
+                    "Find a task",
+                    "Details",
+                ] {
                     assert!(overlay.contains(label), "{id} {size:?} no {label}");
                 }
                 for col in [first, last] {
                     assert!(matches!(click(&mut app, size, col, 1), Action::None));
-                    assert!(app.inspecting() && !app.finder_open());
+                    assert!(!app.finder_open());
+                    assert_eq!(app.id, session);
+                    assert_eq!(app.draft.text(), draft);
+                    if size == WIDE {
+                        assert!(!app.inspecting(), "outside the sheet");
+                        assert_eq!(app.workbench_id(), "focus");
+                        entry_is_safe(id, app.show_destination(id));
+                    } else {
+                        assert!(app.inspecting(), "blank padding inside the sheet");
+                    }
                 }
                 continue;
             }

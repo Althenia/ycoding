@@ -51,6 +51,14 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("chat_usage", "u,shift+u"),
     ("chat_history", "h,shift+h"),
     ("chat_team", "t,shift+t"),
+    ("chat_running", "r,shift+r"),
+    ("chat_audio", "comma"),
+    ("chat_input", "shift+i"),
+    ("team_search", "/"),
+    ("team_active", "left"),
+    ("team_finished", "right"),
+    ("team_next", "tab"),
+    ("team_previous", "shift+tab"),
     ("chat_prompt_next", "down"),
     ("chat_prompt_previous", "up"),
     ("help_show", "f1,<leader>?"),
@@ -322,7 +330,8 @@ pub(crate) enum Refusal {
 }
 
 fn scope(name: &str) -> &str {
-    const SCOPES: [&str; 15] = [
+    const SCOPES: [&str; 16] = [
+        "team_",
         "dialog.select.",
         "dialog.answer.",
         "dialog.autonomous.",
@@ -1401,6 +1410,7 @@ fn name(part: &str, shift: &mut bool) -> String {
     }
     let lower = part.to_lowercase();
     match lower.as_str() {
+        "comma" => ",".into(),
         "enter" => "return".into(),
         "esc" => "escape".into(),
         "pgdown" => "pagedown".into(),
@@ -1502,6 +1512,7 @@ mod tests {
         assert_eq!(
             keys.commands(false, &Key::Tab),
             [
+                "team_next",
                 "prompt.autocomplete.complete",
                 "dialog.image.next",
                 "agent_cycle",
@@ -1524,6 +1535,7 @@ mod tests {
         assert_eq!(
             keys.commands(false, &Key::Down),
             [
+                "chat_prompt_next",
                 "session_child_first",
                 "prompt.autocomplete.next",
                 "history_next",
@@ -1641,6 +1653,7 @@ mod tests {
         assert_eq!(
             keys.commands(false, &Key::Tab),
             [
+                "team_next",
                 "prompt.autocomplete.complete",
                 "dialog.image.next",
                 "projects.home",
@@ -1717,13 +1730,18 @@ mod tests {
             let allowed: &[&str] = match ch {
                 'd' => &["diff_switch_source"],
                 'r' => &[
+                    "chat_running",
                     crate::composer::ANSWER,
                     "dialog.image.retry",
                     "dialog.video.retry",
                     "dialog.answer.reset",
                     "dialog.autonomous.default_reset",
                 ],
-                'b' => &["dialog.answer.baseline", "diff_toggle_file_tree"],
+                'b' => &[
+                    "workspace_index",
+                    "dialog.answer.baseline",
+                    "diff_toggle_file_tree",
+                ],
                 _ => &[],
             };
             assert_eq!(bound, allowed, "unexpected bare binding for '{ch}'");

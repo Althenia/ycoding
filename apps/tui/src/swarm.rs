@@ -963,6 +963,7 @@ fn state_glyph(row: &RailRow<'_>, tick: Option<usize>) -> (&'static str, Color) 
         "supervising" => ("⋯", INFO),
         "cancelling" => ("⋯", QUIET),
         "waiting" => ("?", WARNING),
+        "paused" => ("Ⅱ", WARNING),
         "completed" => ("✓", SUCCESS),
         "failed" | "lost" | "blocked" => (if row.state == "blocked" { "!" } else { "✗" }, ERROR),
         _ => ("○", QUIET),
@@ -1653,6 +1654,27 @@ mod tests {
                 page.key(&app, &Key::Char('p'), size),
                 Outcome::Processes
             ));
+        }
+    }
+
+    #[test]
+    fn a_paused_subagent_keeps_its_own_office_lane_and_stays_active() {
+        let mut app = live_team();
+        let swarm = app.rail_swarm.as_mut().unwrap();
+        swarm.event(&json!({"type":"session.task.updated","data":{"sessionID":"review","change":{"type":"paused"}}}));
+        let rows = rail_rows(&swarm.data);
+        let row = rows.iter().find(|r| r.id == "review").unwrap();
+        assert_eq!(state_glyph(row, Some(1)), ("Ⅱ", WARNING));
+        assert_eq!(state_glyph(row, None), state_glyph(row, Some(5)));
+        for office in [false, true] {
+            let page = Page::open(office, Some("review".into()));
+            let text = team_text(&app, &page, (160, 48));
+            assert!(text.contains("paused"), "{text}");
+            if office {
+                assert!(text.contains("1 paused"), "{text}");
+            } else {
+                assert!(text.contains("1 active subagent"), "{text}");
+            }
         }
     }
 

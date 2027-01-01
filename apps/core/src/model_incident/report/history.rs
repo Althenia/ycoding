@@ -350,6 +350,7 @@ mod tests {
 
     #[compio::test]
     async fn archived_windows_coalesce_pages_and_release_the_snapshot() {
+        let _alone = super::super::windows::alone().await;
         use ycoding_store::{
             Metadata, Options, Store,
             model_incident::{Bucket, Point},

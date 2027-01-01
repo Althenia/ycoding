@@ -549,6 +549,12 @@ struct Report {
     ticket: Arc<()>,
 }
 
+enum QuotaState {
+    Preparing,
+    Ready,
+    Failed(Option<String>),
+}
+
 pub(crate) struct Usage {
     session_facts: RefCell<Vec<String>>,
     asked: std::collections::BTreeMap<(String, String), String>,
@@ -564,9 +570,10 @@ pub(crate) struct Usage {
     rebuilding: Option<String>,
     backfilling: bool,
     as_of: Option<f64>,
-    quota_preparing: bool,
-    quota_error: Option<String>,
+    quota: QuotaState,
+    quota_revision: Option<String>,
     failed: bool,
+    dashboard_error: Option<String>,
     live_failed: bool,
     loading: bool,
     queued: bool,
@@ -648,9 +655,10 @@ impl Usage {
             rebuilding: None,
             backfilling: false,
             as_of: None,
-            quota_preparing: false,
-            quota_error: None,
+            quota: QuotaState::Preparing,
+            quota_revision: None,
             failed: false,
+            dashboard_error: None,
             live_failed: false,
             loading: false,
             queued: false,
@@ -1078,6 +1086,10 @@ impl Usage {
                 self.report_preparing();
                 return None;
             }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.report_preparing();
+                return None;
+            }
             Ok(info) if info["status"] == "ready" && info["daily"].is_object() => info,
             _ => {
                 self.report_failed();
@@ -1169,11 +1181,54 @@ impl Usage {
         self.report.preparing = false;
     }
 
+    fn settle_quota(&mut self, info: &mut Value) {
+        let accounting = info["status"] == "ready";
+        let preparing = info["status"] == "preparing";
+        let revision = wire::field(info, "revision").map(str::to_owned);
+        let quota = &mut info["quota"];
+        self.quota = match wire::field(quota, "status") {
+            Some("ready") => {
+                let Value::Array(providers) = quota["providers"].take() else {
+                    self.quota = QuotaState::Failed(None);
+                    return;
+                };
+                self.snapshots = providers;
+                self.forecast = Some(quota["forecast"].take());
+                self.quota_revision = revision.clone();
+                QuotaState::Ready
+            }
+            Some("error") => QuotaState::Failed(wire::field(quota, "message").map(str::to_owned)),
+            Some("preparing") => QuotaState::Preparing,
+            None if preparing => QuotaState::Preparing,
+            _ => QuotaState::Failed(None),
+        };
+        if ((!accounting && matches!(self.quota, QuotaState::Ready))
+            || (accounting && self.quota_revision != revision))
+            && let Some(forecast) = self.forecast.as_mut().and_then(Value::as_object_mut)
+        {
+            forecast.remove("localRates");
+        }
+    }
+
     fn settle_dashboard(&mut self, quiet: bool, mut result: io::Result<Value>) {
         self.features.publish(&mut result);
         let mut info = match result {
             Ok(info) => info,
-            Err(_) => {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.quota = QuotaState::Preparing;
+                self.refreshing = false;
+                if quiet && self.summary.is_some() {
+                    return;
+                }
+                self.summary_loading = false;
+                self.preparing = true;
+                self.failed = false;
+                self.dashboard_error = None;
+                return;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.quota = QuotaState::Failed(Some(message.clone()));
                 if quiet {
                     self.live_failed = true;
                 } else {
@@ -1181,52 +1236,43 @@ impl Usage {
                     self.summary_loading = false;
                     self.refreshing = false;
                     self.failed = true;
+                    self.dashboard_error = Some(message);
                 }
                 return;
             }
         };
         self.rebuilding = info["notice"].as_str().map(str::to_owned);
+        self.settle_quota(&mut info);
+        self.refreshing = false;
         if info["status"] == "preparing" {
             if quiet && self.summary.is_some() {
                 return;
             }
             self.summary_loading = false;
-            self.refreshing = false;
             self.preparing = true;
+            self.failed = false;
+            self.dashboard_error = None;
             return;
         }
         self.preparing = false;
         self.summary_loading = false;
         self.live_failed = false;
         if info["status"] != "ready" {
-            self.refreshing = false;
             self.failed = true;
+            self.dashboard_error = None;
             return;
         }
         self.failed = false;
+        self.dashboard_error = None;
         if info["summary"].is_object() {
             self.summary = Some(info["summary"].take());
         }
         self.backfilling = info["backfilling"] == true;
         self.as_of = info["asOf"].as_f64();
-        self.quota_error = None;
         let as_of = info["live"]["asOf"].as_f64().unwrap_or(0.0);
         if info["live"].is_object() && as_of >= self.live_as_of {
             self.live_as_of = as_of;
             self.live = Some(info["live"].take());
-        }
-        self.refreshing = false;
-        let quota = &mut info["quota"];
-        self.quota_preparing = quota["status"] == "preparing";
-        if quota["status"] == "error" {
-            self.quota_error = Some(wire::field(quota, "message").unwrap_or("").to_owned());
-        } else if quota["status"] == "ready" {
-            if let Value::Array(providers) = quota["providers"].take() {
-                self.snapshots = providers;
-                self.forecast = Some(quota["forecast"].take());
-            } else {
-                self.failed = true;
-            }
         }
     }
 
@@ -1272,6 +1318,10 @@ impl Usage {
     fn settle_report(&mut self, result: io::Result<Value>) -> bool {
         let report = match result {
             Ok(info) if info["status"] == "preparing" => {
+                self.report_preparing();
+                return true;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 self.report_preparing();
                 return true;
             }
@@ -2575,10 +2625,13 @@ impl Usage {
                     ));
                 }
                 if self.failed {
-                    notices.push((
-                        format!("YCoding backend usage refresh failed · showing {shown}").into(),
-                        ERROR,
-                    ));
+                    let message = match &self.dashboard_error {
+                        Some(error) => format!(
+                            "YCoding backend usage refresh failed ({error}) · showing {shown}"
+                        ),
+                        None => format!("YCoding backend usage refresh failed · showing {shown}"),
+                    };
+                    notices.push((message.into(), ERROR));
                 }
             }
             "overview" => {}
@@ -2955,7 +3008,9 @@ impl Usage {
                     let (title, message, ink) = if self.failed {
                         (
                             "Usage unavailable",
-                            "YCoding backend usage could not be loaded.",
+                            self.dashboard_error
+                                .as_deref()
+                                .unwrap_or("YCoding backend usage could not be loaded."),
                             ERROR,
                         )
                     } else if self.preparing {
@@ -3202,12 +3257,16 @@ impl Usage {
         let mut heading = glyphs(&[span("PROVIDER QUOTAS   ", LABEL)]);
         heading.extend(hints(&[("d", link)]));
         blocks.push(Block::Tagged(Tag::Details, heading));
-        if let Some(message) = &self.quota_error {
+        let loading = self.refreshing && self.forecast.is_none();
+        if let QuotaState::Failed(Some(message)) = &self.quota {
             blocks.push(Block::text(&[span(message, ERROR)]));
         }
         let forecast = self.forecast.as_ref();
         let quotas = forecast.and_then(|forecast| forecast["quotas"].as_array());
-        if !self.quota_preparing && self.quota_error.is_none() && quotas.is_none() {
+        if !loading
+            && matches!(self.quota, QuotaState::Ready | QuotaState::Failed(None))
+            && quotas.is_none()
+        {
             blocks.push(Block::text(&[span("Quota forecasts unavailable", SUBDUED)]));
         }
         let as_of = forecast.and_then(|forecast| forecast["asOf"].as_f64());
@@ -3222,12 +3281,12 @@ impl Usage {
                 blocks,
             );
         }
-        if self.quota_error.is_none() && snapshots.is_empty() {
-            let (title, message, ink) = if self.quota_preparing {
-                ("Preparing quotas", "Preparing provider quotas...", TEXT)
-            } else if self.refreshing {
+        if !matches!(self.quota, QuotaState::Failed(Some(_))) && snapshots.is_empty() {
+            let (title, message, ink) = if loading {
                 ("Loading quotas", "Loading provider quotas...", TEXT)
-            } else if self.failed {
+            } else if matches!(self.quota, QuotaState::Preparing) {
+                ("Preparing quotas", "Preparing provider quotas...", TEXT)
+            } else if matches!(self.quota, QuotaState::Failed(_)) {
                 (
                     "Quotas unavailable",
                     "Provider quotas could not be loaded.",
@@ -3304,22 +3363,25 @@ impl Usage {
             glyphs(&[span("RECORDED CONSUMPTION · YCoding backend", LABEL)]),
             width,
         )));
-        if self.quota_error.is_some() {
+        let rates = forecast.and_then(|forecast| forecast["localRates"].as_array());
+        if loading {
+            blocks.push(Block::text(&[span(
+                "Loading recorded consumption...",
+                SUBDUED,
+            )]));
+        } else if rates.is_none() && matches!(self.quota, QuotaState::Failed(Some(_))) {
             blocks.push(Block::text(&[span(
                 "Recorded consumption not available",
                 SUBDUED,
             )]));
-        } else if self.quota_preparing {
+        } else if rates.is_none() && (matches!(self.quota, QuotaState::Preparing) || self.preparing)
+        {
             blocks.push(Block::text(&[span(
                 "Preparing recorded consumption...",
                 SUBDUED,
             )]));
         } else {
-            self.recorded(
-                forecast.and_then(|forecast| forecast["localRates"].as_array()),
-                width,
-                blocks,
-            );
+            self.recorded(rates, width, blocks);
         }
     }
 
@@ -3335,13 +3397,7 @@ impl Usage {
         let now = self.now();
         let status = wire::field(snapshot, "status").unwrap_or("");
         let healthy = matches!(status, "available" | "stale");
-        let fresh = if healthy
-            && (self.failed
-                || self.live_failed
-                || self.quota_error.is_some()
-                || self.quota_preparing
-                || self.preparing)
-        {
+        let fresh = if healthy && !matches!(self.quota, QuotaState::Ready) {
             "stale".into()
         } else if healthy {
             freshness(snapshot, now)
@@ -3440,7 +3496,7 @@ impl Usage {
                     blocks.push(Block::Indented(4, glyphs(&line)));
                 }
                 None => {
-                    let reason = if self.failed {
+                    let reason = if matches!(self.quota, QuotaState::Failed(_)) {
                         "lookup failed"
                     } else if quotas.is_none() {
                         "Not loaded"
@@ -7589,6 +7645,604 @@ mod tests {
             };
             assert_eq!(query["offset"], offset + PAGE_SIZE);
         }
+    }
+
+    fn open_quota() -> (Usage, Request) {
+        let (mut usage, reads) = Usage::open();
+        usage.enable(&crate::settings::Settings::default());
+        assert!(usage.open_destination("quota").is_empty());
+        assert_eq!(usage.destination(), "quota");
+        (usage, dashboard_read(reads, false))
+    }
+
+    fn dashboard_read(mut reads: Vec<Request>, manual: bool) -> Request {
+        assert!(matches!(
+            reads.as_slice(),
+            [Request::Dashboard { refresh, .. }] if *refresh == manual
+        ));
+        reads.pop().unwrap()
+    }
+
+    fn dashboard_reply(request: Request, data: Value) -> Response {
+        Response {
+            request,
+            result: Ok(data),
+        }
+    }
+
+    fn spend_read(mut reads: Vec<Request>, attempt: u8) -> Request {
+        assert!(matches!(
+            reads.as_slice(),
+            [Request::Chart { surface: 1, days: 28, attempt: actual, .. }] if *actual == attempt
+        ));
+        reads.pop().unwrap()
+    }
+
+    fn quota_text(usage: &mut Usage, size: (usize, usize)) -> String {
+        let keys = Keymap::default();
+        let body = crate::atelier::page_body(size, PAGE_SKIP);
+        let mut shown = String::new();
+        for _ in 0..12 {
+            let frame = usage.frame(body, 1_790_000_000_000.0, &keys);
+            let page = crate::testing::grid(&frame).rows()[PAGE_SKIP..].join("\n");
+            shown.push_str(&page);
+            if !page.contains("more lines · PgUp PgDn scroll") {
+                assert!(usage.key(Key::Home, &keys).unwrap().is_empty());
+                return shown;
+            }
+            shown.push('\n');
+            assert!(usage.key(Key::PageDown, &keys).unwrap().is_empty());
+        }
+        panic!("quota view never reached its last line at {size:?}");
+    }
+
+    fn quota_data(name: &str) -> Value {
+        let mut script: Value = serde_json::from_str(&fixture(name)).unwrap();
+        assert_eq!(script["exchanges"].as_array().unwrap().len(), 1);
+        let exchange = &mut script["exchanges"][0];
+        assert_eq!(exchange["request"], json!({}));
+        let mut data = exchange["response"]["data"].take();
+        if data["quota"]["status"] == "ready" {
+            data["quota"]["forecast"]["localScope"] = json!("backend");
+        }
+        data
+    }
+
+    fn assert_quota_pending(shown: &str, state: &str) {
+        assert!(
+            shown.contains("PROVIDER QUOTAS") && shown.contains(state),
+            "{shown}"
+        );
+        let premature = [
+            "unavailable",
+            "not available",
+            "No provider quotas",
+            "No recorded consumption",
+            "No recorded cost",
+            "chart could not be loaded",
+            "SPEND · LAST",
+            "$0.00",
+        ];
+        let wrong = shown
+            .lines()
+            .filter(|line| premature.iter().any(|part| line.contains(*part)))
+            .collect::<Vec<_>>();
+        assert!(
+            wrong.is_empty(),
+            "{state} showed terminal results: {wrong:?}"
+        );
+        let (_, rates) = shown
+            .split_once("RECORDED CONSUMPTION")
+            .expect("recorded rates section");
+        assert!(
+            rates
+                .lines()
+                .skip(1)
+                .any(|line| line.trim_start().starts_with("Loading")
+                    || line.trim_start().starts_with("Preparing")),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn quota_publication_first_paint_is_pending() {
+        let (mut usage, _pending) = open_quota();
+        for size in [(168, 48), (80, 24), (168, 48)] {
+            assert_quota_pending(&quota_text(&mut usage, size), "Loading quotas");
+        }
+    }
+
+    #[test]
+    fn quota_publication_preparing_dashboard_is_not_empty() {
+        for data in [
+            json!({"status":"preparing"}),
+            json!({"status":"preparing","quota":{"status":"preparing"}}),
+        ] {
+            let (mut usage, request) = open_quota();
+            assert!(quota_text(&mut usage, (168, 48)).contains("Loading quotas"));
+            let reads = usage.apply(dashboard_reply(request, data));
+            let _chart = spend_read(reads, 0);
+            assert_quota_pending(&quota_text(&mut usage, (168, 48)), "Preparing usage");
+        }
+    }
+
+    #[test]
+    fn quota_publication_spend_settles_while_providers_prepare() {
+        let (mut usage, request) = open_quota();
+        let mut data = quota_data("usage-quota-preparing-110x40.json");
+        let reads = usage.apply(dashboard_reply(request, data.clone()));
+        let request = spend_read(reads, 0);
+        assert_quota_pending(&quota_text(&mut usage, (168, 48)), "Preparing quotas");
+        let payload = request.payload();
+        let waiting = usage.apply(dashboard_reply(request, data.clone()));
+        let chart = spend_read(waiting, 1);
+        assert_eq!(chart.payload(), payload);
+        assert_quota_pending(&quota_text(&mut usage, (80, 24)), "Preparing quotas");
+        data["breakdown"] = json!({
+            "group":"day", "rowCount":0, "rows":[], "total":{
+                "logical":0, "physical":0, "helpers":0, "continued":0, "fallback":0,
+                "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}
+            }
+        });
+        assert!(usage.apply(dashboard_reply(chart, data)).is_empty());
+        let shown = quota_text(&mut usage, (168, 48));
+        for expected in [
+            "SPEND · LAST 4 WEEKS",
+            "No recorded cost",
+            "Preparing quotas",
+            "Preparing recorded consumption",
+        ] {
+            assert!(shown.contains(expected), "{expected}: {shown}");
+        }
+        assert!(
+            !shown.contains("unavailable") && !shown.contains("$0.00"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn quota_publication_distinguishes_missing_and_empty_populations() {
+        let missing = quota_data("usage-quota-empty-110x40.json");
+        assert!(missing["quota"]["forecast"].get("quotas").is_none());
+        let mut empty = missing.clone();
+        empty["quota"]["forecast"]["quotas"] = json!([]);
+        let mut no_rates = empty.clone();
+        let forecast = no_rates["quota"]["forecast"].as_object_mut().unwrap();
+        assert_eq!(forecast.remove("localRates"), Some(json!([])));
+        let mut neither = no_rates.clone();
+        let forecast = neither["quota"]["forecast"].as_object_mut().unwrap();
+        assert_eq!(forecast.remove("quotas"), Some(json!([])));
+        for (data, missing_forecasts, missing_rates) in [
+            (missing, true, false),
+            (empty, false, false),
+            (no_rates, false, true),
+            (neither, true, true),
+        ] {
+            let (mut usage, request) = open_quota();
+            let reads = usage.apply(dashboard_reply(request, data));
+            let _chart = spend_read(reads, 0);
+            let shown = quota_text(&mut usage, (168, 48));
+            assert!(
+                shown.contains("No provider quotas are reported."),
+                "{shown}"
+            );
+            assert_eq!(
+                shown.contains("Quota forecasts unavailable"),
+                missing_forecasts,
+                "{shown}"
+            );
+            assert_eq!(
+                shown.contains("Recorded consumption unavailable"),
+                missing_rates,
+                "{shown}"
+            );
+            assert_eq!(
+                shown.contains("No recorded consumption"),
+                !missing_rates,
+                "{shown}"
+            );
+            assert!(
+                !shown.contains("Loading quotas")
+                    && !shown.contains("chart could not be loaded")
+                    && !shown.contains("No recorded cost"),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_publication_failures_do_not_claim_an_empty_result() {
+        for (data, message, rates) in [
+            (
+                "usage-quota-failed-110x40.json",
+                "Provider quotas could not be loaded.",
+                "Recorded consumption unavailable",
+            ),
+            (
+                "usage-quota-error-110x40.json",
+                "Provider quota lookup failed",
+                "Recorded consumption not available",
+            ),
+        ] {
+            let (mut usage, request) = open_quota();
+            assert!(quota_text(&mut usage, (168, 48)).contains("Loading quotas"));
+            let reads = usage.apply(dashboard_reply(request, quota_data(data)));
+            let _chart = spend_read(reads, 0);
+            let shown = quota_text(&mut usage, (168, 48));
+            assert!(shown.contains(message) && shown.contains(rates), "{shown}");
+            for wrong in [
+                "No provider quotas",
+                "No recorded consumption",
+                "Loading quotas",
+                "chart could not be loaded",
+            ] {
+                assert!(!shown.contains(wrong), "{wrong}: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn quota_publication_refresh_keeps_the_last_paired_values() {
+        let (mut usage, request) = open_quota();
+        let data = quota_data("usage-quota-110x40.json");
+        let reads = usage.apply(dashboard_reply(request, data.clone()));
+        let _chart = spend_read(reads, 0);
+        let check = |usage: &mut Usage, freshness: &str| {
+            let shown = quota_text(usage, (168, 48));
+            for value in [
+                freshness,
+                "42.5% used",
+                "Quota burn 3.5 percentage points/hour",
+                "Recorded consumption 1234.5 tokens/min",
+            ] {
+                assert!(shown.contains(value), "{value}: {shown}");
+            }
+            assert!(
+                !shown.contains("Recorded consumption unavailable"),
+                "{shown}"
+            );
+        };
+        check(&mut usage, "OpenAI · work · live");
+        let refresh = usage.key(Key::Char('r'), &Keymap::default()).unwrap();
+        let request = dashboard_read(refresh, true);
+        check(&mut usage, "OpenAI · work");
+        let result = Err(io::Error::other("offline"));
+        assert!(usage.apply(Response { request, result }).is_empty());
+        check(&mut usage, "OpenAI · work · stale");
+        let retry = dashboard_read(usage.event("session.usage.updated"), false);
+        assert!(usage.apply(dashboard_reply(retry, data)).is_empty());
+        check(&mut usage, "OpenAI · work · live");
+    }
+
+    #[test]
+    fn quota_publication_preparing_refresh_keeps_known_rates_until_replaced() {
+        let (mut usage, request) = open_quota();
+        let mut data = quota_data("usage-quota-110x40.json");
+        let _chart = spend_read(usage.apply(dashboard_reply(request, data.clone())), 0);
+        let known = "Recorded consumption 1234.5 tokens/min";
+        assert!(quota_text(&mut usage, (168, 48)).contains(known));
+        let mut preparing = data.clone();
+        preparing["quota"] = json!({"status":"preparing"});
+        let request = dashboard_read(usage.event("session.usage.updated"), false);
+        assert!(usage.apply(dashboard_reply(request, preparing)).is_empty());
+        let stale = quota_text(&mut usage, (168, 48));
+        for value in [
+            "OpenAI · work · stale",
+            "Quota burn 3.5 percentage points/hour",
+            known,
+        ] {
+            assert!(stale.contains(value), "{value}: {stale}");
+        }
+        data["revision"] = json!("rev-2");
+        let forecast = data["quota"]["forecast"].as_object_mut().unwrap();
+        assert!(forecast.remove("localRates").is_some());
+        let request = dashboard_read(usage.event("session.usage.updated"), false);
+        assert!(usage.apply(dashboard_reply(request, data)).is_empty());
+        let next = quota_text(&mut usage, (168, 48));
+        assert!(
+            next.contains("OpenAI · work · live")
+                && next.contains("Recorded consumption unavailable"),
+            "{next}"
+        );
+        assert!(
+            !next.contains(known) && !next.contains("No recorded consumption"),
+            "{next}"
+        );
+    }
+
+    #[test]
+    fn quota_publication_new_accounting_never_reuses_old_local_rates() {
+        let (mut usage, request) = open_quota();
+        let mut data = quota_data("usage-quota-110x40.json");
+        let _chart = spend_read(usage.apply(dashboard_reply(request, data.clone())), 0);
+        let known = "Recorded consumption 1234.5 tokens/min";
+        assert!(quota_text(&mut usage, (168, 48)).contains(known));
+        data["revision"] = json!("rev-2");
+        data["quota"] = json!({"status":"preparing"});
+        let request = dashboard_read(usage.event("session.usage.updated"), false);
+        assert!(usage.apply(dashboard_reply(request, data)).is_empty());
+        let shown = quota_text(&mut usage, (168, 48));
+        assert!(shown.contains("OpenAI · work · stale"), "{shown}");
+        assert!(shown.contains("Preparing recorded consumption"), "{shown}");
+        assert!(!shown.contains(known), "{shown}");
+    }
+
+    #[test]
+    fn quota_publication_provider_windows_do_not_wait_for_accounting() {
+        let mut quota = quota_data("usage-quota-110x40.json")["quota"].take();
+        let forecast = quota["forecast"].as_object_mut().unwrap();
+        assert!(forecast.remove("localRates").is_some());
+        for result in [
+            json!({"status":"preparing", "quota":quota}),
+            json!({"status":"error", "message":"Synthetic preparation failed", "quota":quota}),
+        ] {
+            let (mut usage, request) = open_quota();
+            assert!(quota_text(&mut usage, (168, 48)).contains("Loading quotas"));
+            let _chart = spend_read(usage.apply(dashboard_reply(request, result)), 0);
+            let shown = quota_text(&mut usage, (168, 48));
+            for expected in [
+                "OpenAI · work",
+                "42.5% used",
+                "Quota burn 3.5 percentage points/hour",
+                "RECORDED CONSUMPTION",
+            ] {
+                assert!(shown.contains(expected), "{expected}: {shown}");
+            }
+            for wrong in [
+                "No provider quotas",
+                "No recorded consumption",
+                "tok/min",
+                "tokens/min",
+            ] {
+                assert!(!shown.contains(wrong), "{wrong}: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn quota_publication_cold_start_invalid_request_error_shows_type_and_message() {
+        let payload = crate::wire::encode(json!({
+            "_tag": "InvalidRequestError",
+            "message": "Usage is not prepared yet"
+        }));
+        let error = crate::wire::read_error(
+            "usage.dashboard",
+            ycoding_client::Error::Server {
+                type_name: "ycoding.v5.InvalidRequestError".into(),
+                payload,
+            },
+        );
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let expected = error.to_string();
+
+        // Quota tab: shows type and message, never Loading, Preparing, or settled absence.
+        let (mut usage, request) = open_quota();
+        assert!(quota_text(&mut usage, (168, 48)).contains("Loading quotas"));
+        let reads = usage.apply(Response {
+            request,
+            result: Err(io::Error::new(error.kind(), expected.clone())),
+        });
+        assert!(matches!(reads.as_slice(), [Request::Chart { .. }]));
+        for size in [(168, 48), (80, 24)] {
+            let shown = quota_text(&mut usage, size);
+            let compact = shown
+                .lines()
+                .map(str::trim)
+                .fold(String::new(), |mut acc, line| {
+                    if !acc.is_empty() && !acc.ends_with('.') && !line.is_empty() {
+                        acc.push(' ');
+                    }
+                    acc.push_str(line);
+                    acc
+                });
+            assert!(
+                compact.contains("ycoding.v5.InvalidRequestError")
+                    && compact.contains("Usage is not prepared yet"),
+                "{size:?}:\n{shown}"
+            );
+            for wrong in [
+                "Loading quotas",
+                "Preparing quotas",
+                "Preparing usage",
+                "Loading recorded consumption",
+                "Preparing recorded consumption",
+                "No provider quotas",
+                "No recorded consumption",
+                "Quota forecasts unavailable",
+                "Recorded consumption unavailable",
+                "No recorded cost",
+            ] {
+                assert!(!shown.contains(wrong), "{wrong} at {size:?}:\n{shown}");
+            }
+        }
+        // Subsequent successful empty reply transitions cleanly to settled absence.
+        let empty = quota_data("usage-quota-empty-110x40.json");
+        let retry = dashboard_read(usage.key(Key::Char('r'), &Keymap::default()).unwrap(), true);
+        assert!(usage.apply(dashboard_reply(retry, empty)).is_empty());
+        let settled = quota_text(&mut usage, (168, 48));
+        assert!(
+            settled.contains("No provider quotas are reported.")
+                && settled.contains("No recorded consumption"),
+            "{settled}"
+        );
+        assert!(!settled.contains("InvalidRequestError"), "{settled}");
+
+        // Overview tab: cold-start error shows type and message, never Loading or empty.
+        let (mut overview, mut pending) = Usage::open();
+        overview.table = true;
+        let request = pending.pop().unwrap();
+        let reads = overview.apply(Response {
+            request,
+            result: Err(io::Error::new(error.kind(), expected.clone())),
+        });
+        assert!(reads.is_empty());
+        for size in [(168, 48), (80, 24)] {
+            let frame = overview.frame(size, 0.0, &Keymap::default());
+            let shown = crate::testing::grid(&frame).rows().join("\n");
+            let compact = shown
+                .lines()
+                .map(str::trim)
+                .fold(String::new(), |mut acc, line| {
+                    if !acc.is_empty() && !acc.ends_with('.') && !line.is_empty() {
+                        acc.push(' ');
+                    }
+                    acc.push_str(line);
+                    acc
+                });
+            assert!(
+                shown.contains("Usage unavailable")
+                    && compact.contains("ycoding.v5.InvalidRequestError")
+                    && compact.contains("Usage is not prepared yet"),
+                "{size:?}:\n{shown}"
+            );
+            for wrong in ["Loading usage", "Preparing usage", "No retained usage yet"] {
+                assert!(!shown.contains(wrong), "{wrong} at {size:?}:\n{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn quota_publication_loading_then_empty_then_chart_matches_atlas_chronology() {
+        let (mut usage, request) = open_quota();
+        let first = quota_text(&mut usage, (168, 48));
+        assert_quota_pending(&first, "Loading quotas");
+        assert!(first.contains("Loading recorded consumption..."), "{first}");
+
+        let mut empty = quota_data("usage-quota-empty-110x40.json");
+        empty["quota"]["forecast"]["quotas"] = json!([]);
+        let reads = usage.apply(dashboard_reply(request, empty));
+        let chart = spend_read(reads, 0);
+        let middle = quota_text(&mut usage, (168, 48));
+        for expected in [
+            "No provider quotas are reported.",
+            "No recorded consumption",
+        ] {
+            assert!(middle.contains(expected), "{expected}: {middle}");
+        }
+        for wrong in [
+            "Loading quotas",
+            "SPEND · LAST 4 WEEKS",
+            "No recorded cost",
+            "unavailable",
+        ] {
+            assert!(!middle.contains(wrong), "{wrong}: {middle}");
+        }
+
+        let chart_reply = json!({
+            "status": "ready",
+            "breakdown": {
+                "group": "day",
+                "rowCount": 0,
+                "rows": [],
+                "total": {
+                    "logical": 0, "physical": 0, "helpers": 0, "continued": 0, "fallback": 0,
+                    "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+                }
+            }
+        });
+        assert!(usage.apply(dashboard_reply(chart, chart_reply)).is_empty());
+        let final_text = quota_text(&mut usage, (168, 48));
+        for expected in [
+            "No provider quotas are reported.",
+            "No recorded consumption",
+            "SPEND · LAST 4 WEEKS",
+            "No recorded cost",
+            "days: UTC",
+        ] {
+            assert!(final_text.contains(expected), "{expected}: {final_text}");
+        }
+        for wrong in ["Loading quotas", "unavailable", "$0.00"] {
+            assert!(!final_text.contains(wrong), "{wrong}: {final_text}");
+        }
+    }
+
+    #[test]
+    fn usage_not_ready_kind_unavailable_shows_preparing_not_error_or_absence() {
+        let payload = crate::wire::encode(json!({
+            "_tag": "InvalidRequestError",
+            "message": "Usage has not been published yet",
+            "kind": "unavailable"
+        }));
+        let error = crate::wire::read_error(
+            "usage.dashboard",
+            ycoding_client::Error::Server {
+                type_name: "ycoding.v5.InvalidRequestError".into(),
+                payload,
+            },
+        );
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let expected = error.to_string();
+
+        // Quota tab: stays preparing, never failure or settled absence.
+        let (mut usage, request) = open_quota();
+        assert!(quota_text(&mut usage, (168, 48)).contains("Loading quotas"));
+        let reads = usage.apply(Response {
+            request,
+            result: Err(io::Error::new(error.kind(), expected.clone())),
+        });
+        assert!(matches!(reads.as_slice(), [Request::Chart { .. }]));
+        for size in [(168, 48), (80, 24)] {
+            let shown = quota_text(&mut usage, size);
+            assert!(
+                shown.contains("Preparing quotas")
+                    && shown.contains("Preparing recorded consumption..."),
+                "{size:?}:\n{shown}"
+            );
+            for wrong in [
+                "Quotas unavailable",
+                "No provider quotas",
+                "No recorded consumption",
+                "Quota forecasts unavailable",
+                "Recorded consumption unavailable",
+                "InvalidRequestError",
+                "Usage has not been published yet",
+            ] {
+                assert!(!shown.contains(wrong), "{wrong} at {size:?}:\n{shown}");
+            }
+        }
+        // Overview tab: stays preparing, never failure or settled absence.
+        let (mut overview, mut pending) = Usage::open();
+        overview.table = true;
+        let request = pending.pop().unwrap();
+        assert!(
+            overview
+                .apply(Response {
+                    request,
+                    result: Err(io::Error::new(error.kind(), expected.clone())),
+                })
+                .is_empty()
+        );
+        for size in [(168, 48), (80, 24)] {
+            let frame = overview.frame(size, 0.0, &Keymap::default());
+            let shown = crate::testing::grid(&frame).rows().join("\n");
+            assert!(shown.contains("Preparing usage"), "{size:?}:\n{shown}");
+            for wrong in [
+                "Usage unavailable",
+                "No retained usage yet",
+                "InvalidRequestError",
+                "Usage has not been published yet",
+            ] {
+                assert!(!shown.contains(wrong), "{wrong} at {size:?}:\n{shown}");
+            }
+        }
+        // Report tab: returns true to reschedule and stays preparing, not failed.
+        let (mut report, _) = Usage::open();
+        report.table = true;
+        report.view = 2;
+        assert!(report.settle_report(Err(io::Error::new(error.kind(), expected.clone()))));
+        assert!(report.report.preparing);
+        assert!(!report.report.failed);
+        // Stats tab: returns None and stays preparing so caller reschedules, not failed.
+        let (mut stats, _) = Usage::open();
+        stats.table = true;
+        stats.view = 1;
+        assert!(
+            stats
+                .settle_stats(json!({}), None, Err(io::Error::new(error.kind(), expected)))
+                .is_none()
+        );
+        assert!(stats.report.preparing);
+        assert!(!stats.report.failed);
     }
 
     #[test]

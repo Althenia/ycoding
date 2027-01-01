@@ -9,6 +9,7 @@ pub enum State {
     Done,
     Running,
     Waiting,
+    Paused,
     Failed,
     Interrupted,
 }
@@ -95,6 +96,7 @@ fn state_of(status: Status) -> State {
 fn child_state(status: &str) -> State {
     match status {
         "waiting" => State::Waiting,
+        "paused" => State::Paused,
         "streaming" | "active" | "busy" | "pending" | "queued" => State::Running,
         status if team::is_child_active(status) => State::Running,
         "failed" | "error" | "errored" | "lost" => State::Failed,
@@ -139,6 +141,7 @@ fn pill(state: State) -> &'static str {
         State::Done => "Done",
         State::Running => "Running",
         State::Waiting => "Needs you",
+        State::Paused => "Paused",
         State::Failed => "Failed",
         State::Interrupted => "Interrupted",
     }
@@ -382,7 +385,12 @@ pub fn timeline(canvas: &Canvas) -> Timeline {
     }
     let mut merges = forks
         .iter()
-        .filter(|(_, child)| !matches!(child_state(&child.status), State::Running | State::Waiting))
+        .filter(|(_, child)| {
+            !matches!(
+                child_state(&child.status),
+                State::Running | State::Waiting | State::Paused
+            )
+        })
         .collect::<Vec<_>>();
     merges.sort_by_key(|(_, child)| child.updated.unwrap_or(u64::MAX));
     for (lane, child) in merges {
@@ -795,6 +803,19 @@ mod tests {
                 "{status}"
             );
         }
+        let (line, _) = compose(
+            Vec::new(),
+            None,
+            &[child("paused", "paused", 120_000, 150_000)],
+        );
+        let lane = line
+            .lanes
+            .iter()
+            .find(|lane| lane.title.contains("paused"))
+            .unwrap();
+        assert_ne!(lane.state, State::Done, "paused");
+        assert_eq!(lane.end, None, "paused");
+        assert_eq!(pill_label(lane.state), "Paused", "paused");
     }
 
     #[test]

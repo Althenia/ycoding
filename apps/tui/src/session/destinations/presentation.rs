@@ -1,11 +1,13 @@
-use super::{Area, Content, Detail, Do, Field, Hit, Row, fingerprint, reference};
+use super::{
+    Area, Content, Detail, Device, Do, Field, Hit, Inspection, Row, fingerprint, reference,
+};
 use crate::{
     atelier::{self, Hotspot, Intent},
     chrome::{
         ACTIVE, BORDER, CHROME, ERROR, INFO, LABEL, SELECTED, SHEET, SUBDUED, SUCCESS, TEXT,
         WARNING,
     },
-    projects::Canvas,
+    projects::{Canvas, wrap},
     session::App,
     style::Color,
     terminal::{self, Editor, Frame, Key, cell_width, trim_cells},
@@ -18,6 +20,37 @@ pub(super) struct Drawing {
     height: usize,
     cursor: Option<(u16, u16)>,
     pub(super) areas: Vec<Area>,
+}
+
+pub(super) struct Overlay {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    inset: usize,
+    title: &'static str,
+    lines: Vec<(String, Color, bool)>,
+    buttons: Vec<(usize, usize, &'static str)>,
+    pub(super) room: usize,
+    audio: bool,
+}
+
+impl Overlay {
+    pub(super) fn last(&self) -> usize {
+        self.lines.len().saturating_sub(self.room)
+    }
+
+    pub(super) fn dismiss(&self, col: Option<usize>, row: Option<usize>) -> bool {
+        let (Some(col), Some(row)) = (col, row) else {
+            return true;
+        };
+        !(self.x..self.x + self.width).contains(&col)
+            || !(self.y..self.y + self.height).contains(&row)
+            || self
+                .buttons
+                .iter()
+                .any(|&(x, y, text)| y == row && (x..x + cell_width(text)).contains(&col))
+    }
 }
 
 fn stride(height: usize, count: usize) -> usize {
@@ -167,7 +200,7 @@ impl Drawing {
             if w >= 4
                 && !matches!(
                     row.action,
-                    Do::Inspect | Do::Preference(..) | Do::Theme(..) | Do::Edit(_)
+                    Do::Inspect(_) | Do::Preference(..) | Do::Theme(..) | Do::Edit(_)
                 )
             {
                 self.put(
@@ -301,7 +334,7 @@ impl Drawing {
                     Do::Open(id) => format!("↵  Open {}", super::title(id)),
                     Do::Edit(_) => "↵  Edit field".into(),
                     Do::Preference(..) | Do::Theme(..) => "↵  Change".into(),
-                    Do::Inspect => "↵  Inspect".into(),
+                    Do::Inspect(_) => "↵  Inspect".into(),
                     _ => format!("↵  {}", row.label),
                 };
                 let value = trim_cells(&terminal::safe(&value), right);
@@ -398,38 +431,51 @@ impl Drawing {
         self.caret(x + col.min(w - 1), y + row.min(h - 1));
     }
 
-    fn overlay(&mut self, body: &str, scroll: usize, specimen: bool) {
-        let width = self.width.min(76);
-        let inset = if width > 8 { 3 } else { 0 };
-        let w = width.saturating_sub(2 * inset).max(1);
-        let lines = terminal::safe_multiline(body)
-            .split('\n')
-            .flat_map(|line| terminal::wrap(line, w))
-            .collect::<Vec<_>>();
-        let height = self.height.min((lines.len() + 6).max(9));
-        let x = (self.width - width) / 2;
-        let y = (self.height - height) / 2;
-        self.fill(x, y, width, height, SHEET);
+    fn overlay(&mut self, sheet: Overlay, scroll: usize) {
+        let (x, y, width, height) = (sheet.x, sheet.y, sheet.width, sheet.height);
+        let left = x + sheet.inset;
+        let room = width - 2 * sheet.inset;
+        self.paper.opaque((x, y, width, height), SHEET);
         self.areas.clear();
-        let room = height.saturating_sub(5).max(1);
-        let first = scroll.min(lines.len().saturating_sub(room));
-        self.put(
-            x + inset,
-            y + 1,
-            w,
-            if specimen {
-                "COMPONENT EXAMPLE"
+        self.cursor = None;
+        let spacious = height >= 6;
+        if height >= 3 {
+            let title_width = if sheet.audio && room >= 4 {
+                room - 4
             } else {
-                "DETAIL"
-            },
-            INFO,
-            true,
-        );
-        for (row, line) in lines.iter().skip(first).take(room).enumerate() {
-            self.put(x + inset, y + 3 + row, w, line, TEXT, false);
+                room
+            };
+            self.put(
+                left,
+                y + usize::from(spacious),
+                title_width,
+                sheet.title,
+                INFO,
+                true,
+            );
         }
-        if height >= 5 {
-            self.link(x + inset, y + height - 1, "Esc  Close", ACTIVE, Do::Back);
+        let body = y + if spacious {
+            3
+        } else {
+            usize::from(height >= 3)
+        };
+        let first = scroll.min(sheet.last());
+        for (row, (line, tone, bold)) in sheet.lines.iter().skip(first).take(sheet.room).enumerate()
+        {
+            self.put(left, body + row, room, line, *tone, *bold);
+        }
+        if sheet.audio && height >= 3 && room >= 30 {
+            self.put(
+                left,
+                y + height - 1,
+                room - 6,
+                "Settings / Voice & audio",
+                LABEL,
+                false,
+            );
+        }
+        for (x, y, text) in sheet.buttons {
+            self.link(x, y, text, ACTIVE, Do::Back);
         }
     }
 
@@ -485,6 +531,92 @@ impl Drawing {
 }
 
 impl Detail {
+    pub(super) fn overlay(&self, app: &App, (cols, rows): (usize, usize)) -> Option<Overlay> {
+        if !self.inspection_open() || !self.origin.current(app) || cols == 0 || rows == 0 {
+            return None;
+        }
+        let width = cols.min(76);
+        let inset = if width >= 16 { 3 } else { 0 };
+        let inner = width - 2 * inset;
+        let mut lines = Vec::new();
+        let mut append = |text: &str, tone, bold| {
+            for paragraph in terminal::safe_multiline(text).split('\n') {
+                lines.extend(
+                    wrap(paragraph, inner)
+                        .into_iter()
+                        .map(|part| (part, tone, bold)),
+                );
+            }
+        };
+        let audio = matches!(self.inspect, Some(Inspection::Device(_)));
+        let title = match &self.inspect {
+            Some(Inspection::Device(device)) => {
+                let row = device.row(app);
+                let (name, status) = match device {
+                    Device::Microphone => {
+                        let state = if app.voice.is_active() {
+                            app.voice.current_status().0
+                        } else {
+                            "Mic off"
+                        };
+                        ("Microphone input", format!("Voice chat · {state}"))
+                    }
+                    Device::Output => ("Output", "System output".to_owned()),
+                };
+                append(&row.value, TEXT, true);
+                append(&status, SUCCESS, false);
+                append("", TEXT, false);
+                append(&row.description, SUBDUED, false);
+                name
+            }
+            Some(Inspection::Detail(text)) => {
+                append(text, TEXT, false);
+                "DETAIL"
+            }
+            None => {
+                append(self.sample.overlay.as_deref()?, TEXT, false);
+                "COMPONENT EXAMPLE"
+            }
+        };
+        let height = rows.min((lines.len() + 6).max(9));
+        let x = (cols - width) / 2;
+        let y = (rows - height) / 2;
+        let room = if height >= 6 {
+            height - 5
+        } else {
+            height.saturating_sub(2).max(1)
+        };
+        let mut buttons = Vec::new();
+        let right = x + width - inset;
+        let footer = y + height - 1;
+        if audio {
+            if height >= 3 && inner >= 4 {
+                buttons.push((right - 3, y + usize::from(height >= 6), "Esc"));
+            }
+            if height >= 2 && inner >= 4 {
+                buttons.push((right - 4, footer, "Done"));
+            }
+        } else if height >= 2 && inner >= 3 {
+            buttons.push((
+                x + inset,
+                footer,
+                if inner >= 10 { "Esc  Close" } else { "Esc" },
+            ));
+        }
+        Some(Overlay {
+            x,
+            y,
+            width,
+            height,
+            inset,
+            title,
+            lines,
+            buttons,
+            room,
+            audio,
+        })
+    }
+
     pub(super) fn draw(&self, app: &App, content: &Content, size: (usize, usize)) -> Drawing {
         let mut view = Drawing::new(size);
         if size.0 == 0 || size.1 == 0 {
@@ -521,13 +653,8 @@ impl Detail {
         } else {
             view.list(self, content, at);
         }
-        if self.origin.current(app) {
-            if let Some(detail) = self.inspect.as_deref() {
-                view.overlay(detail, self.scroll, false);
-            }
-            if let Some(sample) = &self.sample.overlay {
-                view.overlay(sample, self.scroll, true);
-            }
+        if let Some(sheet) = self.overlay(app, size) {
+            view.overlay(sheet, self.scroll);
         }
         view
     }
@@ -542,6 +669,9 @@ impl Detail {
         } = self.draw(app, &content, atelier::page_body(size, 0));
         let body = paper.frame(cursor);
         let mut frame = atelier::page_frame(app, size, self.title(), tick, body, 0);
+        if self.inspection_open() || self.edit.is_some() {
+            app.page_spots.borrow_mut().clear();
+        }
         if matches!(self.edit, Some(Field::Text | Field::Criteria)) && self.origin.current(app) {
             let name = content
                 .rows

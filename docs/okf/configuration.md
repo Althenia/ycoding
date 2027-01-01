@@ -19,9 +19,10 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-31T02:36:52+00:00'
+  at: '2027-01-01T01:08:51+00:00'
 verified: []
 ---
+
 
 ## Configuration Surfaces
 
@@ -53,6 +54,8 @@ A blank Meet link asks for local capture with the microphone off by default. The
 [Recording imports](./meeting-intelligence.md) use a local `mcp.servers.yminutes` entry. The `uv run --frozen --project` command selects the absolute YMinutes checkout. Omit `cwd` so the server inherits the Location. Neither native live profiles nor document bindings configure that server. Passive capture needs an explicit device and provider on the runtime machine. A live source must be `mic` or `remote` audio.[^config-doc]
 
 In the terminal, F2 or Ctrl+P opens All screens, and F3 through F6 open Chat, Board, Timeline and Meetings. Ctrl+X then `/` opens Commands. F1 opens the keyboard guide. In Chat and Timeline, `panel_sessions` (Shift+F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
+In Chat navigation, T opens Team & shells and R toggles Running. M pauses decorative motion, not execution. Comma opens Voice & audio and Shift+I inspects the microphone. The `chat_` and `team_` bindings apply in their respective contexts.[^config-doc]
+
 Terminal shortcuts are edited from Help or from **Keyboard shortcuts** in Settings, and changes are written to `keybinds.<command>` in `cli.json` and apply at once. A conflicting or prompt-shadowing stroke is refused with its reason, and the Stop bindings cannot be left without a working key.[^config-doc]
 
 A configured slash name can include a colon. `/dev:xxxx build docs` passes `build docs` to `dev:xxxx`.[^config-doc]
@@ -76,7 +79,7 @@ On Apple Silicon, the installer installs Desktop and the terminal together unles
 
 Interaction checks `interaction` and `computer` permissions before named Mac window discovery. The signed helper checks Accessibility without displaying a second approval dialog. The Mac window microphone uses `live_control.speech`, not a Voice Chat route. Shell and sandbox escalation approvals cover matching literal command keys separately, with exact-line fallback.[^config-doc]
 
-The Apple Silicon prereleases 0.5.0-alpha.1 through 0.5.0-alpha.6 require an explicit version. Use the tagged installer to replace a local build of the same version. Back up the closed store and previous programs together before upgrading. Repeat an interrupted installation with the same target. If the launcher is missing, use the tagged installer with the original `YCODING_DESKTOP_APP` setting for a combined Mac installation. Returning to an earlier release requires restoring its matching pre-upgrade data and programs together.[^config-doc]
+The Apple Silicon prereleases 0.5.0-alpha.1 through 0.5.0-alpha.7 require an explicit version. Use the tagged installer to replace a local build of the same version. Back up the closed store and previous programs together before upgrading. Repeat an interrupted installation with the same target. If the launcher is missing, use the tagged installer with the original `YCODING_DESKTOP_APP` setting for a combined Mac installation. Returning to an earlier release requires restoring its matching pre-upgrade data and programs together.[^config-doc]
 
 At launch, Desktop can fall back once to managed discovery if a saved Shared HTTP loopback endpoint is unavailable, refuses the connection or rejects authentication and no environment password is set. This does not rewrite the saved address or change how manual connections work.[^config-doc]
 

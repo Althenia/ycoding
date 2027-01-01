@@ -32,6 +32,7 @@ mod inspection;
 mod member_execution;
 pub(crate) mod recorded_history;
 mod retirement;
+mod task_control;
 mod tool_pages;
 pub(crate) mod workbench;
 
@@ -360,6 +361,8 @@ pub(crate) struct App {
     workbench: workbench::Workbench,
     inspection: Option<inspection::Inspection>,
     retirement: Option<retirement::State>,
+    team_actions: task_control::State,
+    team_editor_serial: u64,
     retirement_unsupported: bool,
     landing_draft: Option<(Location, Editor, bool)>,
 }
@@ -1054,6 +1057,7 @@ enum Reply {
     RepairTold(Option<String>),
     Operations(crate::operations::Response),
     Retired(retirement::Reply),
+    TeamTask(Box<task_control::Reply>),
     ScenarioSaved(Box<crate::answer::ScenarioSave>, Result<(), String>),
     Scenarios(String, Result<Value, String>),
     ContextSource(String, Result<Box<crate::context_page::Child>, String>),
@@ -1166,7 +1170,7 @@ enum Reply {
         Option<String>,
         io::Result<crate::clipboard::Content>,
     ),
-    ClipboardText(io::Result<Option<String>>),
+    ClipboardText(Option<u64>, io::Result<Option<String>>),
     Uploaded(u64, io::Result<Vec<Value>>),
 }
 
@@ -1524,6 +1528,7 @@ struct SessionView {
     todos: Vec<Value>,
     shells: Vec<shell::Shell>,
     shell_coverage: shell::Coverage,
+    verified_family: bool,
     subagents: usize,
 }
 
@@ -1802,6 +1807,7 @@ enum Action {
     Projects,
     Operations(crate::operations::Request),
     Retire(retirement::Request),
+    TeamTask(Box<task_control::Request>),
     MemberExecution(Arc<str>, &'static str),
     ProjectWrite(crate::projects::Write),
     InlineProjectWrite(crate::projects::Write),
@@ -3259,6 +3265,8 @@ impl App {
             workbench: workbench::Workbench::default(),
             inspection: None,
             retirement: None,
+            team_actions: task_control::State::default(),
+            team_editor_serial: 0,
             retirement_unsupported: false,
             landing_draft: None,
         }
@@ -3813,7 +3821,8 @@ impl App {
     }
 
     fn open_session(&mut self, id: String, created: bool) {
-        let conversation = matches!(self.modal, Modal::Meeting)
+        let meeting = matches!(self.modal, Modal::Meeting);
+        let conversation = meeting
             || matches!(&self.modal, Modal::Operations(page) if page.transcript.as_deref() == Some(id.as_str()))
             || matches!(&self.modal, Modal::Projects(projects)
             if projects.view == crate::project_views::View::Home
@@ -3888,6 +3897,9 @@ impl App {
             self.sheets = saved_sheets;
         }
         self.restore_view(&id);
+        if meeting && created && crate::meeting::attached(self) {
+            self.focus_draft();
+        }
         if let Some(active) = self
             .composer
             .page
@@ -3997,6 +4009,8 @@ impl App {
         let mut transcript = std::mem::take(&mut self.transcript);
         transcript.park();
         self.views.park(SessionView {
+            verified_family: self.shell_sync.retained_family
+                || shell::family_root(&self.shell_sync.known, &id).is_some(),
             id,
             location,
             epoch: self.epoch.clone(),
@@ -4020,6 +4034,7 @@ impl App {
         self.todos = view.todos;
         self.shells = view.shells;
         self.shell_coverage = view.shell_coverage;
+        self.shell_sync.retained_family = view.verified_family;
         self.subagents = view.subagents;
     }
 
@@ -4380,6 +4395,7 @@ impl App {
                     (false, false) => shell::Coverage::Complete,
                 };
                 self.shells = listing.shells;
+                self.reconcile_task_controls();
                 if matches!(self.modal, Modal::Shells(_)) {
                     self.shell_notice.clear();
                 }
@@ -4435,6 +4451,7 @@ impl App {
     fn disconnected(&mut self, reason: &str) {
         self.landscape.pause(self);
         retirement::disconnect(self);
+        task_control::disconnect(self);
         self.inspection = None;
         self.shell_sync.invalidate();
         self.pictures.disconnected();
@@ -5350,7 +5367,7 @@ impl App {
     fn message_menu_key(&mut self, key: &Key, size: (usize, usize)) -> Option<Action> {
         let Some(placed) = crate::message_menu::place(self, size) else {
             self.close_message_menu();
-            return None;
+            return Some(Action::None);
         };
         let last = placed.items.len() - 1;
         let select = |app: &mut Self, index: usize| {
@@ -5379,10 +5396,13 @@ impl App {
                 let (_, item) = placed.item_at(*row, *col)?;
                 Some(self.message_menu_run(item))
             }
-            Key::MouseMove { .. } | Key::Focus(_) | Key::ThemeMode(_) => None,
+            Key::Focus(_) | Key::ThemeMode(_) | Key::Reply(_) => None,
+            Key::MouseMove { .. } | Key::MouseDrag { .. } | Key::Wheel { .. } | Key::Repeat(_) => {
+                Some(Action::None)
+            }
             _ => {
                 self.close_message_menu();
-                None
+                Some(Action::None)
             }
         }
     }
@@ -6369,6 +6389,10 @@ impl App {
                                     Action::None
                                 }
                                 crate::rail::Target::Child(id) => Action::Switch(id),
+                                crate::rail::Target::Task(..)
+                                | crate::rail::Target::Inspect(..)
+                                | crate::rail::Target::TaskGroup(_)
+                                | crate::rail::Target::Finished => Action::None,
                                 crate::rail::Target::TaskPage { older } => {
                                     crate::composer::rail_task_page(self, older)
                                         .map_or(Action::None, Action::Composer)
@@ -9943,6 +9967,15 @@ impl App {
                 Action::None
             }
             Intent::Panel(panel) => self.panel(panel, size),
+            Intent::Team(filter, target) => self.open_team(filter, target),
+            Intent::TaskGroup(shells) => {
+                if shells {
+                    self.rail.fold_shells = !self.rail.fold_shells;
+                } else {
+                    self.rail.fold_agents = !self.rail.fold_agents;
+                }
+                Action::None
+            }
             Intent::Sheet(Sheet::Gate(id)) if !self.sheets.classic => {
                 let Some(request) = self
                     .live_decisions()
@@ -11619,6 +11652,13 @@ impl App {
             crate::interaction::voice::cancel(self);
             self.switcher = crate::switcher::State::default();
             self.reset_discovery();
+            self.team_actions = task_control::State::default();
+            self.composer.forget_tasks();
+            for (composer, _) in self.saved_composers.values_mut() {
+                composer.forget_tasks();
+            }
+            self.saved_previews.clear();
+            self.subagents = 0;
             crate::meeting::reset(self);
             self.voice.reset();
             self.retire_location_forms();
@@ -12402,6 +12442,24 @@ fn content_deadline(app: &App, size: (usize, usize), now: Instant) -> Option<Ins
         next = Some(next.map_or(at, |other| at.min(other)));
     };
     let step = crate::ink::STEP_MS;
+    let team_open = app.team_open();
+    let visible = if team_open {
+        app.team_moving()
+    } else {
+        crate::intro::exposed(app) && (app.rail.running_visible.get() || crate::live::moving(app))
+    };
+    if let Some(delta) = app.landscape.team_tick(app, visible) {
+        schedule(delta);
+    }
+    if team_open {
+        if app.team_entering() {
+            schedule(40);
+        }
+        if crate::rail::side::has_running_work(app) {
+            schedule(1000 - time % 1000);
+        }
+        return next;
+    }
     if let Some(age) = app.reconnect_overlay_age(now) {
         if app.settings.animations() {
             schedule(step - age.as_millis() as u64 % step);
@@ -12481,9 +12539,7 @@ fn content_deadline(app: &App, size: (usize, usize), now: Instant) -> Option<Ins
     }
     if app.transcript.running
         || (matches!(app.modal, Modal::None)
-            && (app.sheets.view != crate::sheet::View::Focus
-                || (app.rail.tab == crate::rail::Tab::Running
-                    && view::activity_columns(app, size).is_some()))
+            && (app.sheets.view != crate::sheet::View::Focus || app.rail.running_visible.get())
             && crate::rail::side::has_running_work(app))
         || matches!(app.modal, Modal::ShellOutput { .. } | Modal::Shells(_))
         || crate::composer::visible(app).is_some()
@@ -14387,6 +14443,7 @@ fn shell_notice(app: &mut App, notice: &Value) -> bool {
                 return false;
             };
             app.shell_sync.ended(&mut app.shells, id, status, at);
+            app.reconcile_task_controls();
         }
         "shell.deleted" if family || shown => app.shell_sync.deleted(&mut app.shells, id),
         _ => return false,
@@ -14420,11 +14477,17 @@ fn index_record(app: &mut App, state: &mut LiveState, raw: Value) -> Result<bool
     if notice_kind.as_deref() == Some("INDEX_NOTICE_TASK")
         && let Some(parent) = wire::field(&event["data"], "parentID")
         && crate::composer::parent(app).as_deref() == Some(parent)
-        && wire::field(&event["data"]["change"], "type")
-            .is_some_and(|name| name.starts_with("question_"))
+        && let Some(change) = wire::field(&event["data"]["change"], "type")
     {
-        state.pace.next[Paced::BackgroundTasks as usize] = None;
-        if app.id.as_deref() == Some(parent)
+        let question = change.starts_with("question_");
+        if question
+            || (event["durable"]["seq"].is_u64()
+                && !matches!(change, "progressed" | "backgrounded"))
+        {
+            state.pace.next[Paced::BackgroundTasks as usize] = None;
+        }
+        if question
+            && app.id.as_deref() == Some(parent)
             && let Some((_, read)) = state
                 .decision_reads
                 .iter_mut()
@@ -14595,6 +14658,7 @@ fn read_tasks(
 ) {
     let background = app.composer.dirty
         && app.composer.tab.is_none()
+        && !app.team_open()
         && !crate::composer::worker(app)
         && !app.rail.expanded.contains(&crate::rail::Section::Subagents)
         && !matches!(
@@ -14633,6 +14697,7 @@ fn read_shells(
 ) {
     if (!defer_background
         || matches!(app.modal, Modal::Shells(_) | Modal::ShellOutput { .. })
+        || app.team_open()
         || crate::composer::visible(app) == Some(crate::composer::Tab::Shell))
         && let Some((id, generation)) = app.due_shells(now)
     {
@@ -16039,10 +16104,11 @@ async fn connected(
                                 jobs.spawn_blocking(move || Reply::MeetingExport(id,crate::export::save_meeting(kind,&text)));
                             }
                             Action::ClipboardText=>{
+                                let editor=app.team_paste_token();
                                 jobs.spawn(async move {
                                     let result = compio::runtime::spawn_blocking(crate::clipboard::read_text)
                                         .await.map_err(io::Error::from).and_then(|result|result);
-                                    Reply::ClipboardText(result)
+                                    Reply::ClipboardText(editor,result)
                                 });
                             }
                             Action::Clipboard=>{
@@ -16147,6 +16213,10 @@ async fn connected(
                                     app.busy=Some(mutation.clone());
                                 }
                                 write(&mut jobs,client,state.session_gen,mutation,call);
+                            }
+                            Action::TeamTask(request)=>{
+                                let client=client.clone();
+                                jobs.spawn(async move {Reply::TeamTask(Box::new(task_control::perform(&client,*request).await))});
                             }
                             Action::Retire(request)=>{
                                 let client=client.clone();
@@ -16302,7 +16372,8 @@ async fn connected(
                             write(&mut jobs,client,state.session_gen,Mutation::Admitted,call);
                         }
                     }
-                    Reply::ClipboardText(result)=>{
+                    Reply::ClipboardText(editor,result)=>{
+                        if app.team_paste_token()!=editor || editor.is_none() && app.team_open(){continue;}
                         match result {
                             Ok(Some(text)) if !text.is_empty() => {
                                 let dimensions=terminal.size()?;
@@ -16835,6 +16906,7 @@ async fn connected(
                     Reply::Integrations(location_gen,result)=>if location_gen==state.location_gen && let Some(requests)=app.integrations(result) {
                         service_jobs(&mut jobs,client,&app.location,requests);
                     },
+                    Reply::TeamTask(reply)=>task_control::settle(app,*reply),
                     Reply::Retired(reply)=>{
                         if retirement::settle(app,reply){refresh_switcher(&mut state,&mut jobs,client,app,true);}
                     },
@@ -17546,6 +17618,8 @@ mod context_page_tests;
 mod decision_history_tests;
 #[cfg(test)]
 mod sheet_tests;
+#[cfg(test)]
+mod team_tests;
 #[cfg(test)]
 mod terminal_matrix;
 #[cfg(test)]
@@ -21474,6 +21548,58 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
     }
 
     #[test]
+    fn message_menu_keeps_pointer_and_keys_above_the_chat() {
+        let size = (110, 50);
+        let mut app = transcript_app(
+            "ses_menu",
+            vec![
+                json!({"id":"msg_one","type":"user","text":"Leave this draft untouched","time":{"created":1}}),
+            ],
+        );
+        for key in [
+            Key::Char('i'),
+            Key::Paste("not the draft".into()),
+            Key::Function(2, false),
+        ] {
+            assert!(matches!(
+                app.edit(Key::Function(10, true), size),
+                Action::None
+            ));
+            assert!(app.message_menu.is_some());
+            assert!(matches!(app.edit(key, size), Action::None));
+            assert!(!app.finder_open());
+            assert!(!app.editing_draft());
+            assert!(app.draft.text().is_empty());
+            assert!(!app.has_unsent_submissions());
+            if app.message_menu.is_some() {
+                app.edit(Key::Escape, size);
+            }
+        }
+        let hit = view::hotspots(&app, size)
+            .into_iter()
+            .find(|s| s.intent == crate::atelier::Intent::Compose)
+            .unwrap();
+        let row = hit.row;
+        let col = hit.cols.start;
+        for _ in 0..2 {
+            app.edit(Key::Function(10, true), size);
+            assert!(app.message_menu.is_some());
+            assert!(matches!(
+                app.edit(Key::MouseDown { row, col }, size),
+                Action::None
+            ));
+            assert!(app.message_menu.is_some());
+            assert!(matches!(
+                app.edit(Key::Click { row, col }, size),
+                Action::None
+            ));
+            assert!(
+                !app.editing_draft() && app.message_menu.is_none() && app.draft.text().is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn message_menu_opens_from_keyboard_and_right_click_with_context_actions() {
         use crate::graphics::decode::tests::{png_bytes, solid};
         let size = (110, 50);
@@ -21528,13 +21654,7 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
             app.notice,
             "Message actions: Copy (1 of 5) · ↑↓ choose · Enter run · Esc close"
         );
-        let header = |app: &App| {
-            let lines = view::frame(app, size).lines;
-            lines[lines.len() - 2..]
-                .iter()
-                .map(|line| line.text.clone())
-                .collect::<String>()
-        };
+        let header = |app: &App| view::frame(app, size).lines[1].text.clone();
         assert!(header(&app).contains("Message actions: Copy (1 of 5)"));
         app.edit(Key::Down, size);
         assert!(
@@ -31463,6 +31583,49 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
     }
 
     #[compio::test]
+    async fn durable_task_transitions_refresh_the_closed_roster_before_its_next_background_slot() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = family_view("ses_root", None);
+        app.rail.hidden = true;
+        app.rail.tab = crate::rail::Tab::Changes;
+        app.rail.expanded.clear();
+        let mut state = LiveState::initial(&app);
+        let mut jobs = JoinSet::new();
+        let start = Instant::now();
+        for (i, (child, change, version, finished)) in [
+            ("ses_worker", "launched", 1, false),
+            ("ses_worker", "started", 1, false),
+            ("ses_worker", "paused", 2, false),
+            ("ses_worker", "unpaused", 2, false),
+            ("ses_worker", "cancel_requested", 1, false),
+            ("ses_worker", "cancelled", 1, true),
+            ("ses_worker", "started", 1, false),
+            ("ses_worker", "failed", 1, true),
+            ("ses_second", "completed", 1, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let now = start + Duration::from_secs(i as u64);
+            let notice = json!({"kind":"INDEX_NOTICE_TASK", "event_type":format!("session.task.updated.{version}"),
+                "session_id": child, "parent_id":"ses_root", "root_session_id":"ses_root",
+                "durable_seq":i+1, "detail":change,"task_completed":finished});
+            index_record(&mut app, &mut state, notice.clone()).unwrap();
+            index_record(&mut app, &mut state, notice).unwrap();
+            read_tasks(&mut app, &mut state, &mut jobs, &client, now);
+            assert!(!jobs.is_empty(), "{change} was held behind background work");
+            let (op, request) = peer.answer(read_reply("session.subagent.list")).await;
+            assert_eq!(op, "session.subagent.list");
+            assert_eq!(request["params"]["parentID"], "ses_root");
+            settle_reads(&mut app, &mut state, &mut jobs, now).await;
+            assert!(app.composer.tasks_ready());
+            read_tasks(&mut app, &mut state, &mut jobs, &client, now);
+            assert!(jobs.is_empty());
+        }
+        client.shutdown().await.unwrap();
+    }
+
+    #[compio::test]
     async fn quiet_task_bursts_keep_a_trailing_read_and_never_hide_a_question_or_open_picker() {
         let (client, mut peer) = crate::testing::peer().await;
         let mut app = family_view("ses_root", None);
@@ -31923,7 +32086,7 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
 
     #[test]
     fn a_partial_command_list_never_shows_an_exact_count() {
-        let mut app = crate::browse::sample();
+        let mut app = family_view("ses_root", None);
         let shell = |id: &str, status: &str| shell::Shell {
             id: id.into(),
             owner: "ses_root".into(),
@@ -31959,7 +32122,7 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
             true,
         );
         assert_eq!(shown(&app), "2+");
-        assert!(shows(&app, "shells 2+") || shows(&app, "Shells 2+"));
+        assert!(shows(&app, "2+ shells"));
         app.transcript.running = true;
         assert!(shows(&app, "2+ shells"));
         assert!(!shows(&app, "SHELLS 2+"));
@@ -31984,7 +32147,7 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
         app.shells.clear();
         read(&mut app, vec![shell("sh_c", "exited")], true);
         assert_eq!(shown(&app), "not reported");
-        assert!(shows(&app, "shells not reported") || shows(&app, "Shells not reported"));
+        assert!(shows(&app, "? shells"));
         read(&mut app, Vec::new(), true);
         assert_eq!(shown(&app), "not reported");
         app.shell_sync.ask();
@@ -32030,35 +32193,30 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
             app
         };
         for (name, mut app, footer, title) in [
-            ("complete none", read(0, false, false), None, "Shells"),
+            ("complete none", read(0, false, false), "0 shells", "Shells"),
             (
                 "older commands left out",
                 read(0, true, false),
-                None,
+                "0 shells",
                 "Shells · older commands not shown",
             ),
             (
                 "partial none",
                 read(0, true, true),
-                Some("shells not reported"),
+                "? shells",
                 "Shells · list is partial",
             ),
             (
                 "partial fifty",
                 read(50, true, true),
-                Some("shells 50+"),
+                "50+ shells",
                 "Shells · list is partial",
             ),
-            (
-                "never read",
-                failed,
-                Some("shells not reported"),
-                "Shells · not reported",
-            ),
+            ("never read", failed, "? shells", "Shells · not reported"),
             (
                 "fifty with older left out",
                 read(50, true, false),
-                Some("shells 50 "),
+                "50 shells",
                 "Shells · older commands not shown",
             ),
         ] {
@@ -32071,13 +32229,11 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
                     .join("\n")
             };
             let shown = text(&app);
-            match footer {
-                Some(item) => assert!(shown.contains(item), "{name}: {shown}"),
-                None => assert!(
-                    !shown.contains("shells 0") && !shown.contains("shells not reported"),
-                    "{name}: {shown}"
-                ),
-            }
+            assert!(
+                shown.lines().nth(27).unwrap().contains(footer),
+                "{name}: {shown}"
+            );
+            assert!(!shown.lines().nth(19).unwrap().contains("shell"));
             app.modal = Modal::Shells(0);
             let list = text(&app);
             assert!(list.contains(title), "{name}: {list}");
@@ -32134,7 +32290,14 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
                 .map(|line| line.text.to_lowercase())
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert!(header.contains(&format!("shells {shown}")), "{header}");
+            assert!(
+                header
+                    .lines()
+                    .nth(27)
+                    .unwrap()
+                    .contains(&format!("{shown} shells")),
+                "{header}"
+            );
             assert_eq!(header.contains("50+"), shown == "50+", "{header}");
             app.modal = Modal::Shells(0);
             assert!(
@@ -32539,27 +32702,42 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
         let event = |kind: &str| json!({"type": kind, "sourceEpoch": "epoch_a", "data": {"id": "sh_1", "status": "exited"}});
         let chip = |app: &App, width: usize| {
             let frame = crate::view::frame(app, (width, 30));
-            let line = &frame.lines[19].text;
-            assert!(!frame.lines[27].text.contains("shell"));
+            let work = &frame.lines[19].text;
+            let line = &frame.lines[27].text;
+            assert!(!work.contains("shell"));
             let words = line.split_whitespace().collect::<Vec<_>>();
-            let value = words.windows(2).find_map(|pair| {
-                matches!(pair[1], "shell" | "shells").then(|| pair[0].parse::<usize>().unwrap())
-            });
-            if value.is_some() {
-                assert_eq!(line.trim(), "● Background · 1 shell");
-                let col = crate::terminal::cell_width(line.split_once("Background").unwrap().0);
+            let count = words
+                .windows(2)
+                .find_map(|pair| matches!(pair[1], "shell" | "shells").then_some(pair[0]))
+                .expect("shell count or unknown");
+            let col =
+                crate::terminal::cell_width(line.split_once(&format!("{count} shell")).unwrap().0);
+            assert_eq!(
+                crate::atelier::at(&app.page_spots.borrow(), 27, col),
+                Some(&crate::atelier::Intent::Team(
+                    crate::team::Filter::Shells,
+                    None
+                ))
+            );
+            if count == "1" {
+                assert_eq!(work.trim(), "● Background");
+                let col = crate::terminal::cell_width(work.split_once("Background").unwrap().0);
                 assert_eq!(
                     crate::atelier::at(&app.page_spots.borrow(), 19, col),
                     Some(&crate::atelier::Intent::Destination("team"))
                 );
-                assert!(!line.contains("Interrupt"));
+                assert!(!work.contains("Interrupt"));
             } else {
-                assert!(line.trim().is_empty(), "stale work: {line}");
+                assert!(work.trim().is_empty(), "stale work: {work}");
             }
-            value
+            count.to_owned()
         };
         let shows = |app: &App, count: usize| {
-            let expected = (count > 0).then_some(count);
+            let expected = if app.shell_coverage == shell::Coverage::Unread {
+                "?".to_owned()
+            } else {
+                count.to_string()
+            };
             chip(app, 120) == expected && chip(app, 90) == expected
         };
         sync(&mut app);
@@ -32692,10 +32870,10 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
             ))
         };
         let footer = |app: &App| {
-            crate::view::frame(app, size)
-                .lines
-                .iter()
-                .any(|line| line.text.contains(&format!("subagents {}", app.subagents)))
+            crate::view::frame(app, size).lines.iter().any(|line| {
+                line.text
+                    .contains(&crate::sheet_view::plural(app.subagents, "subagent"))
+            })
         };
         let rail = |app: &App| {
             crate::rail::render(app, 50, 50.0, 60)
@@ -34260,7 +34438,16 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
         let mut app = family_view("ses_lead", None);
         let mut state = LiveState::initial(&app);
         let size = (168, 48);
-        app.subagents = 1;
+        let mut tasks = crate::composer::Page::listing(
+            "ses_lead",
+            vec![
+                json!({"sessionID":"ses_worker","parentID":"ses_lead","state":"running","run":2,"revision":1}),
+            ],
+        );
+        tasks.summary = json!({"total":1,"active":1,"running":1,"waiting":0,"paused":0,"failed":0});
+        app.composer.page = Some(tasks);
+        app.subagents = crate::composer::active_agents(&app);
+        assert_eq!(app.subagents, 1);
         app.run(Command::Running);
         let Modal::Operations(page) = &mut app.modal else {
             panic!("missing Running page");
@@ -34310,7 +34497,7 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
         let before = swarm_lines(&app, size).join("\n");
         for text in [
             "Subagents   Matching: 1 agent · 1 active",
-            "subagents 1",
+            "1 subagent",
             "Agent detail",
             "Review handler 09",
             "Run 2 · ses_worker",
@@ -34344,7 +34531,7 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
         else {
             panic!("the lead needs a fresh count");
         };
-        let summary = json!({"data":[{"sessionID":"ses_worker","state":"completed","run":2}],"summary":{"active":0}});
+        let summary = json!({"data":[{"sessionID":"ses_worker","parentID":"ses_lead","state":"completed","run":2,"revision":2}],"summary":{"total":1,"active":0,"running":0,"waiting":0,"paused":0,"failed":0}});
         crate::composer::apply(
             &mut app,
             crate::composer::Outcome::Tasks(
@@ -34379,7 +34566,8 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
             "{after}"
         );
         assert_eq!(app.subagents, 0);
-        assert!(!after.contains("subagents 1"), "{after}");
+        assert!(!after.contains("1 subagent"), "{after}");
+        assert!(after.contains("0 subagents"), "{after}");
         assert!(after.contains("Team & shells"), "{after}");
         assert!(!after.contains("● running"), "{after}");
         app.edit(Key::Escape, size);
@@ -34727,7 +34915,14 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
             pending: vec![],
             running: false,
         });
-        app.subagents = 2;
+        let mut listing=crate::composer::Page::listing("ses_main",["ses_one","ses_two"].map(|id|json!({"sessionID":id,"parentID":"ses_main","state":"running","run":1,"revision":1})).into());
+        listing.summary =
+            json!({"total":2,"active":2,"running":2,"waiting":0,"paused":0,"failed":0});
+        app.composer.page = Some(listing);
+        app.composer.dirty = false;
+        app.subagents = crate::composer::active_agents(&app);
+        assert_eq!(app.subagents, 2);
+        app.shell_coverage = shell::Coverage::Complete;
         app.shells = vec![shell::Shell {
             id: "sh_main".into(),
             owner: "ses_main".into(),
@@ -34739,13 +34934,20 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
         app.todos = vec![json!({"content": "Ship the fix", "status": "in_progress"})];
         let main = footer(&app);
         assert!(main.contains("Approve for me"), "{main}");
-        assert!(main.contains("subagents 2"), "{main}");
-        assert!(main.contains("shells 1"), "{main}");
+        assert!(
+            main.lines().nth(47).unwrap().contains("2 subagents"),
+            "{main}"
+        );
+        assert!(main.lines().nth(47).unwrap().contains("1 shell"), "{main}");
 
         app.switch("ses_child".into());
         let child = footer(&app);
         assert!(child.contains("Loading session…"), "{child}");
         assert!(!child.contains("Hello from main"), "{child}");
+        assert!(
+            !child.contains("2 subagents") && !child.contains("1 shell"),
+            "{child}"
+        );
         app.establish_snapshot(
             snapshot("ses_child", "Child session", &["Hello from child"], 2),
             "epoch_live",
@@ -34759,8 +34961,14 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
         assert!(!returned.contains("Hello from child"), "{returned}");
         assert!(returned.contains("Approve for me"), "{returned}");
         assert!(!returned.contains("Unknown"), "{returned}");
-        assert!(returned.contains("subagents 2"), "{returned}");
-        assert!(returned.contains("shells 1"), "{returned}");
+        assert!(
+            returned.lines().nth(47).unwrap().contains("2 subagents"),
+            "{returned}"
+        );
+        assert!(
+            returned.lines().nth(47).unwrap().contains("1 shell"),
+            "{returned}"
+        );
         assert!(!returned.contains("Synchronizing session…"), "{returned}");
         assert!(!returned.contains("Loading session…"), "{returned}");
         assert_eq!(app.todos.len(), 1);
@@ -34785,15 +34993,59 @@ case "$1" in "$TMPDIR"/video-*.mp4) printf '%s\n' "${1##*/}" >> "$TMPDIR/player/
         let synced = footer(&app);
         assert!(synced.contains("Hello from main"), "{synced}");
         assert!(synced.contains("Newer main prompt"), "{synced}");
-        assert!(synced.contains("ready"), "{synced}");
+        assert!(app.fresh && app.can_write());
+        assert!(synced.contains("Refreshing"), "{synced}");
+        let Some(crate::composer::Op::Tasks {
+            parent,
+            top,
+            generation,
+            ..
+        }) = crate::composer::due(&mut app)
+        else {
+            panic!("missing current task refresh")
+        };
+        let current = app.composer.page.as_ref().unwrap();
+        let reply = json!({"data":current.tasks,"summary":current.summary});
+        crate::composer::apply(
+            &mut app,
+            crate::composer::Outcome::Tasks(parent, top, generation, Ok((reply, BTreeMap::new()))),
+        );
+        let ready = footer(&app);
+        assert!(
+            app.composer.tasks_ready() && app.fresh && app.can_write(),
+            "{ready}"
+        );
+        for text in [
+            "Newer main prompt",
+            "2 subagents",
+            "1 shell",
+            "Approve for me",
+        ] {
+            assert!(ready.contains(text), "missing {text}: {ready}");
+        }
+        for text in [
+            "Loading session…",
+            "Refreshing",
+            "Stale",
+            "Offline",
+            "Reconnecting…",
+        ] {
+            assert!(!ready.contains(text), "{text}: {ready}");
+        }
 
         app.disconnected("Connection lost · retaining this view and draft");
         let offline = footer(&app);
         assert!(offline.contains("Reconnecting…"), "{offline}");
         assert!(offline.contains("Newer main prompt"), "{offline}");
         assert!(offline.contains("Approve for me"), "{offline}");
-        assert!(offline.contains("subagents 2"), "{offline}");
-        assert!(offline.contains("shells 1"), "{offline}");
+        assert!(
+            offline.lines().nth(47).unwrap().contains("2 subagents"),
+            "{offline}"
+        );
+        assert!(
+            offline.lines().nth(47).unwrap().contains("1 shell"),
+            "{offline}"
+        );
         app.online = true;
 
         for at in 0..VIEW_CACHE + 1 {

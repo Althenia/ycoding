@@ -126,6 +126,7 @@ impl Component for Surface {
         for (y, line) in frame.lines.iter().enumerate() {
             let mut marked = (!line.images.is_empty()).then(|| vec![false; frame.width]);
             terminal::visit_cells(line, frame.width, |x, style, text| {
+                let style = crate::dialog::shaded(style);
                 if let Some(background) = style.background_color {
                     canvas.set_background_color(x as isize, y as isize, 1, 1, color(background));
                 }

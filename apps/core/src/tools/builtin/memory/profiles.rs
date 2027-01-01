@@ -709,7 +709,15 @@ impl Generation {
         if self.space != model.space_id() || !valid_digest(&self.scope) {
             return false;
         }
-        let Some(path) = model.vector_path(&self.scope) else {
+        self.matches_file(model, model.checkpoint_path(&self.scope))
+    }
+
+    fn matches_staged(&self, model: &Semantic) -> bool {
+        self.matches(model) && self.matches_file(model, model.vector_path(&self.scope))
+    }
+
+    fn matches_file(&self, model: &Semantic, path: Option<PathBuf>) -> bool {
+        let Some(path) = path else {
             return false;
         };
         crate::resources::recall::vectors::VectorCache::persisted_seal(
@@ -793,7 +801,11 @@ impl Preference {
                 .generation
                 .as_ref()
                 .map_or(rollback && staged.model == Model::Bge, |g| {
-                    g.matches(&target)
+                    if rollback {
+                        g.matches(&target)
+                    } else {
+                        g.matches_staged(&target)
+                    }
                 })
             && target
                 .directory()
@@ -1011,7 +1023,7 @@ impl Stage<'_> {
                 .count()
                 != eligible.len()
             || collection(self.state, now)? != all
-            || !generation.matches(self.target)
+            || !generation.matches_staged(self.target)
         {
             return Err(Stale);
         }
@@ -1230,12 +1242,11 @@ impl Memory {
                 {
                     return Err(Denied);
                 }
-                access.file(&status.directory, &vector_path, true)?;
-                access.file(
-                    &status.directory,
-                    &vector_path.with_added_extension("lock"),
-                    true,
-                )?;
+                let checkpoint = candidate.checkpoint_path(&revision).ok_or(Unavailable)?;
+                for file in [vector_path, checkpoint] {
+                    access.file(&status.directory, &file, true)?;
+                    access.file(&status.directory, &file.with_added_extension("lock"), true)?;
+                }
                 access.model(&status.directory, &candidate, false)?;
                 if let Some(pair) = &request.pair {
                     access.model(&status.directory, &active, false)?;
@@ -1256,6 +1267,11 @@ impl Memory {
                         access.file(
                             &status.directory,
                             &model.vector_path(&g.scope).ok_or(Unavailable)?,
+                            false,
+                        )?;
+                        access.file(
+                            &status.directory,
+                            &model.checkpoint_path(&g.scope).ok_or(Unavailable)?,
                             false,
                         )?;
                     }
@@ -1384,6 +1400,109 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_checkpoint_survives_serving_deletion_but_rejects_tampering() {
+        use crate::resources::recall::{
+            error::Error,
+            semantic::{Embedder, embedding_chunks},
+            vectors::VectorCache,
+        };
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        struct FixtureEmbedder;
+        impl Embedder for FixtureEmbedder {
+            fn embed(&mut self, texts: &[String]) -> std::result::Result<Vec<Vec<f32>>, Error> {
+                Ok(vec![vec![1.0; provision::DIMENSIONS]; texts.len()])
+            }
+        }
+
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(crate::platform::identifier("cue-rollback-").unwrap());
+        fs::create_dir(&dir).unwrap();
+        let scratch = Scratch(dir);
+        let root = scratch.0.join("okf");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("cue-recall.md"),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../docs/okf/cue-recall.md"
+            )),
+        )
+        .unwrap();
+        let docs = memory::document_snapshot(&root, memory::Limits::default(), chrono::Utc::now())
+            .unwrap();
+        let keys: Vec<_> = docs
+            .iter()
+            .flat_map(embedding_chunks)
+            .map(|v| v.0)
+            .collect();
+        assert!(keys.len() > 1);
+        let config = Config::new(
+            scratch.0.join("models"),
+            Some(scratch.0.join("recall/vectors.bin")),
+        );
+        let open =
+            || Semantic::with_embedder(config.clone(), Box::new(FixtureEmbedder)).generation(1);
+        let identity = [b"okf\0".as_slice(), root.as_os_str().as_encoded_bytes()].concat();
+        let model = open();
+        let scope = model.scope_revision(&identity);
+        let (projection, chunks) = model.prepare_generation(&scope, &docs, || true).unwrap();
+        let generation = Generation {
+            number: 1,
+            space: model.space_id().to_owned(),
+            scope,
+            projection,
+            chunks,
+        };
+        assert_eq!(chunks as usize, keys.len());
+        assert!(generation.matches(&model));
+        assert!(generation.matches_staged(&model));
+        let live = model.scoped(&identity);
+        assert!(keys.iter().all(|key| live.cache().contains(key)));
+        assert!(live.cache().remove_many(&[keys[0].clone()].into()));
+        live.cache().persist().unwrap();
+        drop(live);
+        drop(model);
+
+        let reopened = open();
+        let serving = reopened.scoped(&identity);
+        assert!(!serving.cache().contains(&keys[0]));
+        assert!(serving.cache().contains(&keys[1]));
+        assert!(!generation.matches_staged(&reopened));
+        assert!(
+            generation.matches(&reopened),
+            "serving deletion invalidated the sealed rollback generation"
+        );
+        let journal = reopened.vector_path(&generation.scope).unwrap();
+        let seal = (generation.projection.clone(), chunks);
+        let dimensions = reopened.profile().dimensions;
+        let checkpoint = fs::read_dir(journal.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path != &journal
+                    && VectorCache::persisted_seal(path.clone(), &generation.scope, dimensions)
+                        .as_ref()
+                        == Some(&seal)
+            })
+            .expect("distinct immutable checkpoint");
+        let mut bytes = fs::read(&checkpoint).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(checkpoint, bytes).unwrap();
+        assert!(!generation.matches(&open()));
+        let serving = open().scoped(&identity);
+        assert!(!serving.cache().contains(&keys[0]));
+        assert!(serving.cache().contains(&keys[1]));
+    }
 
     #[test]
     fn profile_report_cohort_requires_matching_build() {

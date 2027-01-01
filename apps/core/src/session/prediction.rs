@@ -47,13 +47,6 @@ const CANCELLING_EVENTS: &[&str] = &[
     "session.revert.staged",
     "session.revert.committed",
 ];
-const ACTIVE_TASKS: [&str; 5] = [
-    "starting",
-    "running",
-    "waiting",
-    "supervising",
-    "cancelling",
-];
 const MAX_TRACKED: usize = 256;
 const HINT_UNITS: usize = 2_000;
 const OUTPUT_UNITS: usize = 400;
@@ -771,7 +764,7 @@ fn is_project_worker(snapshot: &ycoding_store::Snapshot, id: &session::Id) -> Op
 }
 
 fn has_active_child(snapshot: &ycoding_store::Snapshot, parent: &session::Id) -> Option<bool> {
-    for state in ACTIVE_TASKS {
+    for state in super::completion::ACTIVE_TASKS {
         let prefix = tuple_key(&[
             KeyPart::String(parent.as_lossless()),
             KeyPart::String(&state.into()),

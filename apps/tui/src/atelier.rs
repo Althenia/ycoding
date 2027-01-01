@@ -21,6 +21,8 @@ pub(crate) enum Intent {
     Prediction(String, String),
     Item(String, Vec<Key>),
     Panel(crate::rail::Panel),
+    Team(crate::team::Filter, Option<crate::operations::Target>),
+    TaskGroup(bool),
     Sheet(sheet::Key),
     Scenario(usize, Box<crate::answer::SavedScenario>),
     Document(usize, Box<crate::files::FileRef>),
@@ -613,13 +615,7 @@ fn index(
         }
     }
     let local = !app.remote_runtime();
-    let machine = if !local {
-        "Runtime"
-    } else if cfg!(target_os = "macos") {
-        "This Mac"
-    } else {
-        "This device"
-    };
+    let machine = machine_name(app);
     let scope = if !app.online {
         "Offline"
     } else if local {
@@ -668,6 +664,16 @@ fn repository(app: &App) -> String {
         .and_then(|v| v.to_str())
         .map(terminal::safe)
         .unwrap_or_default()
+}
+
+pub(crate) fn machine_name(app: &App) -> &'static str {
+    if app.remote_runtime() {
+        "Remote runtime"
+    } else if cfg!(target_os = "macos") {
+        "This Mac"
+    } else {
+        "This device"
+    }
 }
 
 pub(crate) fn repo(app: &App) -> String {
@@ -809,6 +815,59 @@ fn header(
             );
         }
     }
+    let report = crate::view::top_status(app, tick);
+    let reviews = crate::composer::review_count(app);
+    if id == "focus"
+        && app.id.is_some()
+        && matches!(app.modal, crate::session::Modal::None)
+        && right >= x + 38
+    {
+        let shortcut = shortcut(app, "chat_team")
+            .map(|key| format!("Team {key}"))
+            .unwrap_or_else(|| "Team".to_owned());
+        let count = terminal::cell_width(&shortcut);
+        let mut show_team = count + 32 <= right - x;
+        if show_team
+            && app.meeting.capture_status() == Some(CONSENT_PENDING)
+            && crate::meeting::attached(app)
+        {
+            let rail = index_width(size);
+            let start = x + if rail > 0 { 4 } else { 0 };
+            let mut limit = right.saturating_sub(count + 4).saturating_sub(2);
+            if reviews > 0 && app.online {
+                let review = format!("Review {reviews}");
+                if limit >= start + review.len() + 6 {
+                    limit = (limit - review.len()).saturating_sub(2);
+                }
+            }
+            let cells = limit.saturating_sub(start + 8);
+            let notice = if report.label == "Connecting…"
+                || (report.label == "Loading session…" && report.color == SUBDUED)
+            {
+                ""
+            } else {
+                report.label.as_str()
+            };
+            let room = if notice.is_empty() {
+                cells
+            } else {
+                cells.saturating_sub(terminal::cell_width(notice) + 5)
+            };
+            show_team = room >= "Private".len();
+        }
+        if show_team {
+            right -= count + 4;
+            action(
+                paper,
+                hits,
+                (right, y, right + count),
+                &shortcut,
+                ACTIVE,
+                true,
+                Intent::Destination("team"),
+            );
+        }
+    }
     let (_, mut title, group) =
         crate::session::workbench::screen(id).unwrap_or(("", "", "Workspace"));
     if matches!(app.modal, crate::session::Modal::Sessions(_)) {
@@ -832,13 +891,11 @@ fn header(
             Intent::Run(Command::WorkspaceIndex),
         ) + 2;
     }
-    let report = crate::view::top_status(app, tick);
     let mut notice = if report.label == "Connecting…" {
         String::new()
     } else {
         report.label
     };
-    let reviews = crate::composer::review_count(app);
     let mut limit = right.saturating_sub(2);
     if reviews > 0 && app.online && app.id.is_some() {
         let text = format!("Review {reviews}");
@@ -1147,6 +1204,57 @@ pub(crate) fn footer(
             Some(Intent::Run(Command::Sandbox)),
         ),
     ));
+    if app.id.is_some() {
+        use crate::team::{Filter, Roster};
+        let roster = Roster::counts(app);
+        for (icon, n, word, fg, filter) in [
+            ("⌘", roster.running_agents, "subagent", INFO, Filter::Agents),
+            (
+                ">_",
+                roster.running_shells,
+                "shell",
+                SUCCESS,
+                Filter::Shells,
+            ),
+            ("◷", roster.waiting, "waiting", WARNING, Filter::Held),
+            ("Ⅱ", roster.paused, "paused", WARNING, Filter::Held),
+        ] {
+            if filter == Filter::Held && matches!(n.as_str(), "0" | "?") {
+                continue;
+            }
+            let plural = if filter != Filter::Held && n != "1" {
+                "s"
+            } else {
+                ""
+            };
+            let label = format!("{icon} {n} {word}{plural}");
+            left.push((
+                2,
+                seg(label, ink(fg, false), Some(Intent::Team(filter, None))),
+            ));
+        }
+        if roster.stale {
+            let status = if !app.online {
+                "Offline"
+            } else if roster.issue.is_some() {
+                "Stale"
+            } else {
+                "Refreshing"
+            };
+            left.push((
+                if width < 48 && app.updates.label().is_some() {
+                    3
+                } else {
+                    1
+                },
+                seg(
+                    status,
+                    ink(WARNING, true),
+                    Some(Intent::Team(Filter::All, None)),
+                ),
+            ));
+        }
+    }
     if app.repair_notice.is_some() {
         left.push((1, seg("Repair Session, not kept", ink(WARNING, true), None)));
     }
@@ -1180,7 +1288,7 @@ pub(crate) fn footer(
     }
     if let Some(label) = app.updates.label() {
         right.push((
-            2,
+            1,
             seg(
                 label,
                 ink(SUCCESS, true),
@@ -1245,6 +1353,16 @@ pub(crate) fn footer(
             agent.text = terminal::trim_cells(&agent.text, 9);
             continue;
         }
+        if let Some((_, count)) = left.iter_mut().rev().find(|(p, item)| {
+            *p == 2
+                && matches!(&item.intent, Some(Intent::Team(..)))
+                && item.text.matches(' ').count() > 1
+        }) {
+            count
+                .text
+                .truncate(count.text.rfind(' ').unwrap_or_default());
+            continue;
+        }
         let Some(max) = left.iter().chain(&right).map(|(p, _)| *p).max() else {
             break;
         };
@@ -1255,7 +1373,13 @@ pub(crate) fn footer(
         if max == 1
             && let Some((_, item)) = left
                 .iter_mut()
-                .find(|(p, item)| *p == 1 && terminal::cell_width(&item.text) > 8)
+                .filter(|(p, item)| *p == 1 && terminal::cell_width(&item.text) > 8)
+                .max_by_key(|(_, item)| {
+                    (
+                        item.text != "Repair Session, not kept",
+                        terminal::cell_width(&item.text),
+                    )
+                })
         {
             let room = terminal::cell_width(&item.text)
                 .saturating_sub(used - width)
@@ -1295,31 +1419,17 @@ pub(crate) fn footer(
 
 /// A line with `text` written over its cells from column `at`.
 pub(crate) fn overlay(line: &Line, width: usize, at: usize, text: &str, ink: ContentStyle) -> Line {
-    let mut cells = terminal::cells(line, width);
-    let mut column = at;
+    let mut end = at;
     for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
-        let cells_wide = terminal::cell_width(grapheme);
-        if column + cells_wide > cells.len() {
+        let len = terminal::cell_width(grapheme);
+        if len > width.saturating_sub(end) {
             break;
         }
-        cells[column] = (ink, grapheme.to_owned());
-        for rest in 1..cells_wide {
-            cells[column + rest] = (ink, String::new());
-        }
-        column += cells_wide.max(1);
+        end += len;
     }
-    let mut spans: Vec<(ContentStyle, String)> = Vec::new();
-    for (style, text) in cells.into_iter().filter(|(_, text)| !text.is_empty()) {
-        match spans.last_mut() {
-            Some((last, value)) if *last == style => value.push_str(&text),
-            _ => spans.push((style, text)),
-        }
-    }
-    Line {
-        text: spans.iter().map(|(_, text)| text.as_str()).collect(),
-        spans,
-        ..line.clone()
-    }
+    let mut top = Line::new("", line.ink);
+    top.spans.push((ink, text.to_owned()));
+    crate::dialog::replace_row(line, width, at..end, &top, None)
 }
 
 /// The half-block edge of a card `cells` wide: `▄` above it or `▀` below it, with quarter-block
@@ -1691,6 +1801,119 @@ impl ComposerBox {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn overlay_edges_text_repairs_both_crossings_and_preserves_blank_padding() {
+        use crate::{style::Attribute, terminal::Ink, testing};
+
+        let outside = style(WARNING, CHROME, true);
+        let painted = style(INFO, SHEET, true);
+        let clean = ContentStyle {
+            background_color: Some(CHROME),
+            ..Default::default()
+        };
+        let mut expected = Line::new("ab  ก้界  x xyz", Ink::Normal);
+        expected.spans = vec![
+            (outside, "ab".into()),
+            (clean, " ".into()),
+            (painted, " ก้界  x".into()),
+            (clean, " ".into()),
+            (outside, "xyz".into()),
+        ];
+        let mut lines = vec![expected];
+        for (middle, tone) in [("界abcde🪷", ERROR), ("🪷12345界", SUCCESS)] {
+            let mut under = style(tone, CHROME, true);
+            under.attributes.set(Attribute::Reverse);
+            let mut base = Line::new(format!("ab{middle}xyz"), Ink::Normal);
+            base.spans = vec![
+                (outside, "ab".into()),
+                (under, middle.into()),
+                (outside, "xyz".into()),
+            ];
+            let cells = terminal::cells(&base, 14);
+            assert!(cells[3].1.is_empty() && cells[10].1.is_empty());
+            lines.push(overlay(&base, 14, 3, " ก้界  x", painted));
+        }
+        let frame = Frame {
+            width: 14,
+            lines,
+            cursor: None,
+        };
+        let grid = testing::grid(&frame);
+        for y in 1..=2 {
+            assert_eq!(grid.rows()[y], "ab  ก้界  x xyz");
+            assert_eq!(grid.row(y), grid.row(0));
+            assert_eq!(
+                terminal::cells(&frame.lines[y], 14),
+                terminal::cells(&frame.lines[0], 14)
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_edges_text_masks_only_replaced_link_image_and_copy_positions() {
+        use crate::terminal::{Ink, LinkSpan};
+
+        let mut line = Line::new("@b界ab@de🪷@yz", Ink::Normal);
+        line.links = vec![
+            LinkSpan {
+                cols: 0..12,
+                url: "https://example.org/span".into(),
+            },
+            LinkSpan {
+                cols: 12..14,
+                url: "https://example.org/tail".into(),
+            },
+        ];
+        line.skill_dollars = vec![0, 6, 11];
+        let mut frame = Frame {
+            width: 14,
+            lines: vec![line],
+            cursor: None,
+        };
+        crate::image_view::brand_mark(&mut frame, 0, true);
+        let base = &mut frame.lines[0];
+        let covered = (*base.mark.unwrap()).clone();
+        let mut visible = covered.clone();
+        visible.col = 12;
+        visible.cols = 2;
+        base.images = vec![covered, visible.clone()];
+        let shown = overlay(base, 14, 3, " Tools ", style(TEXT, SHEET, true));
+        for col in 0..14 {
+            let link = if (2..11).contains(&col) {
+                None
+            } else {
+                base.link_at(col)
+            };
+            assert_eq!(shown.link_at(col), link, "link at {col}");
+        }
+        assert_eq!(shown.skill_dollars, [0, 11]);
+        assert!(shown.mark.is_none());
+        assert_eq!(shown.images, [visible]);
+    }
+
+    #[test]
+    fn overlay_edges_text_hides_an_obscured_action_but_clipping_cannot_hide_a_visible_one() {
+        use crate::terminal::{Hit, Ink, LinkSpan};
+
+        let mut base = Line::new("abcdefgh", Ink::Normal).action(Hit::Change {
+            message: "msg_under".into(),
+            path: None,
+        });
+        base.links.push(LinkSpan {
+            cols: 6..8,
+            url: "https://example.org/end".into(),
+        });
+        let ink = style(TEXT, SHEET, true);
+        let clipped = overlay(&base, 8, 7, "界", ink);
+        assert_eq!(terminal::cells(&clipped, 8), terminal::cells(&base, 8));
+        assert_eq!(clipped.link_at(7), base.link_at(7));
+        assert_eq!(clipped.hit, base.hit);
+        let covered = overlay(&base, 8, 0, "Sessions", ink);
+        assert_eq!(covered.text, "Sessions");
+        assert!(covered.hit.is_none());
+        assert!(covered.link_at(7).is_none());
+    }
 
     fn app_with_title(title: &str, fresh: bool) -> App {
         let mut app = App::new(

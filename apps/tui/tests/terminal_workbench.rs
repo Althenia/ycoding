@@ -257,7 +257,8 @@ struct Running(Child);
 impl Running {
     fn stop(mut self) {
         drop(self.0.stdin.take());
-        assert!(self.0.wait().unwrap().success());
+        let status = self.0.wait().unwrap();
+        assert!(status.success(), "runtime exited with {status}");
     }
 }
 
@@ -896,6 +897,125 @@ fn connected_finder_resize_and_paste_keep_one_session_and_restore_the_terminal()
 }
 
 #[test]
+fn chat_transcript_uses_full_width_without_moving_the_composer() {
+    let compact = [
+        "Please compare the two bridge routes and check which crossing stays",
+        "open during the winter so the road crew can bring all the trucks back",
+        "before dark.",
+    ];
+    let prompt = compact.join(" ");
+    assert!(prompt.is_ascii());
+    assert_eq!(prompt.len(), 150);
+    let private = Private::new();
+    let (server, origin) = private.runtime();
+    let id = private.create(&origin, TITLE);
+    let selector = format!("sessionID={id}");
+    let read = |op| private.api(&origin, op, &["--param", &selector]);
+    let queued = private.api(
+        &origin,
+        "session.prompt",
+        &[
+            "--param",
+            &selector,
+            "--data",
+            &json!({"text":prompt,"delivery":"queue","resume":false}).to_string(),
+        ],
+    );
+    assert_eq!(queued["data"]["sessionID"], id);
+    let pending = read("session.pending.list");
+    assert_eq!(pending["data"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["data"][0]["id"], queued["data"]["id"]);
+    assert_eq!(pending["data"][0]["data"]["text"], prompt);
+    let before = read("session.snapshot");
+    let mut terminal = private.session(&origin, &id, TITLE);
+    terminal.edit_draft();
+    terminal.show(&format!("\x1b[200~{DRAFT}\x1b[201~"), DRAFT);
+    terminal.until("\x18b", "hide Activity with the index open", |s| {
+        let text = s.contents();
+        text.contains("WORKSPACE") && !text.contains("ACTIVITY") && text.contains("✓ Queued")
+    });
+    for (cols, rows) in [(209, 58), (80, 24), (209, 58)] {
+        let (track, editor, caret, menu, finder) = if cols == 209 {
+            (43..205, 71..176, (50, 93), 190, "F2  All screens")
+        } else {
+            (2..78, 2..78, (16, 24), 70, "F2  Menu")
+        };
+        terminal.resize(cols, rows);
+        terminal.until("", "Chat at the requested size", |s| {
+            let width = finder.len().try_into().unwrap();
+            header(s, TITLE) && s.rows(menu, width).nth(1).unwrap() == finder
+        });
+        let screen = terminal.parser.screen();
+        let text = screen.contents();
+        assert_eq!(text.contains("WORKSPACE"), cols == 209);
+        assert!(!text.contains("ACTIVITY"));
+        assert_eq!(text.matches("✓ Queued").count(), 1);
+        assert_eq!(text.matches(DRAFT).count(), 1);
+        assert!(!screen.hide_cursor());
+        assert_eq!(screen.cursor_position(), caret);
+        let span = |y, mark: &str| {
+            let cell = |x| screen.cell(y, x).unwrap();
+            let start = (track.start..cols)
+                .find(|&x| cell(x).contents() == mark)
+                .unwrap();
+            let end = (start..cols)
+                .find(|&x| {
+                    !cell(x).is_wide_continuation() && cell(x).bgcolor() != cell(start).bgcolor()
+                })
+                .unwrap_or(cols);
+            start..end
+        };
+        assert_eq!(span(caret.0, "▌"), editor, "composer at {cols}×{rows}");
+        assert_eq!(
+            screen.cell(caret.0, editor.end - 4).unwrap().contents(),
+            "↵"
+        );
+        assert_eq!(
+            screen
+                .rows(editor.start + 6, 16)
+                .nth(caret.0.into())
+                .unwrap(),
+            DRAFT
+        );
+        let y = screen
+            .rows(0, cols)
+            .position(|row| row.contains("Please compare"))
+            .unwrap();
+        assert_eq!(
+            span(y.try_into().unwrap(), "▏"),
+            track,
+            "prompt at {cols}×{rows}"
+        );
+        let lines = screen
+            .rows(track.start + 3, track.end - track.start - 3)
+            .skip(y)
+            .take_while(|row| !row.trim().is_empty())
+            .map(|row| row.trim_end().to_owned())
+            .collect::<Vec<_>>();
+        if cols == 209 {
+            assert_eq!(lines, [prompt.as_str()]);
+        } else {
+            assert_eq!(lines, compact);
+        }
+    }
+    terminal.park_draft(DRAFT);
+    terminal.terminate();
+    assert_eq!(read("session.pending.list"), pending);
+    let after = read("session.snapshot");
+    assert_eq!(after["session"]["id"], id);
+    assert_eq!(after["messages"], before["messages"]);
+    assert_eq!(
+        private.api(&origin, "session.active", &[])["data"],
+        json!({})
+    );
+    let usage = read("session.usage");
+    assert_eq!(usage["data"]["physical"], 0);
+    assert_eq!(usage["data"]["logical"], 0);
+    assert!(private.outputs().is_empty());
+    server.stop();
+}
+
+#[test]
 fn usage_features_match_the_prepared_dashboard_and_keep_the_draft() {
     let private = Private::new();
     let (server, origin) = private.runtime();
@@ -1374,10 +1494,13 @@ fn header(screen: &vt100::Screen, title: &str) -> bool {
     if title == "Team & shells" {
         return text.contains("Team & shells")
             && text.contains("Esc Close")
-            && text.contains("Finished")
-            && text.contains("Running shells");
+            && text.contains("Active ")
+            && text.contains("Finished ")
+            && text.contains("Find a task")
+            && text.contains("Details");
     }
-    if text.contains("Esc Close") && text.contains("Running shells") {
+    if text.contains("Esc Close") && text.contains("Team & shells") && text.contains("Find a task")
+    {
         return false;
     }
     let heading = screen.rows(0, screen.size().1).nth(1).unwrap();
@@ -1572,7 +1695,7 @@ fn atlas(checklist: &Path, output: &Path) {
             }
             if id == "team" {
                 terminal.until(
-                    "\x1b[<0;150;2M\x1b[<0;150;2m\x1b",
+                    "\x1b[<0;150;2M\x1b[<0;150;2m",
                     "dismiss Team without opening the covered finder",
                     |s| header(s, TITLE),
                 );

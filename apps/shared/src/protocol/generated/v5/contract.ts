@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "08f2c771d8b9a7855a702a8685ba34c3f821c9f44e83d6f762319bf7579ff99e"
+export const CONTRACT_DIGEST = "f7891c82859226cf15aa4ebbcf864007beb95e64aac65ab925d360701f3a8981"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -26271,6 +26271,18 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.SessionSubagentRetirement",
       },
+      {
+        tag: 16,
+        name: "runStartedAt",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+        },
+      },
     ],
   },
   "ycoding.v5.SessionSubagentRetirement": {
@@ -26786,6 +26798,30 @@ export const messages = {
           domainObligations: ["packages/schema/src/session-orchestration.ts#SessionOrchestration.Summary"],
         },
       },
+      {
+        tag: 5,
+        name: "paused",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+        },
+      },
+      {
+        tag: 6,
+        name: "failed",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+        },
+      },
     ],
   },
   "ycoding.v5.SessionOrchestration_Page_cursor": {
@@ -27055,6 +27091,127 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.Value",
+      },
+    ],
+  },
+  "ycoding.v5.session_subagent_control_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "parentID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+        },
+      },
+      {
+        tag: 2,
+        name: "childID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+        },
+      },
+      {
+        tag: 3,
+        name: "expectedRun",
+        type: 4,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "1",
+          integerMax: "9007199254740991",
+        },
+      },
+      {
+        tag: 4,
+        name: "expectedRevision",
+        type: 4,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_subagent_control_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "action",
+        type: 14,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.SessionSubagentControlAction",
+      },
+      {
+        tag: 2,
+        name: "text",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 65536,
+        },
+      },
+      {
+        tag: 3,
+        name: "messageID",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_subagent_control_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_subagent_control_Request_params",
+      },
+      {
+        tag: 2,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_subagent_control_Request_payload",
+      },
+    ],
+  },
+  "ycoding.v5.session_subagent_control_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.SessionOrchestration_Task",
       },
     ],
   },
@@ -41268,6 +41425,24 @@ export const messages = {
         target: "ycoding.v5.SessionLogItemValue24_data_changeValue13",
         group: 0,
       },
+      {
+        tag: 15,
+        name: "value_15",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SessionLogItemValue24_data_changeValue15",
+        group: 0,
+      },
+      {
+        tag: 16,
+        name: "value_16",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.SessionLogItemValue24_data_changeValue16",
+        group: 0,
+      },
     ],
   },
   "ycoding.v5.SessionLogItemValue24_data_changeValue1": {
@@ -41432,6 +41607,32 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.SessionLogItemValue24_data_changeValue14_type",
+      },
+    ],
+  },
+  "ycoding.v5.SessionLogItemValue24_data_changeValue15": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "type",
+        type: 14,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.SessionLogItemValue24_data_changeValue15_type",
+      },
+    ],
+  },
+  "ycoding.v5.SessionLogItemValue24_data_changeValue16": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "type",
+        type: 14,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.SessionLogItemValue24_data_changeValue16_type",
       },
     ],
   },
@@ -97471,7 +97672,7 @@ export const enums = {
   "ycoding.v5.session_skills_Result_dataItemValue2_state": [1],
   "ycoding.v5.session_skills_Result_dataItemValue2_inactiveReason": [1, 2, 3],
   "ycoding.v5.EventLog_Synced_type": [1],
-  "ycoding.v5.SessionOrchestration_Task_state": [1, 2, 3, 9, 4, 5, 6, 7, 8],
+  "ycoding.v5.SessionOrchestration_Task_state": [1, 2, 3, 9, 4, 5, 6, 7, 8, 10],
   "ycoding.v5.SessionSubagentMessage_delivery": [1, 2],
   "ycoding.v5.ModelSwitchBlockedError__tag": [1],
   "ycoding.v5.ModelSwitchBlockedError_status": [1],
@@ -97606,6 +97807,8 @@ export const enums = {
   "ycoding.v5.SessionLogItemValue24_data_changeValue2_type": [1],
   "ycoding.v5.SessionLogItemValue24_data_changeValue3_type": [1],
   "ycoding.v5.SessionLogItemValue24_data_changeValue14_type": [1],
+  "ycoding.v5.SessionLogItemValue24_data_changeValue15_type": [1],
+  "ycoding.v5.SessionLogItemValue24_data_changeValue16_type": [1],
   "ycoding.v5.SessionLogItemValue24_data_changeValue4_type": [1],
   "ycoding.v5.SessionLogItemValue24_data_changeValue5_type": [1],
   "ycoding.v5.SessionLogItemValue24_data_changeValue6_type": [1],
@@ -97684,6 +97887,7 @@ export const enums = {
   "ycoding.v5.Interaction_TargetKind": [1, 2, 3, 4],
   "ycoding.v5.CueProfileAction": [1, 2, 3, 4, 5, 6, 7, 8],
   "ycoding.v5.CueProfileScope": [1, 2],
+  "ycoding.v5.SessionSubagentControlAction": [1, 2, 3, 4],
   "ycoding.v5.SessionSubagentRemovalStatus": [1, 2, 3],
   "ycoding.v5.NativeTurnStartStatus": [1],
   "ycoding.v5.SessionLogItemValue88_type": [1],
@@ -97720,7 +97924,7 @@ export const enums = {
   "ycoding.v5.Coordination_PausedReason": [1, 2],
   "ycoding.v5.Coordination_MemberState": [1, 2, 3, 4],
   "ycoding.v5.Coordination_BoardNode_role": [1, 2, 3, 4],
-  "ycoding.v5.Coordination_BoardNode_state": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+  "ycoding.v5.Coordination_BoardNode_state": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
   "ycoding.v5.Coordination_BoardTask_state": [1, 2, 3, 4, 5, 6, 7],
   "ycoding.v5.PublicEvent_models_dev_refreshed_type": [1],
   "ycoding.v5.PublicEvent_integration_updated_type": [1],

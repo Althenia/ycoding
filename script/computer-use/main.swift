@@ -1186,23 +1186,49 @@ private func windowLocalPoint(_ screenPoint: CGPoint, in bounds: CGRect) -> CGPo
     CGPoint(x: screenPoint.x - bounds.minX, y: screenPoint.y - bounds.minY)
 }
 
-struct FocusBaseline {
+final class FocusBaseline: @unchecked Sendable {
     let frontBefore: pid_t
     let activeSpacesBefore: Set<UInt64>
+    private let lock = NSLock()
+    private var interrupted = false
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
 
     init(pid: pid_t?, front: pid_t? = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-         spaces: Set<UInt64> = SpaceMap().current) throws {
+         spaces: Set<UInt64> = SpaceMap().current, workspace: NotificationCenter = NSWorkspace.shared.notificationCenter) throws {
         guard let front, front > 0, front != pid else { throw HelperError.backgroundUnavailable }
         frontBefore = front
         activeSpacesBefore = spaces
+        for (center, name) in [(workspace, NSWorkspace.didActivateApplicationNotification),
+                               (workspace, NSWorkspace.activeSpaceDidChangeNotification),
+                               (NotificationCenter.default, NSApplication.didBecomeActiveNotification),
+                               (NotificationCenter.default, NSWindow.didBecomeKeyNotification)] {
+            let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                guard let self else { return }
+                self.lock.withLock { self.interrupted = true }
+            }
+            observers.append((center, token))
+        }
+    }
+
+    deinit {
+        for (center, token) in observers { center.removeObserver(token) }
     }
 
     func matches(front: pid_t?, spaces: Set<UInt64>) -> Bool {
-        front == frontBefore && spaces == activeSpacesBefore
+        front == frontBefore && spaces == activeSpacesBefore && lock.withLock { !interrupted }
     }
 
     var intact: Bool {
         matches(front: NSWorkspace.shared.frontmostApplication?.processIdentifier, spaces: SpaceMap().current)
+    }
+
+    static func hiddenLaunch() -> NSWorkspace.OpenConfiguration {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.hides = true
+        configuration.addsToRecentItems = false
+        configuration.promptsUserIfNeeded = false
+        return configuration
     }
 }
 
@@ -1635,11 +1661,7 @@ private func handle(_ request: Request) async throws -> Response {
             return success(request.action, "", pid: running.processIdentifier, windows: windowInfos()[running.processIdentifier] ?? [])
         }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { throw HelperError.targetNotFound }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false
-        configuration.addsToRecentItems = false
-        configuration.hides = true
-        configuration.promptsUserIfNeeded = false
+        let configuration = FocusBaseline.hiddenLaunch()
         if debug {
             guard FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework/Electron Framework").path) else {
                 throw HelperError.backgroundUnavailable

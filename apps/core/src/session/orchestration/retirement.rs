@@ -68,7 +68,8 @@ pub struct Target {
 }
 
 pub struct Detail {
-    pub run: u64,
+    pub run: Option<u64>,
+    pub run_started_at: Option<u64>,
     pub protected: Option<&'static str>,
 }
 
@@ -109,7 +110,7 @@ impl Target {
             .ok()
             .filter(|revision| *revision <= MAX_NUMBER)
             .ok_or(StoreError::Rejected("invalid managed child revision"))?;
-        let run = run(snapshot, &task.session_id)?;
+        let (run, _) = current_run(snapshot, &task.session_id)?;
         Ok(Self {
             child_id,
             run,
@@ -118,7 +119,10 @@ impl Target {
     }
 }
 
-fn run(read: &mut impl ReadStore, id: &LosslessString) -> Result<u64, StoreError> {
+pub(super) fn current_run(
+    read: &mut impl ReadStore,
+    id: &LosslessString,
+) -> Result<(u64, Option<u64>), StoreError> {
     let row = read.get::<KvTable>(&key(&projection::run_key(id)))?;
     let value = row.as_ref().map(|row| row.value.value());
     let run = projection::run_number(value);
@@ -127,7 +131,15 @@ fn run(read: &mut impl ReadStore, id: &LosslessString) -> Result<u64, StoreError
     {
         return Err(StoreError::Rejected("invalid managed child run"));
     }
-    Ok(run)
+    let started = row
+        .map(|row| {
+            u64::try_from(row.time_updated)
+                .ok()
+                .filter(|value| *value <= MAX_NUMBER)
+                .ok_or(StoreError::Rejected("invalid managed child start time"))
+        })
+        .transpose()?;
+    Ok((run, started))
 }
 
 struct Command {
@@ -491,7 +503,9 @@ pub(in crate::session) fn protection(
     {
         return Ok(Some("notChild"));
     }
-    if u64::try_from(task.revision).ok() != Some(target.revision) || run(read, id)? != target.run {
+    if u64::try_from(task.revision).ok() != Some(target.revision)
+        || current_run(read, id)?.0 != target.run
+    {
         return Ok(Some("changed"));
     }
     match task.state.as_str() {
@@ -649,15 +663,35 @@ impl Service {
         let parent = parent.clone();
         let targets = tasks
             .iter()
-            .map(|task| (task.session_id.clone(), task.revision.get() as u64))
+            .map(|task| {
+                (
+                    task.session_id.clone(),
+                    task.revision.get() as u64,
+                    task.time.created.get() as u64,
+                )
+            })
             .collect::<Vec<_>>();
         crate::exec::spawn_blocking(move || {
             let mut snapshot = sessions.client.control_snapshot()?;
             let index = sessions.index_snapshot()?;
             targets
                 .into_iter()
-                .map(|(child_id, revision)| {
-                    let run = run(&mut snapshot, child_id.as_lossless())?;
+                .map(|(child_id, revision, created)| {
+                    let (run, start) = current_run(&mut snapshot, child_id.as_lossless())?;
+                    if run > 1
+                        && snapshot
+                            .get::<TaskTable>(&key(child_id.as_lossless()))?
+                            .is_none_or(|row| {
+                                row.revision as u64 != revision
+                                    || row.parent_id != *parent.as_lossless()
+                            })
+                    {
+                        return Ok(Detail {
+                            run: None,
+                            run_started_at: None,
+                            protected: Some("changed"),
+                        });
+                    }
                     let target = Target {
                         child_id,
                         revision,
@@ -676,7 +710,11 @@ impl Service {
                     } else {
                         None
                     };
-                    Ok(Detail { run, protected })
+                    Ok(Detail {
+                        run: Some(run),
+                        run_started_at: Some(start.unwrap_or(created)),
+                        protected,
+                    })
                 })
                 .collect::<Result<Vec<_>, Error>>()
         })

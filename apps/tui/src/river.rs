@@ -368,6 +368,7 @@ fn glyph_ink(status: &str) -> Color {
         "error" | "failed" | "lost" => ERROR,
         "completed" => SUCCESS,
         "waiting" => ERROR,
+        "paused" => crate::chrome::WARNING,
         _ => INFO,
     }
 }
@@ -377,6 +378,7 @@ fn pill(status: &str) -> (&'static str, &'static str) {
         "error" | "failed" | "lost" => ("✗", "failed"),
         "completed" => ("✓", "done"),
         "waiting" => ("!", "waiting"),
+        "paused" => ("Ⅱ", "paused"),
         "cancelled" | "cancelling" => ("◌", "stopped"),
         state if crate::sheet::task_active(state) => ("●", "running"),
         "offline" => ("○", "offline"),
@@ -602,7 +604,9 @@ fn event_color(row: &Row) -> Color {
     use crate::chrome::{BAR, NOTE, TOOL, WARNING};
     match row.status.as_deref() {
         Some("failed" | "error" | "lost" | "timeout" | "memory limit") => ERROR,
-        Some("waiting" | "offline" | "stale" | "unknown" | "cancelled" | "cancelling") => WARNING,
+        Some(
+            "waiting" | "paused" | "offline" | "stale" | "unknown" | "cancelled" | "cancelling",
+        ) => WARNING,
         _ => match row.mark {
             Mark::Prompt | Mark::Now => INFO,
             Mark::Fork | Mark::Merge | Mark::Scenario => NOTE,
@@ -1702,6 +1706,14 @@ mod tests {
     use super::*;
     use crate::terminal::Key;
     use serde_json::{Value, json};
+
+    #[test]
+    fn a_paused_task_is_not_a_running_or_settled_event() {
+        assert_eq!(pill("paused"), ("Ⅱ", "paused"));
+        assert_eq!(glyph_ink("paused"), crate::chrome::WARNING);
+        assert_eq!(pill("waiting"), ("!", "waiting"));
+        assert_eq!(pill("running"), ("●", "running"));
+    }
 
     fn unit(number: usize, outcome: Outcome, span: Option<(u64, u64)>) -> Unit {
         Unit {

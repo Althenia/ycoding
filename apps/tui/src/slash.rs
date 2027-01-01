@@ -319,51 +319,11 @@ fn separator(width: usize) -> Line {
 }
 
 pub(crate) fn splice(base: &Line, width: usize, popup: Line, cols: std::ops::Range<usize>) -> Line {
-    let mut cells = crate::terminal::cells(base, width);
-    if cols.start > 0
-        && cells
-            .get(cols.start)
-            .is_some_and(|(_, text)| text.is_empty())
-    {
-        cells[cols.start - 1].1 = " ".into();
-    }
-    if let Some((_, text)) = cells.get_mut(cols.end)
-        && text.is_empty()
-    {
-        *text = " ".into();
-    }
-    let mut spans = Vec::new();
-    let mut cells = cells.into_iter();
-    spans.extend(cells.by_ref().take(cols.start));
-    spans.extend(popup.spans);
-    for (cell, text) in cells.skip(cols.len()) {
-        match spans.last_mut() {
-            Some((last, value)) if *last == cell => value.push_str(&text),
-            _ => spans.push((cell, text)),
-        }
-    }
-    let mut line = Line::new(
-        spans
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .collect::<String>(),
-        base.ink,
-    );
-    line.spans = spans;
-    line.selectable = match &base.selectable {
-        crate::terminal::SelectionArea::Text(range) => {
-            let end = range.end.min(width);
-            crate::terminal::SelectionArea::Text(range.start.max(cols.end).min(end)..end)
-        }
-        other => other.clone(),
-    };
-    line.skill_dollars = base
-        .skill_dollars
-        .iter()
-        .copied()
-        .filter(|column| !cols.contains(column) && *column < width)
-        .collect();
-    line
+    let mut shown = crate::dialog::replace_row(base, width, cols, &popup, None);
+    shown.hit = None;
+    shown.node = None;
+    shown.copy = crate::terminal::CopyMeta::Normal;
+    shown
 }
 
 pub(crate) fn hidden_text(text: &str) -> bool {
@@ -380,6 +340,58 @@ pub(crate) fn hidden_text(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_edges_slash_clears_styled_crossings_and_only_the_obscured_link_range() {
+        use crate::terminal::{self, Ink, LinkSpan};
+        let mut parent = Line::new("a界123界b", Ink::Normal);
+        let mut ancestor = crate::dialog::style(crate::chrome::ERROR, crate::chrome::BAND, true);
+        ancestor.attributes.set(crate::style::Attribute::Reverse);
+        parent.spans.push((ancestor, parent.text.clone()));
+        parent.links.push(LinkSpan {
+            cols: 0..9,
+            url: "https://example.org/visible".into(),
+        });
+        let mut popup = Line::new(" 好  ", Ink::Normal);
+        popup.spans = terminal::cells(&popup, 5);
+        let shown = splice(&parent, 9, popup, 2..7);
+        assert_eq!(shown.text, "a  好   b");
+        let cells = terminal::cells(&shown, 9);
+        let clean = crate::style::ContentStyle {
+            background_color: ancestor.background_color,
+            ..Default::default()
+        };
+        for x in [1, 7] {
+            let mut col = 0;
+            let raw = shown
+                .spans
+                .iter()
+                .find(|(_, text)| {
+                    col += terminal::cell_width(text);
+                    col > x
+                })
+                .unwrap();
+            assert_eq!(raw.0, clean);
+            assert_eq!(cells[x].1, " ");
+            assert_eq!(
+                cells[x].0,
+                crate::style::ContentStyle {
+                    foreground_color: Some(crate::chrome::TEXT),
+                    ..clean
+                }
+            );
+        }
+        for col in 0..9 {
+            assert_eq!(
+                shown.link_at(col),
+                if col == 0 || col == 8 {
+                    parent.link_at(col)
+                } else {
+                    None
+                }
+            );
+        }
+    }
 
     #[test]
     fn a_compact_command_keeps_its_name_selection_and_editor_edges() {

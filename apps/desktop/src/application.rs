@@ -14945,6 +14945,7 @@ impl Workspace {
             PlannedTarget::Task {
                 root_id,
                 session_id,
+                stopped_at,
                 ..
             } => {
                 let params = json!({"parentID": root_id, "childID": session_id});
@@ -14955,7 +14956,10 @@ impl Workspace {
                     ProjectTaskAction::Restart => (
                         "session.subagent.message",
                         json!({"params": params, "payload": {
-                            "messageID": new_id("msg_").map_err(|error| format!("{session_id}: {error}"))?,
+                            "messageID": crate::workspace::restart_message_id(
+                                session_id,
+                                *stopped_at,
+                            ),
                             "text": crate::workspace::RESTART_TEXT,
                             "delivery": "steer",
                         }}),
@@ -25484,6 +25488,58 @@ mod workspace_page_tests {
         assert_eq!(fact.author, "Live control · Verified");
         assert_eq!(fact.text, "Parallel jobs is 8");
         assert!(!fact.from_user);
+    }
+
+    #[test]
+    fn paused_task_events_refresh_the_owner_on_the_live_and_index_wires() {
+        use ycoding_protocol::domain_json;
+        let wire = |name: &str, value: Value| -> Value {
+            let bytes = domain_json::encode(name, &workspace::to_domain(value), 4096).unwrap();
+            let event =
+                ycoding_client::to_json(domain_json::decode(name, &bytes).unwrap()).unwrap();
+            serde_json::from_str(&ycoding_schema::stringify_json(&event)).unwrap()
+        };
+        let owner = |id: &str| {
+            companion::Snapshot::new(companion::Owner {
+                revision: 2,
+                generation: 1,
+                session: id.into(),
+            })
+        };
+        for change in ["paused", "unpaused"] {
+            let live = wire(
+                "ycoding.v5.PublicEvent",
+                json!({
+                    "type":"session.task.updated", "sourceEpoch":"test", "id":"evt_change", "created":7,
+                    "durable":{"aggregateID":"ses_child", "seq":4, "version":2},
+                    "data":{"sessionID":"ses_child", "change":{"type":change}}
+                }),
+            );
+            let index = wire(
+                "ycoding.v5.IndexNotice",
+                json!({
+                    "kind":"INDEX_NOTICE_TASK", "event_type":"session.task.updated.2",
+                    "session_id":"ses_child", "parent_id":"ses_parent", "root_session_id":"ses_root",
+                    "detail":change, "task_completed":false
+                }),
+            );
+            assert_eq!(live["data"]["change"]["type"], change);
+            assert_eq!(index["detail"], change);
+            for (event, id) in [
+                (&live, "ses_child"),
+                (&index, "ses_child"),
+                (&index, "ses_parent"),
+                (&index, "ses_root"),
+            ] {
+                let reads = invalidation(Some(event), Some(id));
+                assert!(reads.rail && reads.chat && reads.page, "{change} for {id}");
+                assert!(!reads.transcript && !reads.transcript_history);
+                assert!(companion_activity_event(Some(event), &owner(id)));
+                assert!(!companion_activity_event(Some(event), &owner("ses_other")));
+            }
+            let other = invalidation(Some(&index), Some("ses_other"));
+            assert!(other.rail && !other.chat && !other.page);
+        }
     }
 
     #[test]

@@ -139,13 +139,6 @@ fn final_text(messages: &[&Value], span: &Span) -> Option<(usize, usize)> {
     })
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) struct Live {
-    pub started: Option<u64>,
-    pub steps: usize,
-    pub current: String,
-}
-
 fn target(input: &Value) -> Option<String> {
     [
         "filePath",
@@ -218,29 +211,6 @@ pub(crate) fn activity(part: &Value) -> String {
         }
         _ => "Working".into(),
     }
-}
-
-pub(crate) fn live(messages: &[&Value]) -> Option<Live> {
-    let start = messages
-        .iter()
-        .rposition(|message| message["type"] == "user")
-        .unwrap_or(0);
-    let unit = &messages[start..];
-    let first = unit.first()?;
-    let current = unit
-        .iter()
-        .rev()
-        .filter(|message| message["type"] == "assistant")
-        .find_map(|message| message["content"].as_array().and_then(|parts| parts.last()))
-        .map_or_else(|| "Waiting for the model".to_owned(), activity);
-    Some(Live {
-        started: first["time"]["created"].as_u64(),
-        steps: unit
-            .iter()
-            .filter(|message| message["type"] == "assistant")
-            .count(),
-        current,
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -601,19 +571,11 @@ fn event(message: &Value, ordinal: usize, part: &Value, children: &[Child]) -> O
 }
 
 pub(crate) fn task_active(state: &str) -> bool {
-    matches!(
-        state,
-        "running"
-            | "waiting"
-            | "starting"
-            | "queued"
-            | "pending"
-            | "active"
-            | "streaming"
-            | "busy"
-            | "supervising"
-            | "cancelling"
-    )
+    crate::operations::active(state)
+        || matches!(
+            state,
+            "queued" | "pending" | "active" | "streaming" | "busy"
+        )
 }
 
 pub(crate) fn units(input: &Input) -> Vec<Unit> {
@@ -1735,15 +1697,34 @@ mod tests {
                 Value::Null,
             ),
         ];
-        let refs = messages.iter().collect::<Vec<_>>();
+        let current = units(&input(&messages, &[], true));
+        let [unit] = current.as_slice() else {
+            panic!("expected one unit")
+        };
+        assert_eq!(unit.started, Some(1_000));
+        assert_eq!(unit.steps, 1);
         assert_eq!(
-            live(&refs),
-            Some(Live {
-                started: Some(1_000),
-                steps: 1,
-                current: "Editing apps/tui/src/sheet.rs".into(),
-            })
+            unit.activity.as_deref(),
+            Some("Editing apps/tui/src/sheet.rs")
         );
+    }
+
+    #[test]
+    fn a_paused_worker_is_not_terminal_and_does_not_finish_its_lane() {
+        let messages = [user("u1", "Check records", 1000)];
+        let tasks = [
+            json!({"sessionID":"ses_worker","agent":"zeus","description":"Inspect notes","state":"paused","time":{"created":1100,"updated":1200}}),
+        ];
+        let actual = units(&Input {
+            tasks: &tasks,
+            ..input(&messages, &[], false)
+        });
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].children.len(), 1);
+        assert_eq!(actual[0].children[0].state, "paused");
+        assert_eq!(actual[0].children[0].ended, None);
+        assert!(task_active("paused"));
+        assert!(!task_active("completed"));
     }
 
     #[test]

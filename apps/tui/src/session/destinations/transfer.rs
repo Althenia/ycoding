@@ -303,7 +303,7 @@ impl Detail {
                             "\n\nPreview shortened · the complete text is included when you save.",
                         );
                     }
-                    self.inspect = Some(text);
+                    self.inspect = Some(super::Inspection::Detail(text));
                     self.scroll = 0;
                 }
                 return Next::Stay;
@@ -750,4 +750,78 @@ async fn linked(
         bytes.extend(chunk);
     }
     Ok((bytes, current))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{launch::Selection, terminal::Key, testing};
+
+    #[test]
+    fn inspect_text_overlay_is_opaque_and_read_only() {
+        let size = (80, 24);
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_overlay".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch".into();
+        app.transcript.info = json!({"id":"ses_overlay","location":{"directory":"/synthetic"}});
+        app.draft.insert("keep this draft");
+        let mut detail = Detail::new(&app, "share");
+        let mut output = Output::new(Purpose::Review, Format::Preview).unwrap();
+        output.text("行 00\n").unwrap();
+        let ruler = "0123456789\n".repeat(SAMPLE.div_ceil(11));
+        let end = "\n行 35";
+        output
+            .text(&ruler[..SAMPLE - output.bytes - end.len()])
+            .unwrap();
+        output.text(end).unwrap();
+        output.text("\noutside the sample").unwrap();
+        assert_eq!(output.sample.len(), SAMPLE);
+        assert!(output.bytes > output.sample.len());
+        detail.transfer.preview = Some(Preview {
+            format: output.format,
+            bytes: output.bytes,
+            sample: output.sample,
+            messages: output.count,
+            digest: output.hash.finish().as_ref().try_into().unwrap(),
+            revision: None,
+        });
+        let render = |detail: &Detail, app: &App| {
+            testing::grid(&detail.frame(app, size, 0)).rows().join("\n")
+        };
+        assert!(matches!(
+            detail.input(&mut app, Key::Down, size),
+            Next::Stay
+        ));
+        let before = render(&detail, &app);
+        assert!(before.contains("Inspect text") && before.contains("Clipboard"));
+        assert!(matches!(
+            detail.input(&mut app, Key::Enter, size),
+            Next::Stay
+        ));
+        let open = render(&detail, &app);
+        assert!(open.contains("行 00"));
+        assert!(
+            !open.contains("Clipboard") && !open.contains("Save locally"),
+            "{open}"
+        );
+        assert!(matches!(detail.input(&mut app, Key::End, size), Next::Stay));
+        let end = render(&detail, &app);
+        assert!(end.contains("Preview shortened") && end.contains("行 35"));
+        assert!(matches!(detail.input(&mut app, Key::Up, size), Next::Stay));
+        assert_ne!(render(&detail, &app), end);
+        assert!(matches!(
+            detail.input(&mut app, Key::Escape, size),
+            Next::Stay
+        ));
+        assert_eq!(render(&detail, &app), before);
+        assert!(detail.transfer.pending.is_none() && detail.transfer.saved.is_none());
+        assert_eq!(app.draft.text(), "keep this draft");
+    }
 }

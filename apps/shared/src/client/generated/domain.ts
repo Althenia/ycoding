@@ -978,6 +978,7 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "7": "failed",
     "8": "lost",
     "9": "supervising",
+    "10": "paused",
   },
   "ycoding.v5.SessionSubagentMessage_delivery": {
     "1": "steer",
@@ -1451,6 +1452,12 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   "ycoding.v5.SessionLogItemValue24_data_changeValue14_type": {
     "1": "supervising",
   },
+  "ycoding.v5.SessionLogItemValue24_data_changeValue15_type": {
+    "1": "paused",
+  },
+  "ycoding.v5.SessionLogItemValue24_data_changeValue16_type": {
+    "1": "unpaused",
+  },
   "ycoding.v5.SessionLogItemValue24_data_changeValue4_type": {
     "1": "progressed",
   },
@@ -1780,6 +1787,12 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "1": "repository",
     "2": "knowledge",
   },
+  "ycoding.v5.SessionSubagentControlAction": {
+    "1": "pause",
+    "2": "resume",
+    "3": "steer",
+    "4": "retry",
+  },
   "ycoding.v5.SessionSubagentRemovalStatus": {
     "1": "removed",
     "2": "alreadyRemoved",
@@ -1958,6 +1971,7 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "8": "completed",
     "9": "failed",
     "10": "lost",
+    "11": "paused",
   },
   "ycoding.v5.Coordination_BoardTask_state": {
     "1": "queued",

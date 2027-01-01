@@ -1002,7 +1002,7 @@ impl App {
                 self.workbench.pressed = Some(pressed);
                 let selectable = !self.pointer_overlays()
                     && view::chrome_selection_plane(self, size, row, col).is_some();
-                if self.finder_open() || captured && !selectable {
+                if self.finder_open() || self.message_menu.is_some() || captured && !selectable {
                     self.pointer = None;
                     return Some(Action::None);
                 }
@@ -1151,6 +1151,9 @@ impl App {
         {
             return Some(result);
         }
+        if self.message_menu.is_some() {
+            return self.message_menu_key(key, size);
+        }
         if let Key::Repeat(repeat) = key {
             if matches!(
                 repeat.as_ref(),
@@ -1198,7 +1201,6 @@ impl App {
             return Some(self.tool_key(key.clone(), size));
         }
         if self.more_tools.is_some()
-            || self.message_menu.is_some()
             || self.frontend_route().is_some()
             || self.dot_thread.is_some()
             || matches!(
@@ -1244,6 +1246,36 @@ impl App {
             && self.text_selection.is_none()
             && !self.clipboard_pending
         {
+            for name in ["chat_running", "chat_audio", "chat_input"] {
+                if has(name)
+                    && (prefixed || self.keymap.is_custom(name) || !self.keymap.user_bound(key))
+                    && (self.id.is_none()
+                        || self.sheets.view == View::Focus
+                        || prefixed
+                        || self.keymap.is_custom(name)
+                        || matches!(key,Key::Char(c) if c.is_ascii_uppercase()))
+                    && (name != "chat_running" || self.id.is_some())
+                {
+                    self.leader = None;
+                    return Some(match name {
+                        "chat_running" => {
+                            if self.sheets.view != View::Focus {
+                                self.open_focus_sheet();
+                            }
+                            let close = self.rail.tab == crate::rail::Tab::Running
+                                && crate::rail::details(self);
+                            self.rail.changes = Some(!close);
+                            self.rail.tab = crate::rail::Tab::Running;
+                            self.rail.scroll = 0;
+                            self.rail.menu = None;
+                            self.rail.sessions = None;
+                            Action::None
+                        }
+                        "chat_audio" => self.show_destination("setvoice"),
+                        _ => self.open_voice_input(),
+                    });
+                }
+            }
             for (name, command) in [
                 ("workspace_index", Command::WorkspaceIndex),
                 ("landscape_toggle", Command::Landscape),

@@ -48,10 +48,11 @@ const HISTORY: [&str; 12] = [
     TOOL_INVOCATION_SETTLED,
 ];
 const FAILURES: [&str; 2] = [STEP_FAILED, TOOL_FAILED];
-pub(super) const ACTIVE_TASKS: [&str; 5] = [
+pub(super) const ACTIVE_TASKS: [&str; 6] = [
     "starting",
     "running",
     "waiting",
+    "paused",
     "supervising",
     "cancelling",
 ];

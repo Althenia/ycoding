@@ -1,3 +1,5 @@
+#[path = "team/lifecycle.rs"]
+mod lifecycle;
 mod support;
 
 use prost::{Message, Name};

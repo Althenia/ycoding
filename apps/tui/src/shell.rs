@@ -187,6 +187,7 @@ pub(crate) struct ShellSync {
     asked: bool,
     reading_asked: bool,
     pub known: Known,
+    pub retained_family: bool,
 }
 
 impl ShellSync {
@@ -217,6 +218,11 @@ impl ShellSync {
     }
 
     pub fn invalidate(&mut self) {
+        self.retained_family |= self
+            .known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
         self.mark();
         if self.loading.take().is_some() {
             self.asked |= self.reading_asked;
@@ -283,6 +289,7 @@ impl ShellSync {
 
     pub fn forget(&mut self) {
         self.known = Known::default();
+        self.retained_family = false;
         self.ended.clear();
         self.deleted.clear();
         self.started.clear();
@@ -365,6 +372,7 @@ impl ShellSync {
     }
 
     pub fn succeeded(&mut self) {
+        self.retained_family = false;
         self.retry.succeeded();
     }
 }

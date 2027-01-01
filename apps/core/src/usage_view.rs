@@ -91,6 +91,7 @@ pub struct Service {
     canonical_capacity_blocked: Arc<AtomicBool>,
     last_standard_now: Arc<Mutex<Option<i64>>>,
     last_build: Arc<Mutex<Option<(Instant, Duration)>>>,
+    retry_pending: Arc<AtomicBool>,
     retained_prices: Arc<Mutex<Option<PriceList>>>,
     features: Arc<feature_value::Cache>,
     harness: Arc<feature_value::Sources>,
@@ -127,6 +128,7 @@ impl Service {
             canonical_capacity_blocked: Arc::default(),
             last_standard_now: Arc::default(),
             last_build: Arc::default(),
+            retry_pending: Arc::default(),
             retained_prices: Arc::default(),
             features: Arc::default(),
             harness: Arc::default(),
@@ -433,6 +435,15 @@ impl Service {
         self.features.get(&self.sessions.client, revision)
     }
 
+    pub(crate) fn features_for(
+        &self,
+        revision: &LosslessString,
+        as_of: ycoding_schema::schema::NonNegativeInt,
+    ) -> Option<ycoding_schema::feature_value::Report> {
+        self.features
+            .get_for(&self.sessions.client, revision, as_of)
+    }
+
     pub fn publish(&self) -> Result<bool, Error> {
         let result = self.publish_inner();
         if result.is_err() {
@@ -495,6 +506,9 @@ impl Service {
     }
 
     pub fn refresh_in(&self) -> Result<Option<Duration>, Error> {
+        if self.retry_pending.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let Some((built, took)) = *self
             .last_build
             .lock()
@@ -590,6 +604,7 @@ impl Service {
                     .usage_outdated()
                     .map_err(usage_read::analytics_error)?
             {
+                self.retry_pending.store(false, Ordering::Release);
                 let _ = usage_read::register_standard_summary(&self.sessions.client);
                 return Ok(true);
             }
@@ -637,26 +652,34 @@ impl Service {
                         .bind_usage_features(build, digest)
                         .map_err(usage_read::analytics_error)?;
                 }
+                let features = self.features.clone();
+                let client = self.sessions.client.clone();
                 handle
                     .keep_prices(self.encoded_prices())
-                    .and_then(|()| handle.publish_usage(build))
+                    .and_then(|()| {
+                        handle.publish_usage_with(build, |data| {
+                            let staged = match evidence {
+                                Some(candidate) => {
+                                    match features.stage(&client, data, candidate, report) {
+                                        Some(staged) => staged,
+                                        None => return None,
+                                    }
+                                }
+                                None => None,
+                            };
+                            Some(move || {
+                                if let Some(publications) = staged {
+                                    features.commit(publications);
+                                }
+                            })
+                        })
+                    })
                     .map_err(usage_read::analytics_error)
             });
         self.stage.store(0, Ordering::Relaxed);
         match result {
             Ok(()) => {
-                use feature_value::PublishOutcome;
-                let outcome = match evidence {
-                    Some(candidate) => match handle.usage_data() {
-                        Ok(Some(data)) => {
-                            self.features
-                                .publish(&self.sessions.client, &data, candidate, report)
-                        }
-                        Ok(None) => PublishOutcome::Retry,
-                        Err(_) => PublishOutcome::Unavailable,
-                    },
-                    None => PublishOutcome::Unavailable,
-                };
+                self.retry_pending.store(false, Ordering::Release);
                 *self
                     .last_build
                     .lock()
@@ -669,10 +692,7 @@ impl Service {
                 if let Err(error) = self.warm_standard_presentations(*now) {
                     tracing::warn!(%error, "Usage standard presentations could not be registered");
                 }
-                Ok(!matches!(outcome, PublishOutcome::Retry)
-                    || handle
-                        .usage_outdated()
-                        .map_err(usage_read::analytics_error)?)
+                Ok(true)
             }
             Err(Error::Domain {
                 kind: "Usage.PreparedUnavailable",
@@ -681,6 +701,7 @@ impl Service {
                 handle
                     .abort_usage(build, false)
                     .map_err(usage_read::analytics_error)?;
+                self.retry_pending.store(true, Ordering::Release);
                 Ok(false)
             }
             Err(error) => {
@@ -1988,5 +2009,395 @@ mod tests {
         engine.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&root);
         store.shutdown().unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum ConcurrentMutation {
+        WithdrawPending,
+        InsertMessage,
+        DisableConsent,
+    }
+
+    fn exercise_concurrent_feature_change(mutation: ConcurrentMutation) {
+        use crate::session::pending::{Control, Request};
+        use ring::rand::{SecureRandom, SystemRandom};
+        use ycoding_schema::{
+            ObjectEncoder, event, schema::AbsolutePath, session_delivery::Delivery,
+            session_message, session_pending,
+        };
+        use ycoding_store::{
+            Metadata, Options, Store, native,
+            project::Project,
+            resources::{Consent, ConsentTable, UsageAnalyticsRequest},
+            session::{Document, Message, NewEvent},
+        };
+
+        let _serial = ANALYTICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut identity = [0; 16];
+        SystemRandom::new().fill(&mut identity).unwrap();
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new(identity, 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let sessions = store::Service::new(client.clone());
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let now = 1_700_000_000_000_i64;
+        let project_dir = std::env::temp_dir().join(format!(
+            "ycoding-usage-race-proj-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_path = AbsolutePath::new(project_dir.to_str().unwrap()).unwrap();
+        let location = location::Ref {
+            directory: project_path.clone(),
+            workspace_id: None,
+        };
+        let event_id = || {
+            let mut bytes = [0; 14];
+            SystemRandom::new().fill(&mut bytes).unwrap();
+            event::Id::create(&mut Default::default(), now as f64, bytes).unwrap()
+        };
+        let ses_id = session::Id::new("ses_usage_race").unwrap();
+        runtime
+            .block_on(sessions.record_project(
+                Project {
+                    id: "prj_usage_race".into(),
+                    worktree: project_path.as_lossless().clone(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: now,
+                    time_updated: now,
+                    time_initialized: None,
+                    sandboxes: Vec::new(),
+                    commands: None,
+                },
+                Some(project_path.as_lossless().clone()),
+            ))
+            .unwrap();
+        runtime
+            .block_on(
+                sessions.create(NewEvent {
+                    id: event_id().into_lossless(),
+                    aggregate_id: ses_id.as_lossless().clone(),
+                    type_: "session.created.2".into(),
+                    created: now,
+                    data: ObjectEncoder::new()
+                        .field("sessionID", &ses_id)
+                        .field("projectID", "prj_usage_race")
+                        .field("location", &location)
+                        .field("scope", &session::Scope::Bound)
+                        .field("title", "Usage publish race")
+                        .field("created", &(now as f64))
+                        .finish(),
+                }),
+            )
+            .unwrap();
+        let admit_event = event_id();
+        let input_id = session_message::Id::from_event(&admit_event);
+        runtime
+            .block_on(sessions.admit_input(Request {
+                id: input_id.clone(),
+                session_id: ses_id.clone(),
+                event_id: admit_event,
+                created: now,
+                input: session_pending::Message::User(session_pending::UserMessage {
+                    delivery: Delivery::Queue,
+                    data: session_pending::UserData {
+                        text: "Queued before concurrent mutation".into(),
+                        files: None,
+                        agents: None,
+                        metadata: None,
+                    },
+                }),
+            }))
+            .unwrap();
+        let req1_session_id = ses_id.as_lossless().clone();
+        let req1_directory = project_path.as_lossless().clone();
+        client
+            .submit(move |tx| {
+                UsageAnalyticsRequestTable::insert(
+                    tx,
+                    &UsageAnalyticsRequest {
+                        id: "prq_usage_race_1".into(),
+                        session_id: req1_session_id,
+                        project_id: "prj_usage_race".into(),
+                        directory: req1_directory,
+                        workspace_id: None,
+                        session_updated: now,
+                        agent: "prompt".into(),
+                        source: "prompt".into(),
+                        request: 1,
+                        attempts: 1,
+                        model: Document::from_domain(&model::Ref {
+                            provider_id: provider::Id("openai".into()),
+                            id: "gpt-race".into(),
+                            variant: None,
+                            profile: None,
+                        })?,
+                        usage_anchor: None,
+                        task_path: Document::new(parse_json("[]").unwrap())?,
+                        continuation: "full".into(),
+                        invalidation: "provider-not-reported".into(),
+                        prompt_cache_key: "synthetic".into(),
+                        cache_read_reported: None,
+                        cache_write_reported: None,
+                        usage_reported: Some(1),
+                        cost: None,
+                        timing: None,
+                        tokens: Document::new(
+                            parse_json(r#"{"input":1000,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#)
+                                .unwrap(),
+                        )?,
+                        time_created: now,
+                        outcome: Some("completed".into()),
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-usage-race-analytics-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let engine = analytics::reports::start(client.clone(), &root).unwrap();
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+
+        let arm = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook_arm = arm.clone();
+        let hook_fired = fired.clone();
+        let hook_client = client.clone();
+        let hook_sessions = sessions.clone();
+        let hook_ses_id = ses_id.clone();
+        let hook_input_id = input_id.clone();
+        let pricing: PricingReader = Arc::new(move |_| {
+            if hook_arm.load(Ordering::Acquire) && !hook_fired.swap(true, Ordering::AcqRel) {
+                match mutation {
+                    ConcurrentMutation::WithdrawPending => {
+                        let rt = compio::runtime::Runtime::new().unwrap();
+                        assert!(
+                            rt.block_on(hook_sessions.control_pending(
+                                &hook_ses_id,
+                                &hook_input_id,
+                                Control::Remove,
+                                now + 1,
+                            ))
+                            .unwrap()
+                        );
+                    }
+                    ConcurrentMutation::InsertMessage => {
+                        hook_client
+                            .submit(move |tx| {
+                                MessageTable::put(
+                                    tx,
+                                    &Message {
+                                        id: "msg_concurrent_race".into(),
+                                        session_id: "ses_usage_race".into(),
+                                        type_: "user".into(),
+                                        seq: 1,
+                                        time_created: now + 1,
+                                        time_updated: now + 1,
+                                        data: parse_json(r#"{"text":"concurrent"}"#).unwrap(),
+                                    },
+                                )
+                            })?
+                            .wait()?;
+                    }
+                    ConcurrentMutation::DisableConsent => {
+                        hook_client
+                            .submit(move |tx| {
+                                ConsentTable::put(
+                                    tx,
+                                    &Consent {
+                                        id: 1,
+                                        enabled: 0,
+                                        notice_version: 1,
+                                        decided_at: now + 1,
+                                    },
+                                )
+                            })?
+                            .wait()?;
+                    }
+                }
+            }
+            Ok(None)
+        });
+        let views = Service::new(sessions.clone(), Some(pricing));
+        assert!(views.publish().unwrap());
+        let baseline = engine.usage_data().unwrap().unwrap();
+        let baseline_pub = views.last_publication();
+        let baseline_features = views
+            .features(&baseline.revision)
+            .expect("baseline features missing");
+        assert_eq!(baseline_features.as_of, baseline.as_of);
+        assert_eq!(baseline_features.collection.as_str(), Some("undecided"));
+        fn admission_row(
+            report: &ycoding_schema::feature_value::Report,
+        ) -> &ycoding_schema::feature_value::Row {
+            report
+                .rows
+                .iter()
+                .find(|row| row.id.as_str() == Some("run.admission"))
+                .expect("missing run.admission")
+        }
+        assert_eq!(admission_row(&baseline_features).pending.unwrap().get(), 1);
+        assert_eq!(admission_row(&baseline_features).unknown.unwrap().get(), 0);
+
+        // Trigger a second rebuild where the mutation fires inside prepare_prices.
+        let req2_session_id = ses_id.as_lossless().clone();
+        let req2_directory = project_path.as_lossless().clone();
+        client
+            .submit(move |tx| {
+                UsageAnalyticsRequestTable::insert(
+                    tx,
+                    &UsageAnalyticsRequest {
+                        id: "prq_usage_race_2".into(),
+                        session_id: req2_session_id,
+                        project_id: "prj_usage_race".into(),
+                        directory: req2_directory,
+                        workspace_id: None,
+                        session_updated: now + 2,
+                        agent: "prompt".into(),
+                        source: "prompt".into(),
+                        request: 2,
+                        attempts: 1,
+                        model: Document::from_domain(&model::Ref {
+                            provider_id: provider::Id("openai".into()),
+                            id: "gpt-race-2".into(),
+                            variant: None,
+                            profile: None,
+                        })?,
+                        usage_anchor: None,
+                        task_path: Document::new(parse_json("[]").unwrap())?,
+                        continuation: "full".into(),
+                        invalidation: "provider-not-reported".into(),
+                        prompt_cache_key: "synthetic".into(),
+                        cache_read_reported: None,
+                        cache_write_reported: None,
+                        usage_reported: Some(1),
+                        cost: None,
+                        timing: None,
+                        tokens: Document::new(
+                            parse_json(r#"{"input":2000,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#)
+                                .unwrap(),
+                        )?,
+                        time_created: now + 2,
+                        outcome: Some("completed".into()),
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+        let _ = ycoding_store::usage_cells::consume(&client).unwrap();
+        arm.store(true, Ordering::Release);
+
+        let first = views.publish().unwrap();
+        assert!(fired.load(Ordering::Acquire), "hook must have fired");
+        assert!(
+            !first,
+            "stale feature candidate must retry cleanly instead of completing"
+        );
+        assert_eq!(
+            views.last_publication(),
+            baseline_pub,
+            "must not advance last_publication on retry (would emit torn notice)"
+        );
+        assert!(
+            views.refresh_in().unwrap().is_none(),
+            "retry must not be delayed behind refresh_in cooldown"
+        );
+        if matches!(mutation, ConcurrentMutation::DisableConsent) {
+            assert!(
+                engine.usage_data().unwrap().is_none(),
+                "revoked consent publication must expose exactly None"
+            );
+            assert!(
+                views.features(&baseline.revision).is_none(),
+                "old consent feature report must not be served after consent change"
+            );
+        } else {
+            let after_retry = engine.usage_data().unwrap().unwrap();
+            assert_eq!(
+                after_retry.as_of, baseline.as_of,
+                "must not advance UsageData as_of without matching feature report"
+            );
+            assert_eq!(
+                views.features(&after_retry.revision).as_ref(),
+                Some(&baseline_features),
+                "previous consistent feature report must remain intact"
+            );
+        }
+
+        // Retry publishes the updated accounting and feature evidence atomically.
+        assert!(views.publish().unwrap());
+        let recovered = engine.usage_data().unwrap().unwrap();
+        assert!(recovered.as_of > baseline.as_of);
+        let recovered_features = views
+            .features(&recovered.revision)
+            .expect("recovered features missing");
+        assert_eq!(recovered_features.as_of, recovered.as_of);
+        assert_eq!(recovered_features.revision, recovered.revision);
+        match mutation {
+            ConcurrentMutation::WithdrawPending => {
+                assert_eq!(admission_row(&recovered_features).pending.unwrap().get(), 0);
+                assert_eq!(admission_row(&recovered_features).unknown.unwrap().get(), 1);
+            }
+            ConcurrentMutation::InsertMessage => {
+                assert_eq!(admission_row(&recovered_features).pending.unwrap().get(), 1);
+            }
+            ConcurrentMutation::DisableConsent => {
+                assert_eq!(recovered_features.collection.as_str(), Some("disabled"));
+                let telemetry = recovered_features
+                    .rows
+                    .iter()
+                    .find(|row| row.id.as_str() == Some("analytics.telemetry"))
+                    .expect("missing analytics.telemetry");
+                assert_eq!(telemetry.status.as_str(), Some("disabled"));
+                assert_eq!(
+                    telemetry.reason.as_ref().and_then(|r| r.as_str()),
+                    Some("collection_disabled")
+                );
+                assert_eq!(admission_row(&recovered_features).pending.unwrap().get(), 1);
+            }
+        }
+
+        engine.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&project_dir);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn concurrent_pending_change_during_publish_retries_without_torn_features() {
+        exercise_concurrent_feature_change(ConcurrentMutation::WithdrawPending);
+    }
+
+    #[test]
+    fn concurrent_message_change_during_publish_retries_without_torn_features() {
+        exercise_concurrent_feature_change(ConcurrentMutation::InsertMessage);
+    }
+
+    #[test]
+    fn concurrent_consent_change_during_publish_retries_without_stale_consent() {
+        exercise_concurrent_feature_change(ConcurrentMutation::DisableConsent);
     }
 }

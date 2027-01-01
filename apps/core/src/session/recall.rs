@@ -189,6 +189,7 @@ pub struct Appended {
     pub(super) budget: Option<usize>,
     pub(super) searched: Option<String>,
     selection: Option<replay::Block>,
+    memory_check: Option<Arc<MemoryCheck>>,
     assigned: Vec<Assignment>,
     parts: Vec<exposure::Part>,
 }
@@ -204,6 +205,7 @@ impl Appended {
             budget: None,
             searched: None,
             selection: None,
+            memory_check: None,
             assigned: Vec::new(),
             parts: Vec::new(),
         }
@@ -260,6 +262,116 @@ pub struct Context {
     pub memory: Arc<memory::Service>,
     pub permissions: Permissions,
     pub ranking: Option<DecisionEngine>,
+}
+
+struct MemoryCheck {
+    memory: Arc<memory::Service>,
+    permissions: Permissions,
+    session: session::Id,
+    agent: LosslessString,
+    state: memory::State,
+    revisions: Vec<(String, String)>,
+    delegation: Option<(super::store::Service, String)>,
+}
+
+impl MemoryCheck {
+    fn revisions(
+        state: &memory::State,
+        sources: &[serde_json::Value],
+    ) -> Option<Vec<(String, String)>> {
+        let repository = &state.repository.as_ref()?.id;
+        let mut revisions = Vec::new();
+        for source in sources.iter().filter(|source| source["kind"] == "memory") {
+            let matches = source["matches"].as_array()?;
+            if source["scope"] != "repository"
+                || source["origin"] != repository.as_str()
+                || matches.is_empty()
+            {
+                return None;
+            }
+            let digest = source["sha256"].as_str()?;
+            for matched in matches {
+                revisions.push((matched["id"].as_str()?.to_owned(), digest.to_owned()));
+            }
+        }
+        Some(revisions)
+    }
+
+    fn authorized(&self) -> bool {
+        if let Some((store, expected)) = &self.delegation {
+            let Ok(Some(child)) = store.get_cached(&self.session) else {
+                return false;
+            };
+            let Some(parent) = &child.info.parent_id else {
+                return false;
+            };
+            if !same_location(store, &child.info) {
+                return false;
+            }
+            let Ok(moved) = store
+                .client
+                .snapshot()
+                .and_then(|snapshot| parent_move(&snapshot, parent.as_lossless()))
+            else {
+                return false;
+            };
+            if replay::binding(
+                self.session.as_lossless(),
+                parent.as_lossless(),
+                child.info.project_id.as_lossless(),
+                moved,
+            ) != *expected
+            {
+                return false;
+            }
+        }
+        let Some(root) = self.state.root.to_str() else {
+            return false;
+        };
+        let resource = LosslessString::from(root);
+        ["memory", "memory_read"].into_iter().all(|action| {
+            matches!(
+                self.permissions.evaluate_effective(
+                    &self.session,
+                    Some(&self.agent),
+                    &action.into(),
+                    &resource,
+                ),
+                Ok(Effect::Allow)
+            )
+        })
+    }
+
+    async fn current(checks: Arc<[Arc<Self>]>) -> bool {
+        search_blocking(std::time::Instant::now() + SEARCH_LIMIT, move |control| {
+            let mut seen = BTreeSet::new();
+            for check in checks.iter() {
+                if !control.active() || check.revisions.is_empty() || !check.authorized() {
+                    return false;
+                }
+                for (id, digest) in &check.revisions {
+                    if !control.active() {
+                        return false;
+                    }
+                    if seen.insert((&check.state.root, id, digest))
+                        && !check.memory.read_at(&check.state, id).is_ok_and(|read| {
+                            read.digest == *digest
+                                && replay::current_memory(id, &read.content, &check.memory)
+                        })
+                    {
+                        return false;
+                    }
+                }
+            }
+            checks.iter().all(|check| {
+                control.active()
+                    && check.memory.layout(Scope::Repository).as_ref() == Ok(&check.state)
+                    && check.authorized()
+            })
+        })
+        .await
+        .unwrap_or(false)
+    }
 }
 
 pub struct Delegation<'a> {
@@ -503,6 +615,30 @@ fn follow_up(history: &[session_message::Info], query: &str) -> Option<String> {
 }
 
 impl Context {
+    fn memory_check(
+        &self,
+        session: &session::Id,
+        agent: &LosslessString,
+        state: &memory::State,
+        sources: &[serde_json::Value],
+        delegation: Option<(super::store::Service, String)>,
+    ) -> Option<Arc<MemoryCheck>> {
+        sources
+            .iter()
+            .any(|source| source["kind"] == "memory")
+            .then(|| {
+                Arc::new(MemoryCheck {
+                    memory: self.memory.clone(),
+                    permissions: self.permissions.clone(),
+                    session: session.clone(),
+                    agent: agent.clone(),
+                    state: state.clone(),
+                    revisions: MemoryCheck::revisions(state, sources).unwrap_or_default(),
+                    delegation,
+                })
+            })
+    }
+
     fn allowed(
         &self,
         session: &session::Id,
@@ -780,7 +916,7 @@ impl Context {
                 ..Appended::none()
             });
         }
-        let memory_recheck_failed = if let Some(state) = state {
+        let memory_recheck_failed = if let Some(state) = state.clone() {
             let memory = self.memory.clone();
             crate::exec::spawn_blocking(move || {
                 memory.status(Scope::Repository).as_ref() != Ok(&state)
@@ -823,6 +959,12 @@ impl Context {
         let message = replay::message(true, &values);
         let context_tokens = message_tokens(&message);
         request.messages.push(message);
+        let binding = replay::binding(
+            child.id.as_lossless(),
+            parent.as_lossless(),
+            child.project_id.as_lossless(),
+            moved,
+        );
         Ok(Appended {
             injected: true,
             items,
@@ -833,15 +975,16 @@ impl Context {
             searched: None,
             assigned: Vec::new(),
             parts: Vec::new(),
-            selection: Some(replay::Block::capture(
-                Some(replay::binding(
-                    child.id.as_lossless(),
-                    parent.as_lossless(),
-                    child.project_id.as_lossless(),
-                    moved,
-                )),
-                values,
-            )),
+            memory_check: state.as_ref().and_then(|state| {
+                self.memory_check(
+                    &child.id,
+                    agent,
+                    state,
+                    &values,
+                    Some((store.clone(), binding.clone())),
+                )
+            }),
+            selection: Some(replay::Block::capture(Some(binding), values)),
         })
     }
 
@@ -1255,6 +1398,7 @@ impl Context {
             context_tokens,
             budget: Some(remaining),
             searched: Some(searched),
+            memory_check: self.memory_check(session, agent, &state_recheck, &selection, None),
             selection: Some(replay::Block::capture(None, selection)),
             assigned: Vec::new(),
             parts: Vec::new(),
@@ -1290,7 +1434,7 @@ impl Context {
         let budget = budget.min(MEMORY_TOKEN_LIMIT);
         let source = source.filter(|source| source.access.matches(self, session, agent));
         let private = agent.as_str() == Some(super::analysis::AGENT);
-        let (mut selection, mut items) = if private {
+        let (mut selection, mut items, mut memory_check) = if private {
             if !request.tools.is_empty()
                 || request.tool_choice != Some(llm::ToolChoice::None)
                 || !source.is_some_and(|s| s.access.inspected())
@@ -1328,9 +1472,10 @@ impl Context {
         } else if lessons.is_some() {
             opportunity = Some(Opportunity::Ineligible);
         }
-        if selection.iter().any(|source| source["kind"] == "memory")
-            && !self.still_current(session, agent, &selection).await
+        if let Some(check) = &memory_check
+            && !MemoryCheck::current(Arc::from([check.clone()])).await
         {
+            memory_check = None;
             selection.retain(|source| source["kind"] != "memory");
             items.retain(|item| {
                 item.source
@@ -1351,62 +1496,10 @@ impl Context {
             parts,
             opportunity,
             context_tokens,
+            memory_check,
             selection: (!selection.is_empty()).then(|| replay::Block::capture(None, selection)),
             ..Appended::none()
         }
-    }
-
-    async fn still_current(
-        &self,
-        session: &session::Id,
-        agent: &LosslessString,
-        selection: &[serde_json::Value],
-    ) -> bool {
-        let Some(state) = crate::exec::spawn_blocking({
-            let memory = self.memory.clone();
-            move || memory.status(Scope::Repository).ok()
-        })
-        .await
-        .ok()
-        .flatten() else {
-            return false;
-        };
-        let resource: LosslessString = state.root.to_string_lossy().as_ref().into();
-        let allowed = || {
-            ["memory", "memory_read"]
-                .into_iter()
-                .all(|action| self.allowed(session, agent, action, &resource))
-        };
-        if !state.enabled || !allowed() {
-            return false;
-        }
-        let Some(repository) = &state.repository else {
-            return false;
-        };
-        let mut revisions = Vec::new();
-        for source in selection.iter().filter(|source| source["kind"] == "memory") {
-            if source["origin"] != repository.id.as_str() {
-                return false;
-            }
-            for matched in source["matches"].as_array().into_iter().flatten() {
-                let (Some(id), Some(hash)) = (matched["id"].as_str(), source["sha256"].as_str())
-                else {
-                    return false;
-                };
-                revisions.push((id.to_owned(), hash.to_owned()));
-            }
-        }
-        let memory = self.memory.clone();
-        crate::exec::spawn_blocking(move || {
-            revisions.iter().all(|(id, hash)| {
-                memory.read_at(&state, id).is_ok_and(|r| {
-                    r.digest == *hash && replay::current_memory(id, &r.content, &memory)
-                })
-            })
-        })
-        .await
-        .unwrap_or(false)
-            && allowed()
     }
 
     async fn event_memories(
@@ -1416,7 +1509,11 @@ impl Context {
         events: &[Event],
         budget: usize,
         delivered: Vec<(String, String)>,
-    ) -> (Vec<serde_json::Value>, Vec<ycoding_schema::recall::Item>) {
+    ) -> (
+        Vec<serde_json::Value>,
+        Vec<recall::Item>,
+        Option<Arc<MemoryCheck>>,
+    ) {
         let memory = self.memory.clone();
         let Ok(Ok(state)) =
             crate::exec::spawn_blocking(move || memory.status(Scope::Repository)).await
@@ -1441,16 +1538,20 @@ impl Context {
             .take(256)
             .cloned()
             .collect::<Vec<_>>();
-        let Ok(Ok((sources, candidates))) =
-            crate::exec::spawn_blocking(move || gather_events(&memory, &state, &events, delivered))
-                .await
+        let approved = state.clone();
+        let Ok(Ok((sources, candidates))) = crate::exec::spawn_blocking(move || {
+            gather_events(&memory, &approved, &events, delivered)
+        })
+        .await
         else {
             return Default::default();
         };
         if !allowed() {
             return Default::default();
         }
-        suffix(sources, candidates, budget)
+        let (selection, items) = suffix(sources, candidates, budget);
+        let check = self.memory_check(session, agent, &state, &selection, None);
+        (selection, items, check)
     }
 
     pub async fn note_use(&self, ids: Vec<String>, text: String) {

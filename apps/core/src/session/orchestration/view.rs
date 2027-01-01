@@ -45,6 +45,7 @@ fn state_name(state: &State) -> &'static str {
         State::Starting => "starting",
         State::Running => "running",
         State::Waiting => "waiting",
+        State::Paused => "paused",
         State::Supervising => "supervising",
         State::Cancelling => "cancelling",
         State::Cancelled => "cancelled",

@@ -1,12 +1,6 @@
-use super::{
-    Action, App, Client, Location, Modal, Scope,
-    inspection::{Item, List, Pick, Team},
-    new_id,
-};
+use super::{Action, App, Client, Location, Modal, Scope, new_id};
 use crate::{
-    composer,
-    operations::{self, Target},
-    switcher, terminal,
+    composer, operations, switcher, terminal,
     wire::{self, field},
 };
 use serde_json::{Value, json};
@@ -153,7 +147,7 @@ impl State {
             && app.id.as_deref() == Some(&self.request.preview.parent)
     }
 }
-fn page(app: &App) -> Option<&composer::Page> {
+pub(super) fn page(app: &App) -> Option<&composer::Page> {
     app.composer.page.as_ref().filter(|page| {
         Some(&page.parent) == app.id.as_ref()
             && field(app.session_info(), "id") == Some(page.parent.as_str())
@@ -171,7 +165,21 @@ fn available(app: &App) -> bool {
             .as_deref()
             .is_some_and(|id| !switcher::suppressed(app, id))
 }
-fn preview(app: &App) -> Option<Preview> {
+impl App {
+    pub(crate) fn task_protection(&self, task: &Value) -> Option<&'static str> {
+        let Some(parent) = self.id.as_deref() else {
+            return Some("not current");
+        };
+        match Child::from_task(parent, task) {
+            Err(reason) => Some(reason),
+            Ok(target) if switcher::suppressed(self, &target.id) => Some("unavailable"),
+            Ok(_) if !available(self) || !self.composer.tasks_ready() => Some("not current"),
+            Ok(_) => None,
+        }
+    }
+}
+
+pub(super) fn preview(app: &App) -> Option<Preview> {
     if !available(app)
         || !app.composer.tasks_ready()
         || app.retirement.as_ref().is_some_and(State::unresolved)
@@ -197,35 +205,65 @@ fn preview(app: &App) -> Option<Preview> {
     })
 }
 
-fn report(app: &App, list: &mut List) {
-    let Some(state) = &app.retirement else {
-        return;
-    };
-    if !state.current(app) {
-        if state.unresolved() {
-            list.items.push(Item::info(
-                "Removal unresolved in another Session · check its receipt first",
-            ));
-        }
-        return;
+impl Preview {
+    pub(super) fn includes(&self, target: &operations::Target, revision: Option<u64>) -> bool {
+        target.kind == operations::Kind::Agent
+            && self.parent == target.owner
+            && self.targets.iter().any(|child| {
+                child.id == target.id
+                    && Some(child.run) == target.run
+                    && Some(child.revision) == revision
+            })
     }
-    match &state.status {
-        Status::Sending => list.items.push(Item::info(if state.request.check {
-            "Checking removal receipt…"
-        } else {
-            "Removing finished agents…"
-        })),
+    pub(super) fn count(&self) -> usize {
+        self.targets.len()
+    }
+    pub(super) fn evidence(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("Parent · {}", self.parent),
+            "Only these agents will be removed:".into(),
+        ];
+        lines.extend(self.targets.iter().map(|target| {
+            format!(
+                "{}  ·  revision {}  ·  run {}",
+                target.id, target.revision, target.run
+            )
+        }));
+        lines
+    }
+}
+
+pub(super) struct Report {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub check: Option<String>,
+}
+
+pub(super) fn report(app: &App) -> Option<Report> {
+    let state = app.retirement.as_ref()?;
+    if !state.current(app) {
+        return state.unresolved().then(|| Report {
+            title: "Removal unresolved in another Session".into(),
+            lines: vec!["Open that Session and check its removal receipt first.".into()],
+            check: None,
+        });
+    }
+    let mut lines = Vec::new();
+    let mut check = None;
+    let title = match &state.status {
+        Status::Sending if state.request.check => "Checking removal receipt…",
+        Status::Sending => "Removing finished agents…",
         Status::Unknown(message) => {
-            list.items
-                .push(Item::info(format!("Outcome unknown · {message}")));
+            lines.push(message.clone());
             if available(app) {
-                list.items
-                    .push(Item::new("Check removal receipt", Pick::Check));
+                check = Some(state.request.command.clone());
             }
+            "Outcome unknown"
         }
-        Status::Rejected(message) => list
-            .items
-            .push(Item::info(format!("Removal refused · {message}"))),
+        Status::Rejected(message) => {
+            lines.push(message.clone());
+            "Removal refused"
+        }
         Status::Settled(results) => {
             for (target, result) in state.request.preview.targets.iter().zip(results) {
                 let outcome = match result {
@@ -233,206 +271,49 @@ fn report(app: &App, list: &mut List) {
                     ResultStatus::AlreadyRemoved => "Already removed".into(),
                     ResultStatus::Refused(reason) => format!("Kept · {reason}"),
                 };
-                list.items
-                    .push(Item::info(format!("{}  ·  {outcome}", target.id)));
+                lines.push(format!("{}  ·  {outcome}", target.id));
             }
+            "Removal results"
         }
-    }
-}
-
-pub(super) fn list(app: &App, team: &Team) -> List {
-    let mut list = List::new("Team & shells");
-    if let Some(frozen) = &team.confirm {
-        list.title = format!(
-            "Confirm removal of {} finished agents",
-            frozen.targets.len()
-        );
-        list.note = format!("{} · Only these agents will be removed", frozen.parent);
-        for target in &frozen.targets {
-            list.items.push(Item::info(format!(
-                "{}  ·  revision {}  ·  run {}",
-                target.id, target.revision, target.run
-            )));
-        }
-        list.items.push(Item::new("Confirm removal", Pick::Confirm));
-        list.items.push(Item::new("Cancel", Pick::Close));
-        return list;
-    }
-    let agent_count = composer::active_agents(app);
-    let shell_count = composer::running_label(app);
-    list.note = team.notice.clone().unwrap_or_else(|| {
-        format!("Active agents · {agent_count}     Running shells · {shell_count}")
-    });
-    if !app.online {
-        list.items.push(Item::info("Offline · last known state"));
-    } else if app.remote_runtime() || app.retirement_unsupported {
-        list.items
-            .push(Item::info("Removal requires a matching local runtime"));
-    } else if !app.fresh {
-        list.items
-            .push(Item::info("Waiting for current Session state"));
-    }
-    report(app, &mut list);
-    let mut finished = Vec::new();
-    if let Some(page) = page(app) {
-        for task in &page.tasks {
-            let Some(id) = field(task, "sessionID").filter(|id| {
-                field(task, "parentID") == Some(page.parent.as_str()) && !switcher::deleted(app, id)
-            }) else {
-                continue;
-            };
-            let state = field(task, "state").unwrap_or("unknown");
-            let name = field(task, "agent").unwrap_or("Agent");
-            let mut text = format!("{name} · {id} · {state}");
-            let live = operations::active(state);
-            if !live {
-                let reason = match Child::from_task(&page.parent, task) {
-                    Err(reason) => Some(reason),
-                    Ok(_) if switcher::suppressed(app, id) => Some("unavailable"),
-                    Ok(_) if !available(app) || !app.composer.tasks_ready() => Some("not current"),
-                    Ok(_) => None,
-                };
-                match reason {
-                    Some(reason) => text.push_str(&format!(" · Protected: {reason}")),
-                    None => text.push_str(" · Eligible"),
-                }
-            }
-            let item = Item {
-                text,
-                pick: Target::agent(task)
-                    .filter(|_| !switcher::suppressed(app, id))
-                    .map(Pick::Inspect),
-            };
-            if live {
-                list.items.push(item);
-            } else {
-                finished.push(item);
-            }
-        }
-    } else if app.session_info()["parentID"].is_string() {
-        list.items
-            .push(Item::info("Open the parent Session to manage its agents."));
-    } else if app.online && app.composer.task_error().is_none() {
-        list.items.push(Item::info("Loading agents…"));
-    }
-    for shell in &app.shells {
-        let Some(target) =
-            Target::shell(shell).filter(|target| !switcher::suppressed(app, &target.owner))
-        else {
-            continue;
-        };
-        let text = format!(
-            "Shell · {} · {} · {}",
-            shell.label,
-            shell.state(),
-            terminal::trim_cells(shell.command(), 72)
-        );
-        let item = Item::new(text, Pick::Inspect(target));
-        if shell.status() == "running" {
-            list.items.push(item);
-        } else {
-            finished.push(item);
-        }
-    }
-    let label = if team.finished { "▾" } else { "▸" };
-    list.items.push(Item::new(
-        format!("{label}  Finished  ·  {}", finished.len()),
-        Pick::Finished,
-    ));
-    if team.finished {
-        list.items.extend(finished);
-        if let Some(targets) = preview(app) {
-            list.items.push(Item::new(
-                format!(
-                    "Remove finished agents  ·  {} on this page",
-                    targets.targets.len()
-                ),
-                Pick::Remove(targets),
-            ));
-        } else if app.composer.tasks_ready()
-            && !app.retirement.as_ref().is_some_and(State::unresolved)
-        {
-            list.items
-                .push(Item::info("No verified removal targets on this page"));
-        }
-    }
-    if let Some(page) = page(app) {
-        for (older, label) in [(false, "Newer agents"), (true, "Older agents")] {
-            if page.has_page(older) {
-                list.items.push(Item::new(label, Pick::Tasks(older)));
-            }
-        }
-    }
-    if let Some(error) = app.composer.task_error() {
-        list.items
-            .push(Item::info(format!("Could not refresh · {error}")));
-    }
-    if app.online && app.fresh {
-        list.items.push(Item::new("Refresh agents", Pick::Refresh));
-    }
-    list.items
-        .push(Item::new("Manage individual agents", Pick::More));
-    list.items
-        .push(Item::new("Open shell output", Pick::Shells));
-    list.items
-        .push(Item::new("Team & processes", Pick::Processes));
-    list
-}
-
-pub(super) fn activate(app: &mut App, team: &mut Team, choice: Pick) -> Action {
-    team.notice = None;
-    let request = match choice {
-        Pick::Finished => {
-            team.finished = !team.finished;
-            return Action::None;
-        }
-        Pick::Refresh => {
-            app.composer.refresh_tasks();
-            return Action::None;
-        }
-        Pick::Tasks(older) => {
-            return composer::rail_task_page(app, older).map_or(Action::None, Action::Composer);
-        }
-        Pick::Remove(found) if team.finished && preview(app).as_ref() == Some(&found) => {
-            team.confirm = Some(found);
-            return Action::None;
-        }
-        Pick::Confirm => {
-            let Some(frozen) = team
-                .confirm
-                .take()
-                .filter(|target| preview(app).as_ref() == Some(target))
-            else {
-                team.notice =
-                    Some("The selection changed. Review the current agents again.".into());
-                return Action::None;
-            };
-            let Ok(command) = new_id("remove") else {
-                team.notice = Some("No command ID · nothing was sent".into());
-                return Action::None;
-            };
-            Request {
-                preview: frozen,
-                location: app.location.clone(),
-                command,
-                check: false,
-            }
-        }
-        Pick::Check if available(app) => {
-            let Some(state) = app
-                .retirement
-                .as_ref()
-                .filter(|s| s.current(app) && matches!(s.status, Status::Unknown(_)))
-            else {
-                return Action::None;
-            };
-            Request {
-                check: true,
-                ..state.request.clone()
-            }
-        }
-        _ => return Action::None,
     };
+    Some(Report {
+        title: title.into(),
+        lines,
+        check,
+    })
+}
+
+pub(super) fn remove(app: &mut App, frozen: Preview) -> Result<Action, &'static str> {
+    if preview(app).as_ref() != Some(&frozen) {
+        return Err("The selection changed. Review the current agents again.");
+    }
+    let command = new_id("remove").map_err(|_| "No command ID · nothing was sent")?;
+    let request = Request {
+        preview: frozen,
+        location: app.location.clone(),
+        command,
+        check: false,
+    };
+    Ok(dispatch(app, request))
+}
+
+pub(super) fn check(app: &mut App, command: &str) -> Action {
+    let Some(state) = app.retirement.as_ref().filter(|s| {
+        s.current(app)
+            && s.request.command == command
+            && matches!(s.status, Status::Unknown(_))
+            && available(app)
+    }) else {
+        return Action::None;
+    };
+    let request = Request {
+        check: true,
+        ..state.request.clone()
+    };
+    dispatch(app, request)
+}
+
+fn dispatch(app: &mut App, request: Request) -> Action {
     app.retirement = Some(State {
         request: request.clone(),
         status: Status::Sending,

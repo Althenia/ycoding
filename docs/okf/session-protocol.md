@@ -45,7 +45,7 @@ sources:
   resource: repo:///specs/wire-operation-inventory.md#additive-frontend-boundary-operations
 generated:
   by: agent:ycoding
-  at: '2026-12-30T20:19:52+00:00'
+  at: '2026-12-31T08:29:10+00:00'
 verified: []
 ---
 
@@ -71,7 +71,7 @@ The connector’s status control and `session.status` use the same bounded root 
 
 `session.subagent.list` reports the active count for all direct children of the requested parent, not just the current page. Web and Desktop report running shells separately, qualifying incomplete owner coverage or a truncated list without treating missing data as zero.[^spec-session]
 
-`session.subagent.removeFinished` (4135) and `cue.profile` (4136) require a matching local client. Neither is a Remote or MCP method. The removal receipt binds the ordered targets and command; `receiptOnly` reconciles a lost reply without a new selection. Profile status reads the bound root Session’s scope without installing anything.[^private-controls][^spec-session]
+`session.subagent.removeFinished` (4135), `cue.profile` (4136) and `session.subagent.control` (4137) require a matching local client. None is a Remote or MCP method. Run controls check the direct parent, child, run and task revision. The page reports waiting, paused, running and failed counts separately. The removal receipt binds the ordered targets and command; `receiptOnly` reconciles a lost reply without a new selection. Profile status reads the bound root Session’s scope without installing anything.[^private-controls][^spec-session]
 
 ## Connected Context
 
@@ -114,7 +114,7 @@ On reconnect, a due command list refresh gets the next paced read. If the previo
 
 The terminal reloads its Session picker independently from its command list. A failed background command read keeps the last list and retries quietly. A failed directory reload, an explicit read or a disconnection reports its own error. The Shell tab distinguishes a failed read from an empty list and offers `r retry`. A successful older-page retry clears the Side chats error.[^runtime-picker]
 
-The terminal coalesces background subagent reads every five seconds when there is no pending child question or open task view. A question for the selected parent bypasses that delay. Machine-wide usage changes refresh both cost totals without rereading local diagnostics.[^runtime-picker]
+The terminal coalesces background progress reads over five seconds. Durable lifecycle transitions, a question for the selected parent and opening the task view bypass that delay. Machine-wide usage changes refresh both cost totals without rereading local diagnostics.[^runtime-picker]
 
 Desktop revalidates the loaded reading range from the newest cursor when a smaller head displaces previously visible rows. A completed job can follow messages newer than the boundary it covers. A replay, pending job or failure is not a new checkpoint.[^desktop-chat][^spec-session]
 

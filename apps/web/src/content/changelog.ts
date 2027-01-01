@@ -22,6 +22,66 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.5.0-alpha.7",
+    date: "2027-01-01",
+    title: "Pre-release: Team controls, full-width Chat and history fixes on Apple Silicon",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Press T for Team & shells, R for Running, comma for Voice & audio and Shift+I for microphone input.",
+      },
+      {
+        tag: "Added",
+        text: "Pause, resume, steer or retry eligible direct child runs in terminal Team & shells; Stop defaults to Keep task.",
+      },
+      {
+        tag: "Changed",
+        text: "Terminal Chat transcripts use the full pane width without moving the composer.",
+      },
+      {
+        tag: "Changed",
+        text: "The terminal footer shows separate running subagent, shell and waiting counts.",
+      },
+      {
+        tag: "Changed",
+        text: "Returning to a cached Session shows refreshing counts until a fresh shell list settles.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop keeps paused child tasks in the Active inventory and Running groups without turning them into blockers.",
+      },
+      {
+        tag: "Changed",
+        text: "Terminal Usage shows loading before its first quota reply and displays provider windows without waiting for accounting.",
+      },
+      {
+        tag: "Changed",
+        text: "The macOS Interaction helper stays in the background until needed and takes keyboard focus only when you click a field.",
+      },
+      {
+        tag: "Changed",
+        text: "The macOS Desktop Dock icon uses the mint pixel Y from the Desktop header on a rounded tile.",
+      },
+      {
+        tag: "Fixed",
+        text: "Session history lookups no longer fail with a changed-history error during ordinary reads across recorded traces.",
+      },
+      {
+        tag: "Fixed",
+        text: "Recorded history search details use one layout, show when a search limit stopped reading and never start another lookup.",
+      },
+      {
+        tag: "Fixed",
+        text: "The Provider registry keeps the highlighted provider selected when catalog updates arrive, including Antigravity ACP.",
+      },
+      {
+        tag: "Fixed",
+        text: "The terminal light theme no longer shows dark background patches in Running, Activity and stacked Team views.",
+      },
+    ],
+  },
+  {
     version: "0.5.0-alpha.6",
     date: "2026-12-31",
     title: "Pre-release: Session tools, Recall and feature usage on Apple Silicon",

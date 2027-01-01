@@ -487,9 +487,9 @@ impl VectorCache {
         original: Option<&Snapshot>,
     ) -> Option<(String, u64)> {
         use ring::digest::{Context, SHA256};
-        let mut journal = Journal::new(path, revision, dimensions, true);
-        let values = journal.read().ok()?;
-        if journal.recovered() || values.is_empty() || values.len() > MAX_ENTRIES {
+        let journal = Journal::new(path, revision, dimensions, true);
+        let values = journal.read_checkpoint().ok()?;
+        if values.is_empty() || values.len() > MAX_ENTRIES {
             return None;
         }
         if original.is_some_and(|snapshot| snapshot.keys().count() != values.len()) {

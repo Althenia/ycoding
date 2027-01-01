@@ -474,6 +474,19 @@ impl Fixture {
         let target = id(child);
         match state {
             State::Starting | State::Running => {}
+            State::Paused => {
+                let (paused, _) = service
+                    .control(
+                        &id(parent),
+                        &target,
+                        1,
+                        self.task(child).revision as u64,
+                        orchestration::LocalAction::Pause,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(paused.state, State::Paused);
+            }
             State::Waiting => {
                 service
                     .question(&target, "Which result?", None)
@@ -1205,7 +1218,9 @@ fn preview_delivery_and_ordered_removal_preserve_parent_and_live_sibling() {
                     total: 2,
                     active: 1,
                     running: 1,
-                    waiting: 0
+                    waiting: 0,
+                    paused: Some(0),
+                    failed: Some(0),
                 }
             );
             assert_eq!(page.data.data.items.len(), 2);
@@ -1909,6 +1924,7 @@ fn active_lost_and_retained_states_survive_preview_and_explicit_confirmation() {
                 ("ses_starting", State::Starting, "active"),
                 ("ses_running", State::Running, "active"),
                 ("ses_waiting", State::Waiting, "active"),
+                ("ses_paused", State::Paused, "active"),
                 ("ses_supervising", State::Supervising, "active"),
                 ("ses_cancelling", State::Cancelling, "active"),
                 ("ses_lost", State::Lost, "lost"),
@@ -1942,10 +1958,12 @@ fn active_lost_and_retained_states_survive_preview_and_explicit_confirmation() {
             assert_eq!(
                 page.data.summary,
                 v5::SessionOrchestrationSummary {
-                    total: 6,
-                    active: 5,
+                    total: 7,
+                    active: 6,
                     running: 1,
-                    waiting: 1
+                    waiting: 1,
+                    paused: Some(1),
+                    failed: Some(0),
                 }
             );
             let rows = preview(&mut f.client).await;

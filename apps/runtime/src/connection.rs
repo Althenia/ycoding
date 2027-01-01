@@ -990,6 +990,7 @@ impl Driver {
                 "native.mcp.call"
                     | "session.interrupt"
                     | "session.turn.interrupt"
+                    | "session.subagent.control"
                     | "session.remove"
             );
         let trace = Trace::start(descriptor);
@@ -3462,6 +3463,7 @@ mod tests {
         let (mut prompt, sent) = submit("session.prompt");
         let (interrupt, interrupted) = submit("session.interrupt");
         let (remove, removed) = submit("session.remove");
+        let (control, controlled) = submit("session.subagent.control");
         let (permission, replied) = submit("session.permission.reply");
         let (form_reply, form_replied) = submit("session.form.reply");
         let (form_cancel, form_cancelled) = submit("session.form.cancel");
@@ -3471,6 +3473,9 @@ mod tests {
             interrupted.send(()).unwrap();
             remove.await.unwrap();
             removed.send(()).unwrap();
+            control.await.unwrap();
+            assert_eq!(prompt.try_recv(), Ok(None));
+            controlled.send(()).unwrap();
             permission.await.unwrap();
             assert_eq!(prompt.try_recv(), Ok(None));
             replied.send(()).unwrap();

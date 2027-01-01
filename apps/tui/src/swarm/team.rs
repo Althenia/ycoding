@@ -100,7 +100,7 @@ fn managed(node: &Node<'_>) -> bool {
 }
 
 fn active(node: &Node<'_>) -> bool {
-    managed(node) && matches!(node.row.bucket, "running" | "waiting")
+    managed(node) && crate::operations::active(node.row.state)
 }
 
 fn shell_project<'a>(shell: &'a Shell, fallback: &'a str) -> &'a str {
@@ -371,6 +371,12 @@ fn toggle(page: &mut Page, item: &Item<'_>) {
     item.select(page);
 }
 
+impl Page {
+    pub(crate) fn menu_open(&self) -> bool {
+        self.machines.is_open() || self.team.menu.is_some()
+    }
+}
+
 fn menu_key(page: &mut Page, key: &Key, click: Option<Control>) {
     let Some(mut menu) = page.team.menu.take() else {
         return;
@@ -566,8 +572,12 @@ fn model(owner: &Owner<'_>) -> String {
 
 fn age(owner: &Owner<'_>, node: &Node<'_>, now: u64) -> Option<String> {
     let task = owner.task?;
-    let start = task["time"]["created"].as_u64()?;
-    let end = if active(node) {
+    let start = task["runStartedAt"].as_u64().or_else(|| {
+        task["time"]["created"]
+            .as_u64()
+            .filter(|_| task["run"].as_u64().is_none_or(|run| run == 1))
+    })?;
+    let end = if active(node) && node.row.state != "paused" {
         now
     } else {
         task["time"]["updated"].as_u64()?
@@ -796,10 +806,7 @@ fn menu(canvas: &mut Canvas, spots: &mut Vec<Spot>, menu: &Menu, size: (usize, u
     let start = (at + 1).saturating_sub(visible);
     let top = (height - visible - 4) / 2;
     spots.clear();
-    for y in top..top + visible + 4 {
-        canvas.band(x, y, room, crate::dialog::PANEL);
-        canvas.text(x, y, right, &" ".repeat(room), TEXT, false);
-    }
+    canvas.opaque((x, top, room, visible + 4), crate::dialog::PANEL);
     let (title, note) = match menu.kind {
         Filter::Project => ("Project", "Projects on this Team board"),
         Filter::Machine => ("Machine", "Only the connected runtime is known."),
@@ -1137,5 +1144,50 @@ pub(super) fn draw(
     }
     if let Some(picker) = &page.team.menu {
         menu(canvas, &mut spots, picker, size);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dialog::PANEL, testing};
+
+    #[test]
+    fn filter_overlay_replaces_complete_cells() {
+        let size = (64, 24);
+        let mut canvas = Canvas::new(size);
+        canvas.text(6, 14, 64, &format!("L界{}界R", "x".repeat(46)), ERROR, true);
+        let picker = Menu {
+            kind: Filter::Project,
+            selected: 1,
+            choices: vec![
+                (None, "All projects".into()),
+                (Some("project".into()), "旅行".into()),
+            ],
+        };
+        let mut spots = vec![Spot {
+            rows: 0..24,
+            cols: 0..64,
+            control: Control::Action(Key::Enter),
+        }];
+        menu(&mut canvas, &mut spots, &picker, size);
+        let grid = testing::grid(&canvas.frame(None));
+        assert!(grid.rows()[11].contains("旅行"));
+        assert_eq!(spots.len(), 2);
+        assert!(
+            spots
+                .iter()
+                .all(|spot| matches!(spot.control, Control::Option(_)))
+        );
+        assert_eq!(spots[1].rows, 11..12);
+        let row = grid.row(14);
+        assert_eq!(row[6].symbol(), "L");
+        assert_eq!(row[57].symbol(), "R");
+        assert!(
+            row[7..57]
+                .iter()
+                .all(|cell| cell.symbol() == " " && !cell.bold)
+        );
+        assert!(row[8..56].iter().all(|cell| cell.bg == testing::rgb(PANEL)));
     }
 }

@@ -130,6 +130,7 @@ struct Chart {
     pending: bool,
     data: Option<Data>,
     failed: bool,
+    error: Option<String>,
 }
 
 impl Chart {
@@ -417,6 +418,7 @@ impl Usage {
                     report: info["breakdown"].take(),
                 });
                 chart.failed = false;
+                chart.error = None;
             }
             Ok(info)
                 if attempt < CHART_ATTEMPTS
@@ -428,7 +430,22 @@ impl Usage {
                     .into_iter()
                     .collect();
             }
-            _ => self.controls.charts[surface].failed = true,
+            Err(error) if attempt < CHART_ATTEMPTS && error.kind() == io::ErrorKind::WouldBlock => {
+                return self
+                    .chart_request(surface, attempt + 1)
+                    .into_iter()
+                    .collect();
+            }
+            Err(error) => {
+                let chart = &mut self.controls.charts[surface];
+                chart.failed = true;
+                chart.error = Some(error.to_string());
+            }
+            Ok(info) => {
+                let chart = &mut self.controls.charts[surface];
+                chart.failed = true;
+                chart.error = wire::field(&info, "message").map(str::to_owned);
+            }
         }
         Vec::new()
     }
@@ -613,6 +630,9 @@ impl Usage {
                 &format!("▌ {noun} chart could not be loaded · r retry"),
                 ERROR,
             )]));
+            if let Some(error) = &chart.error {
+                blocks.push(Block::Indented(2, glyphs(&[span(error, ERROR)])));
+            }
         }
         let Some(data) = &chart.data else {
             return;
@@ -1665,5 +1685,102 @@ mod tests {
                 ]
             ));
         }
+    }
+
+    #[test]
+    fn cold_quota_chart_error_preserves_type_and_message() {
+        let (mut usage, _) = app();
+        screen(&usage, (168, 48));
+        let request = one_quota_chart(usage.open_destination("quota"));
+        let payload = crate::wire::encode(json!({
+            "_tag": "InvalidRequestError",
+            "message": "Usage chart is not prepared yet"
+        }));
+        let error = crate::wire::read_error(
+            "usage.dashboard",
+            ycoding_client::Error::Server {
+                type_name: "ycoding.v5.InvalidRequestError".into(),
+                payload,
+            },
+        );
+        assert!(
+            usage
+                .apply(Response {
+                    request,
+                    result: Err(error),
+                })
+                .is_empty()
+        );
+        for size in SIZES {
+            let shown = screen(&usage, size);
+            let compact = shown.replace('\n', " ");
+            assert_eq!(
+                shown
+                    .matches("SPEND chart could not be loaded · r retry")
+                    .count(),
+                1,
+                "{size:?}:\n{shown}"
+            );
+            assert!(
+                compact.contains("ycoding.v5.InvalidRequestError")
+                    && compact.contains("Usage chart is not prepared yet"),
+                "{size:?}:\n{shown}"
+            );
+            for wrong in ["SPEND · LAST", "No recorded cost"] {
+                assert!(!shown.contains(wrong), "{wrong} at {size:?}:\n{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn cold_quota_chart_kind_unavailable_retries_bounded_then_shows_error() {
+        let (mut usage, _) = app();
+        screen(&usage, (168, 48));
+        let mut request = one_quota_chart(usage.open_destination("quota"));
+        let make_err = || {
+            let payload = crate::wire::encode(json!({
+                "_tag": "InvalidRequestError",
+                "message": "Usage has not been published yet",
+                "kind": "unavailable"
+            }));
+            crate::wire::read_error(
+                "usage.dashboard",
+                ycoding_client::Error::Server {
+                    type_name: "ycoding.v5.InvalidRequestError".into(),
+                    payload,
+                },
+            )
+        };
+        for expected in 1..=CHART_ATTEMPTS {
+            let mut next = usage.apply(Response {
+                request,
+                result: Err(make_err()),
+            });
+            assert!(
+                matches!(
+                    next.as_slice(),
+                    [Request::Chart { surface: 1, attempt, .. }] if *attempt == expected
+                ),
+                "expected retry attempt {expected}, got {} follow-up request(s)",
+                next.len()
+            );
+            let shown = screen(&usage, (168, 48));
+            assert!(!shown.contains("SPEND chart could not be loaded"));
+            request = next.pop().unwrap();
+        }
+        assert!(
+            usage
+                .apply(Response {
+                    request,
+                    result: Err(make_err()),
+                })
+                .is_empty()
+        );
+        let shown = screen(&usage, (168, 48));
+        assert!(
+            shown.contains("SPEND chart could not be loaded · r retry")
+                && shown.contains("Usage has not been published yet"),
+            "{shown}"
+        );
     }
 }

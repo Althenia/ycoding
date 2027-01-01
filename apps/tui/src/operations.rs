@@ -170,7 +170,7 @@ impl Row {
 pub(crate) fn active(state: &str) -> bool {
     matches!(
         state,
-        "starting" | "running" | "waiting" | "supervising" | "cancelling"
+        "starting" | "running" | "waiting" | "paused" | "supervising" | "cancelling"
     )
 }
 

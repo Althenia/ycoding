@@ -112,7 +112,7 @@ pub fn definitions() -> Vec<crate::event::Definition> {
         durable("session.work.completed", 1),
         durable("session.instructions.updated", 2),
         durable("session.context.observed", 1),
-        durable("session.task.updated", 1),
+        durable("session.task.updated", 2),
         durable("session.synthetic", 1),
         durable("session.skill.activated", 1),
         durable("session.skill.deactivated", 1),
@@ -166,6 +166,7 @@ pub fn durable_definitions() -> Vec<crate::event::Definition> {
         .filter(|d| matches!(d.durability, crate::event::Durability::Durable { .. }))
         .collect();
     result.extend([
+        durable("session.task.updated", 1),
         durable("session.recall.recorded", 1),
         durable("session.tool.progress", 1),
         durable("session.compaction.admitted", 1),
@@ -252,6 +253,7 @@ pub struct PublicDurableEvent(pub Event);
 impl DomainDecode for PublicDurableEvent {
     fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
         let mut definitions = public_durable_definitions();
+        definitions.push(durable("session.task.updated", 1));
         definitions.push(durable("session.recall.recorded", 1));
         decode_event(value, path, definitions).map(Self)
     }
@@ -335,6 +337,7 @@ fn encode_event(event: &Event) -> JsonValue {
 fn all_definitions() -> Vec<crate::event::Definition> {
     let mut result = definitions();
     result.extend([
+        durable("session.task.updated", 1),
         durable("session.recall.recorded", 1),
         durable("session.usage.recorded", 1),
         durable("session.provider.request.recorded", 1),
@@ -432,6 +435,16 @@ fn decode_event_data(
                 checked_field(event_type.as_str().unwrap_or(""), key, value, path)?,
             );
         }
+    }
+    if event_type.as_str() == Some("session.task.updated")
+        && version == Some(1)
+        && let Some(JsonValue::Object(change)) = data.get(&"change".into())
+        && let Some(JsonValue::String(kind)) = change.get(&"type".into())
+        && matches!(kind.as_str(), Some("paused" | "unpaused"))
+    {
+        return Err(path
+            .key("change")
+            .error(DecodeErrorKind::Expected("version 1 task change")));
     }
     if event_type.as_str() == Some("session.recall.recorded")
         && version == Some(1)
@@ -1781,7 +1794,7 @@ event_data_type!(
 event_data_type!(WorkCompleted, "session.work.completed", Some(1));
 event_data_type!(InstructionsUpdated, "session.instructions.updated", Some(2));
 event_data_type!(ContextObserved, "session.context.observed", Some(1));
-event_data_type!(TaskUpdated, "session.task.updated", Some(1));
+event_data_type!(TaskUpdated, "session.task.updated", Some(2));
 event_data_type!(Synthetic, "session.synthetic", Some(1));
 event_data_type!(SkillActivated, "session.skill.activated", Some(1));
 event_data_type!(SkillDeactivated, "session.skill.deactivated", Some(1));

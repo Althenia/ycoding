@@ -78,9 +78,15 @@ enum Presence {
     }
 }
 
-private final class PillPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
+final class PillPanel: NSPanel {
+    var fieldRequested = false
+    override var canBecomeKey: Bool { fieldRequested && isVisible }
     override var canBecomeMain: Bool { false }
+
+    override func resignKey() {
+        fieldRequested = false
+        super.resignKey()
+    }
 }
 
 private final class GlowPanel: NSPanel {
@@ -133,7 +139,7 @@ private final class PillField: NSTextField {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
-        guard !focusable, let point = window?.convertPoint(toScreen: event.locationInWindow) else {
+        guard !focusable || window?.isKeyWindow != true, let point = window?.convertPoint(toScreen: event.locationInWindow) else {
             return super.mouseDown(with: event)
         }
         tracking = true
@@ -798,10 +804,9 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
         waiter?.resume(returning: value)
     }
 
-    func reveal(focus: Bool = false) {
+    func reveal() {
         Task { @MainActor in
             _ = await show()
-            if focus { focusField() }
         }
     }
 
@@ -813,7 +818,7 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
         linger?.invalidate()
         linger = nil
         settleVisibility(false)
-        if field.currentEditor() != nil { body.makeFirstResponder(nil) }
+        releaseFieldFocus(keepVisible: false)
         glow.orderOut(nil)
         body.orderOut(nil)
         setEdge(.off)
@@ -843,6 +848,7 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
         canDraw = false
         if drawing { drawing = false }
         model.status = announce && wasGranted ? PillStatus(phase: .done, text: "Stopped", level: nil) : nil
+        releaseFieldFocus(keepVisible: true)
         render()
         if model.status != nil { scheduleCollapse() }
     }
@@ -955,10 +961,34 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
         return true
     }
 
+    private func releaseFieldFocus(keepVisible: Bool) {
+        let wasVisible = body.isVisible
+        let wasKey = body.isKeyWindow
+        body.fieldRequested = false
+        field.focusable = false
+        model.focused = false
+        if field.currentEditor() != nil || body.firstResponder === field {
+            body.makeFirstResponder(nil)
+        }
+        if wasKey {
+            if keepVisible && wasVisible {
+                settling = .now + .seconds(1)
+            }
+            body.orderOut(nil)
+            if keepVisible && wasVisible {
+                body.orderFrontRegardless()
+            }
+        }
+    }
+
     private func focusField() {
+        guard body.isVisible else { return }
+        body.fieldRequested = true
         field.focusable = true
         body.makeKey()
-        body.makeFirstResponder(field)
+        if !body.isKeyWindow || !body.makeFirstResponder(field) {
+            releaseFieldFocus(keepVisible: true)
+        }
     }
 
     func controlTextDidChange(_ notification: Notification) {
@@ -972,7 +1002,8 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
-        if field.stringValue.isEmpty { field.focusable = false }
+        body.fieldRequested = false
+        field.focusable = false
         model.focused = false
         render()
     }
@@ -993,6 +1024,7 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     private func escape() {
         if chord.press(at: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)), model.grant != nil {
             actions.stop()
+            releaseFieldFocus(keepVisible: true)
             return
         }
         if drawing {
@@ -1003,8 +1035,7 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
             type("")
             return
         }
-        body.makeFirstResponder(nil)
-        body.resignKey()
+        releaseFieldFocus(keepVisible: true)
     }
 
     @objc private func sendClicked() {

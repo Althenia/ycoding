@@ -58,6 +58,7 @@ pub enum State {
     Starting,
     Running,
     Waiting,
+    Paused,
     Supervising,
     Cancelling,
     Cancelled,
@@ -92,6 +93,8 @@ pub struct Summary {
     pub active: NonNegativeInt,
     pub running: NonNegativeInt,
     pub waiting: NonNegativeInt,
+    pub paused: Option<NonNegativeInt>,
+    pub failed: Option<NonNegativeInt>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cursor {
@@ -183,6 +186,8 @@ pub enum Change {
     Started,
     Backgrounded,
     Supervising,
+    Paused,
+    Unpaused,
     Progressed {
         progress: Progress,
     },
@@ -285,6 +290,7 @@ impl DomainDecode for State {
             Some("starting") => Ok(Self::Starting),
             Some("running") => Ok(Self::Running),
             Some("waiting") => Ok(Self::Waiting),
+            Some("paused") => Ok(Self::Paused),
             Some("supervising") => Ok(Self::Supervising),
             Some("cancelling") => Ok(Self::Cancelling),
             Some("cancelled") => Ok(Self::Cancelled),
@@ -296,6 +302,7 @@ impl DomainDecode for State {
                     "starting",
                     "running",
                     "waiting",
+                    "paused",
                     "supervising",
                     "cancelling",
                     "cancelled",
@@ -316,6 +323,7 @@ impl DomainEncode for State {
             Self::Starting => "starting",
             Self::Running => "running",
             Self::Waiting => "waiting",
+            Self::Paused => "paused",
             Self::Supervising => "supervising",
             Self::Cancelling => "cancelling",
             Self::Cancelled => "cancelled",
@@ -562,6 +570,8 @@ impl DomainDecode for Summary {
             active: o.field("active")?,
             running: o.field("running")?,
             waiting: o.field("waiting")?,
+            paused: o.optional("paused")?,
+            failed: o.optional("failed")?,
         })
     }
 }
@@ -572,6 +582,8 @@ impl DomainEncode for Summary {
             .field("active", &self.active)
             .field("running", &self.running)
             .field("waiting", &self.waiting)
+            .optional("paused", &self.paused)
+            .optional("failed", &self.failed)
             .finish()
     }
 }
@@ -834,6 +846,8 @@ impl DomainDecode for Change {
                     "started",
                     "backgrounded",
                     "supervising",
+                    "paused",
+                    "unpaused",
                     "progressed",
                     "question_asked",
                     "question_answered",
@@ -875,6 +889,8 @@ impl DomainDecode for Change {
             Some("started") => Ok(Self::Started),
             Some("backgrounded") => Ok(Self::Backgrounded),
             Some("supervising") => Ok(Self::Supervising),
+            Some("paused") => Ok(Self::Paused),
+            Some("unpaused") => Ok(Self::Unpaused),
             Some("progressed") => Ok(Self::Progressed {
                 progress: o.field("progress")?,
             }),
@@ -936,6 +952,8 @@ impl DomainEncode for Change {
             Self::Started => ObjectEncoder::new().field("type", "started").finish(),
             Self::Backgrounded => ObjectEncoder::new().field("type", "backgrounded").finish(),
             Self::Supervising => ObjectEncoder::new().field("type", "supervising").finish(),
+            Self::Paused => ObjectEncoder::new().field("type", "paused").finish(),
+            Self::Unpaused => ObjectEncoder::new().field("type", "unpaused").finish(),
             Self::Progressed { progress } => ObjectEncoder::new()
                 .field("type", "progressed")
                 .field("progress", progress)

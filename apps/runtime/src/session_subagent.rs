@@ -2,7 +2,7 @@ use crate::{
     convert, cursor,
     dispatch::{Failure, Invocation},
 };
-use ycoding_core::session::orchestration::{Error, Service, retirement};
+use ycoding_core::session::orchestration::{Error, LocalAction, Service, retirement};
 use ycoding_core::ycoding_schema::{
     domain::Json,
     session, session_message,
@@ -12,7 +12,7 @@ use ycoding_protocol::v5;
 
 const DEFAULT_LIMIT: usize = 10;
 
-fn local_retirement(invocation: &Invocation) -> bool {
+fn local_control(invocation: &Invocation) -> bool {
     !invocation.remote
         && !invocation.older_peer
         && invocation.mcp.is_none()
@@ -25,7 +25,8 @@ fn project_task(
     preview: bool,
 ) -> Result<v5::SessionOrchestrationTask, Failure> {
     let mut wire = convert::task(task).map_err(|_| unrepresentable())?;
-    wire.run = Some(detail.run);
+    wire.run = detail.run;
+    wire.run_started_at = detail.run_started_at;
     wire.retirement = preview.then(|| v5::SessionSubagentRetirement {
         eligible: detail.protected.is_none(),
         reason: detail.protected.map(convert::text),
@@ -38,7 +39,7 @@ pub(crate) async fn task_reply(
     task: &Task,
     preview_for: Option<&Invocation>,
 ) -> Result<v5::SessionOrchestrationTask, Failure> {
-    let preview = preview_for.is_some_and(local_retirement);
+    let preview = preview_for.is_some_and(local_control);
     let details = orchestration
         .list_details(&task.parent_id, std::slice::from_ref(task), preview)
         .await
@@ -77,7 +78,7 @@ pub async fn list(
         .map_err(failure)?;
     let count = |value: ycoding_core::ycoding_schema::schema::NonNegativeInt| value.get() as u64;
     let link = |anchor: &ListAnchor| convert::text(&cursor::encode_subagent(&parent, anchor));
-    let preview = local_retirement(&invocation);
+    let preview = local_control(&invocation);
     let details = orchestration
         .list_details(&parent, &page.data, preview)
         .await
@@ -96,12 +97,64 @@ pub async fn list(
                 active: count(page.summary.active),
                 running: count(page.summary.running),
                 waiting: count(page.summary.waiting),
+                paused: page.summary.paused.map(count),
+                failed: page.summary.failed.map(count),
             },
             cursor: v5::SessionOrchestrationPageCursor {
                 previous: page.previous.as_ref().map(link),
                 next: page.next.as_ref().map(link),
             },
         },
+    })
+}
+
+pub async fn control(
+    invocation: Invocation,
+    request: v5::SessionSubagentControlRequest,
+) -> Result<v5::SessionSubagentControlResult, Failure> {
+    use v5::SessionSubagentControlAction as Action;
+
+    if !local_control(&invocation) {
+        return Err(Failure::Forbidden(
+            "Controlling a task run requires a matching local client".into(),
+        ));
+    }
+    let parent = invocation.session(&request.params.parent_id)?;
+    let child = convert::identifier(&request.params.child_id)?;
+    let action = match (
+        Action::try_from(request.payload.action),
+        request.payload.text,
+        request.payload.message_id,
+    ) {
+        (Ok(Action::Pause), None, None) => LocalAction::Pause,
+        (Ok(Action::Resume), None, None) => LocalAction::Resume,
+        (Ok(Action::Steer), Some(text), Some(id)) => LocalAction::Steer {
+            message_id: convert::identifier(&id)?,
+            text: convert::domain(&text)?
+                .to_utf8()
+                .map_err(|_| Failure::Invalid("Steering text is not valid UTF-8".into()))?,
+        },
+        (Ok(Action::Retry), None, None) => LocalAction::Retry,
+        _ => {
+            return Err(Failure::Invalid(
+                "Only Steer requires text and a message ID".into(),
+            ));
+        }
+    };
+    let (task, detail) = invocation
+        .core()?
+        .orchestration
+        .control(
+            &parent,
+            &child,
+            request.params.expected_run,
+            request.params.expected_revision,
+            action,
+        )
+        .await
+        .map_err(failure)?;
+    Ok(v5::SessionSubagentControlResult {
+        data: project_task(&task, &detail, false)?,
     })
 }
 
@@ -112,7 +165,7 @@ pub async fn remove_finished(
     use retirement::Outcome;
     use v5::SessionSubagentRemovalStatus as Status;
 
-    if !local_retirement(&invocation) {
+    if !local_control(&invocation) {
         return Err(Failure::Forbidden(
             "Removing finished agents requires a matching local client".into(),
         ));

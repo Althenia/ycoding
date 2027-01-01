@@ -50,6 +50,7 @@ pub fn independent_session_decision(name: &str) -> bool {
             | "session.archive"
             | "session.unarchive"
             | "session.subagent.cancel"
+            | "session.subagent.control"
             | "session.team.shell.kill"
             | "session.subagent.message"
             | "session.subagent.resume"
@@ -83,6 +84,7 @@ pub fn request_priority(name: &str) -> RequestPriority {
         | "session.archive"
         | "session.unarchive"
         | "session.subagent.cancel"
+        | "session.subagent.control"
         | "session.team.shell.kill"
         | "session.subagent.message"
         | "session.subagent.resume"
@@ -140,6 +142,7 @@ fn deletion_and_interrupts_use_independent_control_capacity() {
         "session.interrupt",
         "session.turn.interrupt",
         "session.subagent.cancel",
+        "session.subagent.control",
         "session.team.shell.kill",
         "session.subagent.message",
         "session.subagent.resume",

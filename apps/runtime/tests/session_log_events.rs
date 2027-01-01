@@ -1377,6 +1377,7 @@ fn projected_data(entry: &Entry, session: &str) -> (u32, String, Vec<u8>) {
         };
     }
     match record.item.kind.expect("projected branch") {
+        Kind::Value24(item) => data!(24, item, SessionLogItemValue24Data),
         Kind::Value63(item) => data!(63, item, SessionLogItemValue63Data),
         Kind::Value64(item) => data!(64, item, SessionLogItemValue64Data),
         Kind::Value65(item) => data!(65, item, SessionLogItemValue65Data),
@@ -1749,6 +1750,32 @@ fn session_created_omitting_scope_defaults_to_bound() {
         .0
         .insert("scope".into(), JsonValue::String("unknown".into()));
     assert!(log::record(&invalid, &id, &epoch).is_err());
+}
+
+#[test]
+fn task_pause_and_unpause_round_trip_from_the_domain_encoder() {
+    use ycoding_core::ycoding_schema::session_orchestration::Change;
+    for change in [Change::Paused, Change::Unpaused] {
+        let data = ObjectEncoder::new()
+            .field("sessionID", SESSION)
+            .field("change", &change)
+            .finish();
+        let event = session_event::DurableEvent::decode(&parse_json(&format!(
+            r#"{{"id":"evt_paused","created":42,"type":"session.task.updated","durable":{{"aggregateID":"{SESSION}","seq":1,"version":2}},"data":{}}}"#,
+            stringify_json(&data)
+        )).unwrap()).unwrap();
+        let entry = Entry {
+            event,
+            seq: 1,
+            version: 2,
+        };
+        let (branch, name, bytes) = projected_data(&entry, SESSION);
+        assert_eq!(branch, 24);
+        assert_eq!(
+            canonical(domain_json::decode(&name, &bytes).unwrap()),
+            canonical(convert::json_domain(&data))
+        );
+    }
 }
 
 #[test]

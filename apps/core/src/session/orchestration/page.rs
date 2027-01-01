@@ -75,6 +75,8 @@ struct Children {
     active: i64,
     running: i64,
     waiting: i64,
+    paused: i64,
+    failed: i64,
 }
 
 impl TaskIndex {
@@ -167,6 +169,8 @@ impl Children {
         self.active += i64::from(!super::view::is_terminal(state)) * delta;
         self.running += i64::from(*state == State::Running) * delta;
         self.waiting += i64::from(*state == State::Waiting) * delta;
+        self.paused += i64::from(*state == State::Paused) * delta;
+        self.failed += i64::from(*state == State::Failed) * delta;
     }
 
     fn page(
@@ -215,6 +219,8 @@ impl Children {
                 active: non_negative(self.active)?,
                 running: non_negative(self.running)?,
                 waiting: non_negative(self.waiting)?,
+                paused: Some(non_negative(self.paused)?),
+                failed: Some(non_negative(self.failed)?),
             },
             previous,
             next,
@@ -241,7 +247,7 @@ fn non_negative(value: i64) -> Result<NonNegativeInt, StoreError> {
 
 fn rank(state: &State) -> u8 {
     match state {
-        State::Waiting => 0,
+        State::Waiting | State::Paused => 0,
         State::Starting => 1,
         State::Running => 2,
         State::Cancelling | State::Supervising => 3,

@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, VecDeque};
 use serde_json::{Value, json};
 
 use crate::chrome::{BACKGROUND, BORDER, LABEL, SUBDUED, TEXT, WARNING};
+use crate::operations::active;
 use crate::session::{App, context_estimate_prefix};
 use crate::terminal::{self, Ink, Key, Line};
 
@@ -300,13 +301,6 @@ struct Shown<'a> {
     compactions: Option<&'a Compactions>,
     child: Option<&'a Source>,
     notice: Option<String>,
-}
-
-fn active(state: &str) -> bool {
-    matches!(
-        state,
-        "starting" | "running" | "waiting" | "cancelling" | "supervising"
-    )
 }
 
 fn subagents(app: &App) -> Vec<&Value> {
@@ -1568,6 +1562,13 @@ mod history_tests {
     use super::{Compactions, Reading, Step};
     use serde_json::{Value, json};
     use std::io;
+
+    #[test]
+    fn paused_child_keeps_its_context_until_it_settles() {
+        assert!(super::active("paused"));
+        assert!(!super::active("completed"));
+        assert!(!super::active("lost"));
+    }
 
     const PAGE: usize = 100;
 

@@ -1805,6 +1805,16 @@ impl Handle {
         self.update_usage(&usage)
     }
 
+    pub fn publish_usage_with<C: FnOnce()>(
+        &self,
+        build: UsageBuild,
+        prepare: impl FnOnce(&UsageData) -> Option<C>,
+    ) -> Result<(), Error> {
+        let mut usage = self.usage_stage()?;
+        usage.publish_with(&self.0.store, build, prepare)?;
+        self.update_usage(&usage)
+    }
+
     pub fn abort_usage(&self, build: UsageBuild, failed: bool) -> Result<(), Error> {
         let mut usage = self.usage_stage()?;
         let current = usage

@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -17,6 +18,148 @@ struct WindowSafetyTests {
         check(!baseline.matches(front: 42, spaces: [1]), "Target took focus")
         check(!baseline.matches(front: 8, spaces: [1]), "Unrelated foreground change")
         check(!baseline.matches(front: 7, spaces: [2]), "Space switched")
+        for name in [NSApplication.didBecomeActiveNotification, NSWindow.didBecomeKeyNotification] {
+            let launch = try FocusBaseline(pid: nil, front: 7, spaces: [1])
+            NotificationCenter.default.post(name: name, object: nil)
+            check(!launch.matches(front: 7, spaces: [1]), "Missed transient helper focus during launch: \(name.rawValue)")
+            let next = try FocusBaseline(pid: nil, front: 7, spaces: [1])
+            check(next.matches(front: 7, spaces: [1]), "Interruption affected a separate launch")
+        }
+        let workspace = NotificationCenter()
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            weak var observed: FocusBaseline?
+            do {
+                let launch = try FocusBaseline(pid: nil, front: 7, spaces: [1], workspace: workspace)
+                observed = launch
+                workspace.post(name: name, object: nil)
+                check(!launch.matches(front: 7, spaces: [1]), "Accepted a switch and return during launch")
+            }
+            check(observed == nil, "Retained launch observer")
+        }
+        let configuration = FocusBaseline.hiddenLaunch()
+        check(!configuration.activates && configuration.hides && !configuration.hidesOthers && !configuration.promptsUserIfNeeded
+              && !configuration.addsToRecentItems && !configuration.createsNewApplicationInstance, "Disruptive launch configuration")
+        try await MainActor.run {
+            let app = NSApplication.shared
+            let focus = try FocusBaseline(pid: getpid())
+            guard HelperMain.startInBackground(app) && HelperMain.startInBackground(app) else { return check(false, "No background policy") }
+            check(app.activationPolicy() == .prohibited && app.windows.isEmpty, "Started a window before presentation")
+            try HelperMain.preparePanels()
+            try HelperMain.preparePanels()
+            check(app.activationPolicy() == .accessory && !app.isActive, "Helper activated when enabling panels")
+            let pill = LivePill(placements: PillPlacements(load: { _ in nil }, store: { _, _ in }, remove: { _ in }),
+                                actions: LivePill.Actions(stop: {}, pause: {}, resume: {}, stopAction: {}, takeOver: {},
+                                                          voice: { _ in }, submit: { _ in }, draw: { _ in }, undo: {},
+                                                          clearDrawing: {}, settings: {}))
+            pill.announcer = { _ in }
+            for _ in 0..<3 {
+                pill.bind(.background)
+                pill.acting(true)
+                pill.pause(.foregroundRequired)
+                pill.resume()
+                check(pill.panels.count == 2 && pill.panels.allSatisfy {
+                    !$0.isVisible && !$0.isKeyWindow && !$0.canBecomeKey && !$0.canBecomeMain
+                }, "Background control can take keyboard focus without an explicit field click")
+                pill.unbind(announce: false)
+            }
+            @MainActor func findInput(_ root: NSView?) -> NSTextField? {
+                guard let root else { return nil }
+                if let field = root as? NSTextField, field.accessibilityLabel() == "Control computer" { return field }
+                for subview in root.subviews {
+                    if let found = findInput(subview) { return found }
+                }
+                return nil
+            }
+            guard let body = pill.panels.last as? PillPanel, let input = findInput(body.contentView) else {
+                return check(false, "Missing pill input field")
+            }
+            body.fieldRequested = true
+            check(!body.canBecomeKey && !body.isVisible, "Hidden panel reported key eligibility while fieldRequested was set")
+            pill.close()
+            check(!body.fieldRequested && !body.canBecomeKey, "Close left stale fieldRequested on hidden pill")
+            let click: (NSEvent.EventType) -> NSEvent? = { type in
+                NSEvent.mouseEvent(with: type, location: input.convert(NSPoint(x: 4, y: 4), to: nil),
+                                   modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: body.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+            }
+            if let down = click(.leftMouseDown), let up = click(.leftMouseUp) {
+                input.mouseDown(with: down)
+                input.mouseUp(with: up)
+            }
+            check(!body.fieldRequested && !body.canBecomeKey && !body.isKeyWindow && !input.isEditable && !input.isSelectable,
+                  "Pre-open click enabled key eligibility on hidden pill")
+            pill.type("Set parallel jobs to 8")
+            check(pill.model.draft && !body.fieldRequested && !body.canBecomeKey && !input.isEditable && !input.isSelectable,
+                  "Programmatic draft enabled key eligibility on hidden pill")
+
+            let beginEdit = {
+                body.fieldRequested = true
+                input.isEditable = true
+                input.isSelectable = true
+                pill.controlTextDidBeginEditing(Notification(name: NSControl.textDidBeginEditingNotification, object: input))
+            }
+
+            beginEdit()
+            pill.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: input))
+            check(!body.fieldRequested && !body.canBecomeKey && !input.isEditable && !input.isSelectable && !pill.model.focused
+                  && pill.model.draft && input.stringValue == "Set parallel jobs to 8",
+                  "Ending edit with draft kept field editable or dropped draft")
+
+            var stops = 0
+            let stopPill = LivePill(placements: PillPlacements(load: { _ in nil }, store: { _, _ in }, remove: { _ in }),
+                                    actions: LivePill.Actions(stop: { stops += 1 }, pause: {}, resume: {}, stopAction: {}, takeOver: {},
+                                                              voice: { _ in }, submit: { _ in }, draw: { _ in }, undo: {},
+                                                              clearDrawing: {}, settings: {}))
+            stopPill.announcer = { _ in }
+            guard let stopBody = stopPill.panels.last as? PillPanel, let stopInput = findInput(stopBody.contentView) else {
+                return check(false, "Missing stop pill input field")
+            }
+            stopPill.bind(.background)
+            stopPill.type("Keep draft")
+            stopBody.fieldRequested = true
+            stopInput.isEditable = true
+            stopInput.isSelectable = true
+            stopPill.controlTextDidBeginEditing(Notification(name: NSControl.textDidBeginEditingNotification, object: stopInput))
+            check(stopPill.control(stopInput, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))),
+                  "Escape did not handle draft clear")
+            check(stopInput.stringValue.isEmpty && stops == 0, "First Escape stopped instead of clearing draft")
+            check(stopPill.control(stopInput, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))),
+                  "Second Escape did not handle stop")
+            check(stops == 1 && !stopBody.fieldRequested && !stopBody.canBecomeKey && !stopInput.isEditable && !stopInput.isSelectable && !stopPill.model.focused,
+                  "Double-Escape Stop kept field focusable or focused")
+
+            stopPill.bind(.background)
+            stopBody.fieldRequested = true
+            stopInput.isEditable = true
+            stopInput.isSelectable = true
+            stopPill.controlTextDidBeginEditing(Notification(name: NSControl.textDidBeginEditingNotification, object: stopInput))
+            stopPill.unbind(announce: true)
+            check(!stopBody.fieldRequested && !stopBody.canBecomeKey && !stopInput.isEditable && !stopInput.isSelectable && !stopPill.model.focused,
+                  "Stop unbind kept field focusable or focused")
+
+            stopBody.fieldRequested = true
+            stopInput.isEditable = true
+            stopInput.isSelectable = true
+            stopPill.controlTextDidBeginEditing(Notification(name: NSControl.textDidBeginEditingNotification, object: stopInput))
+            check(stopPill.control(stopInput, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))),
+                  "Idle Escape did not handle focus release")
+            check(!stopBody.fieldRequested && !stopBody.canBecomeKey && !stopInput.isEditable && !stopInput.isSelectable && !stopPill.model.focused,
+                  "Idle Escape kept field focusable or focused")
+
+            stopPill.type("Closing draft")
+            stopBody.fieldRequested = true
+            stopInput.isEditable = true
+            stopInput.isSelectable = true
+            stopPill.controlTextDidBeginEditing(Notification(name: NSControl.textDidBeginEditingNotification, object: stopInput))
+            stopPill.close()
+            check(!stopBody.fieldRequested && !stopBody.canBecomeKey && !stopBody.isKeyWindow && !stopInput.isEditable && !stopInput.isSelectable && !stopPill.model.focused,
+                  "Close kept field focusable or focused")
+
+            pill.close()
+            check(!body.fieldRequested && !body.canBecomeKey && !body.isKeyWindow && !input.isEditable && !input.isSelectable && !pill.model.focused,
+                  "Close left pill key-eligible or editable")
+            check(focus.intact && !app.isActive, "Preparing the control took foreground focus")
+        }
         for id in ["com.google.Chrome.beta", "org.chromium.Chromium", "com.apple.Safari", "com.apple.SafariTechnologyPreview",
                    "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "com.microsoft.edgemac.Dev", "com.brave.Browser",
                    "com.operasoftware.OperaGX", "com.vivaldi.Vivaldi", "company.thebrowser.Browser", "company.thebrowser.dia",

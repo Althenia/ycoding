@@ -1120,7 +1120,7 @@ impl ContextReport {
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn activity_group(status: &str) -> &'static str {
     match status {
-        "starting" | "running" | "waiting" | "supervising" | "cancelling" => "Active",
+        status if crate::team::is_child_unfinished(status) => "Active",
         "cancelled" | "completed" | "failed" | "lost" => "Done",
         _ => "Other reported states",
     }
@@ -1397,6 +1397,13 @@ mod tests {
     use super::*;
     use crate::presentation::CompanionLaunch;
     use crate::ui;
+
+    #[test]
+    fn paused_task_is_active_and_keeps_its_reported_state() {
+        assert_eq!(words("paused"), "Paused");
+        assert_eq!(activity_group("unpaused"), "Other reported states");
+        assert_eq!(activity_group("paused"), "Active");
+    }
 
     #[test]
     fn child_context_stays_bound_to_the_current_activity_and_owner() {

@@ -566,8 +566,9 @@ for (const [index, data] of minimal.entries()) {
     if (variants[index] !== undefined) throw new Error(`missing durable fixture ${index + 1}`)
     continue
   }
-  add(index + 1, "absent", data)
-  add(index + 1, "present", { ...data, ...extra[index + 1] }, true)
+  const version = index + 1 === 24 ? 1 : undefined
+  add(index + 1, "absent", data, false, version)
+  add(index + 1, "present", { ...data, ...extra[index + 1] }, true, version)
 }
 const changes = [
   {
@@ -600,7 +601,7 @@ const changes = [
   { type: "question_timed_out", questionID: "qst_fixture" },
   { type: "resumed" },
 ]
-changes.forEach((change, index) => add(24, `change-${index}`, { ...base, change }))
+changes.forEach((change, index) => add(24, `change-${index}`, { ...base, change }, false, 1))
 add(15, "synthetic", {
   ...base,
   inputID: messageID,
@@ -1060,6 +1061,7 @@ add(77, "ranked-passage", {
   elapsedMs: 4,
   injectedTokens: 23,
 })
+for (const type of ["paused", "unpaused"]) add(24, type, { ...base, change: { type } })
 const mapping = variants.flatMap((name, index) =>
   name === undefined
     ? []

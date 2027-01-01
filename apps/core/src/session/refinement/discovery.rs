@@ -529,10 +529,14 @@ fn execute(
         return Err(Stop::InsufficientSignals);
     }
     let policy = previous.map_or(Policy::CallsV1, |p| p.retained_policy);
+    let rival_policy = match policy {
+        Policy::CallsV1 => Policy::LocalityV1,
+        Policy::LocalityV1 => Policy::CallsV1,
+    };
     let key = work.verify(&a)?;
     let baseline = work.measure(&a, &key, Strategy::IndividualV1)?;
     let challenger = previous
-        .map(|_| work.propose(Policy::LocalityV1, &a, &key, &baseline))
+        .map(|_| work.propose(rival_policy, &a, &key, &baseline))
         .transpose()?;
     let incumbent = work.propose(policy, &a, &key, &baseline)?;
     let transfer_key = work.verify(&b)?;
@@ -570,7 +574,7 @@ fn execute(
         .zip(rival_eval)
         .map(|((pair, t), e)| {
             Run::finish(
-                Policy::LocalityV1,
+                rival_policy,
                 pair,
                 t,
                 e,
@@ -586,15 +590,14 @@ fn execute(
         &transfer_control,
         &evaluation_control,
     );
-    let transferred = incumbent.transfer.verified
-        && incumbent.evaluation.verified
-        && incumbent.transfer.calls < transfer_control.calls
-        && incumbent.evaluation.calls < evaluation_control.calls;
-    let next = if transferred && choice == Choice::ResolveSources {
-        Choice::VerifyCitations
-    } else {
-        Choice::Stop
-    };
+    let (retained_policy, promoted, reason) = select_policy(
+        &incumbent,
+        challenger.as_ref(),
+        &transfer_control,
+        &evaluation_control,
+    );
+    let transferred = beats_controls(&incumbent, &transfer_control, &evaluation_control);
+    let next = next_choice(choice, transferred, promoted);
     let revision = digest(&format!(
         "{CHECKS}:{}:{}:{}:{}:{}",
         task.repository(),
@@ -618,25 +621,74 @@ fn execute(
         evaluation_control,
         incumbent,
         challenger,
-        retained_policy: policy,
+        retained_policy,
         next,
         elapsed_micros: ticket.start.elapsed().as_micros() as u64,
         verifier_micros: work.verification.as_micros() as u64,
         provider_calls: 0,
         added_tokens: 0,
         provider_spend_microusd: 0,
-        reason: if transferred {
-            "transfer_observed_insufficient_independent_pairs"
-        } else {
-            "no_verified_transfer"
-        }
-        .into(),
+        reason: reason.into(),
         criteria: CHECKS.into(),
         limit: limits.max_attempts,
         probes: *work.attempts,
         attempt: ticket.id().to_owned(),
         groups: groups.into_iter().collect(),
     })
+}
+
+fn beats_controls(
+    run: &Run,
+    transfer_control: &Measurement,
+    evaluation_control: &Measurement,
+) -> bool {
+    run.probe.verified
+        && run.composed.verified
+        && run.transfer.verified
+        && run.evaluation.verified
+        && run.transfer.calls < transfer_control.calls
+        && run.evaluation.calls < evaluation_control.calls
+        && run.transfer.bytes <= transfer_control.bytes
+        && run.evaluation.bytes <= evaluation_control.bytes
+}
+
+fn select_policy(
+    incumbent: &Run,
+    challenger: Option<&Run>,
+    transfer_control: &Measurement,
+    evaluation_control: &Measurement,
+) -> (Policy, bool, &'static str) {
+    let incumbent_ok = beats_controls(incumbent, transfer_control, evaluation_control);
+    if let Some(rival) = challenger
+        && beats_controls(rival, transfer_control, evaluation_control)
+    {
+        if !incumbent_ok {
+            return (rival.policy, true, "challenger_promoted_incumbent_failed");
+        }
+        let rival_calls = rival.transfer.calls + rival.evaluation.calls;
+        let incumbent_calls = incumbent.transfer.calls + incumbent.evaluation.calls;
+        let rival_bytes = rival.transfer.bytes + rival.evaluation.bytes;
+        let incumbent_bytes = incumbent.transfer.bytes + incumbent.evaluation.bytes;
+        let strictly_better = rival_calls < incumbent_calls
+            || (rival_calls == incumbent_calls && rival_bytes < incumbent_bytes);
+        if strictly_better && rival.later_net_calls >= incumbent.later_net_calls {
+            return (rival.policy, true, "challenger_promoted_strict_gain");
+        }
+    }
+    let reason = if incumbent_ok {
+        "transfer_observed_insufficient_independent_pairs"
+    } else {
+        "no_verified_transfer"
+    };
+    (incumbent.policy, false, reason)
+}
+
+fn next_choice(choice: Choice, transferred: bool, promoted: bool) -> Choice {
+    if promoted || (transferred && choice == Choice::ResolveSources) {
+        Choice::VerifyCitations
+    } else {
+        Choice::Stop
+    }
 }
 
 pub fn discover(
@@ -686,4 +738,161 @@ pub fn discover(
         &mut attempts,
     );
     ticket.finish_discovery(result, attempts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measure(strategy: Strategy, calls: usize, bytes: usize, verified: bool) -> Measurement {
+        Measurement {
+            strategy,
+            calls,
+            bytes,
+            micros: 10,
+            facts: 4,
+            missed: usize::from(!verified),
+            stale: 0,
+            claims: 0,
+            verified,
+        }
+    }
+
+    fn run(policy: Policy, calls: (usize, usize), bytes: (usize, usize), net_calls: i64) -> Run {
+        let strategy = match policy {
+            Policy::CallsV1 => Strategy::BatchV1,
+            Policy::LocalityV1 => Strategy::DirectoryV1,
+        };
+        Run {
+            policy,
+            proposal: strategy,
+            probe: measure(strategy, 1, 100, true),
+            composed: measure(strategy, 1, 100, true),
+            transfer: measure(strategy, calls.0, bytes.0, true),
+            evaluation: measure(strategy, calls.1, bytes.1, true),
+            discovery_micros: 20,
+            later_net_micros: 0,
+            later_net_calls: net_calls,
+        }
+    }
+
+    #[test]
+    fn select_policy_gates_promotion_on_controls_and_strict_gain() {
+        let control_t = measure(Strategy::IndividualV1, 4, 200, true);
+        let control_e = measure(Strategy::IndividualV1, 4, 200, true);
+        let inc = run(Policy::CallsV1, (2, 2), (180, 180), 2);
+
+        // No challenger keeps incumbent.
+        assert_eq!(
+            select_policy(&inc, None, &control_t, &control_e),
+            (
+                Policy::CallsV1,
+                false,
+                "transfer_observed_insufficient_independent_pairs"
+            )
+        );
+
+        // Tie keeps incumbent.
+        let tied = run(Policy::LocalityV1, (2, 2), (180, 180), 2);
+        assert_eq!(
+            select_policy(&inc, Some(&tied), &control_t, &control_e),
+            (
+                Policy::CallsV1,
+                false,
+                "transfer_observed_insufficient_independent_pairs"
+            )
+        );
+
+        // Strict call gain promotes when net calls do not regress.
+        let faster = run(Policy::LocalityV1, (1, 2), (180, 180), 3);
+        assert_eq!(
+            select_policy(&inc, Some(&faster), &control_t, &control_e),
+            (Policy::LocalityV1, true, "challenger_promoted_strict_gain")
+        );
+
+        // Strict call gain with regressed net calls keeps incumbent.
+        let costly = run(Policy::LocalityV1, (1, 2), (180, 180), 1);
+        assert_eq!(
+            select_policy(&inc, Some(&costly), &control_t, &control_e),
+            (
+                Policy::CallsV1,
+                false,
+                "transfer_observed_insufficient_independent_pairs"
+            )
+        );
+
+        // Call tie with strict byte gain promotes when net calls do not regress.
+        let leaner = run(Policy::LocalityV1, (2, 2), (170, 180), 2);
+        assert_eq!(
+            select_policy(&inc, Some(&leaner), &control_t, &control_e),
+            (Policy::LocalityV1, true, "challenger_promoted_strict_gain")
+        );
+
+        // Unverified or byte-bloated challenger never beats controls.
+        let mut unverified = faster.clone();
+        unverified.evaluation.verified = false;
+        assert!(!beats_controls(&unverified, &control_t, &control_e));
+        assert_eq!(
+            select_policy(&inc, Some(&unverified), &control_t, &control_e).0,
+            Policy::CallsV1
+        );
+        let bloated = run(Policy::LocalityV1, (1, 1), (201, 100), 4);
+        assert!(!beats_controls(&bloated, &control_t, &control_e));
+        assert_eq!(
+            select_policy(&inc, Some(&bloated), &control_t, &control_e).0,
+            Policy::CallsV1
+        );
+
+        // Passing challenger replaces failing incumbent even in reverse direction.
+        let mut failed_inc = inc.clone();
+        failed_inc.transfer.verified = false;
+        assert_eq!(
+            select_policy(&failed_inc, Some(&tied), &control_t, &control_e),
+            (
+                Policy::LocalityV1,
+                true,
+                "challenger_promoted_incumbent_failed"
+            )
+        );
+        let reverse_inc = run(Policy::LocalityV1, (3, 3), (200, 200), 0);
+        let mut reverse_failed = reverse_inc.clone();
+        reverse_failed.evaluation.calls = 4;
+        assert_eq!(
+            select_policy(&reverse_failed, Some(&inc), &control_t, &control_e),
+            (
+                Policy::CallsV1,
+                true,
+                "challenger_promoted_incumbent_failed"
+            )
+        );
+        assert_eq!(
+            select_policy(&reverse_failed, None, &control_t, &control_e),
+            (Policy::LocalityV1, false, "no_verified_transfer")
+        );
+    }
+
+    #[test]
+    fn next_choice_continues_verification_only_on_initial_transfer_or_promotion() {
+        assert_eq!(
+            next_choice(Choice::ResolveSources, true, false),
+            Choice::VerifyCitations
+        );
+        assert_eq!(
+            next_choice(Choice::ResolveSources, false, false),
+            Choice::Stop
+        );
+        assert_eq!(
+            next_choice(Choice::VerifyCitations, true, false),
+            Choice::Stop
+        );
+        assert_eq!(
+            next_choice(Choice::VerifyCitations, false, true),
+            Choice::VerifyCitations
+        );
+        assert_eq!(
+            next_choice(Choice::VerifyCitations, true, true),
+            Choice::VerifyCitations
+        );
+        assert_eq!(next_choice(Choice::Stop, false, false), Choice::Stop);
+    }
 }

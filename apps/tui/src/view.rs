@@ -1472,7 +1472,7 @@ fn viewport_layout(
             rows,
             start: transcript_start(app, &all, rows),
             columns: layout.columns(),
-            offset: layout.composer.x,
+            offset: layout.pane.start,
             width: layout.content_width,
         },
         all,
@@ -1883,7 +1883,7 @@ fn foreground(app: &App, size: Size, frame: &mut Frame) {
             );
             hits.extend(
                 place
-                    .items
+                    .visible()
                     .iter()
                     .enumerate()
                     .take(size.1.saturating_sub(place.y))
@@ -1914,6 +1914,7 @@ fn foreground(app: &App, size: Size, frame: &mut Frame) {
 
 pub(crate) fn frame(app: &App, size: Size) -> Frame {
     app.landscape.begin(app);
+    app.rail.running_visible.set(false);
     let _layout = atelier::layout_scope(app, size);
     let now = std::time::Instant::now();
     app.page_spots.borrow_mut().clear();
@@ -1957,6 +1958,8 @@ pub(crate) fn frame(app: &App, size: Size) -> Frame {
     if reconnect.is_none()
         && !app.inspecting()
         && !app.finder_open()
+        && !matches!(&app.modal,Modal::Swarm(page) if page.menu_open())
+        && !matches!(&app.modal,Modal::Tool(page) if page.popup() || page.editing())
         && app.more_tools.is_none()
         && app.message_menu.is_none()
     {
@@ -2001,7 +2004,7 @@ pub(crate) fn modal_overlay_open(app: &App) -> bool {
     let modal = match &app.modal {
         Modal::None | Modal::Mcp(_) => false,
         Modal::Workspaces(state) => state.overlay_open(),
-        Modal::Tool(page) => page.popup(),
+        Modal::Tool(page) => page.popup() || page.editing(),
         Modal::Service(dialog) => !matches!(
             dialog.as_ref(),
             crate::services::Dialog::Settings { .. }
@@ -3717,16 +3720,19 @@ pub(crate) fn session_status(app: &App, _tick: usize) -> chrome::Status {
 pub(crate) fn track(app: &App, size: Size) -> std::ops::Range<usize> {
     let _layout = atelier::layout_scope(app, size);
     let (x, _, width, _) = atelier::page_geometry(size);
-    let pane = match activity_columns(app, size).filter(|_| size.0 >= 120) {
+    match activity_columns(app, size).filter(|_| size.0 >= 120) {
         Some(side) if app.settings.panel_left() => side.end + 2..x + width,
         Some(side) => x..side.start - 2,
         None => x..x + width,
-    };
-    if app.sheets.view != crate::sheet::View::Focus || pane.len() <= 105 {
-        return pane;
     }
-    let left = pane.start + (pane.len() - 105) / 2;
-    left..left + 105
+}
+
+fn editor_width(app: &App, width: usize) -> usize {
+    if app.sheets.view == crate::sheet::View::Focus {
+        width.min(105)
+    } else {
+        width
+    }
 }
 
 pub(crate) fn activity_columns(app: &App, size: Size) -> Option<std::ops::Range<usize>> {
@@ -3814,7 +3820,7 @@ pub(crate) fn rail_hit(
 
 struct SessionGeometry {
     composer: ComposerBox,
-    main: usize,
+    pane: std::ops::Range<usize>,
     content_width: usize,
     top: usize,
     end: usize,
@@ -3869,13 +3875,14 @@ fn editor_notice(app: &App, width: usize) -> Option<Line> {
 impl SessionGeometry {
     fn new(app: &App, size: Size) -> Self {
         let (_, header, _, height) = atelier::page_geometry(size);
-        let cols = track(app, size);
-        let main = cols.len();
+        let pane = track(app, size);
+        let width = editor_width(app, pane.len());
+        let left = pane.start + (pane.len() - width) / 2;
         let dock = decision_dock(app, size);
         let bottom = header + height;
         let compose = dock.is_none() || docked_composer_rows(size.1) > 0;
         let rows = if compose { height.min(5) } else { 0 };
-        let composer = ComposerBox::new(cols.start, bottom - rows, main, rows);
+        let composer = ComposerBox::new(left, bottom - rows, width, rows);
         let limit = dock.map_or(composer.y, |d| d.top).max(header);
         let focus = app.sheets.view == crate::sheet::View::Focus;
         let answering = dock.is_none().then(|| app.answer_question()).flatten();
@@ -3889,10 +3896,10 @@ impl SessionGeometry {
         if dock.is_none() && answering.is_none() && room > 0 {
             if crate::composer::visible(app).is_some() {
                 let (panel, caret) =
-                    crate::composer::panel(app, main, room, app.presentation_time());
+                    crate::composer::panel(app, width, room, app.presentation_time());
                 picker = panel;
                 picker_caret = caret.map(|(x, y)| (usize::from(x), usize::from(y)));
-            } else if let Some((lines, col)) = crate::find::bar(app, main) {
+            } else if let Some((lines, col)) = crate::find::bar(app, width) {
                 picker = lines.into_iter().take(room).collect();
                 picker_caret = Some((col, 0));
             } else {
@@ -3903,13 +3910,13 @@ impl SessionGeometry {
                     && matches!(app.modal, Modal::None)
                 {
                     collapsed = Some(end - 1);
-                    picker.push(collapsed_decision_bar(request, main));
+                    picker.push(collapsed_decision_bar(request, width));
                 } else if end > header + 1
-                    && let Some(line) = editor_notice(app, main)
+                    && let Some(line) = editor_notice(app, width)
                 {
                     picker.push(line);
                 } else if let Some(intent) = app.prediction_intent() {
-                    picker = atelier::prediction(app, main, end - header);
+                    picker = atelier::prediction(app, width, end - header);
                     for (row, line) in picker.iter().enumerate() {
                         let start = terminal::cell_width(&line.text)
                             - terminal::cell_width(line.text.trim_start());
@@ -3923,20 +3930,20 @@ impl SessionGeometry {
                         }
                     }
                 } else if end > header + 3 && focus && app.id.is_some() {
-                    picker = crate::live::rows(app, main, &mut picker_hits);
+                    picker = crate::live::rows(app, width, &mut picker_hits);
                     if !picker.is_empty()
                         || height >= 21
                         || !app.draft.is_empty()
                         || app.draft.has_attachments()
                     {
-                        picker.resize_with(2, || chrome::empty(main));
+                        picker.resize_with(2, || chrome::empty(width));
                     }
                 }
             }
             end = end.saturating_sub(picker.len()).max(header);
         }
         let sibling = if focus && end >= header + 5 && answering.is_none() {
-            crate::composer::siblings(app, main.saturating_sub(6))
+            crate::composer::siblings(app, pane.len().saturating_sub(6))
         } else {
             None
         };
@@ -3948,7 +3955,7 @@ impl SessionGeometry {
             };
         let question_room = end.saturating_sub(top);
         let question = answering.as_ref().map_or_else(Vec::new, |question| {
-            child_question_lines(app, question, main, question_room, true)
+            child_question_lines(app, question, width, question_room, true)
         });
         let end = end.saturating_sub(question.len()).max(top);
         let top = if answering.is_some() && crate::composer::worker(app) {
@@ -3958,8 +3965,8 @@ impl SessionGeometry {
         };
         Self {
             composer,
-            main,
-            content_width: transcript_width(app, main.saturating_sub(6)),
+            content_width: transcript_width(app, pane.len().saturating_sub(6)),
+            pane,
             top,
             end,
             sibling,
@@ -3978,8 +3985,8 @@ impl SessionGeometry {
     }
 
     fn columns(&self) -> std::ops::Range<usize> {
-        let start = self.composer.x + 3.min(self.main);
-        start..(start + self.content_width).min(self.composer.x + self.main)
+        let start = self.pane.start + 3.min(self.pane.len());
+        start..(start + self.content_width).min(self.pane.end)
     }
 }
 
@@ -4078,7 +4085,7 @@ pub(crate) fn child_question_viewport(
     question: &crate::composer::ChildQuestion,
 ) -> (usize, usize) {
     let layout = SessionGeometry::new(app, size);
-    let (width, room) = (layout.main, layout.question_room);
+    let (width, room) = (layout.composer.width, layout.question_room);
     (
         room.saturating_sub(2).min(6),
         child_question_text(question, width).len(),
@@ -4154,7 +4161,7 @@ fn landing(app: &App) -> bool {
     app.id.is_none() && !app.has_local_submissions()
 }
 
-fn editor(app: &App, size: Size) -> ComposerBox {
+pub(crate) fn editor(app: &App, size: Size) -> ComposerBox {
     if landing(app) {
         crate::home::geometry(app, size).composer
     } else {
@@ -4166,7 +4173,7 @@ pub(crate) fn composer_width(app: &App, size: Size) -> usize {
     if landing(app) {
         crate::home::geometry(app, size).composer.text_width()
     } else {
-        atelier::text_width(track(app, size).len())
+        atelier::text_width(editor_width(app, track(app, size).len()))
     }
 }
 
@@ -4472,10 +4479,7 @@ fn activity(app: &App, frame: &mut Frame, size: Size) {
                     crate::rail::join(line.clone(), panel, x)
                 };
             } else {
-                let mut cells = terminal::cells(line, size.0);
-                cells.splice(columns.clone(), panel.spans);
-                line.text = cells.iter().map(|(_, text)| text.as_str()).collect();
-                line.spans = cells;
+                *line = crate::dialog::replace_row(line, size.0, columns.clone(), &panel, None);
             }
             line.images
                 .retain(|slice| !columns.contains(&usize::from(slice.col)));
@@ -4484,7 +4488,31 @@ fn activity(app: &App, frame: &mut Frame, size: Size) {
             hits.push(Hotspot {
                 row: top,
                 cols: x + col..x + col + terminal::cell_width(text),
-                intent: Intent::Panel(panel),
+                intent: if panel == crate::rail::Panel::Menu
+                    && app.rail.tab == crate::rail::Tab::Running
+                {
+                    Intent::Team(crate::team::Filter::All, None)
+                } else {
+                    Intent::Panel(panel)
+                },
+            });
+        }
+        for (row, target) in &rail.targets {
+            let intent = match target {
+                crate::rail::Target::TaskGroup(shells) => Intent::TaskGroup(*shells),
+                crate::rail::Target::Inspect(target, running) => {
+                    if *running {
+                        app.rail.running_visible.set(true);
+                    }
+                    Intent::Team(crate::team::Filter::All, Some(target.clone()))
+                }
+                crate::rail::Target::Finished => Intent::Team(crate::team::Filter::Finished, None),
+                _ => continue,
+            };
+            hits.push(Hotspot {
+                row: top + *row,
+                cols: columns.clone(),
+                intent,
             });
         }
         if app.rail.tab == crate::rail::Tab::Sessions
@@ -4756,10 +4784,11 @@ fn activity(app: &App, frame: &mut Frame, size: Size) {
 
 fn conversation(app: &App, frame: &mut Frame, layout: &SessionGeometry) {
     let rows = layout.chat_rows();
-    if rows == 0 || layout.main == 0 {
+    let width = layout.pane.len();
+    if rows == 0 || width == 0 {
         return;
     }
-    let x = layout.composer.x;
+    let x = layout.pane.start;
     let all = transcript(app, layout.content_width);
     let start = transcript_start(app, &all, rows);
     let mut lines = all
@@ -4774,8 +4803,8 @@ fn conversation(app: &App, frame: &mut Frame, layout: &SessionGeometry) {
             line
         })
         .collect::<Vec<_>>();
-    lines.resize_with(rows, || chrome::empty(layout.main));
-    let scrolling = app.settings.scrollbar() && app.id.is_some() && layout.main >= 6;
+    lines.resize_with(rows, || chrome::empty(width));
+    let scrolling = app.settings.scrollbar() && app.id.is_some() && width >= 6;
     for (i, line) in lines.iter_mut().enumerate() {
         let Some(index) = all.block_at(start + i) else {
             continue;
@@ -4785,7 +4814,7 @@ fn conversation(app: &App, frame: &mut Frame, layout: &SessionGeometry) {
             && target == "prompt-copy"
         {
             let end = x + terminal::cell_width(line.text.trim_end());
-            if end <= x + layout.main
+            if end <= x + width
                 && let Some(source) = app.prompt_text(id)
             {
                 app.page_spots.borrow_mut().push(Hotspot {
@@ -4801,7 +4830,7 @@ fn conversation(app: &App, frame: &mut Frame, layout: &SessionGeometry) {
         }
         if app
             .hover
-            .is_some_and(|(row, col)| row == layout.top + i && (x..x + layout.main).contains(&col))
+            .is_some_and(|(row, col)| row == layout.top + i && (x..x + width).contains(&col))
             && !line.text.starts_with("▏♙")
         {
             for (ink, _) in &mut line.spans {
@@ -4822,10 +4851,10 @@ fn conversation(app: &App, frame: &mut Frame, layout: &SessionGeometry) {
         };
         let time = crate::message::clock(minute);
         let at = terminal::cell_width(line.text.trim_end()) + 2;
-        if at + time.len() + usize::from(scrolling) * 3 <= layout.main {
+        if at + time.len() + usize::from(scrolling) * 3 <= width {
             *line = atelier::overlay(
                 line,
-                layout.main,
+                width,
                 at,
                 &time,
                 crate::dialog::style(chrome::LABEL, chrome::BACKGROUND, false),
@@ -4833,12 +4862,12 @@ fn conversation(app: &App, frame: &mut Frame, layout: &SessionGeometry) {
         }
     }
     if scrolling {
-        scrollbar(&mut lines, layout.main, layout.main - 2, all.len, start);
+        scrollbar(&mut lines, width, width - 2, all.len, start);
     }
-    if layout.main >= crate::spine::MIN_WIDTH {
+    if width >= crate::spine::MIN_WIDTH {
         crate::spine::paint(
             &mut lines,
-            layout.main,
+            width,
             &crate::spine::Spine {
                 more_above: start > 0,
                 running: app.transcript.running,
@@ -4852,7 +4881,7 @@ fn conversation(app: &App, frame: &mut Frame, layout: &SessionGeometry) {
         );
     }
     for (i, line) in lines.into_iter().enumerate() {
-        atelier::put(frame, x, layout.top + i, layout.main, line);
+        atelier::put(frame, x, layout.top + i, width, line);
     }
 }
 
@@ -4866,7 +4895,7 @@ pub(crate) fn session_frame(
     let layout = SessionGeometry::new(app, size);
     let mut frame = atelier::page(app, size, "", tick);
     let x = layout.composer.x;
-    let width = layout.main;
+    let width = layout.composer.width;
     let focus = app.sheets.view == crate::sheet::View::Focus;
     if focus {
         if !crate::rail::details(app) {
@@ -4875,10 +4904,10 @@ pub(crate) fn session_frame(
         if let Some(sibling) = &layout.sibling {
             atelier::put(
                 &mut frame,
-                x,
+                layout.pane.start,
                 layout.top - 2,
-                width,
-                chrome::body(sibling, chrome::TEXT, 3, width),
+                layout.pane.len(),
+                chrome::body(sibling, chrome::TEXT, 3, layout.pane.len()),
             );
         }
         conversation(app, &mut frame, &layout);
@@ -5907,6 +5936,21 @@ mod tests {
             transcript_point(&app, size, (row, col), false).unwrap().id,
             "msg_live"
         );
+        assert_eq!(track(&app, size), 4..140);
+        for margin in [3, 140] {
+            app.press(
+                terminal::Key::Wheel {
+                    up: true,
+                    row,
+                    col: margin,
+                },
+                size,
+            );
+            assert!(
+                app.transcript.anchor.is_none(),
+                "margin wheel scrolled the conversation at {margin}"
+            );
+        }
         app.press(
             terminal::Key::Wheel {
                 up: true,
@@ -5915,11 +5959,10 @@ mod tests {
             },
             size,
         );
-        assert!(
-            app.transcript.anchor.is_none(),
-            "margin wheel scrolled the conversation"
-        );
+        assert_eq!(app.transcript.anchor.as_ref(), Some(&expected));
         let wheel = |up| terminal::Key::Wheel { up, row, col };
+        app.press(wheel(false), size);
+        assert!(app.transcript.anchor.is_none());
         app.press(wheel(true), size);
         assert_eq!(app.transcript.anchor.as_ref(), Some(&expected));
         let moved = frame(&app, size);
@@ -6368,13 +6411,11 @@ mod tests {
                 json!({"id":"msg_user","type":"user","text":"Check parser behavior"}),
                 json!({"id":"msg_reply","type":"assistant","content":[{"type":"text","text":"The child session keeps its own transcript."}]}),
             ];
-            assert_eq!(
-                chat_geometry(&app, size).0,
-                99,
-                "the 105-cell track reserves three cells on either side"
-            );
-            assert_eq!(track(&app, size), 62..167);
-            assert_eq!(transcript_columns(&app, size), 65..164);
+            assert_eq!(chat_geometry(&app, size).0, 140);
+            assert_eq!(track(&app, size), 42..188);
+            assert_eq!(transcript_columns(&app, size), 45..185);
+            let composer = editor(&app, size);
+            assert_eq!(composer.x..composer.x + composer.width, 62..167);
             let frame = frame(&app, size);
             assert!(
                 frame

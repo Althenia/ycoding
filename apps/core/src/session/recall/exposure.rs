@@ -1,4 +1,4 @@
-use super::{Appended, Assignment, lessons::Source, message_tokens, replay};
+use super::{Appended, Assignment, MemoryCheck, lessons::Source, message_tokens, replay};
 use crate::resources::recall::event::Transport;
 use serde_json::Value;
 use std::{
@@ -108,6 +108,7 @@ pub(super) fn parts(sources: &[Value], delegated: bool, notice: bool) -> (usize,
 struct Slot {
     parts: Vec<Part>,
     assigned: Vec<Assignment>,
+    memory_check: Option<Arc<MemoryCheck>>,
     replay: bool,
     admitted: bool,
     admission: usize,
@@ -172,6 +173,7 @@ impl Plan {
         self.slots.push(Slot {
             parts: vec![Part::one(kind, 1, cost)],
             assigned: Vec::new(),
+            memory_check: None,
             replay,
             admitted: kind != Kind::Skill,
             admission: cost,
@@ -183,6 +185,7 @@ impl Plan {
         self.slots.push(Slot {
             parts: std::mem::take(&mut block.parts),
             assigned: std::mem::take(&mut block.assigned),
+            memory_check: block.memory_check.take(),
             replay: true,
             admitted: false,
             admission: block.admission,
@@ -211,6 +214,7 @@ impl Plan {
         self.slots.push(Slot {
             parts: std::mem::take(&mut appended.parts),
             assigned: std::mem::take(&mut appended.assigned),
+            memory_check: appended.memory_check.take(),
             replay: false,
             admitted: true,
             admission: appended.context_tokens,
@@ -268,6 +272,45 @@ impl Plan {
     }
 
     fn check(&self, request: &llm::Request) -> Option<HandoffCheck> {
+        let memory_visible = request
+            .tools
+            .iter()
+            .any(|tool| tool.name.as_str() == Some("memory"));
+        let lessons = self.lesson_check(request, memory_visible);
+        let checks: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|slot| slot.admitted)
+            .filter_map(|slot| slot.memory_check.clone())
+            .collect();
+        if checks.is_empty() {
+            return lessons;
+        }
+        let checks: Arc<[_]> = checks.into();
+        let authorized = memory_visible
+            && request.caller.as_ref().is_none_or(|caller| {
+                checks.iter().all(|check| {
+                    check.session.as_lossless() == &caller.session_id && check.agent == caller.agent
+                })
+            });
+        Some(Arc::new(move || {
+            let checks = checks.clone();
+            let lessons = lessons.clone();
+            Box::pin(async move {
+                if !authorized {
+                    return false;
+                }
+                if let Some(check) = lessons
+                    && !check().await
+                {
+                    return false;
+                }
+                MemoryCheck::current(checks).await
+            })
+        }))
+    }
+
+    fn lesson_check(&self, request: &llm::Request, memory_visible: bool) -> Option<HandoffCheck> {
         let assigned = self.assignments();
         if assigned.is_empty() {
             return None;
@@ -275,10 +318,6 @@ impl Plan {
         let source = self.source.clone();
         let tool_free =
             request.tools.is_empty() && request.tool_choice == Some(llm::ToolChoice::None);
-        let memory_visible = request
-            .tools
-            .iter()
-            .any(|tool| tool.name.as_str() == Some("memory"));
         let assigned = Arc::new(assigned);
         Some(Arc::new(move || {
             let source = source.clone();

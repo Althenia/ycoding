@@ -291,6 +291,15 @@ impl Journal {
         Ok(())
     }
 
+    pub(super) fn read_checkpoint(&self) -> io::Result<Values> {
+        self.validate_parent(false)?;
+        let (values, _, torn) = self.read_from(regular(&self.path, false, false)?)?;
+        if torn {
+            return Err(corrupt());
+        }
+        Ok(values)
+    }
+
     pub fn read(&mut self) -> io::Result<Values> {
         if let Err(error) = self.validate_parent(false) {
             if error.kind() == io::ErrorKind::NotFound {

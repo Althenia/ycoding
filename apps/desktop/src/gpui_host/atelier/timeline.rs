@@ -30,7 +30,7 @@ fn color_of(state: Phase, palette: ShellPalette) -> u32 {
     match state {
         Phase::Done => palette.success_graphic,
         Phase::Running => palette.accent_graphic,
-        Phase::Waiting => palette.warning_graphic,
+        Phase::Waiting | Phase::Paused => palette.warning_graphic,
         Phase::Failed => palette.danger_graphic,
         Phase::Interrupted => palette.secondary_ink,
     }
@@ -603,7 +603,7 @@ impl Desktop {
                             let ink = match state {
                                 Phase::Running => palette.current_ink,
                                 Phase::Done => palette.success_ink,
-                                Phase::Waiting => palette.warning_ink,
+                                Phase::Waiting | Phase::Paused => palette.warning_ink,
                                 Phase::Failed => palette.danger_ink,
                                 Phase::Interrupted => palette.secondary_ink,
                             };
@@ -774,6 +774,7 @@ mod tests {
     fn a_waiting_gate_reads_as_attention_and_only_a_failure_reads_as_danger() {
         let palette = shell_palette("dark", true);
         assert_eq!(color_of(Phase::Waiting, palette), palette.warning_graphic);
+        assert_eq!(color_of(Phase::Paused, palette), palette.warning_graphic);
         assert_eq!(
             kicker_color(Event::Gate, None, palette),
             palette.warning_ink

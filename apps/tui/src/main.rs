@@ -95,6 +95,8 @@ mod swarm;
 mod switcher;
 mod system;
 mod target;
+mod team;
+mod team_motion;
 mod terminal;
 mod terminal_text;
 #[cfg(test)]

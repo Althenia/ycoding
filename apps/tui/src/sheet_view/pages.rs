@@ -36,7 +36,7 @@ impl Card {
     fn lane(&self) -> usize {
         match self.state.as_str() {
             "done" | "completed" => 0,
-            "waiting" | "cancelling" => 2,
+            "waiting" | "paused" | "cancelling" => 2,
             state if sheet::task_active(state) => 1,
             _ => 2,
         }

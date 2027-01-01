@@ -47,6 +47,7 @@ enum Coordination_BoardNode_state {
   COORDINATION_BOARDNODE_STATE_COMPLETED = 8 [(ycoding.v5.domain_label) = "completed"];
   COORDINATION_BOARDNODE_STATE_FAILED = 9 [(ycoding.v5.domain_label) = "failed"];
   COORDINATION_BOARDNODE_STATE_LOST = 10 [(ycoding.v5.domain_label) = "lost"];
+  COORDINATION_BOARDNODE_STATE_PAUSED = 11 [(ycoding.v5.domain_label) = "paused"];
 }
 
 enum Coordination_BoardTask_state {

@@ -841,6 +841,43 @@ fn numeric_form_fields_and_conditions_reject_non_finite_values_in_every_transpor
 }
 
 #[test]
+fn project_boards_can_represent_a_paused_child_without_marking_it_waiting() {
+    let state = json(r#""paused""#);
+    let node = ycoding_schema::coordination::BoardNodeState::decode(&state).unwrap();
+    assert!(same(&node.encode(), &state));
+    assert_ne!(node, ycoding_schema::coordination::BoardNodeState::Waiting);
+}
+
+#[test]
+fn explicit_task_pause_and_unpause_use_a_distinct_durable_version() {
+    for action in ["paused", "unpaused"] {
+        let change = json(&format!(r#"{{"type":"{action}"}}"#));
+        let data = format!(r#"{{"sessionID":"ses_child","change":{{"type":"{action}"}}}}"#);
+        assert!(durable("session.task.updated", &data).is_err());
+        let event = json(&format!(
+            r#"{{"id":"evt_review","created":1,"type":"session.task.updated","durable":{{"aggregateID":"ses_child","seq":0,"version":2}},"data":{data}}}"#
+        ));
+        let decoded = session_event::PublicDurableEvent::decode(&event).unwrap();
+        assert!(same(&decoded.encode(), &event));
+        assert!(same(&Change::decode(&change).unwrap().encode(), &change));
+    }
+    assert!(
+        public(
+            "session.task.updated",
+            r#"{"sessionID":"ses_child","change":{"type":"resumed"}}"#
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        durable_version(
+            &session_event::public_durable_definitions(),
+            "session.task.updated"
+        ),
+        Some(2)
+    );
+}
+
+#[test]
 fn task_changes_record_resumed_recovery_and_question_timeouts() {
     for change in [
         r#"{"type":"resumed"}"#,

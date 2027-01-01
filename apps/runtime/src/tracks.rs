@@ -51,6 +51,7 @@ pub(crate) const INDEX_EVENT_TYPES: &[&str] = &[
     "session.execution.interrupted.1",
     "session.work.completed.1",
     "session.task.updated.1",
+    "session.task.updated.2",
     "session.shell.started.1",
     "session.shell.ended.1",
     "session.review.deferred.1",
@@ -519,7 +520,7 @@ fn build_index_notice(item: &Item) -> Option<(String, i64, v5::IndexNotice, Opti
                     notice.kind = Kind::IndexNoticeAttention as i32;
                     notice.attention_need = Some(v5::AttentionNeed::Review as i32);
                 }
-                "session.task.updated.1" => {
+                "session.task.updated.1" | "session.task.updated.2" => {
                     notice.kind = Kind::IndexNoticeTask as i32;
                     let change = match &event.data {
                         JsonValue::Object(fields) => fields.get(&LosslessString::from("change")),
@@ -3524,9 +3525,15 @@ mod tests {
             (Change::Cancelled, "cancelled", true),
             (Change::Completed { excerpt: None }, "completed", true),
             (lost, "lost", true),
+            (Change::Paused, "paused", false),
+            (Change::Unpaused, "unpaused", false),
         ] {
             let task = durable_item(
-                "session.task.updated.1",
+                if matches!(change, Change::Paused | Change::Unpaused) {
+                    "session.task.updated.2"
+                } else {
+                    "session.task.updated.1"
+                },
                 ObjectEncoder::new()
                     .field("sessionID", &LosslessString::from("ses_1"))
                     .field("change", &change)

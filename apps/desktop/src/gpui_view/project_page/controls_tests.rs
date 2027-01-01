@@ -97,6 +97,7 @@ fn fixture_state() -> ui::State {
                             title: "Worker".into(),
                             state: "running".into(),
                             started_at: Some(100),
+                            updated: Some(100),
                             agent: None,
                             model: None,
                         }],
