@@ -1,4 +1,4 @@
-# YCoding
+# <img src="assets/brand/ycoding-icon-192.png" width="40" height="40" align="absmiddle" alt=""> YCoding
 
 [![Releases](https://img.shields.io/github/v/release/Althenia/ycoding?style=flat&color=67D7A4)](https://github.com/Althenia/ycoding/releases)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](./LICENSE)
