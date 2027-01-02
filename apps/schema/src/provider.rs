@@ -58,69 +58,6 @@ pub fn is_retired_route(id: &str) -> bool {
     is_retired(id)
 }
 
-#[cfg(test)]
-mod provider_id_tests {
-    #[test]
-    fn canonical_antigravity_is_not_retired() {
-        assert!(!super::is_retired("antigravity"));
-        assert!(super::is_retired("AntiGravity"));
-        assert!(super::is_retired("agy"));
-        assert!(super::is_retired("MuSe"));
-        assert!(!super::is_retired("openai"));
-        assert!(!super::is_retired_route("antigravity"));
-        assert!(super::is_retired_route("AntiGravity"));
-        assert!(super::is_retired_route("agy"));
-        assert!(super::is_retired_route("muse"));
-        assert!(!super::is_retired_route("openai"));
-        for kept in ["openai", "anthropic", "antigravity", "openrouter", "google"] {
-            assert!(!super::is_retired(kept), "{kept} must stay supported");
-            assert!(!super::is_retired_route(kept), "{kept} must stay supported");
-        }
-        for removed in [
-            "alibaba",
-            "amazon-bedrock",
-            "azure",
-            "azure-cognitive-services",
-            "cerebras",
-            "cloudflare-ai-gateway",
-            "cloudflare-workers-ai",
-            "cohere",
-            "cursor",
-            "deepinfra",
-            "gateway",
-            "github-copilot",
-            "gitlab",
-            "google-vertex",
-            "google-vertex-anthropic",
-            "groq",
-            "kilo",
-            "llmgateway",
-            "meta",
-            "mistral",
-            "nvidia",
-            "opencode",
-            "opencode-go",
-            "perplexity",
-            "runpod",
-            "sap-ai-core",
-            "snowflake-cortex",
-            "togetherai",
-            "vercel",
-            "venice",
-            "xai",
-            "zai",
-            "zai-coding-plan",
-            "zenmux",
-        ] {
-            assert!(super::is_retired(removed), "{removed} must be retired");
-            assert!(
-                super::is_retired_route(removed),
-                "{removed} route must be retired"
-            );
-        }
-    }
-}
-
 impl Id {
     pub fn is_retired(&self) -> bool {
         self.0.as_str().is_some_and(is_retired)
@@ -271,5 +208,68 @@ impl DomainEncode for Info {
             .optional("headers", &self.overlays.headers)
             .optional("body", &self.overlays.body)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod provider_id_tests {
+    #[test]
+    fn canonical_antigravity_is_not_retired() {
+        assert!(!super::is_retired("antigravity"));
+        assert!(super::is_retired("AntiGravity"));
+        assert!(super::is_retired("agy"));
+        assert!(super::is_retired("MuSe"));
+        assert!(!super::is_retired("openai"));
+        assert!(!super::is_retired_route("antigravity"));
+        assert!(super::is_retired_route("AntiGravity"));
+        assert!(super::is_retired_route("agy"));
+        assert!(super::is_retired_route("muse"));
+        assert!(!super::is_retired_route("openai"));
+        for kept in ["openai", "anthropic", "antigravity", "openrouter", "google"] {
+            assert!(!super::is_retired(kept), "{kept} must stay supported");
+            assert!(!super::is_retired_route(kept), "{kept} must stay supported");
+        }
+        for removed in [
+            "alibaba",
+            "amazon-bedrock",
+            "azure",
+            "azure-cognitive-services",
+            "cerebras",
+            "cloudflare-ai-gateway",
+            "cloudflare-workers-ai",
+            "cohere",
+            "cursor",
+            "deepinfra",
+            "gateway",
+            "github-copilot",
+            "gitlab",
+            "google-vertex",
+            "google-vertex-anthropic",
+            "groq",
+            "kilo",
+            "llmgateway",
+            "meta",
+            "mistral",
+            "nvidia",
+            "opencode",
+            "opencode-go",
+            "perplexity",
+            "runpod",
+            "sap-ai-core",
+            "snowflake-cortex",
+            "togetherai",
+            "vercel",
+            "venice",
+            "xai",
+            "zai",
+            "zai-coding-plan",
+            "zenmux",
+        ] {
+            assert!(super::is_retired(removed), "{removed} must be retired");
+            assert!(
+                super::is_retired_route(removed),
+                "{removed} route must be retired"
+            );
+        }
     }
 }

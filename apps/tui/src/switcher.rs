@@ -391,6 +391,14 @@ fn deletion_family(app: &App, id: &str) -> BTreeSet<String> {
     family
 }
 
+fn pending_row_label(pending: &Pending) -> &'static str {
+    if pending.attempts >= 5 && !pending.collecting {
+        "Unconfirmed · reconnect to check"
+    } else {
+        "Change pending…"
+    }
+}
+
 pub(crate) fn pending_status(app: &App) -> Option<&'static str> {
     let pending = app
         .switcher
@@ -921,10 +929,10 @@ pub(crate) fn options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
                 .unwrap_or_default();
             let id = field(session, "id");
             let deleting = id.is_some() && app.switcher.deleting.as_deref() == id;
-            let pending = id.is_some_and(|id| app.switcher.changes.pending.contains_key(id));
+            let pending = id.and_then(|id| app.switcher.changes.pending.get(id));
             SelectOption {
-                title: if pending {
-                    "Change pending…".to_owned()
+                title: if let Some(pending) = pending {
+                    pending_row_label(pending).to_owned()
                 } else if deleting {
                     format!("Press {} again to confirm", shortcut(app, "session_delete"))
                 } else {
@@ -1181,10 +1189,7 @@ pub(crate) fn workload(app: &App) -> Option<Workload> {
 
 fn route_label(model: &Value) -> Option<String> {
     let id = field(model, "id")?;
-    let mut route = match field(model, "providerID")? {
-        "grok" => ycoding_schema::model::grok_display_name(id),
-        provider => format!("{provider}/{id}"),
-    };
+    let mut route = crate::chrome::model_id_label(field(model, "providerID")?, id);
     for key in ["variant", "profile"] {
         if let Some(value) = field(model, key) {
             route.push_str(" · ");
@@ -2003,10 +2008,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
                 if pending.attempts == 0 {
                     app.status("Session change unconfirmed · checking the runtime", false);
                 } else if pending.attempts == 5 {
-                    app.status(
-                        "Session change unconfirmed · waiting for a runtime update",
-                        true,
-                    );
+                    app.status("Session change unconfirmed · reconnect to check", true);
                 }
             }
             return false;
@@ -2517,7 +2519,7 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
         }
         let selected = i == select.selected;
         let deleting = app.switcher.deleting.as_deref() == Some(id);
-        let pending = app.switcher.changes.pending.contains_key(id);
+        let pending = app.switcher.changes.pending.get(id);
         let marker = if waiting(app, session) {
             Some(("?", WARNING))
         } else if running(app, session) {
@@ -2560,8 +2562,8 @@ pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
         } else {
             format!(" · {}", project(directory))
         };
-        let description = if pending {
-            "Change pending…".to_owned()
+        let description = if let Some(pending) = pending {
+            pending_row_label(pending).to_owned()
         } else if deleting {
             format!("Press {} again to confirm", shortcut(app, "session_delete"))
         } else if !preview {
@@ -4364,5 +4366,75 @@ mod identity_tests {
                 .any(|line| line.contains("ctrl+o Manage  enter Open")),
             "{lines:#?}"
         );
+    }
+
+    #[test]
+    fn grok_route_label_uses_display_name_and_unconfirmed_delete_is_truthful() {
+        assert_eq!(
+            route_label(&json!({"providerID":"grok","id":"grok-4.7","variant":"medium"}))
+                .as_deref(),
+            Some("Grok 4.7 · medium")
+        );
+        let mut app = library();
+        let target = "ses_00000000aaaa1111";
+        let command = submit_test_op(&mut app, Op::Delete(target.into()), target);
+        for _ in 0..5 {
+            if let Some(pending) = app.switcher.changes.pending.get_mut(target) {
+                pending.collecting = false;
+                pending.next = Instant::now();
+            }
+            assert!(take_reconcile(&mut app, Instant::now()).is_some());
+        }
+        apply(
+            &mut app,
+            Outcome::Unconfirmed(Op::Delete(target.into()), command.clone()),
+        );
+        assert!(take_reconcile(&mut app, Instant::now()).is_none());
+        assert_eq!(
+            pending_status(&app),
+            Some("Session change unconfirmed · reconnect to check")
+        );
+        assert!(
+            options(&app, "", 4000).iter().all(|option| !option.current),
+            "pending delete stays hidden from the active list"
+        );
+        disconnected(&mut app);
+        assert_eq!(app.switcher.changes.pending[target].attempts, 0);
+        assert!(apply(
+            &mut app,
+            Outcome::Settled(Op::Delete(target.into()), command, Err("denied".into())),
+        ));
+        assert!(app.switcher.changes.pending.is_empty());
+        assert!(
+            options(&app, "", 4000)
+                .iter()
+                .any(|option| option.title == "Release planning")
+        );
+
+        let archived = "ses_00000000bbbb2222";
+        let archive_cmd = submit_test_op(&mut app, Op::Archive(archived.into()), archived);
+        for _ in 0..5 {
+            if let Some(pending) = app.switcher.changes.pending.get_mut(archived) {
+                pending.collecting = false;
+                pending.next = Instant::now();
+            }
+            assert!(take_reconcile(&mut app, Instant::now()).is_some());
+        }
+        apply(
+            &mut app,
+            Outcome::Unconfirmed(Op::Archive(archived.into()), archive_cmd),
+        );
+        app.switcher.tab = 1;
+        assert!(
+            options(&app, "", 4000)
+                .iter()
+                .any(|option| option.title == "Unconfirmed · reconnect to check")
+        );
+    }
+
+    fn submit_test_op(app: &mut App, op: Op, id: &str) -> String {
+        app.online = true;
+        assert!(matches!(submit(app, op), Next::Op(_)));
+        app.switcher.changes.pending[id].command.clone()
     }
 }

@@ -1383,7 +1383,7 @@ case "$target" in
 esac
 
 case "$version" in
-  "$mac_alpha" | 0.5.0-alpha.2 | 0.5.0-alpha.3 | 0.5.0-alpha.4 | 0.5.0-alpha.5 | 0.5.0-alpha.6 | 0.5.0-alpha.7 | 0.5.0-alpha.8 | 0.5.0-alpha.9)
+  "$mac_alpha" | 0.5.0-alpha.2 | 0.5.0-alpha.3 | 0.5.0-alpha.4 | 0.5.0-alpha.5 | 0.5.0-alpha.6 | 0.5.0-alpha.7 | 0.5.0-alpha.8 | 0.5.0-alpha.9 | 0.5.0-beta.1)
     [ "$target" = darwin-arm64 ] || fail "YCoding $version is available only for Apple Silicon."
     ;;
 esac
@@ -1451,7 +1451,7 @@ fetch_verified() {
     }
     END { if (!found) exit 1 }
   ' "$temporary/$checksums") || fail "Checksum file does not contain exactly one entry for $file"
-  printf '%s\n' "$expected" | grep -Eq '^[0-9a-fA-F]{64}$' || fail "Checksum file contains an invalid SHA256 value"
+  printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$' || fail "Checksum file contains an invalid SHA256 value"
 
   actual=$(sha256 "$temporary/$file") || fail "Failed to compute the SHA256 value; sha256sum or shasum is required"
   [ "$actual" = "$expected" ] || fail "Checksum verification failed for $file"
@@ -1517,7 +1517,7 @@ fi
 LC_ALL=C awk -v max_entries="$max_archive_entries" '
   { name = $0; sub(/\/$/, "", name) }
   name == "" || name ~ /^\// || name ~ /\/$/ || name ~ /\\/ || name ~ /[[:cntrl:]]/ || name ~ /(^|\/)\.\.?(\/|$)/ { bad = 1 }
-  seen[name]++ { bad = 1 }
+  seen[tolower(name)]++ { bad = 1 }
   END { exit bad || NR > max_entries }
 ' "$temporary/entries" || fail "Release archive has unsafe or duplicate entry names, or too many entries"
 required_files=$binary

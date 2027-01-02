@@ -7224,7 +7224,7 @@ def check_dashboard_readers(follow):
            "self.settle_dashboard(token % 2 == 1, response.result)")
     follow(TUI + "usage.rs", "Usage::settle_dashboard", "self.features.publish(&mut result); let mut info = match result")
     follow(TUI + "usage/features.rs", "Comparison::publish", 'info.get_mut("features").map(Value::take)', 'Report::decode(&value).ok()',
-           '.filter(|report| { report.revision.as_str().is_some_and(|revision| info["revision"] == revision) && info["asOf"].as_i64() == Some(report.as_of.get()) })',
+           '.filter(|report| { report.revision.as_str().is_some_and(|revision| info["revision"] == revision) && (info["asOf"].as_i64() == Some(report.as_of.get()) || info["asOf"].as_f64().is_some_and(|n| { n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 && n as i64 == report.as_of.get() })) })',
            "self.report = Some(report)", "Err(problem) => { self.report = None;")
     follow(TUI + "usage/features.rs", "Usage::receipt_source", "let report = self.features.report.as_ref()?; let row = self.features.selected_row()?; "
            "if row.id != receipt.id || row.version != receipt.version {return None;} Some((report, row))", final=True)
@@ -7626,7 +7626,7 @@ def check_feature_projection(features, sources):
             errors.append(f"empty or replaced projection: usage.dashboard feature rows at {root}#{method}")
     require(CORE + "session/refinement.rs", "pub(crate) use budget::{latest, latest_discovery};")
     require(view, "features: Arc<feature_value::Cache>", "harness: Arc<feature_value::Sources>", "features.request(&row, &model, timing.as_ref())",
-            "features.admission(&snapshot, &row)", "features.task(&row)", "features.message(&row)", "features.route(&row.route_id)",
+            "features.admission(&snapshot, &row)", "features.task(&row)", "features.message(&row)", "features.route(&row)",
             'requests > 0 && row.cell.family.as_str() == Some("backend") && row.cell.span == 900_000',
             "features.corrected(&row.cell, &amount, requests as u64)")
     for table in ("UsageAnalyticsRequestTable", "RequestTable", "TaskTable", "MessageTable", "AdmissionReceiptTable"):
@@ -7646,11 +7646,15 @@ def check_feature_projection(features, sources):
             'evidence(self.recall, "service.recall",', 'evidence(self.harness, "service.harness",',
             "value.overlap = count(both)", "value.unknown = count(missing)", "value.exposed = count(axis.exposed)")
     require(outcomes, "message.session_id == receipt.session_id", "message.seq > receipt.admitted_seq",
+            "request.route_id.as_str()", "u64::try_from(request.attempts)", "request.outcome.as_ref().and_then(LosslessString::as_str)",
+            "route.physical = count(totals.physical)", "route.cancelled = count(totals.states.cancelled)",
+            "route.failed = count(totals.states.failed)", "totals.states.fill(&mut route)",
             "row.admitted_seq == receipt.admitted_seq", "admission.verified = count(self.admissions.verified)",
             'row("run.admission",', 'row("team.delegation",', "self.outcomes.tool(name, state)", "self.outcomes.tool(name, call)",
             'format!("tool.{name}")',
             'route.starts_with("ai-sdk:")', '"route.ai_sdk"', '''format!("route.{}", route.replace('-', "_"))''',
             *(f"rows.push({group})" for group in ("admission", "task", "route", "tool")))
+    require(requests, 'Some("grok") => Some("grok")', 'totals.mixed_provider |= totals.provider != provider')
     routing = publication_method(sources[requests], "source_feature").partition("matchsource.as_str()?{")[2].partition("_=>None")[0]
     routing = re.sub(r'=>\{(Some\("[\w.]+"\))\}', r'=>\1', routing)
     pairs = re.findall(r'"([\w-]+)"=>Some\("([\w.]+)"\)', routing)

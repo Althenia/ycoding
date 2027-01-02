@@ -52,7 +52,6 @@ pub enum Error {
     ProfileUnavailable,
     ClaudeCliUnavailable,
     UnsupportedPackage,
-    GrokUnverified,
     InvalidSettings,
 }
 impl fmt::Display for Error {
@@ -64,7 +63,6 @@ impl fmt::Display for Error {
             Self::ProfileUnavailable => "Selected profile is unavailable; select the profile again",
             Self::ClaudeCliUnavailable => super::auth::claude::CLI_REQUIRED,
             Self::UnsupportedPackage => "Unsupported provider package",
-            Self::GrokUnverified => super::auth::grok::UNVERIFIED,
             Self::InvalidSettings => "Invalid provider settings",
         })
     }
@@ -76,11 +74,23 @@ fn check_grok_access(
     value: Option<&ycoding_schema::credential::Value>,
 ) -> Result<(), Error> {
     use super::auth::grok;
-    if (info.provider_id.0.as_str() == Some(grok::INTEGRATION)
-        || info.package.as_ref().and_then(|id| id.as_str()) == Some(ycoding_ai::grok::PACKAGE))
-        && !grok::subscription_verified(info, value)
-    {
-        return Err(Error::GrokUnverified);
+    let provider = info.provider_id.0.as_str() == Some(grok::INTEGRATION);
+    let package =
+        info.package.as_ref().and_then(|id| id.as_str()) == Some(ycoding_ai::grok::PACKAGE);
+    if provider != package {
+        return Err(Error::UnsupportedPackage);
+    }
+    if provider {
+        if !grok::valid_grant(value) {
+            return Err(Error::ProfileUnavailable);
+        }
+        if !info
+            .model_id
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_graphic()))
+        {
+            return Err(Error::ModelUnavailable);
+        }
     }
     Ok(())
 }

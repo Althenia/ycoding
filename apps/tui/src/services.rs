@@ -2852,7 +2852,7 @@ fn debug_entries(app: &App, date: &str) -> Vec<(&'static str, String)> {
                 wire::field(model, "providerID"),
                 wire::field(model, "id").or_else(|| wire::field(model, "modelID")),
             ) {
-                (Some(provider), Some(id)) => format!("{provider}/{id}"),
+                (Some(provider), Some(id)) => crate::chrome::model_id_label(provider, id),
                 _ => "n/a".into(),
             },
         ),

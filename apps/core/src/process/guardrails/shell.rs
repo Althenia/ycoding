@@ -908,8 +908,8 @@ fn python_file_access(code: &str) -> PythonAccess {
         while let Ok(Some(m)) = re.exec(&input_units, &mut budget) {
             let target_idx = capture_str(&m.captures, 1);
             let mode_idx = capture_str(&m.captures, 2);
-            if let Some(target_str) = target_idx.as_deref().and_then(&val) {
-                let mode_str = mode_idx.as_deref().and_then(&val);
+            if let Some(target_str) = target_idx.as_deref().and_then(val) {
+                let mode_str = mode_idx.as_deref().and_then(val);
                 let mode_slice = mode_str.as_ref().and_then(|m| m.as_str());
                 if is_write_mode(mode_slice) {
                     writes.push(target_str);
@@ -931,13 +931,12 @@ fn python_file_access(code: &str) -> PythonAccess {
             let target_idx = capture_str(&m.captures, 1);
             let method = capture_str(&m.captures, 2);
             let mode_or_dest_idx = capture_str(&m.captures, 3);
-            if let (Some(target), Some(method_name)) =
-                (target_idx.as_deref().and_then(&val), method)
+            if let (Some(target), Some(method_name)) = (target_idx.as_deref().and_then(val), method)
             {
                 match method_name.as_str() {
                     "read_text" | "read_bytes" => reads.push(target),
                     "open" => {
-                        let mode_str = mode_or_dest_idx.as_deref().and_then(&val);
+                        let mode_str = mode_or_dest_idx.as_deref().and_then(val);
                         let mode_slice = mode_str.as_ref().and_then(|m| m.as_str());
                         if is_write_mode(mode_slice) {
                             writes.push(target);
@@ -948,7 +947,7 @@ fn python_file_access(code: &str) -> PythonAccess {
                     _ => {
                         writes.push(target);
                         if matches!(method_name.as_str(), "rename" | "replace")
-                            && let Some(dest) = mode_or_dest_idx.as_deref().and_then(&val)
+                            && let Some(dest) = mode_or_dest_idx.as_deref().and_then(val)
                         {
                             writes.push(dest);
                         }

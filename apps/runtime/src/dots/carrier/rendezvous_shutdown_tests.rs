@@ -324,7 +324,7 @@ async fn stalled_pong_flush_and_ping_send_obey_cancellation_and_write_deadline()
         });
         let (stop, mut cancel) = watch::channel(false);
         let (ended, finished) = watch::channel(false);
-        let mut server = Box::pin(serve(
+        let mut server = std::pin::pin!(serve(
             &connect,
             &shared,
             "wss://example.invalid/ws",

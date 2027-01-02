@@ -1225,7 +1225,14 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         );
         builder.row(
             "Model",
-            &fit(field(model, "id").unwrap_or_default(), "Model".len()),
+            &fit(
+                &match (field(model, "providerID"), field(model, "id")) {
+                    (Some("grok"), Some(id)) => ycoding_schema::model::grok_display_name(id),
+                    (_, Some(id)) => id.to_owned(),
+                    _ => String::new(),
+                },
+                "Model".len(),
+            ),
             TEXT,
         );
         if let Some(variant) = field(model, "variant") {
@@ -1680,6 +1687,40 @@ fn antigravity_context_shows_selected_code_model_and_variant() {
             .any(|line| line.contains("Variant") && line.contains("low")),
         "{text}"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn grok_rail_displays_friendly_model_and_provider_without_prefix() {
+    let mut app = App::new(
+        ycoding_client::Location {
+            directory: "/synthetic".into(),
+            workspace_id: None,
+        },
+        crate::launch::Selection::Exact("ses_grok".into()),
+    );
+    app.transcript.info =
+        serde_json::json!({"model":{"providerID":"grok","id":"grok-4.7","variant":"medium"}});
+    app.diagnostics =
+        Some(serde_json::json!({"model":{"providerID":"grok","id":"grok-4.7","variant":"medium"}}));
+    let text = render(&app, 50, 50.0, 50)
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Provider") && line.contains("Grok")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Model") && line.contains("Grok 4.7")),
+        "{text}"
+    );
+    assert!(!text.contains("grok/grok-4.7"), "{text}");
+    assert!(!text.contains("Grok/grok-4.7"), "{text}");
 }
 
 #[cfg(test)]

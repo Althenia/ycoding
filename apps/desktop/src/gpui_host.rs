@@ -2679,10 +2679,9 @@ impl Desktop {
             .chat
             .session
             .as_ref()
-            .map_or_else(
-                || self.draft.directory.as_deref(),
-                |session| session.directory.as_deref(),
-            )
+            .map_or(self.draft.directory.as_deref(), |session| {
+                session.directory.as_deref()
+            })
             .unwrap_or_default()
     }
 
@@ -6224,6 +6223,95 @@ impl Desktop {
                     })),
             )
         })
+        .when_some(
+            state.connection.revision().and_then(|revision| {
+                state.deleting.iter().find_map(|(session_id, pending)| {
+                    match pending.status {
+                        crate::ui::DeletionStatus::Unconfirmed { attempts } => {
+                            Some((revision, session_id.clone(), attempts))
+                        }
+                        _ => None,
+                    }
+                })
+            }),
+            |view, (revision, session_id, attempts)| {
+                let unconfirmed_count = state
+                    .deleting
+                    .values()
+                    .filter(|pending| {
+                        matches!(
+                            pending.status,
+                            crate::ui::DeletionStatus::Unconfirmed { .. }
+                        )
+                    })
+                    .count();
+                let label = if unconfirmed_count > 1 {
+                    format!(
+                        "{unconfirmed_count} Session deletions unconfirmed ({attempts} checks). Next: {session_id}"
+                    )
+                } else {
+                    format!("Deletion unconfirmed for {session_id} after {attempts} checks.")
+                };
+                view.child(
+                    div()
+                        .id("deletion-recovery-bar")
+                        .role(Role::Alert)
+                        .mx(px(if atelier { margin } else { 0. }))
+                        .mt_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(rgb(palette.sheet))
+                        .border_1()
+                        .border_color(rgb(palette.divider))
+                        .shadow(shell::paper_shadow(palette))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_size(px(13.))
+                        .text_color(rgb(palette.ink))
+                        .child(crate::view::safe_text(&label))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(self.button(
+                                    "deletion-recovery-retry",
+                                    "Retry",
+                                    None,
+                                    Action::Intent(Intent::ResolveDeletion {
+                                        revision,
+                                        session_id: session_id.clone(),
+                                        action: crate::ui::DeletionRecovery::Retry,
+                                    }),
+                                ))
+                                .child(self.button(
+                                    "deletion-recovery-check",
+                                    "Check",
+                                    None,
+                                    Action::Intent(Intent::ResolveDeletion {
+                                        revision,
+                                        session_id: session_id.clone(),
+                                        action: crate::ui::DeletionRecovery::Check,
+                                    }),
+                                ))
+                                .child(self.button(
+                                    "deletion-recovery-restore",
+                                    "Restore",
+                                    None,
+                                    Action::Intent(Intent::ResolveDeletion {
+                                        revision,
+                                        session_id,
+                                        action: crate::ui::DeletionRecovery::Restore,
+                                    }),
+                                )),
+                        ),
+                )
+            },
+        )
         .child(body)
         .children(self.completion_overlay(anchor, palette));
         let page = if self.chrome_proposal.is_some() {

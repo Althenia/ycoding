@@ -115,7 +115,7 @@ fn runtime_drop_discards_pending_wakes_and_releases_admitted_waiters() {
     let session = id();
     assert!(matches!(coordinator.wake(&session), Err(Error::Closed)));
     assert!(coordinator.active().is_empty());
-    let mut joined = Box::pin(coordinator.run(&session));
+    let mut joined = std::pin::pin!(coordinator.run(&session));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
         joined.as_mut().poll(&mut context),

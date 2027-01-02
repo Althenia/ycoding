@@ -108,10 +108,10 @@ impl Index {
             "chunks":self.index.len(),"generation":self.index.generation(),"used":self.scoring.len(),
             "fallbacks":self.fallback,"scoring":timings(&self.scoring),
             "exhaustive_scoring":timings(&oracle.scoring),"exhaustive_build_us":oracle.build_us,"exhaustive_bytes":oracle.index.bytes(),
-            "scoring_queries_per_second":(micros!=0).then(||self.scoring.len() as f64 * 1_000_000.0 / micros as f64),
+            "scoring_queries_per_second":(micros!=0).then_some(self.scoring.len() as f64 * 1_000_000.0 / micros as f64),
             "full_precision_scores":self.rescored,"verified_winning_passages":self.returned,
             "matched":self.matched,"possible":self.possible,
-            "recall_at_5":(self.possible!=0).then(||self.matched as f64/self.possible as f64),
+            "recall_at_5":(self.possible!=0).then_some(self.matched as f64/self.possible as f64),
             "identical_order_and_scores":(!exhaustive).then_some(self.identical),
             "identical_wilson_95":(!exhaustive).then(|| metrics::wilson(self.identical, self.scoring.len())),
             "quality_including_fallbacks":self.query.quality(queries)

@@ -324,7 +324,7 @@ async fn post_open_read_failure(
     };
     let context = context();
     let input=boundary::decode_input(&parse_json("{\"operation\":\"open\",\"mode\":\"owned\",\"generation\":1,\"url\":\"https://example.test/\"}").unwrap()).unwrap();
-    let mut execute = Box::pin(boundary::execute(
+    let mut execute = std::pin::pin!(boundary::execute(
         Services {
             paired: &bridge,
             isolated: None,

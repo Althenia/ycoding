@@ -144,7 +144,9 @@ fn unavailable(app: &App) -> Option<String> {
     };
     let Some(info) = info(app, &selected) else {
         let label = match (field(&selected, "providerID"), field(&selected, "id")) {
-            (Some(provider), Some(id)) => format!(" ({provider}/{id})"),
+            (Some(provider), Some(id)) => {
+                format!(" ({})", crate::chrome::model_id_label(provider, id))
+            }
             (None, Some(id)) => format!(" ({id})"),
             _ => String::new(),
         };

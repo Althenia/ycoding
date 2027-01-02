@@ -605,9 +605,14 @@ fn xai_usage_omits_unreported_counters_without_losing_numeric_siblings() {
 fn xai_output_index_keeps_summary_and_encryption_on_one_item() {
     let mut parser = grok_parser();
     let mut events = Vec::new();
+    let added = parse_json(r#"{"type":"response.output_item.added","output_index":3,"item":{"type":"reasoning","id":"rs_1"}}"#).unwrap();
+    let mut conflicting = grok_parser();
+    conflicting.push(&added).unwrap();
+    let wrong = parse_json(r#"{"type":"response.reasoning_summary_text.delta","output_index":3,"item_id":"wrong","summary_index":0,"delta":"Considering."}"#).unwrap();
+    assert!(conflicting.push(&wrong).is_err());
+    events.extend(parser.push(&added).unwrap());
     for frame in [
-        r#"{"type":"response.output_item.added","output_index":3,"item":{"type":"reasoning","id":"rs_1"}}"#,
-        r#"{"type":"response.reasoning_summary_text.delta","output_index":3,"item_id":"wrong","summary_index":0,"delta":"Considering."}"#,
+        r#"{"type":"response.reasoning_summary_text.delta","output_index":3,"summary_index":0,"delta":"Considering."}"#,
         r#"{"type":"response.output_item.done","output_index":3,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}}"#,
         r#"{"type":"response.completed","response":{"id":"resp_1"}}"#,
     ] {
@@ -692,4 +697,21 @@ fn object_arguments_are_not_discarded_or_allowed_to_override_streamed_input() {
         parser.push(&end).unwrap_err().reason,
         Reason::InvalidProviderOutput
     );
+}
+
+#[test]
+fn websocket_message_strips_stream_stream_options_background_and_type() {
+    let body = parse_json(
+        r#"{"type":"custom","model":"grok-4.7","stream":true,"stream_options":{"include_usage":true},"background":true,"store":false,"input":[]}"#,
+    )
+    .unwrap();
+    let frame = ycoding_ai::openai_responses::websocket_message(&body).unwrap();
+    let frame: Value = serde_json::from_str(&ycoding_schema::stringify_json(&frame)).unwrap();
+    assert_eq!(frame["type"], "response.create");
+    assert_eq!(frame["model"], "grok-4.7");
+    assert_eq!(frame["store"], false);
+    assert_eq!(frame["input"], json!([]));
+    for key in ["stream", "stream_options", "background"] {
+        assert!(frame.get(key).is_none());
+    }
 }

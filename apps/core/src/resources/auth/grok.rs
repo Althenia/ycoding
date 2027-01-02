@@ -22,34 +22,62 @@ const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSIENT_LIMIT: u32 = 3;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 
-pub(crate) const UNVERIFIED: &str = "Grok cannot verify YCoding's OAuth registration and subscription-only access. No inference was sent. Check provider support before reconnecting.";
-
-type SubscriptionCheck = fn(&credential::OAuth, &ycoding_schema::model::Info) -> bool;
-const REVIEWED_CLIENTS: &[(&str, SubscriptionCheck)] = &[];
-
-fn registration() -> Option<SubscriptionCheck> {
-    REVIEWED_CLIENTS
-        .iter()
-        .find_map(|(id, check)| (*id == CLIENT_ID).then_some(*check))
+fn usable_token(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-pub(crate) fn registered() -> bool {
-    registration().is_some()
+fn refresh_token(profile: &credential::OAuth) -> Result<&str, Error> {
+    if profile.method_id.as_lossless().as_str() != Some(METHOD) {
+        return Err(Error::InvalidCredential);
+    }
+    profile
+        .refresh
+        .as_str()
+        .filter(|value| usable_token(value))
+        .ok_or(Error::InvalidCredential)
 }
 
-pub(crate) fn subscription_verified(
-    info: &ycoding_schema::model::Info,
-    value: Option<&credential::Value>,
-) -> bool {
+pub(crate) fn valid_grant(value: Option<&credential::Value>) -> bool {
     matches!(value, Some(credential::Value::OAuth(profile))
-        if profile.method_id.as_lossless().as_str() == Some(METHOD)
-            && info.provider_id.0.as_str() == Some(INTEGRATION)
-            && registration().is_some_and(|check| check(profile, info)))
+        if refresh_token(profile).is_ok()
+            && profile.access.as_str().is_some_and(usable_token)
+            && now().is_ok_and(|time| profile.expires.get() > time))
 }
 
-#[test]
-fn shared_client_does_not_establish_subscription_coverage() {
-    assert!(registration().is_none());
+#[compio::test]
+async fn shared_client_does_not_establish_subscription_coverage() {
+    let client = Client::production();
+    let endpoints = client.pinned_endpoints().unwrap();
+    let request = client.device_request(&endpoints.device).unwrap().build();
+    assert_eq!(request.method(), http::Method::POST);
+    assert_eq!(
+        request.url().as_str(),
+        "https://auth.x.ai/oauth2/device/code"
+    );
+    assert_eq!(endpoints.token.as_str(), "https://auth.x.ai/oauth2/token");
+    assert_eq!(
+        endpoints.revocation.unwrap().as_str(),
+        "https://auth.x.ai/oauth2/revoke"
+    );
+    assert!(!request.headers().contains_key("authorization"));
+    assert_eq!(request.headers()["accept"], "application/json");
+    assert_eq!(
+        request.headers()["content-type"],
+        "application/x-www-form-urlencoded"
+    );
+    assert!(
+        request.headers()["user-agent"]
+            .to_str()
+            .unwrap()
+            .starts_with("ycoding/")
+    );
+    let fields =
+        url::form_urlencoded::parse(request.body().as_bytes().unwrap()).collect::<Vec<_>>();
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0], ("client_id".into(), CLIENT_ID.into()));
+    assert_eq!(fields[1], ("scope".into(), SCOPE.into()));
+    assert_eq!(fields[2], ("referrer".into(), "ycoding".into()));
+    assert!(!valid_grant(None));
 }
 
 #[derive(Clone)]
@@ -71,7 +99,7 @@ struct Endpoints {
 }
 
 enum Reply {
-    Status(http::StatusCode, Option<Value>),
+    Status(http::StatusCode, Option<Value>, Duration),
     Unreachable,
 }
 
@@ -161,11 +189,27 @@ impl Client {
             _ => return Reply::Unreachable,
         };
         let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| {
+                value
+                    .parse::<u64>()
+                    .ok()
+                    .map(Duration::from_secs)
+                    .or_else(|| {
+                        let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+                        (date.to_utc() - chrono::Utc::now()).to_std().ok()
+                    })
+            })
+            .unwrap_or_default()
+            .min(Duration::from_secs(1800));
         if response
             .content_length()
             .is_some_and(|length| length > RESPONSE_LIMIT as u64)
         {
-            return Reply::Status(status, None);
+            return Reply::Status(status, None, retry_after);
         }
         let read = async {
             let mut bytes = Vec::new();
@@ -175,11 +219,11 @@ impl Client {
                     return Reply::Unreachable;
                 };
                 if chunk.len() > RESPONSE_LIMIT - bytes.len() {
-                    return Reply::Status(status, None);
+                    return Reply::Status(status, None, retry_after);
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            Reply::Status(status, serde_json::from_slice(&bytes).ok())
+            Reply::Status(status, serde_json::from_slice(&bytes).ok(), retry_after)
         };
         crate::exec::timeout(limit.saturating_sub(started.elapsed()), read)
             .await
@@ -187,23 +231,65 @@ impl Client {
     }
 
     async fn form(&self, url: &Url, pairs: &[(&str, &str)], limit: Duration) -> Reply {
-        let body = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(pairs.iter().copied())
-            .finish();
-        let Ok(request) = self
-            .http
-            .post(url.as_str())
-            .and_then(|request| request.header("Content-Type", "application/x-www-form-urlencoded"))
-            .and_then(|request| request.header("Accept", "application/json"))
-            .and_then(|request| request.header("User-Agent", &self.user_agent))
-            .map(|request| request.body(body))
-        else {
+        let Ok(request) = self.build_form(url, pairs) else {
             return Reply::Unreachable;
         };
         self.exchange(request, limit).await
     }
 
+    fn build_form(
+        &self,
+        url: &Url,
+        pairs: &[(&str, &str)],
+    ) -> Result<cyper::RequestBuilder, Error> {
+        if url.origin() != self.issuer.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !matches!(
+                url.path(),
+                "/oauth2/device/code" | "/oauth2/token" | "/oauth2/revoke"
+            )
+        {
+            return Err(Error::Rejected);
+        }
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs.iter().copied())
+            .finish();
+        self.http
+            .post(url.as_str())
+            .and_then(|request| request.header("Content-Type", "application/x-www-form-urlencoded"))
+            .and_then(|request| request.header("Accept", "application/json"))
+            .and_then(|request| request.header("User-Agent", &self.user_agent))
+            .map(|request| request.body(body))
+            .map_err(|_| Error::UnknownOutcome)
+    }
+
+    fn device_request(&self, url: &Url) -> Result<cyper::RequestBuilder, Error> {
+        self.build_form(
+            url,
+            &[
+                ("client_id", CLIENT_ID),
+                ("scope", SCOPE),
+                ("referrer", REFERRER),
+            ],
+        )
+    }
+
+    fn pinned_endpoints(&self) -> Result<Endpoints, Error> {
+        let endpoint = |path: &str| self.issuer.join(path).map_err(|_| Error::Rejected);
+        Ok(Endpoints {
+            device: endpoint("/oauth2/device/code")?,
+            token: endpoint("/oauth2/token")?,
+            revocation: Some(endpoint("/oauth2/revoke")?),
+        })
+    }
+
     async fn discover(&self, limit: Duration) -> Result<Endpoints, Error> {
+        if self.issuer() == ISSUER {
+            return self.pinned_endpoints();
+        }
         let request = self
             .http
             .get(format!(
@@ -214,8 +300,8 @@ impl Client {
             .and_then(|request| request.header("User-Agent", &self.user_agent))
             .map_err(|_| Error::UnknownOutcome)?;
         let document = match self.exchange(request, limit).await {
-            Reply::Status(status, Some(document)) if status.is_success() => document,
-            Reply::Status(status, _) if status.is_server_error() => {
+            Reply::Status(status, Some(document), _) if status.is_success() => document,
+            Reply::Status(status, _, _) if status.is_server_error() => {
                 return Err(Error::UnknownOutcome);
             }
             Reply::Status(..) => return Err(Error::Rejected),
@@ -264,24 +350,11 @@ impl Client {
     }
 
     pub async fn start(&self, now: i64) -> Result<Device, Error> {
-        if self.issuer() == ISSUER && registration().is_none() {
-            return Err(Error::GrokUnverified);
-        }
         let endpoints = self.discover(TIMEOUT).await?;
-        let body = match self
-            .form(
-                &endpoints.device,
-                &[
-                    ("client_id", CLIENT_ID),
-                    ("scope", SCOPE),
-                    ("referrer", REFERRER),
-                ],
-                TIMEOUT,
-            )
-            .await
-        {
-            Reply::Status(status, Some(body)) if status.is_success() => body,
-            Reply::Status(status, body) => {
+        let request = self.device_request(&endpoints.device)?;
+        let body = match self.exchange(request, TIMEOUT).await {
+            Reply::Status(status, Some(body), _) if status.is_success() => body,
+            Reply::Status(status, body, _) => {
                 return Err(super::classify_token_error(status, body.as_ref()));
             }
             Reply::Unreachable => return Err(Error::UnknownOutcome),
@@ -308,12 +381,14 @@ impl Client {
                 .ok_or(Error::Rejected)?;
             Ok(Some(url.into()))
         };
-        let seconds = |field: &str| body.get(field).and_then(positive_seconds);
         let device_code = text("device_code").ok_or(Error::Rejected)?;
         let user_code = text("user_code").ok_or(Error::Rejected)?;
         let uri = verification("verification_uri")?.ok_or(Error::Rejected)?;
         let complete = verification("verification_uri_complete")?;
-        let expires_in = seconds("expires_in").ok_or(Error::Rejected)?;
+        let expires_in = match body.get("expires_in") {
+            None => 600,
+            Some(value) => positive_seconds(value).ok_or(Error::Rejected)?.min(1800),
+        };
         let interval = match body.get("interval") {
             None | Some(Value::Null) => 5,
             Some(value) => positive_seconds(value).ok_or(Error::Rejected)?,
@@ -325,15 +400,12 @@ impl Client {
             user_code: user_code.into(),
             url: complete.unwrap_or(uri),
             expires: now.saturating_add(expires_in.saturating_mul(1000)),
-            interval: interval.saturating_mul(1000),
+            interval: interval.saturating_add(3).saturating_mul(1000),
         })
     }
 
     pub async fn refresh(&self, value: credential::OAuth) -> Result<Secret, Error> {
-        if self.issuer() == ISSUER && registration().is_none() {
-            return Err(Error::GrokUnverified);
-        }
-        let current = value.refresh.as_str().ok_or(Error::InvalidCredential)?;
+        let current = refresh_token(&value)?;
         let endpoints = self.discover(TIMEOUT).await?;
         match self
             .form(
@@ -347,17 +419,19 @@ impl Client {
             )
             .await
         {
-            Reply::Status(status, Some(body)) if status.is_success() => {
+            Reply::Status(status, Some(body), _) if status.is_success() => {
                 tokens(&body, Some(current), now()?)
             }
-            Reply::Status(status, _) if status.is_success() => Err(Error::UnknownOutcome),
-            Reply::Status(status, body) => Err(super::classify_token_error(status, body.as_ref())),
+            Reply::Status(status, _, _) if status.is_success() => Err(Error::UnknownOutcome),
+            Reply::Status(status, body, _) => {
+                Err(super::classify_token_error(status, body.as_ref()))
+            }
             Reply::Unreachable => Err(Error::UnknownOutcome),
         }
     }
 
     pub async fn revoke(&self, value: credential::OAuth) -> Result<(), Error> {
-        let token = value.refresh.as_str().ok_or(Error::InvalidCredential)?;
+        let token = refresh_token(&value)?;
         crate::exec::timeout(REVOKE_TIMEOUT, async {
             let endpoint = self
                 .discover(REVOKE_TIMEOUT)
@@ -376,7 +450,7 @@ impl Client {
                 )
                 .await
             {
-                Reply::Status(status, _) if status.is_success() => Ok(()),
+                Reply::Status(status, _, _) if status.is_success() => Ok(()),
                 _ => Err(Error::UnknownOutcome),
             }
         })
@@ -410,8 +484,10 @@ impl Device {
     async fn poll(&self) -> Result<Secret, Error> {
         let mut interval = self.interval;
         let mut transient = 0;
+        let mut retry_after = Duration::ZERO;
         loop {
-            crate::exec::sleep(Duration::from_millis(interval as u64)).await;
+            crate::exec::sleep(Duration::from_millis(interval as u64).max(retry_after)).await;
+            retry_after = Duration::ZERO;
             let reply = self
                 .client
                 .form(
@@ -425,13 +501,16 @@ impl Device {
                 )
                 .await;
             let (status, body) = match reply {
-                Reply::Status(status, Some(body)) if status.is_success() => {
+                Reply::Status(status, Some(body), _) if status.is_success() => {
                     return tokens(&body, None, now()?);
                 }
-                Reply::Status(status, _) if status.is_success() => {
+                Reply::Status(status, _, _) if status.is_success() => {
                     return Err(Error::UnknownOutcome);
                 }
-                Reply::Status(status, body) => (status, body),
+                Reply::Status(status, body, hint) => {
+                    retry_after = hint;
+                    (status, body)
+                }
                 Reply::Unreachable => {
                     transient += 1;
                     if transient >= TRANSIENT_LIMIT {
@@ -474,10 +553,20 @@ fn positive_seconds(value: &Value) -> Option<i64> {
 }
 
 fn tokens(body: &Value, current: Option<&str>, now: i64) -> Result<Secret, Error> {
+    if let Some(scope) = body.get("scope") {
+        let granted = scope.as_str().ok_or(Error::Rejected)?;
+        if !["grok-cli:access", "api:access"].iter().all(|required| {
+            granted
+                .split_ascii_whitespace()
+                .any(|name| name == *required)
+        }) {
+            return Err(Error::Rejected);
+        }
+    }
     let text = |field: &str| {
         body.get(field)
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
+            .filter(|value| usable_token(value))
     };
     if !text("token_type").is_some_and(|kind| kind.eq_ignore_ascii_case("bearer")) {
         return Err(Error::Rejected);

@@ -36,7 +36,7 @@ fn strings(value: &Value) -> Vec<String> {
         .collect()
 }
 fn rate(num: usize, den: usize) -> Option<f64> {
-    (den > 0).then(|| num as f64 / den as f64)
+    (den > 0).then_some(num as f64 / den as f64)
 }
 fn wire(request: &llm::Request) -> Value {
     serde_json::from_str(&stringify_json(&openai_chat::lower(request).unwrap())).unwrap()

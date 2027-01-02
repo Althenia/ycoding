@@ -1892,7 +1892,7 @@ pub fn websocket_message(body: &JsonValue) -> Result<JsonValue, Error> {
     }
     Ok(json::merge(
         &json::object([("type", s("response.create"))]),
-        &json::remove(body, &["stream", "type"]),
+        &json::remove(body, &["stream", "stream_options", "background", "type"]),
     ))
 }
 fn websocket_request(request: &Request) -> Result<JsonValue, Error> {

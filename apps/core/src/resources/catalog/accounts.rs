@@ -75,6 +75,8 @@ impl AccountCatalog {
             if !saved.iter().any(|current| {
                 current.id() == inventory.selected.id()
                     && current.account_generation() == inventory.selected.account_generation()
+                    && (current.integration_id().as_str() != Some(auth::grok::INTEGRATION)
+                        || current.generation() == inventory.selected.generation())
             }) {
                 continue;
             }
@@ -324,17 +326,20 @@ impl AccountCatalog {
                 .preparation
                 .prepare_value(credentials, selected.clone(), now, self.claude.as_ref())
                 .await;
-            let loaded = match prepared {
+            let loaded = match &prepared {
                 Ok(prepared) => match prepared.domain() {
                     Ok(value) => self.discover(&baseline, selected, &value).await,
                     Err(_) => Err(models_dev::Error::Storage),
                 },
                 Err(_) => Err(models_dev::Error::Request),
             };
-            match loaded {
-                Ok(entries) if credentials.current_account(selected).is_ok() => {
+            match (loaded, credentials.current_account(selected)) {
+                (Ok(entries), Ok(current))
+                    if integration != auth::grok::INTEGRATION
+                        || prepared.as_ref().ok() == Some(current.secret()) =>
+                {
                     next.push(Inventory {
-                        selected: selected.clone(),
+                        selected: current,
                         anthropic_route: route_tag,
                         entries,
                     })
@@ -343,6 +348,9 @@ impl AccountCatalog {
                     diagnostics.push(DiscoveryDiagnostic {
                         provider_id: provider::Id(integration.into()),
                     });
+                    if integration == auth::grok::INTEGRATION {
+                        continue;
+                    }
                     if let Some(previous) = self.accounts.iter().find(|account| {
                         account.selected.id() == selected.id()
                             && account.selected.account_generation()
@@ -489,6 +497,9 @@ impl AccountCatalog {
         };
         let token = token.ok_or(models_dev::Error::Request)?;
         if integration == auth::grok::INTEGRATION {
+            if !auth::grok::valid_grant(Some(value)) {
+                return Err(models_dev::Error::Request);
+            }
             return Ok(vec![InventoryEntry::AccountOnly {
                 provider: provider::Id(integration.into()),
                 models: self.grok_models(token).await?,
@@ -616,44 +627,67 @@ impl AccountCatalog {
             .map(String::as_str)
             .unwrap_or(ycoding_ai::grok::BASE_URL)
             .trim_end_matches('/');
+        if base != ycoding_ai::grok::BASE_URL {
+            let url = url::Url::parse(base).map_err(|_| models_dev::Error::InvalidSource)?;
+            if url.scheme() != "http"
+                || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+                || url.path() != "/v1"
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(models_dev::Error::InvalidSource);
+            }
+        }
         let get = |path: &'static str| async move {
             crate::exec::timeout(std::time::Duration::from_secs(10), async {
-                json(
-                    self.http
-                        .get(format!("{base}/{path}"))
-                        .map_err(|_| models_dev::Error::Request)?
-                        .bearer_auth(token)
-                        .map_err(|_| models_dev::Error::Request)?
-                        .header("Accept", "application/json")
-                        .map_err(|_| models_dev::Error::Request)?
-                        .header(
-                            "User-Agent",
-                            format!("ycoding/{}", env!("CARGO_PKG_VERSION")),
-                        )
-                        .map_err(|_| models_dev::Error::Request)?
-                        .send()
-                        .await
-                        .map_err(|_| models_dev::Error::Request)?,
-                )
-                .await
+                let response = self
+                    .http
+                    .get(format!("{base}/{path}"))
+                    .map_err(|_| models_dev::Error::Request)?
+                    .bearer_auth(token)
+                    .map_err(|_| models_dev::Error::Request)?
+                    .header("Accept", "application/json")
+                    .map_err(|_| models_dev::Error::Request)?
+                    .header(
+                        "User-Agent",
+                        format!("ycoding/{}", env!("CARGO_PKG_VERSION")),
+                    )
+                    .map_err(|_| models_dev::Error::Request)?
+                    .send()
+                    .await
+                    .map_err(|_| models_dev::Error::Request)?;
+                if matches!(response.status().as_u16(), 401 | 403) {
+                    return Ok(None);
+                }
+                json(response).await.map(Some)
             })
             .await
             .map_err(|_| models_dev::Error::Request)?
         };
-        let listed = get("models").await?;
-        let described = get("language-models").await?;
-        Self::grok_inventory(&listed, &described)
+        let (listed, described) = futures_util::join!(get("models"), get("language-models"));
+        let listed = listed?.ok_or(models_dev::Error::Request)?;
+        let metadata = match described {
+            Ok(None) => return Err(models_dev::Error::Request),
+            Ok(Some(value)) => Some(value),
+            Err(_) => None,
+        };
+        Self::grok_inventory(&listed, metadata.as_ref())
     }
 
     fn grok_inventory(
         listed: &JsonValue,
-        described: &JsonValue,
+        described: Option<&JsonValue>,
     ) -> Result<Vec<model::Info>, models_dev::Error> {
-        let (Some(JsonValue::Array(listed)), Some(JsonValue::Array(described))) =
-            (field(listed, "data"), field(described, "models"))
-        else {
+        let Some(JsonValue::Array(listed)) = field(listed, "data") else {
             return Err(models_dev::Error::InvalidSource);
         };
+        let descriptions = described.and_then(|doc| match field(doc, "models") {
+            Some(JsonValue::Array(rows)) => Some(rows.as_slice()),
+            _ => None,
+        });
+        let described = descriptions.unwrap_or_default();
         let strings = |row: &JsonValue, name: &str| -> Vec<String> {
             match field(row, name) {
                 Some(JsonValue::Array(values)) => {
@@ -671,21 +705,27 @@ impl AccountCatalog {
             let direct = described
                 .iter()
                 .find(|row| field(row, "id").and_then(text) == Some(id));
-            let Some(row) = direct.or_else(|| {
+            let row = direct.or_else(|| {
                 let mut matches = described
                     .iter()
                     .filter(|row| strings(row, "aliases").iter().any(|alias| alias == id));
                 let first = matches.next()?;
                 matches.next().is_none().then_some(first)
-            }) else {
-                continue;
-            };
-            if !strings(row, "output_modalities")
-                .iter()
-                .any(|kind| kind == "text")
-                || models
+            });
+            let text_output = |source| {
+                strings(source, "output_modalities")
                     .iter()
-                    .any(|model: &model::Info| model.id.as_str() == Some(id))
+                    .any(|v| v == "text")
+            };
+            let known_text = field(item, "output_modalities").is_none() && id == "grok-4.7";
+            let row = match row {
+                Some(row) if text_output(row) => row,
+                None if descriptions.is_none() && (text_output(item) || known_text) => item,
+                _ => continue,
+            };
+            if models
+                .iter()
+                .any(|model: &model::Info| model.id.as_str() == Some(id))
             {
                 continue;
             }
@@ -700,9 +740,7 @@ impl AccountCatalog {
                             .and_then(text)
                             .map(str::trim)
                             .filter(|name| {
-                                !name.is_empty()
-                                    && *name != id
-                                    && !name.starts_with("grok-")
+                                !model::grok_name_is_stale(name, id)
                                     && name.len() <= 128
                                     && !name.chars().any(char::is_control)
                             })
@@ -795,14 +833,15 @@ fn grok_names_preserve_bundled_versions_and_routing_keys() {
             .unwrap()
             .strip_prefix("x-ai/")
             .unwrap();
-        let model = super::empty_model(provider.clone(), id.into()).unwrap();
+        let mut model = super::empty_model(provider.clone(), id.into()).unwrap();
+        model.package = Some(ycoding_ai::grok::PACKAGE.into());
         assert_eq!(model.id.as_str(), Some(id));
         assert_eq!(model.model_id.as_str(), Some(id));
         assert_eq!(model.name.as_str(), record["name"].as_str());
         assert!(!model.capabilities.tools);
         assert!(matches!(
             crate::resources::model::from_catalog_model(&model, None),
-            Err(crate::resources::model::Error::GrokUnverified)
+            Err(crate::resources::model::Error::ProfileUnavailable)
         ));
     }
     let control =
@@ -821,7 +860,13 @@ fn grok_profile_inventory_preserves_selection() {
     };
     let listed = read("YCODING_TEST_GROK_MODELS");
     let described = read("YCODING_TEST_GROK_LANGUAGE_MODELS");
-    let models = AccountCatalog::grok_inventory(&listed, &described).unwrap();
+    let models = AccountCatalog::grok_inventory(&listed, Some(&described)).unwrap();
+    let without_metadata = AccountCatalog::grok_inventory(&listed, None).unwrap();
+    assert!(
+        without_metadata
+            .iter()
+            .any(|m| m.id.as_str() == Some("grok-4.7"))
+    );
     let mut selected = models.iter().filter(|m| m.id.as_str() == Some("grok-4.7"));
     let model = selected.next().expect("profile must list Grok 4.7");
     assert!(selected.next().is_none());
@@ -997,12 +1042,15 @@ async fn json(response: cyper::Response) -> Result<JsonValue, models_dev::Error>
     {
         return Err(models_dev::Error::InvalidSource);
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| models_dev::Error::Request)?;
-    if bytes.len() > 4 * 1024 * 1024 {
-        return Err(models_dev::Error::InvalidSource);
+    use futures_util::StreamExt;
+    let mut bytes = Vec::new();
+    let mut stream = std::pin::pin!(response.bytes_stream());
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| models_dev::Error::Request)?;
+        if chunk.len() > 4 * 1024 * 1024 - bytes.len() {
+            return Err(models_dev::Error::InvalidSource);
+        }
+        bytes.extend_from_slice(&chunk);
     }
     ycoding_schema::parse_json(
         std::str::from_utf8(&bytes).map_err(|_| models_dev::Error::InvalidSource)?,

@@ -376,26 +376,30 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(rows.len(), 35);
-        let pages = rows
-            .chunks(12)
-            .map(|rows| serde_json::to_vec(rows).unwrap())
-            .collect::<Vec<_>>();
-        let select = |input: &[Vec<u8>]| {
-            let mut discovery = Discovery::default();
-            for page in input {
-                if discovery.read_page(page, 12)? {
-                    return selected(discovery.best, "0.4.1");
+        for page_size in [MAX_RELEASES, 12] {
+            let pages = rows
+                .chunks(page_size)
+                .map(|rows| serde_json::to_vec(rows).unwrap())
+                .collect::<Vec<_>>();
+            let select = |input: &[Vec<u8>]| {
+                let mut discovery = Discovery::default();
+                for page in input {
+                    if discovery.read_page(page, page_size)? {
+                        return selected(discovery.best, "0.4.1");
+                    }
                 }
+                Err(Error::Unavailable)
+            };
+            assert_eq!(select(&pages).unwrap().version, "0.4.2");
+            assert_eq!(select(&pages[..1]), Err(Error::Unavailable));
+            if pages.len() > 2 {
+                assert_eq!(metadata(&pages[0], "0.4.1"), Err(Error::NoRelease));
+                assert_eq!(select(&pages[..2]), Err(Error::Unavailable));
             }
-            Err(Error::Unavailable)
-        };
-        assert_eq!(metadata(&pages[0], "0.4.1"), Err(Error::NoRelease));
-        assert_eq!(select(&pages).unwrap().version, "0.4.2");
-        assert_eq!(select(&pages[..1]), Err(Error::Unavailable));
-        assert_eq!(select(&pages[..2]), Err(Error::Unavailable));
-        let mut truncated = pages;
-        truncated[2].pop();
-        assert_eq!(select(&truncated), Err(Error::InvalidMetadata));
+            let mut truncated = pages;
+            truncated.last_mut().unwrap().pop();
+            assert_eq!(select(&truncated), Err(Error::InvalidMetadata));
+        }
     }
 
     fn entry(tag: &str, draft: bool, prerelease: bool, assets: &[&str]) -> Value {

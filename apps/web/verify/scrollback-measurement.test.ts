@@ -1,17 +1,36 @@
 import { expect, test } from "bun:test"
-import { SCROLLBACK_LAYOUTS, measureScrollbackReport, type ScrollbackCandidate } from "./scrollback-measurement"
+import { SCROLLBACK_LAYOUTS, SCROLLBACK_LAYOUT_DIMENSIONS, measureScrollbackReport, type ScrollbackCandidate } from "./scrollback-measurement"
 
-test("reports zero eligible samples and unknown drift for every layout when no paired evidence exists", () => {
+test("reports zero eligible samples, unknown drift, and incomplete coverage for every layout when no paired evidence exists", () => {
   const report = measureScrollbackReport([])
   expect(report.eligibleCount).toBe(0)
   expect(report.rejectedCount).toBe(0)
+  expect(report.fullCoverage).toBe(false)
+  expect(report.buildPairCount).toBe(0)
+  expect(report.missingLayouts).toEqual([...SCROLLBACK_LAYOUTS])
   expect(report.rejections).toEqual([])
+  expect(report.rejectionCounts).toEqual({})
   expect(report.layouts.map((row) => row.layout)).toEqual([...SCROLLBACK_LAYOUTS])
   for (const row of report.layouts) {
     expect(row.eligibleCount).toBe(0)
     expect(row.peakAbsDriftPx).toBe("unknown")
     expect(row.finalSignedDriftPx).toBe("unknown")
     expect(row.samples).toEqual([])
+  }
+})
+
+test("each required layout maps to the exact viewport dimensions", () => {
+  expect([...SCROLLBACK_LAYOUTS]).toEqual([
+    "web-1363x936",
+    "web-950x816",
+    "phone-320x568",
+    "phone-375x812",
+    "phone-390x844",
+    "phone-430x932",
+  ])
+  for (const layout of SCROLLBACK_LAYOUTS) {
+    const size = SCROLLBACK_LAYOUT_DIMENSIONS[layout]
+    expect(layout.split("-")[1]).toBe(size.width + "x" + size.height)
   }
 })
 
@@ -38,8 +57,14 @@ test.skipIf(!path)("measures only paired assistant deltas and settled frames fro
       expect(sample.finalSignedDriftPx).toBe(displacements.at(-1)!)
       expect(sample.frames.length).toBe(record.frames.length)
       expect(sample.offsetCount).toBe(record.streamOffsets.length)
+      expect(sample.coverage.inStreamFrameCount).toBeGreaterThanOrEqual(2)
+      expect(sample.coverage.distinctRenderedLengths).toBeGreaterThanOrEqual(2)
+      expect(sample.coverage.acceptedLength).toBe(sample.coverage.settledLength)
     }
   }
   expect(report.rejectedCount).toBe(0)
   expect(report.eligibleCount).toBe(records.length)
+  expect(report.buildPairCount).toBe(1)
+  expect(report.fullCoverage).toBe(true)
+  expect(report.missingLayouts).toEqual([])
 })

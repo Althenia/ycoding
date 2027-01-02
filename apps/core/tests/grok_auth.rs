@@ -315,11 +315,11 @@ async fn discovery_rejects_mismatched_issuers_foreign_endpoints_and_missing_gran
 }
 
 #[compio::test]
-async fn device_start_requires_https_verification_and_provider_expiry() {
+async fn device_start_requires_https_verification_and_bounds_optional_expiry() {
     let replies = [
         serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"http://accounts.example.test/device","expires_in":600}),
         serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.example.test/device","verification_uri_complete":"javascript:alert(1)","expires_in":600}),
-        serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.example.test/device"}),
+        serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.example.test/device","expires_in":0}),
         serde_json::json!({"user_code":"U","verification_uri":"https://accounts.example.test/device","expires_in":600}),
         serde_json::json!({"device_code":"d","verification_uri":"https://accounts.example.test/device","expires_in":600}),
         serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.example.test/device","expires_in":600,"interval":0}),
@@ -329,6 +329,16 @@ async fn device_start_requires_https_verification_and_provider_expiry() {
         assert_eq!(stub.client().start(0).await.unwrap_err(), Error::Rejected);
         stub.finish();
     }
+    let stub = Stub::new(|issuer| {
+        let reply = json(
+            200,
+            serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.example.test/device"}),
+        );
+        vec![discovery(issuer), device_request(reply)]
+    });
+    let device = stub.client().start(0).await.unwrap();
+    assert_eq!(device.wait().await.unwrap_err(), Error::Expired);
+    stub.finish();
     let stub = Stub::new(|issuer| {
         vec![
             discovery(issuer),
@@ -354,7 +364,7 @@ async fn device_polling_waits_through_pending_and_slow_down_then_stores_bearer_t
     let started = Instant::now();
     let secret = device.wait().await.unwrap();
     let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_secs(8), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_secs(17), "{elapsed:?}");
     let value = oauth(&secret);
     assert_eq!(value.method_id.as_lossless().as_str(), Some(METHOD));
     assert_eq!(value.access.as_str(), Some("fixture-access"));

@@ -26,22 +26,57 @@ describe("combined installer", () => {
     const source = await readFile(installer, "utf8")
     const selector = source.match(/^stable_rust_version\(\) \{[\s\S]*?^\}/m)?.[0]
     expect(selector).toBeDefined()
-    const select = (rows: unknown[], previous = "", truncate = false) => {
+    const select = (rows: unknown[], previous = "", truncate = false, pageSize = 12) => {
       const input = JSON.stringify(rows)
-      const result = Bun.spawnSync(["/bin/sh", "-c", selector + '\nstable_rust_version /dev/stdin 12'], {
+      const result = Bun.spawnSync(["/bin/sh", "-c", selector + `\nstable_rust_version /dev/stdin ${pageSize}`], {
         env: { PATH: "/usr/bin:/bin", version: previous },
         stdin: Buffer.from(truncate ? input.slice(0, -1) : input),
       })
       return [result.exitCode, result.stdout.toString().trim()]
     }
     expect(releases).toHaveLength(35)
-    expect(select(releases.slice(0, 12))).toEqual([42, ""])
-    expect(select(releases.slice(12, 24))).toEqual([42, "0.4.2"])
-    expect(select(releases.slice(24), "0.4.2")).toEqual([0, "0.4.2"])
+    for (const pageSize of [20, 12]) {
+      const first = releases.slice(0, pageSize)
+      const second = releases.slice(pageSize, pageSize * 2)
+      const third = releases.slice(pageSize * 2)
+      if (third.length === 0) {
+        expect(select(first, "", false, pageSize)).toEqual([42, "0.4.2"])
+        expect(select(second, "0.4.2", false, pageSize)).toEqual([0, "0.4.2"])
+        expect(select(second, "0.4.2", true, pageSize)).toEqual([1, ""])
+      } else {
+        expect(select(first, "", false, pageSize)).toEqual([42, ""])
+        expect(select(second, "", false, pageSize)).toEqual([42, "0.4.2"])
+        expect(select(third, "0.4.2", false, pageSize)).toEqual([0, "0.4.2"])
+        expect(select(third, "0.4.2", true, pageSize)).toEqual([1, ""])
+      }
+    }
     expect(select(releases.slice(0, 11))).toEqual([43, ""])
-    expect(select(releases.slice(24), "0.4.2", true)).toEqual([1, ""])
     expect(select([], "0.4.2")).toEqual([0, "0.4.2"])
     expect(select(releases.slice(0, 13))).toEqual([1, ""])
+  })
+
+  test("enforces YEcho provenance, archive safety, helper metadata, and CLI archive hardening", async () => {
+    const sdk = await readFile(path.join(import.meta.dir, "yecho-sdk.py"), "utf8")
+    const helperFn = sdk.slice(sdk.indexOf("def check_helper"), sdk.indexOf("def check_relative"))
+    const exchangeFn = sdk.slice(sdk.indexOf("def check_exchange"), sdk.indexOf('if __name__'))
+    expect(exchangeFn).toContain("isinstance(current, dict)")
+    expect(exchangeFn).toContain("isinstance(receipt, dict)")
+    expect(exchangeFn).toContain("set(current) != set(expected)")
+    expect(exchangeFn).toContain("type(record[key]) is not type(value)")
+    expect(exchangeFn).toContain("isinstance(features, list)")
+    expect(exchangeFn).toContain("decompressobj")
+    expect(exchangeFn).toContain("unused_data")
+    expect(exchangeFn).toContain("PurePosixPath(member.name)")
+    expect(exchangeFn).toContain(String.raw`[\x00-\x1f\x7f\\]`)
+    expect(exchangeFn).toContain("len(extracted) != member.size")
+    expect(helperFn).toContain("st_uid")
+    expect(helperFn).toContain("@yecho/discord-voice")
+    expect(helperFn).toContain("AGPL-3.0-only")
+    const source = await readFile(installer, "utf8")
+    const tarCheck = source.slice(source.indexOf("max_archive_entries=1024"), source.indexOf("required_files=$binary"))
+    expect(tarCheck).toContain("seen[tolower(name)]++")
+    expect(source).toContain("^[0-9a-f]{64}$")
+    expect(source).not.toContain("^[0-9a-fA-F]{64}$")
   })
 
   test("checks preserved explicit pins offline without changing the home directory", async () => {
@@ -720,12 +755,12 @@ exit 0
     }
   })
 
-  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.9"]
+  const previousBuilds = [macAlpha, "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.9", "0.5.0-beta.1"]
   const previewPairs = previousBuilds.slice(1).flatMap((preview, index) =>
     previousBuilds.slice(0, index + 2).map((previous) => ({ previous, preview })),
   )
 
-  test.each(["0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.9"].flatMap((version) =>
+  test.each(["0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.9", "0.5.0-beta.1"].flatMap((version) =>
     ["Linux", "Darwin"].map((system) => ({ version, system })),
   ))("Mac-only preview %p refuses a fresh x64 install before any request or change", async (item) => {
     const f = await setup({ system: item.system, machine: "x86_64", version: item.version })

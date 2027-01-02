@@ -245,7 +245,7 @@ pub fn cpu_percent_since_last_reading() -> Option<f64> {
 
 fn cpu_percent(before: u64, used: u64, elapsed: Duration) -> Option<f64> {
     let spent = Duration::from_micros(used.checked_sub(before)?);
-    (!elapsed.is_zero()).then(|| 100.0 * spent.as_secs_f64() / elapsed.as_secs_f64())
+    (!elapsed.is_zero()).then_some(100.0 * spent.as_secs_f64() / elapsed.as_secs_f64())
 }
 
 fn cpu_micros_per_minute(previous: u64, current: u64, elapsed: Duration) -> Option<u64> {

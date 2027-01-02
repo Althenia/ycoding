@@ -458,7 +458,7 @@ impl ShellTool {
         target
             .authorize_external(&self.policy, &context)
             .await
-            .map_err(&unable)?;
+            .map_err(unable)?;
         let mut warnings = prepared.warnings.clone();
         let directories = {
             let paths = self.paths.clone();
@@ -478,7 +478,7 @@ impl ShellTool {
         self.policy
             .assert(&context, "shell", resources.clone(), save.clone(), None)
             .await
-            .map_err(&unable)?;
+            .map_err(unable)?;
         if escalate {
             let metadata = escalation.map(|reason| {
                 match ObjectEncoder::new()
@@ -492,7 +492,7 @@ impl ShellTool {
             self.policy
                 .assert(&context, "sandbox_escalation", resources, save, metadata)
                 .await
-                .map_err(&unable)?;
+                .map_err(unable)?;
         }
         if !std::fs::metadata(&cwd).is_ok_and(|metadata| metadata.is_dir()) {
             return Err(generic());

@@ -22,6 +22,42 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.5.0-beta.1",
+    date: "2027-01-02",
+    title: "Pre-release: Grok device sign-in and Desktop deletion recovery on Apple Silicon",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Desktop offers Retry, Check and Restore when a Session deletion needs attention.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop remembers pending deletions after a restart.",
+      },
+      {
+        tag: "Changed",
+        text: "Grok subscription sign-in now requests a device code from xAI, which decides whether to grant access.",
+      },
+      {
+        tag: "Fixed",
+        text: "Grok requests time out when the provider stops making progress.",
+      },
+      {
+        tag: "Fixed",
+        text: "Grok 4.7 stays visible when optional model descriptions are unavailable.",
+      },
+      {
+        tag: "Fixed",
+        text: "Saved Grok selections show the model version without repeating the provider name.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop refuses incomplete release listings instead of offering an older update.",
+      },
+    ],
+  },
+  {
     version: "0.5.0-alpha.9",
     date: "2027-01-02",
     title: "Pre-release: Grok access checks and Desktop deletion on Apple Silicon",

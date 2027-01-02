@@ -872,7 +872,7 @@ impl Service {
                                     .push(hint(&mut snapshot, &row.session_id, input)?);
                             }
                             if let Some(features) = &mut features {
-                                features.route(&row.route_id);
+                                features.route(&row);
                             }
                             page.representatives.push(UsageRepresentative {
                                 family: UsageFamily::Session,

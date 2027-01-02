@@ -12,7 +12,15 @@ pub(super) struct Outcomes {
     tasks: OutcomesByState,
     tools: BTreeMap<&'static str, OutcomesByState>,
     actions: BTreeMap<&'static str, OutcomesByState>,
-    routes: BTreeMap<&'static str, u64>,
+    routes: BTreeMap<&'static str, RouteOutcomes>,
+}
+
+#[derive(Default)]
+struct RouteOutcomes {
+    states: OutcomesByState,
+    physical: u64,
+    dispatched: u64,
+    fallback: u64,
 }
 
 #[derive(Default)]
@@ -157,8 +165,8 @@ impl Projection {
         }
     }
 
-    pub(crate) fn route(&mut self, route: &LosslessString) {
-        let Some(route) = route.as_str().filter(|name| name.len() <= 64) else {
+    pub(crate) fn route(&mut self, request: &ycoding_store::resources::Request) {
+        let Some(route) = request.route_id.as_str().filter(|name| name.len() <= 64) else {
             return;
         };
         let id = if route.starts_with("ai-sdk:") {
@@ -172,7 +180,21 @@ impl Projection {
             return;
         };
         if let Some((&key, _)) = FEATURES.get_key_value(id.as_str()) {
-            *self.outcomes.routes.entry(key).or_default() += 1;
+            let Ok(attempts) = u64::try_from(request.attempts) else {
+                self.skipped += 1;
+                return;
+            };
+            let totals = self.outcomes.routes.entry(key).or_default();
+            totals.states.observations += 1;
+            totals.dispatched += u64::from(attempts > 0);
+            totals.physical = totals.physical.saturating_add(attempts);
+            totals.fallback += u64::from(request.continuation.as_str() == Some("fallback"));
+            match request.outcome.as_ref().and_then(LosslessString::as_str) {
+                Some("failed") => totals.states.failed += 1,
+                Some("cancelled") => totals.states.cancelled += 1,
+                Some("completed") => {}
+                _ => totals.states.unknown += 1,
+            }
         }
     }
 }
@@ -235,14 +257,21 @@ impl Outcomes {
             task.reason = Some("parent_acceptance_unobserved".into());
             rows.push(task);
         }
-        for (id, observations) in self.routes {
+        for (id, totals) in self.routes {
             let mut route = row(
                 id,
                 "observational",
                 "session_request",
-                "Retained Session requests only. Route counts overlap backend accounting; no secondary charge.",
+                "Retained Session requests by selected route. Physical attempts include retries. Provider settlement does not verify delivery. Counts overlap backend accounting; no secondary charge.",
             )?;
-            route.observations = count(observations);
+            totals.states.fill(&mut route);
+            route.physical = count(totals.physical);
+            route.attempted = count(totals.dispatched);
+            route.fallback = count(totals.fallback);
+            if totals.states.unknown < totals.states.observations {
+                route.failed = count(totals.states.failed);
+                route.cancelled = count(totals.states.cancelled);
+            }
             route.logical = route.observations;
             route.route = Some(if id == "route.ai_sdk" {
                 "ai-sdk:*".into()

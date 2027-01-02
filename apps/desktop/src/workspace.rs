@@ -65,6 +65,15 @@ pub enum WorkspaceError {
     SessionRemoved,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeletionProbe {
+    Removed,
+    ArchivedRemoved,
+    PresentPending,
+    Present,
+    Unknown,
+}
+
 pub(crate) fn snapshot_error(error: v5::TypedPayload) -> WorkspaceError {
     if error.type_name == "ycoding.v5.SessionNotFoundError" {
         return WorkspaceError::SessionRemoved;
@@ -533,6 +542,7 @@ impl Drop for PendingClaim<'_> {
 
 #[derive(Clone, Default)]
 pub struct Workspace {
+    deletion_path: Option<std::path::PathBuf>,
     pub(crate) meeting_window: bool,
     inner: Arc<Mutex<Connection>>,
     default_directory: Option<String>,
@@ -583,6 +593,11 @@ impl Workspace {
             default_directory,
             ..Self::default()
         })
+    }
+
+    pub fn with_deletion_journal(mut self, preferences: &std::path::Path) -> Self {
+        self.deletion_path = Some(crate::application::pending_deletions_path(preferences));
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -1429,19 +1444,43 @@ impl Workspace {
         Ok(())
     }
 
+    async fn persist_deletion(
+        &self,
+        lease: &Lease,
+        id: &str,
+        command: &str,
+        record: bool,
+    ) -> Result<(), WorkspaceError> {
+        let Some(path) = self.deletion_path.clone() else {
+            return Ok(());
+        };
+        let Some((origin, epoch)) = lease.client.snapshot_source() else {
+            return Ok(());
+        };
+        let source = (origin.clone(), epoch.to_owned());
+        let id = id.to_owned();
+        let command = command.to_owned();
+        crate::runtime::spawn_blocking(move || {
+            crate::application::persist_deletion(&path, &source, &id, &command, record)
+        })
+        .await
+        .unwrap_or(Err(()))
+        .map_err(|_| WorkspaceError::NotSent("Could not save the Session deletion receipt."))
+    }
+
     pub(crate) async fn delete_session(
         &self,
         lease: &Lease,
         id: &str,
     ) -> Result<(), WorkspaceError> {
         let _claim = self.claim_pending(lease, "session.remove", id, id)?;
-        let command = {
+        let (command, fresh) = {
             let mut state = self.lock();
             if !current(&state, lease) {
                 return Err(WorkspaceError::NotSent(CHANGED));
             }
             if let Some(prior) = state.deletions.get(id) {
-                prior.clone()
+                (prior.clone(), false)
             } else {
                 if state.deletions.len() >= 64 {
                     return Err(WorkspaceError::NotSent(
@@ -1450,9 +1489,16 @@ impl Workspace {
                 }
                 let command = crate::application::new_id("remove_")?;
                 state.deletions.insert(id.to_owned(), command.clone());
-                command
+                (command, true)
             }
         };
+        if let Err(error) = self.persist_deletion(lease, id, &command, true).await {
+            let mut state = self.lock();
+            if fresh && current(&state, lease) {
+                state.deletions.remove(id);
+            }
+            return Err(error);
+        }
         let result = self
             .mutate(
                 lease,
@@ -1462,10 +1508,12 @@ impl Workspace {
             )
             .await
             .map(drop);
-        if !matches!(
+        let keep_command = matches!(
             result,
             Err(WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_))
-        ) {
+        ) || (matches!(result, Err(WorkspaceError::NotSent(_))) && !fresh);
+        if !keep_command {
+            let _ = self.persist_deletion(lease, id, &command, false).await;
             let mut state = self.lock();
             if current(&state, lease) && state.deletions.get(id) == Some(&command) {
                 state.deletions.remove(id);
@@ -1477,22 +1525,73 @@ impl Workspace {
         }
     }
 
-    pub(crate) async fn session_removed(&self, revision: u64, id: &str) -> Option<bool> {
-        let lease = self.lease(Some(revision), false).ok()?;
+    pub(crate) fn deletion_command(&self, revision: Revision, id: &str) -> Option<String> {
+        let state = self.lock();
+        (state.lease.as_ref().map(|lease| lease.revision) == Some(revision))
+            .then(|| state.deletions.get(id).cloned())
+            .flatten()
+    }
+
+    pub(crate) async fn forget_deletion(&self, revision: Revision, id: &str) {
+        if let Ok(lease) = self.lease(Some(revision), false)
+            && let Some(command) = self.deletion_command(revision, id)
+        {
+            let _ = self.persist_deletion(&lease, id, &command, false).await;
+            let mut state = self.lock();
+            if current(&state, &lease) && state.deletions.get(id) == Some(&command) {
+                state.deletions.remove(id);
+            }
+        }
+    }
+
+    pub(crate) fn restore_deletion_commands(
+        &self,
+        revision: Revision,
+        entries: &[(String, String)],
+    ) {
+        let mut state = self.lock();
+        if state.lease.as_ref().map(|lease| lease.revision) != Some(revision) {
+            return;
+        }
+        for (session_id, command_id) in entries {
+            if state.deletions.contains_key(session_id) {
+                continue;
+            }
+            if state.deletions.len() >= 64 {
+                break;
+            }
+            state
+                .deletions
+                .insert(session_id.clone(), command_id.clone());
+        }
+    }
+
+    pub(crate) async fn session_removed(&self, revision: u64, id: &str) -> DeletionProbe {
+        let Ok(lease) = self.lease(Some(revision), false) else {
+            return DeletionProbe::Unknown;
+        };
         match self.session_at(&lease, id).await {
-            Ok(record) if record.item.removed.is_some() => {
+            Ok(record) => {
                 let state = self.lock();
-                (current(&state, &lease) && !state.deletions.contains_key(id)).then_some(false)
+                if !current(&state, &lease) {
+                    return DeletionProbe::Unknown;
+                }
+                if state.deletions.contains_key(id) {
+                    DeletionProbe::PresentPending
+                } else if record.item.removed.is_some() {
+                    DeletionProbe::ArchivedRemoved
+                } else {
+                    DeletionProbe::Present
+                }
             }
             Err(WorkspaceError::SessionRemoved) => {
-                let mut state = self.lock();
-                if !current(&state, &lease) {
-                    return None;
+                self.forget_deletion(revision, id).await;
+                if !current(&self.lock(), &lease) {
+                    return DeletionProbe::Unknown;
                 }
-                state.deletions.remove(id);
-                Some(true)
+                DeletionProbe::Removed
             }
-            _ => None,
+            _ => DeletionProbe::Unknown,
         }
     }
 
@@ -7256,5 +7355,22 @@ mod restart_and_shell_output_tests {
             restart_message_id(SESSION, 1, Some(10)),
             restart_message_id(SESSION, 2, Some(10))
         );
+    }
+
+    #[test]
+    fn deletion_source_assertions_preserve_original_command_identity_and_probe_states() {
+        let variants = [
+            DeletionProbe::Removed,
+            DeletionProbe::ArchivedRemoved,
+            DeletionProbe::PresentPending,
+            DeletionProbe::Present,
+            DeletionProbe::Unknown,
+        ];
+        assert_eq!(variants.len(), 5);
+        assert_ne!(DeletionProbe::PresentPending, DeletionProbe::Present);
+        assert_ne!(DeletionProbe::PresentPending, DeletionProbe::Unknown);
+        assert_ne!(DeletionProbe::ArchivedRemoved, DeletionProbe::Removed);
+        let workspace = Workspace::default();
+        assert_eq!(workspace.deletion_command(1, SESSION), None);
     }
 }

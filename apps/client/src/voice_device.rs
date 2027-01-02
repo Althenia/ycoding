@@ -456,6 +456,12 @@ const MAX_OUTPUT_IDS: usize = 4096;
 
 #[cfg(any(target_os = "macos", test))]
 trait Device {
+    fn route_changed(&self) -> bool {
+        false
+    }
+    fn recover_route(&mut self, _muted: bool) -> Result<(), String> {
+        Err(DEVICE_LOST.into())
+    }
     fn mute(&mut self, muted: bool);
     fn read(&mut self) -> Option<[i16; FRAME_SAMPLES]>;
     fn play(&mut self, samples: &[i16]) -> bool;
@@ -895,6 +901,7 @@ async fn drive(
     publisher.state(state.clone());
     let cadence = Duration::from_millis(8);
     let mut tick = std::time::Instant::now();
+    let mut recoveries = 0;
     loop {
         let wake = select_biased! {
             _ = stopped.recv().fuse() => Wake::Stop,
@@ -902,6 +909,24 @@ async fn drive(
             _ = compio::time::sleep(tick.saturating_duration_since(std::time::Instant::now())).fuse() => Wake::Tick,
             event = link.recv().fuse() => Wake::Event(event),
         };
+        if matches!(
+            wake,
+            Wake::Tick | Wake::Event(Ok(Some(VoiceEvent::Audio { .. })))
+        ) && device.route_changed()
+        {
+            if recoveries >= 3 {
+                return Err(DEVICE_LOST.into());
+            }
+            session.interrupt(device, link)?;
+            session.pending.clear();
+            session.tail = None;
+            session.voice_frames = 0;
+            if stopped.is_closed() {
+                return Ok(());
+            }
+            device.recover_route(session.muted)?;
+            recoveries += 1;
+        }
         match wake {
             Wake::Control(Ok(Control::Mute(muted))) => session.mute(device, link, muted)?,
             Wake::Control(Ok(Control::Interrupt)) => session.interrupt(device, link)?,

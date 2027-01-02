@@ -490,7 +490,7 @@ pub(crate) fn calculate(input: Calculation) -> Result<cache_diagnostics::Info, E
         },
         cache: cache_diagnostics::Cache {
             eligible: count(eligible)?,
-            hit_ratio: (read_reported && eligible > 0.0).then(|| cache_read / eligible),
+            hit_ratio: (read_reported && eligible > 0.0).then_some(cache_read / eligible),
             mechanism,
             read_reported,
             write_reported,

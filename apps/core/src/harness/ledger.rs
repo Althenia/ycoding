@@ -54,7 +54,7 @@ pub struct Arm {
 
 impl Arm {
     pub fn rate(self) -> Option<f64> {
-        (self.matches > 0).then(|| self.returned as f64 / self.matches as f64)
+        (self.matches > 0).then_some(self.returned as f64 / self.matches as f64)
     }
 }
 

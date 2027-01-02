@@ -46,6 +46,7 @@ export function readModelRef(value: unknown): ModelRefView | undefined {
 }
 
 export function grokDisplayName(id: string): string {
+  if (id === "grok-build-0.1") return "Grok Build 0.1"
   if (!/^grok-\d+(?:\.\d+)*(?:-(?:fast|mini|latest|beta|non|reasoning|multi-agent|\d{2}|\d{4}|\d{8}))*$/.test(id)) return id
   return id.replace(/^grok-/, "Grok ").replaceAll("-multi-agent", " Multi-Agent").replace(/-([a-z0-9])/g, (_, first: string) => " " + first.toUpperCase())
 }

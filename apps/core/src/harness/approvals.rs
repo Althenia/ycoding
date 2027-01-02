@@ -69,7 +69,7 @@ impl Approvals {
             }
             Err(error) => return Err(unavailable(error)),
         };
-        let metadata = file.metadata().map_err(&unavailable)?;
+        let metadata = file.metadata().map_err(unavailable)?;
         if !metadata.is_file() || !operator_owned(&metadata) || !same_owner(&directory, &metadata) {
             return Err(invalid());
         }

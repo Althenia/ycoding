@@ -14,28 +14,36 @@ pub(crate) fn resolve(
     integration: &str,
     guard: Guard,
 ) -> Result<llm::Model, Error> {
-    if !matches!(
-        info.package.as_ref().and_then(|value| value.as_str()),
-        Some("@ycoding-ai/ai/providers/openai" | "@ycoding-ai/ai/providers/openai/responses")
-    ) {
+    let grok = info.provider_id.0.as_str() == Some(super::super::auth::grok::INTEGRATION);
+    if grok && integration != super::super::auth::grok::INTEGRATION {
+        return Err(Error::ProfileUnavailable);
+    }
+    super::check_grok_access(info, Some(secret))?;
+    if !grok
+        && !matches!(
+            info.package.as_ref().and_then(|value| value.as_str()),
+            Some("@ycoding-ai/ai/providers/openai" | "@ycoding-ai/ai/providers/openai/responses")
+        )
+    {
         return Err(Error::UnsupportedPackage);
     }
-    let usable = match secret {
-        credential::Value::Key(value) => {
-            value.key.as_str().is_some_and(|key| !key.trim().is_empty())
-        }
-        credential::Value::OAuth(value) => {
-            integration == "openai"
-                && matches!(
-                    value.method_id.as_lossless().as_str(),
-                    Some("chatgpt-browser" | "chatgpt-headless")
-                )
-                && value
-                    .access
-                    .as_str()
-                    .is_some_and(|access| !access.trim().is_empty())
-        }
-    };
+    let usable = grok
+        || match secret {
+            credential::Value::Key(value) => {
+                value.key.as_str().is_some_and(|key| !key.trim().is_empty())
+            }
+            credential::Value::OAuth(value) => {
+                integration == "openai"
+                    && matches!(
+                        value.method_id.as_lossless().as_str(),
+                        Some("chatgpt-browser" | "chatgpt-headless")
+                    )
+                    && value
+                        .access
+                        .as_str()
+                        .is_some_and(|access| !access.trim().is_empty())
+            }
+        };
     if !usable {
         return Err(Error::ProfileUnavailable);
     }

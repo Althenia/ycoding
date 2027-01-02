@@ -1002,7 +1002,7 @@ mod cue_search {
             }
         }));
         let interrupted = {
-            let mut request = Box::pin(search(&memory, context));
+            let mut request = std::pin::pin!(search(&memory, context));
             match select(Box::pin(waiting.recv()), request.as_mut()).await {
                 Either::Left((Ok((work, release)), pending)) => {
                     cancel.cancel();

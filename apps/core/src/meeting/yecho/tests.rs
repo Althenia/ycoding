@@ -775,3 +775,51 @@ async fn meeting_service_and_coordinator_share_one_empty_host_and_release_cleanl
     assert_eq!(weak.strong_count(), 0);
     store.shutdown().unwrap();
 }
+
+#[compio::test]
+async fn private_media_slot_activates_checks_current_and_disconnects_owner() {
+    let dir = TempDir::new("slot");
+    let db = open_meeting_db(dir.path());
+    let host = YechoHost::open(dir.path().to_path_buf(), db.clone(), None).unwrap();
+    let slot = PrivateMediaSlot::new();
+
+    #[cfg(target_os = "macos")]
+    super::playback::verify_null_output_ffi_safety();
+
+    let sink = default_private_audio_sink();
+    assert_eq!(sink.is_some(), cfg!(target_os = "macos"));
+    if let Some(sink) = sink {
+        assert_eq!(
+            slot.activate_if_current(&host, "local:conn-a", Some(sink.clone()), None, || false)
+                .err()
+                .map(|e| e.code),
+            Some("shutdown")
+        );
+        assert_eq!(host.diagnostics().media_owner, None);
+        assert!(!host.capabilities().private_playback);
+
+        let token = slot
+            .activate_if_current(&host, "local:conn-a", Some(sink.clone()), None, || true)
+            .unwrap();
+        assert!(token > 0);
+        assert!(host.capabilities().private_playback);
+        assert_eq!(
+            host.diagnostics().media_owner.as_deref(),
+            Some("local:conn-a")
+        );
+        assert_eq!(
+            host.register_private_media("local:conn-b", Some(sink), None)
+                .err()
+                .map(|e| e.code),
+            Some("media_busy")
+        );
+        assert!(!slot.disconnect_owner("local:conn-b"));
+        assert!(host.capabilities().private_playback);
+        assert!(slot.disconnect_owner("local:conn-a"));
+        assert!(!host.capabilities().private_playback);
+        assert_eq!(host.diagnostics().media_owner, None);
+    }
+
+    host.shutdown().unwrap();
+    db.close().await.unwrap();
+}

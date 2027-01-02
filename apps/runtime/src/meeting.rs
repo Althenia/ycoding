@@ -4,7 +4,7 @@ use crate::{
     convert::{self, text},
     dispatch::{Dispatcher, Failure, Invocation, RegistrationError},
     ids,
-    production::meeting::LocationMeeting,
+    production::meeting::{LocationMeeting, local_media_owner},
     session_create, session_ingress,
 };
 use std::sync::Arc;
@@ -66,12 +66,14 @@ fn mode(value: &v5::LosslessString) -> Result<Mode, Failure> {
 
 struct Target {
     coordinator: Arc<Coordinator>,
+    meeting: Option<Arc<LocationMeeting>>,
     location: location::Ref,
 }
 
 enum Resolved {
     Ready {
         coordinator: Arc<Coordinator>,
+        meeting: Option<Arc<LocationMeeting>>,
         location: location::Ref,
     },
     Lazy {
@@ -112,6 +114,7 @@ async fn resolve(
     {
         return Ok(Some(Resolved::Ready {
             coordinator,
+            meeting: production.meeting.clone(),
             location,
         }));
     }
@@ -125,9 +128,11 @@ async fn target(invocation: &Invocation, query: &v5::LocationQuery) -> Result<Ta
     match resolve(invocation, query).await? {
         Some(Resolved::Ready {
             coordinator,
+            meeting,
             location,
         }) => Ok(Target {
             coordinator,
+            meeting,
             location,
         }),
         Some(Resolved::Lazy { .. }) => Err(failed(Error::Conflict(
@@ -146,15 +151,18 @@ async fn target_or_start(
     match resolve(invocation, query).await? {
         Some(Resolved::Ready {
             coordinator,
+            meeting,
             location,
         }) => Ok(Target {
             coordinator,
+            meeting,
             location,
         }),
         Some(Resolved::Lazy { meeting, location }) => {
             let coordinator = meeting.start().await.map_err(Failure::Unavailable)?;
             Ok(Target {
                 coordinator,
+                meeting: Some(meeting),
                 location,
             })
         }
@@ -357,6 +365,63 @@ async fn capture_result(
     wire(snapshot, false)
 }
 
+struct MediaActivation<'a> {
+    meeting: &'a LocationMeeting,
+    owner: String,
+    token: u64,
+    committed: bool,
+}
+
+impl<'a> MediaActivation<'a> {
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for MediaActivation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.meeting.release_private_media(&self.owner, self.token);
+        }
+    }
+}
+
+fn activate_local_media<'a>(
+    remote: bool,
+    connection_id: &str,
+    meeting: Option<&'a LocationMeeting>,
+) -> Result<Option<MediaActivation<'a>>, Failure> {
+    if remote {
+        return Ok(None);
+    }
+    let Some(meeting) = meeting else {
+        return Ok(None);
+    };
+    let owner = local_media_owner(connection_id).ok_or_else(|| {
+        Failure::Invalid("Select a valid local client connection before activating media".into())
+    })?;
+    let Some(token) = meeting
+        .activate_private_media(&owner)
+        .map_err(|error| match error.code {
+            "media_busy" | "media_host_mismatch" | "media_superseded" => {
+                Failure::Conflict(error.message.into())
+            }
+            "shutdown" | "media_exhausted" | "host_unavailable" => {
+                Failure::Unavailable(error.message.into())
+            }
+            _ => Failure::Invalid(error.message.into()),
+        })?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(MediaActivation {
+        meeting,
+        owner,
+        token,
+        committed: false,
+    }))
+}
+
 async fn start(
     invocation: Invocation,
     request: v5::MeetingStartRequest,
@@ -365,6 +430,13 @@ async fn start(
     let target = target_or_start(&invocation, &request.query).await?;
     let host = if capture.is_some() {
         capture_host(&invocation, &request.query).await?
+    } else {
+        None
+    };
+    let remote = invocation.remote;
+    let connection_id = invocation.connection_id.clone();
+    let media = if capture.is_some() {
+        activate_local_media(remote, &connection_id, target.meeting.as_deref())?
     } else {
         None
     };
@@ -427,7 +499,11 @@ async fn start(
         .start(start, create)
         .await
         .map_err(failed)?;
-    capture_result(&target.coordinator, snapshot, &request_id, host).await
+    let snapshot = capture_result(&target.coordinator, snapshot, &request_id, host).await?;
+    if let Some(guard) = media {
+        guard.commit();
+    }
+    Ok(snapshot)
 }
 
 fn capture_wire(meeting: CaptureMeeting) -> v5::MeetingSnapshot {
@@ -538,9 +614,11 @@ async fn snapshot(
         Some(Resolved::Ready {
             coordinator,
             location,
+            meeting,
         }) => Target {
             coordinator,
             location,
+            meeting,
         },
         Some(Resolved::Lazy { meeting, .. }) => {
             let wanted = optional(&request.meeting_id)?;
@@ -637,18 +715,26 @@ async fn join(
         source,
         include_mic: request.include_mic,
     };
-    wire(
-        target
-            .coordinator
-            .join(
-                &read(&request.meeting_id)?,
-                &read(&request.request_id)?,
-                join,
-            )
-            .await
-            .map_err(failed)?,
-        false,
-    )
+    let media = activate_local_media(
+        invocation.remote,
+        &invocation.connection_id,
+        target.meeting.as_deref(),
+    )?;
+    let snapshot = target
+        .coordinator
+        .join(
+            &read(&request.meeting_id)?,
+            &read(&request.request_id)?,
+            join,
+        )
+        .await
+        .map_err(failed)?;
+    let denied = snapshot.phase == Phase::Denied;
+    let result = wire(snapshot, false)?;
+    if !denied && let Some(guard) = media {
+        guard.commit();
+    }
+    Ok(result)
 }
 
 async fn apply(
@@ -757,6 +843,17 @@ async fn leave(
     invocation: Invocation,
     request: v5::MeetingLeaveRequest,
 ) -> Result<v5::MeetingSnapshot, Failure> {
+    let release_owner = (!invocation.remote)
+        .then(|| local_media_owner(&invocation.connection_id))
+        .flatten();
+    let release_meeting = if release_owner.is_some() {
+        match resolve(&invocation, &request.query).await? {
+            Some(Resolved::Ready { meeting, .. }) => meeting,
+            _ => None,
+        }
+    } else {
+        None
+    };
     if let Some(snapshot) = capture_apply(
         &invocation,
         &request.query,
@@ -765,16 +862,23 @@ async fn leave(
     )
     .await?
     {
+        if let (Some(meeting), Some(owner)) = (release_meeting, release_owner) {
+            meeting.release_private_media_owner(&owner);
+        }
         return Ok(snapshot);
     }
-    apply(
+    let snapshot = apply(
         invocation,
         request.query,
         request.meeting_id,
         request.request_id,
         Control::Leave,
     )
-    .await
+    .await?;
+    if let (Some(meeting), Some(owner)) = (release_meeting, release_owner) {
+        meeting.release_private_media_owner(&owner);
+    }
+    Ok(snapshot)
 }
 
 async fn prompt(
@@ -1012,6 +1116,7 @@ async fn history_target(
         Some(Resolved::Ready {
             coordinator,
             location,
+            ..
         }) => {
             let database = coordinator.database();
             Ok(Some((Some(coordinator), database, None, location)))

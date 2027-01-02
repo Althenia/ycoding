@@ -2088,7 +2088,7 @@ async fn an_update_exposes_no_changed_session_to_version_0_4_6_after_any_commit(
     drop(open);
     writer.await.unwrap();
     marking.await;
-    let mut update = Box::pin(service.protect_covered_history(3_000));
+    let mut update = std::pin::pin!(service.protect_covered_history(3_000));
     let mut finished = false;
     while !finished {
         finished = futures_util::poll!(update.as_mut()).is_ready();

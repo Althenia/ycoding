@@ -5630,10 +5630,11 @@ pub(crate) fn clock_sample(
                     Some("tool") => {
                         let status = field(&part["state"], "status").unwrap_or("completed");
                         let name = display(field(part, "name").unwrap_or_default());
-                        if background_shell(part, name, status, shells).map_or_else(
-                            || !matches!(status, "completed" | "error"),
-                            |shell| shell.status() == "running",
-                        ) {
+                        if background_shell(part, name, status, shells)
+                            .map_or(!matches!(status, "completed" | "error"), |shell| {
+                                shell.status() == "running"
+                            })
+                        {
                             sample = now;
                             return true;
                         }

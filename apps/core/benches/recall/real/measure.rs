@@ -44,10 +44,9 @@ impl Measurements {
                 .or_default();
             rows.0.push((query, ids));
             rows.1.push(us);
-            let correct = ids.first().map_or_else(
-                || query.relevant.is_empty(),
-                |id| query.relevant.contains_key(id),
-            );
+            let correct = ids.first().map_or(query.relevant.is_empty(), |id| {
+                query.relevant.contains_key(id)
+            });
             pairs.push(json!({"correct":correct,"elapsed_us":(report["algorithm"] != "off").then_some(us)}));
         }
         report["pairs"] = json!(pairs);

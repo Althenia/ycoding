@@ -61,13 +61,11 @@ pub(crate) async fn perform(client: &Client, op: Op) -> (u64, io::Result<Domain>
             location,
             request,
         } => {
-            let scope = session.map_or_else(
-                || {
-                    Scope::Location(Location {
-                        directory: location,
-                        workspace_id: None,
-                    })
-                },
+            let scope = session.map_or(
+                Scope::Location(Location {
+                    directory: location,
+                    workspace_id: None,
+                }),
                 Scope::Session,
             );
             let result =

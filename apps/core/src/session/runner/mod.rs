@@ -279,6 +279,30 @@ struct Timing {
     waiting: Option<std::time::Instant>,
     retry_wait: std::time::Duration,
 }
+struct GrokLimits {
+    profile: std::time::Duration,
+    idle: std::time::Duration,
+}
+
+impl GrokLimits {
+    fn new(seconds: u64) -> Self {
+        Self {
+            profile: std::time::Duration::from_secs(seconds.clamp(1, 45)),
+            idle: std::time::Duration::from_secs(seconds.clamp(1, 90)),
+        }
+    }
+
+    fn remaining(
+        &self,
+        elapsed: std::time::Duration,
+        quiet: std::time::Duration,
+    ) -> std::time::Duration {
+        self.idle
+            .saturating_sub(quiet)
+            .min(self.idle.saturating_mul(4).saturating_sub(elapsed))
+    }
+}
+
 struct GrokAttempt {
     started: std::time::Instant,
     correlation: u64,
@@ -286,6 +310,7 @@ struct GrokAttempt {
     handoff: ycoding_ai::route::Handoff,
     transport: &'static str,
     opened_ms: Option<u64>,
+    first_event_ms: Option<u64>,
     first_progress_ms: Option<u64>,
     first_text_ms: Option<u64>,
     last_progress_ms: Option<u64>,
@@ -300,11 +325,12 @@ struct GrokAttempt {
 impl GrokAttempt {
     fn observe(&mut self, event: &llm::Event, output: bool) {
         self.events = self.events.saturating_add(1);
+        let ms = self.started.elapsed().as_millis() as u64;
+        self.first_event_ms.get_or_insert(ms);
         self.terminal |= event.terminal();
         if !output {
             return;
         }
-        let ms = self.started.elapsed().as_millis() as u64;
         self.first_progress_ms.get_or_insert(ms);
         self.last_progress_ms = Some(ms);
         match event {
@@ -347,6 +373,7 @@ impl Drop for EndOnExit {
                 rejected = send.rejected,
                 confirmed = send.confirmed,
                 opened_ms = trace.opened_ms,
+                first_event_ms = trace.first_event_ms,
                 first_progress_ms = trace.first_progress_ms,
                 first_text_ms = trace.first_text_ms,
                 last_progress_ms = trace.last_progress_ms,
@@ -1158,6 +1185,40 @@ impl Local {
         context: Option<&Context>,
         antigravity_run: &mut antigravity::Run,
     ) -> Result<Resolution, Unresolved> {
+        let resolve = self.prepare_route(selection, saved, saved_binding, context, antigravity_run);
+        if selection.provider_id.0.as_str() != Some(crate::resources::auth::grok::INTEGRATION) {
+            return resolve.await;
+        }
+        let started = std::time::Instant::now();
+        let seconds = self
+            .0
+            .services
+            .configuration
+            .as_deref()
+            .map_or(45, Configuration::stall_timeout_seconds);
+        let result = crate::exec::timeout(GrokLimits::new(seconds).profile, resolve).await;
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            timed_out = result.is_err(),
+            standalone = self.0.standalone.is_some(),
+            "Grok profile resolution ended"
+        );
+        result.map_err(|_| {
+            Unresolved::other(error(
+                "model.profile",
+                "Grok profile check timed out. No inference was sent.",
+            ))
+        })?
+    }
+
+    async fn prepare_route(
+        &self,
+        selection: &ycoding_schema::model::Ref,
+        saved: &[credential::Info],
+        saved_binding: Option<&ycoding_schema::session_event::ProfileBinding>,
+        context: Option<&Context>,
+        antigravity_run: &mut antigravity::Run,
+    ) -> Result<Resolution, Unresolved> {
         if self.uses_antigravity_cli(selection) {
             let context = context.ok_or_else(|| {
                 Unresolved::other(error(
@@ -1197,15 +1258,8 @@ impl Local {
                 .as_ref()
                 .and_then(LosslessString::as_str)
                 == Some(ycoding_ai::grok::PACKAGE);
-        if grok && !crate::resources::auth::grok::registered() {
-            return Err(Unresolved::model(
-                selection,
-                model::Error::GrokUnverified,
-                resolved.info.package.as_ref(),
-            ));
-        }
         if let Some(state) = &self.0.standalone {
-            let selected = super::standalone::Selected {
+            let mut selected = super::standalone::Selected {
                 resolved,
                 connection: connection.ok_or_else(|| {
                     Unresolved::other(error("model.profile", "Standalone profile is missing"))
@@ -1214,6 +1268,33 @@ impl Local {
                     Unresolved::other(error("model.profile", "Standalone binding is missing"))
                 })?,
             };
+            if grok {
+                let unavailable = || {
+                    Unresolved::other(error(
+                        "model.profile",
+                        "Grok profile could not be prepared. No inference was sent.",
+                    ))
+                };
+                services
+                    .auth
+                    .clone()
+                    .unwrap_or_default()
+                    .prepare_value(
+                        &state.credentials,
+                        selected.connection.clone(),
+                        services.clock.now(),
+                        None,
+                    )
+                    .await
+                    .map_err(|_| unavailable())?;
+                let credentials = state.credentials.clone();
+                let original = selected.connection.clone();
+                selected.connection =
+                    crate::exec::spawn_blocking(move || credentials.current_account(&original))
+                        .await
+                        .map_err(|_| unavailable())?
+                        .map_err(|_| unavailable())?;
+            }
             let model = state.model(&selected).map_err(Unresolved::other)?;
             return Ok(Resolution {
                 resolved: selected.resolved,
@@ -1276,26 +1357,18 @@ impl Local {
                         services.clock.now(),
                         services.claude.as_ref().map(|host| &host.accounts),
                     );
-                    let prepared = if grok {
-                        let seconds = services.configuration.as_ref().map_or(600, |c| c.stall_timeout_seconds());
-                        crate::exec::timeout(std::time::Duration::from_secs(seconds), prepare)
-                            .await
-                            .map_err(|_| Unresolved::other(error(
-                                "model.profile",
-                                "Grok profile check timed out. Check the original sign-in before retrying. No inference was sent.",
-                            )))?
-                    } else {
-                        prepare.await
-                    }.map_err(|_| {
-                            Unresolved::other(error(
-                                "model.profile",
-                                if connection.integration_id().as_str() == Some("anthropic") {
-                                    ycoding_ai::claude_code::RECONNECT
-                                } else {
-                                    "Selected profile requires reconnect. Sign in to this profile again."
-                                },
-                            ))
-                        })?;
+                    let prepared = prepare.await.map_err(|_| {
+                        Unresolved::other(error(
+                            "model.profile",
+                            if grok {
+                                "Grok profile could not be prepared. No inference was sent."
+                            } else if connection.integration_id().as_str() == Some("anthropic") {
+                                ycoding_ai::claude_code::RECONNECT
+                            } else {
+                                "Selected profile requires reconnect. Sign in to this profile again."
+                            },
+                        ))
+                    })?;
                     Some(prepared.domain().map_err(|_| {
                         Unresolved::other(error(
                             "provider.auth",
@@ -5954,6 +6027,7 @@ impl Local {
                 handoff: handoff.clone(),
                 transport: "opening",
                 opened_ms: None,
+                first_event_ms: None,
                 first_progress_ms: None,
                 first_text_ms: None,
                 last_progress_ms: None,
@@ -5997,7 +6071,7 @@ impl Local {
             let opening = Box::pin(services.executor.stream_observed(request, handoff.clone()));
             let mut async_shells = work.async_shells.clone();
             let started = std::time::Instant::now();
-            let idle = std::time::Duration::from_secs(seconds);
+            let limits = GrokLimits::new(seconds);
             let mut progress = started;
             let provider_stalled = async || {
                 if let Some(stall) = &stall {
@@ -6016,7 +6090,7 @@ impl Local {
                 Ok::<_, AttemptError>(ycoding_ai::Error::transport(format!("Provider stream stalled: no events for {seconds} seconds"), "read"))
             };
             let mut stream = match &stall {
-                _ if grok => match crate::exec::timeout(idle, opening).await {
+                _ if grok => match crate::exec::timeout(limits.idle, opening).await {
                     Ok(result) => result.map_err(AttemptError::opening)?,
                     Err(_) => return Err(AttemptError::opening(provider_stalled().await?)),
                 },
@@ -6028,8 +6102,7 @@ impl Local {
                 trace.transport = stream.transport_name();
             }
             loop {
-                let remaining = idle.saturating_sub(progress.elapsed())
-                    .min(idle.saturating_mul(4).saturating_sub(started.elapsed()));
+                let remaining = limits.remaining(started.elapsed(), progress.elapsed());
                 if grok && remaining.is_zero() {
                     return Err(AttemptError::Provider { failure: provider_stalled().await?, stream: true });
                 }
@@ -7787,10 +7860,6 @@ fn model_resolution_error(
                 ),
             },
         ),
-        model::Error::GrokUnverified => (
-            "model.profile",
-            crate::resources::auth::grok::UNVERIFIED.into(),
-        ),
         model::Error::InvalidSettings => (
             "model.unavailable",
             "Selected model route is unavailable".into(),
@@ -8396,6 +8465,23 @@ fn resolve_provider_current_input_ids(
 mod tests {
     use super::ai_error;
     use ycoding_ai::provider_error::{Error, Reason};
+
+    #[test]
+    fn grok_wait_limits_apply_even_without_a_goal() {
+        use std::time::Duration;
+        let limits = super::GrokLimits::new(600);
+        assert_eq!(limits.profile, Duration::from_secs(45));
+        assert_eq!(limits.idle, Duration::from_secs(90));
+        let short = super::GrokLimits::new(8);
+        assert_eq!(short.profile, Duration::from_secs(8));
+        assert_eq!(short.idle, Duration::from_secs(8));
+        let remaining =
+            |total, idle| short.remaining(Duration::from_secs(total), Duration::from_secs(idle));
+        assert_eq!(remaining(31, 1), Duration::from_secs(1));
+        assert!(remaining(32, 0).is_zero());
+        assert!(remaining(9, 8).is_zero());
+        assert_eq!(super::GrokLimits::new(u64::MAX).idle, limits.idle);
+    }
 
     #[test]
     fn subscription_context_uses_only_the_matching_route_sample() {

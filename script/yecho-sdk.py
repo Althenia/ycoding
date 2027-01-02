@@ -1,5 +1,4 @@
 import argparse
-import gzip
 import hashlib
 import io
 import json
@@ -8,6 +7,7 @@ import re
 import stat
 import struct
 import tarfile
+import zlib
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
@@ -53,11 +53,18 @@ def check_helper_binary_arch(path, target):
 
 
 def check_helper(root, target):
+    root_info = root.lstat()
+    if root_info.st_uid not in (0, os.getuid()) or (root_info.st_mode & 0o022) != 0:
+        raise ValueError(f"Untrusted Discord helper directory: {root}")
     files = inventory(root)
     if "SHA256SUMS.json" not in files:
         raise ValueError(f"Discord helper manifest missing: {root / 'SHA256SUMS.json'}")
     manifest_path = root / "SHA256SUMS.json"
-    if manifest_path.stat().st_size > 1_048_576:
+    manifest_info = manifest_path.lstat()
+    if (not stat.S_ISREG(manifest_info.st_mode) or manifest_info.st_uid not in (0, os.getuid())
+            or manifest_info.st_nlink != 1 or (manifest_info.st_mode & 0o022) != 0):
+        raise ValueError("Untrusted Discord helper manifest")
+    if manifest_info.st_size > 1_048_576:
         raise ValueError("Discord helper manifest exceeds size limit")
     manifest = manifest_path.read_bytes()
     pins = json.loads((ROOT / "extensions/discord-voice/platforms.json").read_bytes(), object_pairs_hook=unique_fields)
@@ -97,7 +104,8 @@ def check_helper(root, target):
     for name, digest in entries.items():
         file_path = root / name
         info = file_path.lstat()
-        if not stat.S_ISREG(info.st_mode) or (info.st_mode & 0o022) != 0:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or (info.st_mode & 0o022) != 0):
             raise ValueError(f"Unsafe Discord helper file type or permissions: {name}")
         if target != "win32-x64" and name == node_name and (info.st_mode & 0o7122) != 0o100:
             raise ValueError("Discord helper runtime is not executable with a safe mode")
@@ -114,8 +122,16 @@ def check_helper(root, target):
     pkg = json.loads((root / "package.json").read_bytes(), object_pairs_hook=unique_fields)
     if not isinstance(pkg, dict):
         raise ValueError("Invalid Discord helper package.json")
-    pkg_version = pkg.get("version") if isinstance(pkg.get("version"), str) and pkg.get("version") else "unreported"
-    pkg_license = pkg.get("license") if isinstance(pkg.get("license"), str) and pkg.get("license") else "unreported"
+    pkg_version = pkg.get("version")
+    pkg_license = pkg.get("license")
+    engines = pkg.get("engines")
+    node_engine = engines.get("node") if isinstance(engines, dict) else None
+    if (pkg.get("name") != "@yecho/discord-voice"
+            or not isinstance(pkg_version, str) or not pkg_version
+            or pkg_license != "AGPL-3.0-only"
+            or not isinstance(node_engine, str) or not node_engine
+            or not pin["archive"].startswith(f"node-v{node_engine}-")):
+        raise ValueError("Discord helper package.json does not match pinned YEcho metadata")
     print(f"Discord helper {target}: {len(entries)} files; manifest {manifest_digest}")
     print(
         f"Discord helper provenance: sdk=2.0.0 tree={TREE} archive={pin['archive']} "
@@ -201,48 +217,80 @@ def unique_fields(pairs):
 
 
 def check_exchange():
-    root = Path(os.environ.get("YECHO_HANDOFF_DIR", Path.home() / ".local/share/yecho-handoff/v2"))
+    root_env = os.environ.get("YECHO_HANDOFF_DIR")
+    if root_env is not None and not root_env:
+        raise ValueError("YECHO_HANDOFF_DIR must not be empty")
+    root = Path(root_env) if root_env is not None else Path.home() / ".local/share/yecho-handoff/v2"
     producer = root / "producer"
     current = json.loads(trusted_bytes(producer / "current.json", 65536), object_pairs_hook=unique_fields)
-    digest = current["sha256"]
-    if not re.fullmatch("[0-9a-f]{64}", digest):
+    if not isinstance(current, dict):
+        raise ValueError("Invalid YEcho current pointer")
+    digest = current.get("sha256")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("Invalid YEcho archive digest")
     receipt_path = Path.home() / ".local/state/yecho/v2/producer-receipts" / f"{digest}.json"
     receipt = json.loads(trusted_bytes(receipt_path, 1 << 20), object_pairs_hook=unique_fields)
-    expected = json.loads((ROOT / "PROVENANCE.json").read_bytes()) | {"sha256": digest}
+    if not isinstance(receipt, dict):
+        raise ValueError("Invalid YEcho producer receipt")
+    expected_provenance = json.loads((ROOT / "PROVENANCE.json").read_bytes(), object_pairs_hook=unique_fields)
+    if not isinstance(expected_provenance, dict):
+        raise ValueError("Invalid YEcho SDK provenance")
+    expected = expected_provenance | {"sha256": digest}
+    if set(current) != set(expected) | {"archive"}:
+        raise ValueError("Unexpected YEcho pointer fields")
     for record in (current, receipt):
-        if any(key not in record or record[key] != value for key, value in expected.items()):
+        if any(
+            key not in record or type(record[key]) is not type(value) or record[key] != value
+            for key, value in expected.items()
+        ):
             raise ValueError("Inconsistent YEcho provenance")
-    if (receipt["verified"] is not True or receipt["verification_status"] != "passed"
-            or type(receipt["producer_exit"]) is not int or receipt["producer_exit"] != 0
-            or receipt["working_tree"] != "modified" or set(receipt["features"]) != {"meet", "discord"}):
+    features = receipt.get("features")
+    if (receipt.get("verified") is not True or receipt.get("verification_status") != "passed"
+            or type(receipt.get("producer_exit")) is not int or receipt.get("producer_exit") != 0
+            or receipt.get("working_tree") != "modified"
+            or not isinstance(features, list) or not all(isinstance(item, str) for item in features)
+            or len(features) != 2 or set(features) != {"meet", "discord"}):
         raise ValueError("Producer verification incomplete")
     name = f"{expected['sdk_version']}/{digest}/yecho-sdk.tar.gz"
-    if current["archive"] != name:
+    if current.get("archive") != name:
         raise ValueError("Unexpected YEcho archive location")
     compressed = trusted_bytes(producer / name, 32 << 20)
     if sha(compressed) != digest:
         raise ValueError("Wrong YEcho archive digest")
-    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
-        data = stream.read((64 << 20) + 1)
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    data = decompressor.decompress(compressed, (64 << 20) + 1)
+    if not decompressor.eof or decompressor.unconsumed_tail or len(data) > 64 << 20:
+        raise ValueError("YEcho archive expansion exceeds limit or is truncated")
+    if decompressor.unused_data:
+        raise ValueError("Trailing data after YEcho gzip archive")
+    data += decompressor.flush()
     if len(data) > 64 << 20:
         raise ValueError("YEcho archive expansion exceeds limit")
     with TemporaryDirectory() as tmp, tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
         seen = set()
         size = 0
         for member in archive:
-            path = Path(member.name)
+            if (member.size < 0 or not member.isfile() or member.issparse()
+                    or re.search(r"[\x00-\x1f\x7f\\]", member.name)):
+                raise ValueError("Unsafe or duplicate YEcho archive member")
+            path = PurePosixPath(member.name)
             key = member.name.casefold()
             size += member.size
-            if (len(seen) >= 500 or key in seen or not member.isfile() or member.issparse()
-                    or member.size < 0 or size > 64 << 20 or path.is_absolute() or ".." in path.parts
-                    or not path.parts or str(path) != member.name or "\\" in member.name):
+            if (len(seen) >= 500 or key in seen or size > 64 << 20
+                    or path.is_absolute() or ".." in path.parts
+                    or not path.parts or str(path) != member.name):
                 raise ValueError("Unsafe or duplicate YEcho archive member")
             seen.add(key)
             output = Path(tmp) / path
             output.parent.mkdir(parents=True, exist_ok=True)
-            with output.open("xb") as file, archive.extractfile(member) as source:
-                file.write(source.read())
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError("Unreadable YEcho archive member")
+            with source, output.open("xb") as file:
+                extracted = source.read(member.size + 1)
+                if len(extracted) != member.size:
+                    raise ValueError("YEcho archive member size mismatch")
+                file.write(extracted)
         checked(Path(tmp), importing=True)
         print(f"YEcho exchange: {len(seen)} files, {size} payload bytes, sha256 {digest}, modified inputs")
 

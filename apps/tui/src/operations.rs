@@ -678,9 +678,10 @@ fn model(value: &Value) -> String {
     let (Some(provider), Some(id)) = (field(value, "providerID"), field(value, "id")) else {
         return "model unknown".into();
     };
+    let name = crate::chrome::model_id_label(provider, id);
     match field(value, "variant") {
-        Some(variant) => format!("{provider}/{id} · {variant}"),
-        None => format!("{provider}/{id}"),
+        Some(variant) => format!("{name} · {variant}"),
+        None => name,
     }
 }
 

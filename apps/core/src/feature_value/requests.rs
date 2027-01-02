@@ -171,6 +171,7 @@ impl Projection {
             Some("anthropic") => Some("anthropic"),
             Some("antigravity") => Some("antigravity"),
             Some("google") => Some("google"),
+            Some("grok") => Some("grok"),
             Some("openai") => Some("openai"),
             Some("openrouter") => Some("openrouter"),
             _ => None,

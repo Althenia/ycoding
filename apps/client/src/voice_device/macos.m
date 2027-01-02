@@ -37,6 +37,7 @@ enum { OpenInput = 1, OpenOutput, OpenConversion, OpenTap, OpenEngine, OpenPermi
     _Atomic(uint64_t) readHead;
     _Atomic(uint64_t) writeHead;
     _Atomic(bool) lost;
+    _Atomic(bool) routeChanged;
     uint32_t slots;
     BOOL keepOldest;
     double rate;
@@ -125,6 +126,7 @@ static AVAudioNodeTapBlock make_capture_tap(YCVoiceAudio *audio, AVAudioFormat *
         uint64_t generation = atomic_load(&active->gate);
         if (generation & 1) return;
         if (![buffer.format isEqual:device]) {
+            atomic_store(&active->routeChanged, true);
             atomic_store(&active->lost, true);
             return;
         }
@@ -317,9 +319,17 @@ static BOOL configure_engine(YCVoiceAudio *audio, double rate, AVAudioFrameCount
         [engine connect:player to:engine.mainMixerNode format:renderFormat];
         audio->openIssue = OpenInput;
         AVAudioFormat *device = [input outputFormatForBus:0];
-        if (device.sampleRate <= 0 || device.channelCount == 0) {
+        AVAudioFormat *hardware = [input inputFormatForBus:0];
+        if (hardware.sampleRate <= 0 || hardware.channelCount == 0) {
             [engine stop];
             return NO;
+        }
+        if (device.sampleRate != hardware.sampleRate || !device.channelCount) {
+            device = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:hardware.sampleRate channels:hardware.channelCount];
+            if (!device) {
+                [engine stop];
+                return NO;
+            }
         }
         audio->openIssue = OpenConversion;
         AVAudioNodeTapBlock tap = make_capture_tap(audio, device);
@@ -329,7 +339,7 @@ static BOOL configure_engine(YCVoiceAudio *audio, double rate, AVAudioFrameCount
         }
 
         audio->openIssue = OpenTap;
-        [input installTapOnBus:0 bufferSize:ioFrames format:nil block:tap];
+        [input installTapOnBus:0 bufferSize:ioFrames format:device block:tap];
         tapped = YES;
         audio->openIssue = OpenEngine;
         [engine prepare];
@@ -388,7 +398,10 @@ static void *open_audio(double rate, uint32_t slots, BOOL keepOldest, AVAudioFra
         __weak YCVoiceAudio *weakAudio = audio;
         audio->observer = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:audio->engine queue:nil usingBlock:^(__unused NSNotification *note) {
             YCVoiceAudio *active = weakAudio;
-            if (active) atomic_store(&active->lost, true);
+            if (active) {
+                atomic_store(&active->routeChanged, true);
+                atomic_store(&active->lost, true);
+            }
         }];
         return (__bridge_retained void *)audio;
     }
@@ -431,6 +444,20 @@ void *yc_voice_open(int *issue) {
 
 void *yc_voice_open_live(int *issue) {
     return open_audio(48000, LiveSlots, YES, 480, ^int { return yc_voice_permission(); }, issue);
+}
+
+bool yc_voice_route_changed(void *handle) {
+    YCVoiceAudio *audio = (__bridge YCVoiceAudio *)handle;
+    return atomic_load(&audio->routeChanged);
+}
+
+void yc_voice_retire(void *handle) {
+    @autoreleasepool {
+        YCVoiceAudio *audio = (__bridge YCVoiceAudio *)handle;
+        [audio close];
+        audio->player = nil;
+        audio->engine = nil;
+    }
 }
 
 bool yc_voice_running(void *handle) {

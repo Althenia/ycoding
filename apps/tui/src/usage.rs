@@ -6194,10 +6194,9 @@ fn report_label(row: &Value, group: &str) -> String {
 }
 
 fn model_identity(model: &Value) -> String {
-    let mut text = format!(
-        "{}/{}",
+    let mut text = crate::chrome::model_id_label(
         wire::field(model, "providerID").unwrap_or(""),
-        wire::field(model, "id").unwrap_or("")
+        wire::field(model, "id").unwrap_or(""),
     );
     if let Some(variant) = wire::field(model, "variant") {
         text.push_str(&format!(" · selected effort {variant}"));
@@ -9299,6 +9298,22 @@ mod tests {
             follow.len(),
             1,
             "an event between pages must be read after the last page"
+        );
+    }
+
+    #[test]
+    fn grok_model_identity_avoids_repeated_provider_prefix() {
+        assert_eq!(
+            model_identity(&json!({"providerID":"grok","id":"grok-4.7","variant":"medium"})),
+            "Grok 4.7 · selected effort medium"
+        );
+        assert_eq!(
+            model_identity(&json!({"providerID":"grok","id":"grok-4.20","profile":"work"})),
+            "Grok 4.20 · profile work"
+        );
+        assert_eq!(
+            model_identity(&json!({"providerID":"openai","id":"gpt-5.5","variant":"high"})),
+            "openai/gpt-5.5 · selected effort high"
         );
     }
 

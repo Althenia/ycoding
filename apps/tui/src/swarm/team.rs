@@ -560,7 +560,7 @@ fn model(owner: &Owner<'_>) -> String {
         .chain(owner.task.map(|task| &task["model"]))
         .find_map(|model| {
             let (provider, id) = (field(model, "providerID")?, field(model, "id")?);
-            let mut name = format!("{provider}/{id}");
+            let mut name = crate::chrome::model_id_label(provider, id);
             if let Some(variant) = field(model, "variant") {
                 name.push_str(" · ");
                 name.push_str(variant);

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { nextMessageModel, autocompleteBound, autocompleteGap, createSelectionSlots, defaultVariantForModel, modelSelection, modelSelectionKey, optionsForTrigger, applyMention, pickModelOption, profileForModel, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, orderedVariants, visibleModels, orderedModelOptions, modelSpeeds, switchModelSpeed, effortLabel, effortLevel, needsCatalogRead, createDraftRevisions, selectedMachineName, settledCursor } from "./composer-logic"
+import { autoModelLabel, nextMessageModel, autocompleteBound, autocompleteGap, createSelectionSlots, defaultVariantForModel, modelSelection, modelSelectionKey, optionsForTrigger, applyMention, pickModelOption, profileForModel, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, orderedVariants, visibleModels, orderedModelOptions, modelSpeeds, switchModelSpeed, effortLabel, effortLevel, needsCatalogRead, createDraftRevisions, selectedMachineName, settledCursor } from "./composer-logic"
 import { readCatalog, type CatalogView, type ModelOption } from "../catalog"
 
 const models: ModelOption[] = [
@@ -11,6 +11,15 @@ const models: ModelOption[] = [
   { providerID: "openrouter", id: "router-fast-latest", name: "Router Fast Latest", variants: [] },
   { providerID: "openai", id: "quant-fp8-fast", name: "Quant FP8 Fast", variants: [] },
 ]
+
+test("Auto preserves Grok display names while loading the catalog", async () => {
+  const snapshot = await Bun.file(new URL("../../../../runtime/assets/models-dev.snapshot.json", import.meta.url)).json()
+  const source = snapshot.openrouter.models["x-ai/grok-4.7"]
+  const selection = Object.freeze({ providerID: "grok", id: source.id.slice("x-ai/".length) })
+  expect(autoModelLabel([], selection)).toBe("Auto · " + source.name)
+  expect(autoModelLabel([], undefined)).toBe("Auto")
+  expect(autoModelLabel([], { ...selection, providerID: "openrouter" })).toBe("Auto · " + selection.id)
+})
 
 test("draft targets are isolated by session, machine, and connection generation", () => {
   const a = modelSelectionKey({ sessionID: "ses_a" }, "dev_1", 1)

@@ -657,7 +657,7 @@ fn models(app: &App, at: usize, page: &mut Page<'_>) {
     let part = |key: &str, missing: &str| model[key].as_str().unwrap_or(missing).to_owned();
     if app.id.is_some() {
         let name = match (model["providerID"].as_str(), model["id"].as_str()) {
-            (Some(provider), Some(id)) => format!("{provider}/{id}"),
+            (Some(provider), Some(id)) => crate::chrome::model_id_label(provider, id),
             _ => "Auto".into(),
         };
         page.setting(

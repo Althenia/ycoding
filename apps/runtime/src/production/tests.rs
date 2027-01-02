@@ -369,7 +369,7 @@ fn orderly_worker_stack_reopens_fixed_store_64_times_in_one_process() {
 #[cfg(not(feature = "subscription-media"))]
 #[compio::test]
 async fn default_session_excludes_subscription_media_from_direct_and_nested_tools() {
-    let fixture = fixture("{}", "{}");
+    let fixture = fixture_with("{}", "{}", BTreeMap::new(), false);
     let locations = fixture.locations();
     let services = fixture.services(&locations);
     let tools = &services.production.as_ref().unwrap().tools;
@@ -721,7 +721,7 @@ pub(crate) fn fixture(global: &str, project_configuration: &str) -> Fixture {
     )
 }
 
-fn fixture_with(
+pub(super) fn fixture_with(
     global: &str,
     project_configuration: &str,
     env: BTreeMap<String, String>,

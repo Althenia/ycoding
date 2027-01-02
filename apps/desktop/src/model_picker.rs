@@ -56,7 +56,9 @@ mod rows {
     }
 
     pub fn display_name(items: &[ModelItem], item: &ModelItem) -> String {
-        if item.identity.provider_id == "grok" && item.name == item.identity.id {
+        if item.identity.provider_id == "grok"
+            && ycoding_schema::model::grok_name_is_stale(&item.name, &item.identity.id)
+        {
             return ycoding_schema::model::grok_display_name(&item.identity.id);
         }
         let Some(speed) = &item.speed else {

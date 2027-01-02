@@ -430,7 +430,7 @@ mod interaction_tests {
     #[cfg(feature = "subscription-media")]
     #[compio::test]
     async fn video_gen_shares_the_coding_registry_without_claiming_a_native_acp_tool() {
-        let fixture = super::super::tests::fixture("{}", "{}");
+        let fixture = super::super::tests::fixture_with("{}", "{}", Default::default(), false);
         let locations = fixture.locations();
         let services = fixture.services(&locations);
         let tools = &services.production.as_ref().unwrap().tools;
@@ -456,7 +456,7 @@ mod interaction_tests {
     #[cfg(feature = "subscription-media")]
     #[compio::test]
     async fn subscription_images_are_in_the_normal_catalog_without_a_coding_model() {
-        let fixture = super::super::tests::fixture("{}", "{}");
+        let fixture = super::super::tests::fixture_with("{}", "{}", Default::default(), false);
         let locations = fixture.locations();
         let services = fixture.services(&locations);
         let tools = &services.production.as_ref().unwrap().tools;

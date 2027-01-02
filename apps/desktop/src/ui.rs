@@ -327,10 +327,28 @@ pub enum Branch {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DeletionStatus {
+    InFlight,
+    Reconciling,
+    Unconfirmed { attempts: u8 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeletionRecovery {
+    Retry,
+    Check,
+    Restore,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PendingDeletion {
     pub revision: u64,
     pub search: String,
     pub rows: Vec<(usize, SessionRow)>,
+    pub status: DeletionStatus,
+    pub reopen_on_restore: bool,
+    pub command_id: Option<String>,
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -3071,6 +3089,11 @@ pub enum Intent {
     RemoveListed {
         revision: u64,
         session_id: String,
+    },
+    ResolveDeletion {
+        revision: u64,
+        session_id: String,
+        action: DeletionRecovery,
     },
     Pin {
         revision: u64,

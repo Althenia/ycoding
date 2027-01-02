@@ -42,7 +42,7 @@ pub(super) fn profile(app: &App) -> Vec<Block> {
     let value = |key: &str| field(model, key).map_or_else(|| "not reported".into(), safe);
     let selected = field(model, "providerID")
         .zip(field(model, "id"))
-        .map(|(provider, id)| format!("{}/{}", safe(provider), safe(id)));
+        .map(|(provider, id)| safe(&crate::chrome::model_id_label(provider, id)));
     let mut blocks = vec![
         item("Profile", value("profile"), Act::Run(Command::Models)),
         item("Reasoning", value("variant"), Act::Run(Command::Variants)),

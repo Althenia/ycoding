@@ -117,6 +117,16 @@ pub(crate) fn titlecase(value: &str) -> String {
     result
 }
 
+pub(crate) use ycoding_schema::model::grok_name_is_stale;
+
+pub(crate) fn model_id_label(provider: &str, id: &str) -> String {
+    if provider == "grok" {
+        ycoding_schema::model::grok_display_name(id)
+    } else {
+        format!("{provider}/{id}")
+    }
+}
+
 pub(crate) fn model_label(model: &Value, catalog: &[Value], providers: &[Value]) -> Option<String> {
     let provider = field(model, "providerID")?;
     let id = field(model, "id")?;
@@ -125,7 +135,7 @@ pub(crate) fn model_label(model: &Value, catalog: &[Value], providers: &[Value])
     if provider == "grok" {
         return Some(
             display
-                .filter(|name| !name.is_empty() && *name != id)
+                .filter(|name| !grok_name_is_stale(name, id))
                 .map_or_else(
                     || ycoding_schema::model::grok_display_name(id),
                     str::to_owned,
@@ -171,6 +181,39 @@ fn antigravity_model_label_uses_display_name() {
     assert_eq!(
         model_label(&model, &[], &[]).as_deref(),
         Some("Antigravity/Gemini Neon")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn grok_model_label_refreshes_stale_names_and_preserves_aliases() {
+    let selection = serde_json::json!({"providerID":"grok","id":"grok-4.7","variant":"medium"});
+    for stale in ["", "grok-4.7", "grok/grok-4.7", "Grok/grok-4.7"] {
+        let catalog = [serde_json::json!({
+            "providerID":"grok","id":"grok-4.7","name":stale
+        })];
+        assert_eq!(
+            model_label(&selection, &catalog, &[]).as_deref(),
+            Some("Grok 4.7"),
+            "stale name {stale:?}"
+        );
+    }
+    let aliased = [serde_json::json!({
+        "providerID":"grok","id":"grok-4.7","name":"Work Grok"
+    })];
+    assert_eq!(
+        model_label(&selection, &aliased, &[]).as_deref(),
+        Some("Work Grok")
+    );
+    let build = serde_json::json!({"providerID":"grok","id":"grok-build-0.1"});
+    assert_eq!(
+        model_label(&build, &[], &[]).as_deref(),
+        Some("Grok Build 0.1")
+    );
+    let decimal = serde_json::json!({"providerID":"grok","id":"grok-4.20"});
+    assert_eq!(
+        model_label(&decimal, &[], &[]).as_deref(),
+        Some("Grok 4.20")
     );
 }
 

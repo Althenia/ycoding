@@ -168,6 +168,18 @@ impl Socket {
             .await
             .map_err(|_| Error::transport("WebSocket send aborted", "write"))?
     }
+    async fn send_with_timeout(
+        &mut self,
+        message: Message,
+        timeout: Option<Duration>,
+    ) -> Result<(), Error> {
+        match timeout {
+            Some(limit) => crate::route::timeout_send(limit, self.send(message))
+                .await
+                .unwrap_or_else(|()| Err(Error::transport("WebSocket send timed out", "write"))),
+            None => self.send(message).await,
+        }
+    }
     async fn next(&mut self) -> Option<Result<Message, Error>> {
         self.messages.recv().await.ok()
     }
@@ -293,7 +305,15 @@ impl JsonTransport {
         prepared: &Prepared,
         observer: Option<Observer>,
     ) -> Result<Connection, Error> {
-        self.open_inner(prepared, observer)
+        self.open_with_timeout(prepared, observer, None).await
+    }
+    pub(crate) async fn open_with_timeout(
+        &self,
+        prepared: &Prepared,
+        observer: Option<Observer>,
+        timeout: Option<Duration>,
+    ) -> Result<Connection, Error> {
+        self.open_inner(prepared, observer, timeout)
             .await
             .map_err(|mut error| {
                 error.message = crate::route::redact(&error.message, prepared);
@@ -305,6 +325,7 @@ impl JsonTransport {
         &self,
         prepared: &Prepared,
         observer: Option<Observer>,
+        timeout: Option<Duration>,
     ) -> Result<Connection, Error> {
         let message = (self.to_message)(&prepared.wire_body)?;
         let metadata = self
@@ -313,7 +334,7 @@ impl JsonTransport {
             .and_then(|continuation| (continuation.session)(&prepared.request));
         let Some(metadata) = metadata else {
             let mut tracker = Tracker::new(prepared, "websocket-json", observer);
-            let mut socket = match open_socket(prepared).await {
+            let mut socket = match open_socket(prepared, timeout).await {
                 Ok(socket) => socket,
                 Err(error) => {
                     tracker.settle(false, false, error.status);
@@ -323,9 +344,8 @@ impl JsonTransport {
             tracker.settle(true, false, None);
             prepared.handoff.send(prepared, None).await?;
             socket
-                .send(Message::Text(stringify_json(&message).into()))
-                .await
-                .map_err(|_| Error::transport("WebSocket send failed", "write"))?;
+                .send_with_timeout(Message::Text(stringify_json(&message).into()), timeout)
+                .await?;
             return Ok(Connection {
                 session: None,
                 one_shot: Some(socket),
@@ -420,7 +440,7 @@ impl JsonTransport {
         let sent = continued.as_ref().unwrap_or(&message);
         if session.socket.is_none() {
             let mut tracker = Tracker::new(prepared, "websocket-json", observer);
-            let socket = match open_socket(prepared).await {
+            let socket = match open_socket(prepared, timeout).await {
                 Ok(socket) => socket,
                 Err(error) => {
                     slot.active.store(false, Ordering::Release);
@@ -440,14 +460,14 @@ impl JsonTransport {
             .socket
             .as_mut()
             .ok_or_else(|| Error::transport("WebSocket connection unavailable", "open"))?;
-        if socket
-            .send(Message::Text(stringify_json(sent).into()))
+        if let Err(error) = socket
+            .send_with_timeout(Message::Text(stringify_json(sent).into()), timeout)
             .await
-            .is_err()
         {
             session.socket = None;
+            session.previous = None;
             slot.active.store(false, Ordering::Release);
-            return Err(Error::transport("WebSocket send failed", "write"));
+            return Err(error);
         }
         Ok(Connection {
             session: Some(session),
@@ -470,7 +490,10 @@ impl JsonTransport {
 }
 pub(crate) fn http_fallback(error: &Error) -> bool {
     match error.status {
-        None => error.transport_kind == Some("open"),
+        None => {
+            error.reason == crate::provider_error::Reason::Transport
+                && error.transport_kind == Some("open")
+        }
         Some(status) => matches!(status, 404 | 405 | 426 | 501),
     }
 }
@@ -527,7 +550,7 @@ fn incremental(
     );
     Ok(Some(delta))
 }
-async fn open_socket(prepared: &Prepared) -> Result<Socket, Error> {
+async fn open_socket(prepared: &Prepared, timeout: Option<Duration>) -> Result<Socket, Error> {
     let mut url = prepared.url.clone();
     let scheme = match url.scheme() {
         "https" => "wss",
@@ -554,7 +577,13 @@ async fn open_socket(prepared: &Prepared) -> Result<Socket, Error> {
             .await
             .map(|(socket, _)| Socket::new(socket))
     });
-    match connect.await {
+    let result = match timeout {
+        Some(limit) => crate::route::timeout_send(limit, connect)
+            .await
+            .map_err(|()| Error::transport("WebSocket connection timed out", "ETIMEDOUT"))?,
+        None => connect.await,
+    };
+    match result {
         Ok(Ok(socket)) => Ok(socket),
         Ok(Err(SocketError::Http(response))) => {
             let status = response.status().as_u16();
@@ -834,5 +863,43 @@ impl Drop for Slot {
         if let Ok(timer) = self.idle.get_mut() {
             let _ = timer.take();
         }
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use crate::provider_error::Reason;
+
+    #[test]
+    fn http_fallback_allows_only_unsent_open_failures_and_upgrade_refusals() {
+        for status in [404, 405, 426, 501] {
+            let mut error = Error::new(Reason::UnknownProvider, "refused");
+            error.status = Some(status);
+            assert!(http_fallback(&error), "expected fallback for {status}");
+        }
+        for status in [400, 401, 403, 429, 500, 502, 503, 504] {
+            let mut error = Error::new(Reason::UnknownProvider, "refused");
+            error.status = Some(status);
+            assert!(!http_fallback(&error), "unexpected fallback for {status}");
+        }
+        assert!(http_fallback(&Error::transport("connect failed", "open")));
+        for kind in [
+            "write",
+            "ETIMEDOUT",
+            "read",
+            "close",
+            "websocket",
+            "websocket-continuation",
+            "websocket-reconnect",
+        ] {
+            assert!(
+                !http_fallback(&Error::transport("failed", kind)),
+                "unexpected fallback for transport_kind {kind}"
+            );
+        }
+        let mut wrong_reason = Error::new(Reason::Authentication, "denied");
+        wrong_reason.transport_kind = Some("open");
+        assert!(!http_fallback(&wrong_reason));
     }
 }

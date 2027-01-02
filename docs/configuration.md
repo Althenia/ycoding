@@ -1670,23 +1670,19 @@ only within their provider. See the
 
 ### Grok subscription
 
-**Access is unavailable in this build.** The shared OAuth client does not establish provider approval
-for YCoding. Production sign-in and refresh require a reviewed registration. Inference also requires
-proof that the selected profile and model are covered by subscription-only billing. There is no
-reviewed client and eligibility check in this build. A saved profile or a listed model is not proof.
-Do not retry sign-in until provider coverage has been confirmed and integrated. Removal remains available.
+YCoding uses the same public device client ID as OpenCode, with YCoding's own referrer and User-Agent. xAI decides whether to grant access. Neither the client ID nor a model listing proves subscription coverage or pricing.
 
 The `grok` provider connects a Grok subscription with one method, **Subscription (OAuth)**
 (`subscription`), which works from a remote client. It needs no configuration, reads no
 `XAI_API_KEY` or other API key, and never falls back to another credential. The retired `xai`
 provider stays retired; Grok does not import its credentials.
 
-Sign-in is the RFC 8628 device flow against the pinned issuer `https://auth.x.ai`. Before starting,
-YCoding reads the issuer's OpenID discovery document without following redirects and requires the
-exact issuer, HTTPS device, token and revocation endpoints on the issuer origin, the device-code
-grant, the `none` token authentication method and every requested scope. The dialog shows the
-HTTPS verification link and the user code; open it on any device. YCoding polls at the provider's
-interval (5 seconds when omitted), adds 5 seconds on `slow_down`, stops on denial or expiry, and
+Sign-in uses the RFC 8628 device flow at the pinned issuer `https://auth.x.ai`. YCoding posts to
+`/oauth2/device/code` and exchanges codes and refresh tokens at `/oauth2/token` without preliminary discovery.
+The initiating dialog shows the complete HTTPS verification link if available, or the verification
+URL and user code. Polling waits the provider interval (default 5 seconds) plus 3 seconds, adds
+5 seconds on `slow_down` and respects longer retry hints. It ends on denial, cancellation or expiry
+(default 10 minutes, maximum 30 minutes) and
 settles as an unknown outcome after three consecutive network, `429` or `5xx` failures. The token
 response must be a Bearer token with a refresh token and `expires_in`. Cancelling stops polling; a
 cancelled attempt never stores a profile. Refresh uses the stored refresh token and keeps it when
@@ -1694,11 +1690,13 @@ the provider does not rotate it.
 
 Models are discovered per profile with the profile's bearer token from
 `GET https://api.x.ai/v1/models`, described by `GET https://api.x.ai/v1/language-models`. A listed
-model appears when a described model matches its ID or an alias and produces text; YCoding keeps no
-model allowlist. Exact IDs take precedence over unambiguous aliases. The display name preserves
+model appears when a described model matches its ID or an alias and produces text. The two reads
+run concurrently. A failed list or an authorization denial on either endpoint suppresses the inventory.
+If optional descriptions are unavailable, YCoding keeps listed text models and listed Grok 4.7 unless
+its modalities exclude text. Exact IDs take precedence over unambiguous aliases. The display name preserves
 the version text, for example **Grok 4.20**, without changing the routing ID. Positive profile metadata
 supplies context and output limits; absent limits and prices stay unknown. Tool use requires an explicit
-positive function-calling capability. If either call fails, the profile offers no models.
+positive function-calling capability. The catalog hint of 500,000 tokens for Grok 4.7 is not an account limit.
 
 Run `ycoding api model.list` to check the variants offered by your Grok profile. For `grok-4.7`, `grok-4.6`, `grok-4.5` and `grok-4.20-multi-agent`, choose `low`, `medium`, `high` or `xhigh` as the reasoning variant. `grok-4.3` also offers `none`. Leaving the variant unset uses the provider default. Selecting `none` explicitly sends `reasoning.effort: "none"`.
 
@@ -1709,8 +1707,8 @@ HTTP `404`, `405`, `426` or `501`) does the Step use `POST /v1/responses` with S
 `429` are reported as provider errors. Set `settings.transport` to `"http"` on the `grok` provider or
 model to always use SSE. See [provider efficiency](./provider-efficiency.md) for the wire body.
 
-Removing a Grok profile deletes it locally first, then revokes its refresh token at the discovered
-revocation endpoint. `credential.remove` reports `{ revocation: "revoked" }` when the provider
+Removing a Grok profile deletes it locally first, then revokes its refresh token at the pinned
+`https://auth.x.ai/oauth2/revoke` endpoint with a five-second deadline. `credential.remove` reports `{ revocation: "revoked" }` when the provider
 confirmed it and `{ revocation: "unconfirmed" }` otherwise; the TUI then warns that the sign-in may
 still be valid at the provider. Providers without revocation omit the field.
 

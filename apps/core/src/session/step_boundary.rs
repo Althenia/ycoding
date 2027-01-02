@@ -478,7 +478,7 @@ async fn places_are_counted_per_class_given_in_order_and_fewer_under_pressure() 
     let mut steps = (0..4)
         .map(|_| boundary.free_place(Class::Step).unwrap())
         .collect::<Vec<_>>();
-    let mut first = Box::pin(boundary.place(Class::Step));
+    let mut first = std::pin::pin!(boundary.place(Class::Step));
     let mut second = Box::pin(boundary.place(Class::Step));
     assert!(first.as_mut().now_or_never().is_none());
     assert!(second.as_mut().now_or_never().is_none());

@@ -1388,7 +1388,8 @@ enum Job {
     EndedSession {
         revision: u64,
         session_id: String,
-        removed: Option<bool>,
+        probe: workspace::DeletionProbe,
+        attempts: u8,
     },
     ListedArchive {
         revision: u64,
@@ -1472,6 +1473,7 @@ enum Job {
         request: ui::ProjectRequest,
         machine: u64,
         created: Option<String>,
+        deleted_session: Option<String>,
         outcome: Result<(), WorkspaceError>,
     },
     ProjectTaskControl {
@@ -1660,6 +1662,7 @@ async fn run(
     main: WindowInput,
     meeting: WindowInput,
 ) {
+    let workspace = workspace.with_deletion_journal(&preferences_path);
     let snapshot = main.snapshot.clone();
     let (notice_tx, notices) = async_channel::unbounded();
     let (meeting_tx, meeting_notices) = async_channel::unbounded();
@@ -1956,6 +1959,7 @@ async fn window_loop(
                             | Intent::InstallDesktopUpdate(_)
                             | Intent::CheckForUpdates
                             | Intent::SelectSession { .. }
+                            | Intent::ResolveDeletion { .. }
                             | Intent::OpenDotThread(_)
                             | Intent::OpenTeamChild { .. }
                             | Intent::TeamControl { .. }
@@ -3627,6 +3631,57 @@ async fn window_loop(
                             } => Some((id.clone(), session_id.clone())),
                             _ => None,
                         };
+                        let deleted_session = match &native {
+                            ProjectChange::DeleteMember { session_id, .. } => {
+                                Some(session_id.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(session_id) = deleted_session.as_deref() {
+                            let command_id = workspace.deletion_command(revision, session_id);
+                            let started = {
+                                let mut current = lock(&snapshot);
+                                let state = snapshot.edit(&mut current);
+                                begin_deleting_with_command(state, revision, session_id, command_id)
+                            };
+                            if !started {
+                                update(&snapshot, |state| {
+                                    state.project_changes.record(&request, false);
+                                    state.project_changes.failure =
+                                        Some(state.notice.clone().unwrap_or_else(|| {
+                                            "Not sent: Session deletion is already pending.".into()
+                                        }));
+                                });
+                                continue;
+                            }
+                            if view.selected.as_deref() == Some(session_id) {
+                                view.cancel_refresh(&mut pending_reads);
+                                view.cancel_image();
+                                view.cancel_artifact();
+                                view.pending_input_request =
+                                    view.pending_input_request.wrapping_add(1);
+                                view.attachment_request = view.attachment_request.wrapping_add(1);
+                                if let Some(job) = view.attachment_job.take() {
+                                    job.abort();
+                                }
+                                view.selected = None;
+                                lock(&view.live_overlay).clear_session(session_id);
+                                view.scenario_epoch
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                pending_reads.rail = true;
+                                pending_reads.page = true;
+                                update(&snapshot, |state| {
+                                    clear_chat(state);
+                                    clear_session_action(state);
+                                    state.page = ui::Page::Sessions;
+                                    state.notice = Some("Deleting Session…".into());
+                                });
+                            } else {
+                                update(&snapshot, |state| {
+                                    state.notice = Some("Deleting Session…".into());
+                                });
+                            }
+                        }
                         let mut machine = 0;
                         update(&snapshot, |state| {
                             state.project_busy = true;
@@ -3654,6 +3709,7 @@ async fn window_loop(
                                 request,
                                 machine,
                                 created,
+                                deleted_session,
                                 outcome: changed.map(drop),
                             }
                         });
@@ -4235,6 +4291,146 @@ async fn window_loop(
                             }
                         });
                     }
+                    Intent::ResolveDeletion {
+                        revision,
+                        session_id,
+                        action,
+                    } => {
+                        if workspace.revision() != Some(revision)
+                            || workspace::validate_session(&session_id).is_err()
+                        {
+                            continue;
+                        }
+                        match action {
+                            ui::DeletionRecovery::Retry => {
+                                if !view.priority_managing.insert((
+                                    revision,
+                                    session_id.clone(),
+                                    PriorityControl::Delete,
+                                )) {
+                                    continue;
+                                }
+                                let command_id = workspace.deletion_command(revision, &session_id);
+                                let started = {
+                                    let mut current = lock(&snapshot);
+                                    let eligible = command_id.is_some()
+                                        && current.connection.revision() == Some(revision)
+                                        && current.deleting.get(&session_id).is_some_and(
+                                            |pending| {
+                                                pending.revision == revision
+                                                    && pending.command_id == command_id
+                                                    && matches!(
+                                                        pending.status,
+                                                        ui::DeletionStatus::Unconfirmed { .. }
+                                                    )
+                                            },
+                                        );
+                                    if eligible {
+                                        let state = snapshot.edit(&mut current);
+                                        if let Some(pending) = state.deleting.get_mut(&session_id) {
+                                            pending.status = ui::DeletionStatus::InFlight;
+                                            pending.detail = None;
+                                            pending.command_id = command_id;
+                                        }
+                                        state.notice = Some(
+                                            "Retrying deletion with the original command…".into(),
+                                        );
+                                    }
+                                    eligible
+                                };
+                                if !started {
+                                    view.priority_managing.remove(&(
+                                        revision,
+                                        session_id,
+                                        PriorityControl::Delete,
+                                    ));
+                                    continue;
+                                }
+                                let workspace = workspace.clone();
+                                jobs.spawn(async move {
+                                    let outcome = workspace
+                                        .manage_session(
+                                            revision,
+                                            &session_id,
+                                            SessionChange::Delete,
+                                        )
+                                        .await
+                                        .map(|_| ManagedJobOutcome {
+                                            fork: None,
+                                            policy: None,
+                                            report: None,
+                                        });
+                                    Job::Managed {
+                                        revision,
+                                        session_id,
+                                        change: ui::SessionManage::Delete,
+                                        outcome,
+                                    }
+                                });
+                            }
+                            ui::DeletionRecovery::Check => {
+                                let command_id = workspace.deletion_command(revision, &session_id);
+                                let started = {
+                                    let mut current = lock(&snapshot);
+                                    let eligible = current.connection.revision() == Some(revision)
+                                        && current.deleting.get(&session_id).is_some_and(
+                                            |pending| {
+                                                pending.revision == revision
+                                                    && matches!(
+                                                        pending.status,
+                                                        ui::DeletionStatus::Unconfirmed { .. }
+                                                    )
+                                            },
+                                        );
+                                    if eligible {
+                                        let state = snapshot.edit(&mut current);
+                                        if let Some(pending) = state.deleting.get_mut(&session_id) {
+                                            pending.status = ui::DeletionStatus::Reconciling;
+                                            pending.detail = None;
+                                            pending.command_id = command_id;
+                                        }
+                                        state.notice = Some(
+                                            "Deletion unconfirmed: checking the original Session…"
+                                                .into(),
+                                        );
+                                    }
+                                    eligible
+                                };
+                                if started {
+                                    check_deleted(&workspace, &mut jobs, revision, session_id);
+                                }
+                            }
+                            ui::DeletionRecovery::Restore => {
+                                let restored = {
+                                    let mut current = lock(&snapshot);
+                                    let eligible = current.connection.revision() == Some(revision)
+                                        && current.deleting.get(&session_id).is_some_and(
+                                            |pending| {
+                                                pending.revision == revision
+                                                    && matches!(
+                                                        pending.status,
+                                                        ui::DeletionStatus::Unconfirmed { .. }
+                                                    )
+                                            },
+                                        );
+                                    if eligible {
+                                        let state = snapshot.edit(&mut current);
+                                        state.deleting.remove(&session_id);
+                                        state.notice = Some(
+                                            "Refreshing Sessions. The original deletion may still complete."
+                                                .into(),
+                                        );
+                                    }
+                                    eligible
+                                };
+                                if restored {
+                                    workspace.forget_deletion(revision, &session_id).await;
+                                    pending_reads.rail = true;
+                                    pending_reads.page = true;
+                                }
+                            }
+                        }
+                    }
                     Intent::Pin {
                         revision,
                         session_id,
@@ -4587,10 +4783,11 @@ async fn window_loop(
                                 continue;
                             }
                             if kind == PriorityControl::Delete
-                                && !begin_deleting(
+                                && !begin_deleting_with_command(
                                     snapshot.edit(&mut lock(&snapshot)),
                                     revision,
                                     &session_id,
+                                    workspace.deletion_command(revision, &session_id),
                                 )
                             {
                                 view.priority_managing.remove(&(revision, session_id, kind));
@@ -5086,6 +5283,29 @@ async fn window_loop(
                             });
                         }
                         let same_source = source.is_some() && view.project_source == source;
+                        let restored_from_disk = if !workspace.meeting_window
+                            && let Some((origin, epoch)) = source.as_ref()
+                        {
+                            let path = pending_deletions_path(&preferences_path);
+                            let origin = origin.clone();
+                            let epoch = epoch.clone();
+                            crate::runtime::spawn_blocking(move || {
+                                load_pending_deletions(&path, origin.as_str(), &epoch)
+                            })
+                            .await
+                            .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        if !restored_from_disk.is_empty() {
+                            let pairs: Vec<(String, String)> = restored_from_disk
+                                .iter()
+                                .map(|(session_id, command_id, _)| {
+                                    (session_id.clone(), command_id.clone())
+                                })
+                                .collect();
+                            workspace.restore_deletion_commands(ready.revision, &pairs);
+                        }
                         let uncertain = {
                             let mut current = lock(&snapshot);
                             let state = snapshot.edit(&mut current);
@@ -5093,16 +5313,41 @@ async fn window_loop(
                                 state.deleted.clear();
                                 state.deleting.clear();
                             }
-                            for pending in state.deleting.values_mut() {
+                            for (session_id, command_id, _) in &restored_from_disk {
+                                if state.deleting.contains_key(session_id)
+                                    || state.deleting.len() >= MAX_PENDING_DELETIONS
+                                {
+                                    continue;
+                                }
+                                state.deleting.insert(
+                                    session_id.clone(),
+                                    ui::PendingDeletion {
+                                        revision: ready.revision,
+                                        search: state.sessions_search.clone(),
+                                        rows: Vec::new(),
+                                        status: ui::DeletionStatus::Reconciling,
+                                        reopen_on_restore: false,
+                                        command_id: Some(command_id.clone()),
+                                        detail: None,
+                                    },
+                                );
+                            }
+                            for (session_id, pending) in &mut state.deleting {
                                 pending.revision = ready.revision;
+                                pending.status = ui::DeletionStatus::Reconciling;
+                                pending.command_id =
+                                    workspace.deletion_command(ready.revision, session_id);
                             }
                             let interrupted = state.deleting.keys().cloned().collect::<Vec<_>>();
                             if !interrupted.is_empty() {
-                                state.notice = Some("Deletion unconfirmed after reconnect.".into());
+                                state.notice = Some(
+                                    "Deletion unconfirmed after reconnect: checking the original Session…"
+                                        .into(),
+                                );
                             }
                             interrupted
                         };
-                        if same_source {
+                        if same_source || !restored_from_disk.is_empty() {
                             for session_id in uncertain {
                                 check_deleted(&workspace, &mut jobs, ready.revision, session_id);
                             }
@@ -5210,12 +5455,13 @@ async fn window_loop(
                                     let workspace = workspace.clone();
                                     let session_id = session_id.clone();
                                     jobs.spawn(async move {
-                                        let removed =
+                                        let probe =
                                             workspace.session_removed(revision, &session_id).await;
                                         Job::EndedSession {
                                             revision,
                                             session_id,
-                                            removed,
+                                            probe,
+                                            attempts: 0,
                                         }
                                     });
                                 }
@@ -6167,19 +6413,63 @@ async fn window_loop(
                     request,
                     machine,
                     created,
+                    deleted_session,
                     outcome,
                 })) => {
+                    let saved = match &outcome {
+                        Ok(()) => true,
+                        Err(WorkspaceError::Read(text)) => *text == PROJECT_CHANGE_UNREFRESHED,
+                        Err(_) => false,
+                    };
+                    if let Some(session_id) = deleted_session
+                        && workspace.revision() == Some(revision)
+                    {
+                        if saved {
+                            finish_deleting(&mut view, &snapshot, revision, &session_id);
+                        } else if let Err(error) = &outcome {
+                            let command_id = workspace.deletion_command(revision, &session_id);
+                            let uncertain = command_id.is_some()
+                                && matches!(
+                                    error,
+                                    WorkspaceError::NotConfirmed(_)
+                                        | WorkspaceError::Reported(_)
+                                        | WorkspaceError::NotSent(_)
+                                );
+                            let mut reopen = false;
+                            let detail = error.to_string();
+                            update(&snapshot, |state| {
+                                if uncertain {
+                                    mark_deleting_reconciling(
+                                        state,
+                                        revision,
+                                        &session_id,
+                                        command_id,
+                                        detail.clone(),
+                                    );
+                                    state.notice = Some(format!(
+                                        "Deletion unconfirmed: checking the original Session ({detail})."
+                                    ));
+                                } else {
+                                    reopen = restore_deleting(state, revision, &session_id);
+                                    state.notice = Some(format!("Delete failed: {detail}"));
+                                }
+                            });
+                            if uncertain {
+                                check_deleted(&workspace, &mut jobs, revision, session_id);
+                            } else if reopen
+                                && view.selected.is_none()
+                                && lock(&snapshot).page == ui::Page::Sessions
+                            {
+                                open_session(&mut view, &snapshot, &mut pending_reads, session_id);
+                            }
+                        }
+                    }
                     update(&snapshot, |state| {
                         state.project_busy = false;
                         if let Some(id) = created {
                             state.project_home.selected = Some(id);
                             state.project_home.show_detail();
                         }
-                        let saved = match &outcome {
-                            Ok(()) => true,
-                            Err(WorkspaceError::Read(text)) => *text == PROJECT_CHANGE_UNREFRESHED,
-                            Err(_) => false,
-                        };
                         state.project_changes.record(&request, saved);
                         if saved {
                             state.project_changes.stoppable = None;
@@ -6289,23 +6579,38 @@ async fn window_loop(
                         match outcome {
                             Ok(_) => finish_deleting(&mut view, &snapshot, revision, &session_id),
                             Err(error) => {
+                                let command_id = workspace.deletion_command(revision, &session_id);
                                 let uncertain = matches!(
                                     &error,
                                     WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_)
-                                );
+                                ) || (matches!(&error, WorkspaceError::NotSent(_))
+                                    && command_id.is_some());
+                                let mut reopen = false;
+                                let detail = error.to_string();
                                 update(&snapshot, |state| {
-                                    if !uncertain {
-                                        restore_deleting(state, revision, &session_id);
+                                    if uncertain {
+                                        mark_deleting_reconciling(
+                                            state,
+                                            revision,
+                                            &session_id,
+                                            command_id,
+                                            detail.clone(),
+                                        );
+                                    } else {
+                                        reopen = restore_deleting(state, revision, &session_id);
                                     }
                                     state.notice = Some(if uncertain {
-                                        format!("Deletion unconfirmed: {error}")
+                                        format!(
+                                            "Deletion unconfirmed: checking the original Session ({detail})."
+                                        )
                                     } else {
-                                        format!("Delete failed: {error}")
+                                        format!("Delete failed: {detail}")
                                     });
                                 });
                                 if uncertain {
                                     check_deleted(&workspace, &mut jobs, revision, session_id);
-                                } else if view.selected.is_none()
+                                } else if reopen
+                                    && view.selected.is_none()
                                     && lock(&snapshot).page == ui::Page::Sessions
                                 {
                                     open_session(
@@ -6470,28 +6775,86 @@ async fn window_loop(
                 Some(Ok(Job::EndedSession {
                     revision,
                     session_id,
-                    removed,
+                    probe,
+                    attempts,
                 })) => {
-                    if removed.is_none() && workspace.revision() == Some(revision) {
-                        update(&snapshot, |state| {
-                            if state.deleting.contains_key(&session_id) {
-                                state.notice = Some("Deletion unconfirmed. Reconnect to check the original Session. No new deletion was sent.".into());
-                            }
-                        });
+                    if workspace.revision() != Some(revision) {
+                        continue;
                     }
-                    if let Some(permanent) = removed
-                        && workspace.revision() == Some(revision)
-                    {
-                        view.cancel_refresh(&mut pending_reads);
-                        if permanent {
+                    match probe {
+                        workspace::DeletionProbe::Removed => {
+                            view.cancel_refresh(&mut pending_reads);
                             finish_deleting(&mut view, &snapshot, revision, &session_id);
                             pending_reads.page = true;
-                        } else {
+                            pending_reads.rail = true;
+                        }
+                        workspace::DeletionProbe::ArchivedRemoved => {
+                            view.cancel_refresh(&mut pending_reads);
                             publish(&workspace, &snapshot, revision, |state| {
                                 mark_archived(state, revision, &session_id, true, true)
                             });
+                            pending_reads.rail = true;
                         }
-                        pending_reads.rail = true;
+                        workspace::DeletionProbe::PresentPending => {
+                            if attempts > 0 {
+                                update(&snapshot, |state| {
+                                    if let Some(pending) = state.deleting.get_mut(&session_id)
+                                        && pending.revision == revision
+                                    {
+                                        pending.status =
+                                            ui::DeletionStatus::Unconfirmed { attempts };
+                                        let reason = pending
+                                            .detail
+                                            .as_deref()
+                                            .map(|detail| format!(" Last error: {detail}"))
+                                            .unwrap_or_default();
+                                        state.notice = Some(format!(
+                                            "Deletion unconfirmed: Session still appears on the backend after {attempts} checks. Retry with the original command or restore it.{reason}"
+                                        ));
+                                    }
+                                });
+                            }
+                        }
+                        workspace::DeletionProbe::Present => {
+                            if attempts > 0 {
+                                update(&snapshot, |state| {
+                                    if let Some(pending) = state.deleting.get_mut(&session_id)
+                                        && pending.revision == revision
+                                    {
+                                        pending.status =
+                                            ui::DeletionStatus::Unconfirmed { attempts };
+                                        let reason = pending
+                                            .detail
+                                            .as_deref()
+                                            .map(|detail| format!(" Last error: {detail}"))
+                                            .unwrap_or_default();
+                                        state.notice = Some(format!(
+                                            "Deletion unconfirmed: Session still appears on the backend after {attempts} checks. Retry with the original command or restore it.{reason}"
+                                        ));
+                                    }
+                                });
+                            }
+                        }
+                        workspace::DeletionProbe::Unknown => {
+                            if attempts > 0 {
+                                update(&snapshot, |state| {
+                                    if let Some(pending) = state.deleting.get_mut(&session_id)
+                                        && pending.revision == revision
+                                    {
+                                        pending.status =
+                                            ui::DeletionStatus::Unconfirmed { attempts };
+                                        let reason = pending
+                                            .detail
+                                            .as_deref()
+                                            .map(|detail| format!(" Last error: {detail}"))
+                                            .unwrap_or_default();
+                                        state.notice = Some(format!(
+                                            "Deletion unconfirmed: could not verify Session status after {attempts} checks. Retry with the original command or restore it.{reason}"
+                                        ));
+                                    }
+                                });
+                            }
+                        }
                     }
                 }
                 Some(Ok(Job::ListedArchive {
@@ -8030,16 +8393,7 @@ fn open_session_with_project(
     session_id: String,
     project: Option<String>,
 ) {
-    let deletion_started = {
-        let state = lock(snapshot);
-        state.deleted.contains(&session_id)
-            || state.deleting.contains_key(&session_id)
-            || state
-                .deleting
-                .values()
-                .any(|pending| pending.rows.iter().any(|(_, row)| row.id == session_id))
-    };
-    if deletion_started {
+    if deletion_is_active(&lock(snapshot), &session_id) {
         return;
     }
     view.pending_input_request = view.pending_input_request.wrapping_add(1);
@@ -13281,38 +13635,188 @@ fn deletion_family(rows: &[ui::SessionRow], root: &str) -> HashSet<String> {
     ids
 }
 
-fn filter_retired(state: &ui::State, rows: &mut Vec<ui::SessionRow>) {
-    if state.deleted.is_empty() && state.deleting.is_empty() {
-        return;
+const MAX_PENDING_DELETIONS: usize = 64;
+const MAX_DELETED_TOMBSTONES: usize = 512;
+const DELETE_PROBE_DELAYS_MS: [u64; 5] = [0, 500, 2000, 8000, 16000];
+
+pub(crate) fn pending_deletions_path(preferences_path: &std::path::Path) -> PathBuf {
+    preferences_path.with_file_name("pending-deletions.json")
+}
+
+fn read_pending_deletions_file(path: &std::path::Path) -> Result<Vec<Value>, ()> {
+    let Some(bytes) = crate::preferences::read_with_limit(path, 64 * 1024)? else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_slice(&bytes).map_err(|_| ())
+}
+
+pub(crate) fn persist_deletion(
+    path: &std::path::Path,
+    source: &(url::Url, String),
+    id: &str,
+    command: &str,
+    record: bool,
+) -> Result<(), ()> {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER.lock().map_err(|_| ())?;
+    let mut rows = read_pending_deletions_file(path)?;
+    let index = rows.iter().position(|row| {
+        row["origin"] == source.0.as_str() && row["epoch"] == source.1 && row["sessionID"] == id
+    });
+    match (index, record) {
+        (Some(i), _) if rows[i]["commandID"] != command => return Err(()),
+        (Some(i), false) => {
+            rows.remove(i);
+        }
+        (None, true) => rows.push(json!({
+            "origin": source.0.as_str(), "epoch": source.1, "sessionID": id, "commandID": command,
+        })),
+        _ => return Ok(()),
     }
-    let hidden: HashSet<_> = state
+    let bytes = serde_json::to_vec(&rows).map_err(|_| ())?;
+    if bytes.len() > 64 * 1024 {
+        return Err(());
+    }
+    crate::preferences::write_atomic(path, &bytes, "deletions")
+}
+
+fn load_pending_deletions(
+    path: &std::path::Path,
+    origin: &str,
+    epoch: &str,
+) -> Vec<(String, String, u8)> {
+    let mut out = Vec::new();
+    for entry in read_pending_deletions_file(path).unwrap_or_default() {
+        if out.len() >= MAX_PENDING_DELETIONS {
+            break;
+        }
+        let Some(entry_origin) = entry.get("origin").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(entry_epoch) = entry.get("epoch").and_then(Value::as_str) else {
+            continue;
+        };
+        if entry_origin != origin || entry_epoch != epoch {
+            continue;
+        }
+        let Some(session_id) = entry.get("sessionID").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(command_id) = entry.get("commandID").and_then(Value::as_str) else {
+            continue;
+        };
+        if workspace::validate_session(session_id).is_err()
+            || command_id.is_empty()
+            || command_id.len() > 128
+        {
+            continue;
+        }
+        let attempts = entry
+            .get("attempts")
+            .and_then(Value::as_u64)
+            .map_or(0, |n| n.min(u8::MAX as u64) as u8);
+        out.push((session_id.to_owned(), command_id.to_owned(), attempts));
+    }
+    out
+}
+
+fn deletion_hidden_ids(state: &ui::State) -> HashSet<String> {
+    state
         .deleted
         .iter()
-        .chain(state.deleting.keys())
+        .cloned()
+        .chain(state.deleting.keys().cloned())
         .chain(
             state
                 .deleting
                 .values()
-                .flat_map(|p| p.rows.iter().map(|(_, row)| &row.id)),
+                .flat_map(|p| p.rows.iter().map(|(_, row)| row.id.clone())),
         )
-        .collect();
-    rows.retain(|row| {
-        !hidden.contains(&row.id) && row.parent_id.as_ref().is_none_or(|id| !hidden.contains(id))
-    });
+        .collect()
 }
 
+fn deletion_is_active(state: &ui::State, session_id: &str) -> bool {
+    if state.deleted.is_empty() && state.deleting.is_empty() {
+        return false;
+    }
+    let hidden = deletion_hidden_ids(state);
+    if hidden.contains(session_id) {
+        return true;
+    }
+    let ui::Read::Ready(page) = &state.sessions else {
+        return false;
+    };
+    let mut cursor = Some(session_id);
+    let mut visited = HashSet::new();
+    while let Some(current) = cursor {
+        if !visited.insert(current) {
+            break;
+        }
+        let Some(parent) = page
+            .value
+            .items
+            .iter()
+            .find(|row| row.id == current)
+            .and_then(|row| row.parent_id.as_deref())
+        else {
+            break;
+        };
+        if hidden.contains(parent) {
+            return true;
+        }
+        cursor = Some(parent);
+    }
+    false
+}
+
+fn filter_retired(state: &ui::State, rows: &mut Vec<ui::SessionRow>) {
+    if state.deleted.is_empty() && state.deleting.is_empty() {
+        return;
+    }
+    let mut hidden = deletion_hidden_ids(state);
+    loop {
+        let before = hidden.len();
+        for row in rows.iter() {
+            if row
+                .parent_id
+                .as_deref()
+                .is_some_and(|parent| hidden.contains(parent))
+            {
+                hidden.insert(row.id.clone());
+            }
+        }
+        if hidden.len() == before {
+            break;
+        }
+    }
+    rows.retain(|row| !hidden.contains(&row.id));
+}
+
+#[cfg(test)]
 fn begin_deleting(state: &mut ui::State, revision: Revision, id: &str) -> bool {
+    begin_deleting_with_command(state, revision, id, None)
+}
+
+fn begin_deleting_with_command(
+    state: &mut ui::State,
+    revision: Revision,
+    id: &str,
+    command_id: Option<String>,
+) -> bool {
     if state.connection.revision() != Some(revision)
-        || state.deleting.contains_key(id)
-        || state.deleted.iter().any(|item| item == id)
+        || deletion_is_active(state, id)
         || state.pending_archives.contains(id)
     {
         return false;
     }
-    if state.deleting.len() >= 64 {
-        state.notice = Some("Not sent: too many Session changes in progress.".into());
+    if state.deleting.len() >= MAX_PENDING_DELETIONS {
+        state.notice = Some(
+            "Not sent: 64 Session deletions are awaiting confirmation. Retry or restore an unconfirmed deletion first."
+                .into(),
+        );
         return false;
     }
+    let reopen_on_restore = state.chat.selected_session.as_deref() == Some(id);
     let mut rows = Vec::new();
     if let ui::Read::Ready(page) = &mut state.sessions
         && page.revision == revision
@@ -13335,25 +13839,54 @@ fn begin_deleting(state: &mut ui::State, revision: Revision, id: &str) -> bool {
             revision,
             search: state.sessions_search.clone(),
             rows,
+            status: ui::DeletionStatus::InFlight,
+            reopen_on_restore,
+            command_id,
+            detail: None,
         },
     );
     true
 }
 
-fn restore_deleting(state: &mut ui::State, revision: Revision, id: &str) {
+fn mark_deleting_reconciling(
+    state: &mut ui::State,
+    revision: Revision,
+    id: &str,
+    command_id: Option<String>,
+    detail: String,
+) {
+    if state.connection.revision() != Some(revision) {
+        return;
+    }
+    if let Some(pending) = state.deleting.get_mut(id)
+        && pending.revision == revision
+    {
+        pending.status = ui::DeletionStatus::Reconciling;
+        if command_id.is_some() {
+            pending.command_id = command_id;
+        }
+        pending.detail = Some(detail);
+    }
+}
+
+fn restore_deleting(state: &mut ui::State, revision: Revision, id: &str) -> bool {
     if state.connection.revision() != Some(revision)
         || state
             .deleting
             .get(id)
             .is_none_or(|p| p.revision != revision)
     {
-        return;
+        return false;
     }
-    if let Some(pending) = state.deleting.remove(id)
-        && pending.search == state.sessions_search
+    let Some(mut pending) = state.deleting.remove(id) else {
+        return false;
+    };
+    let reopen = pending.reopen_on_restore;
+    if pending.search == state.sessions_search
         && let ui::Read::Ready(page) = &mut state.sessions
         && page.revision == revision
     {
+        pending.rows.sort_by_key(|(index, _)| *index);
         for (index, row) in pending.rows {
             if !state.deleted.contains(&row.id)
                 && !page.value.items.iter().any(|other| other.id == row.id)
@@ -13364,11 +13897,12 @@ fn restore_deleting(state: &mut ui::State, revision: Revision, id: &str) {
             }
         }
     }
+    reopen
 }
 
-fn retire_deleted(state: &mut ui::State, revision: Revision, id: &str) {
+fn retire_deleted(state: &mut ui::State, revision: Revision, id: &str) -> HashSet<String> {
     if state.connection.revision() != Some(revision) {
-        return;
+        return HashSet::new();
     }
     let mut ids = HashSet::from([id.to_owned()]);
     if let Some(pending) = state.deleting.remove(id) {
@@ -13380,46 +13914,102 @@ fn retire_deleted(state: &mut ui::State, revision: Revision, id: &str) {
         ids.extend(deletion_family(&page.value.items, id));
         page.value.items.retain(|row| !ids.contains(&row.id));
     }
-    for key in ids {
-        state.pending_archives.remove(&key);
-        state.model_changes.remove(&key);
-        state.just_sent.remove(&key);
-        state.deleted.retain(|old| old != &key);
-        state.deleted.push_back(key);
-        if state.deleted.len() > 512 {
+    for key in &ids {
+        state.pending_archives.remove(key);
+        state.model_changes.remove(key);
+        state.just_sent.remove(key);
+        if state.session_action.uncertain.as_deref() == Some(key.as_str()) {
+            clear_session_action(state);
+        }
+        if state.scenarios_session == *key {
+            state.scenarios.clear();
+            state.scenarios_session.clear();
+        }
+        if state.meshes_session == *key {
+            clear_meshes(state);
+        }
+        if state
+            .sessions_boundary
+            .as_ref()
+            .is_some_and(|(_, boundary)| boundary == key)
+        {
+            state.sessions_boundary = None;
+        }
+        state.deleted.retain(|old| old != key);
+        state.deleted.push_back(key.clone());
+        if state.deleted.len() > MAX_DELETED_TOMBSTONES {
             state.deleted.pop_front();
         }
     }
+    state
+        .stale_sends
+        .retain(|stale| !ids.contains(&stale.ids.session_id));
+    state.unsent.retain(|item| !ids.contains(&item.session_id));
     state.workspace = ui::Read::Unavailable;
+    ids
 }
 
 fn finish_deleting(view: &mut View, snapshot: &Snapshot, revision: Revision, id: &str) {
+    let mut dropped_drafts = Vec::new();
+    let mut clear_companion_reads = false;
     update(snapshot, |state| {
         if state.connection.revision() != Some(revision) {
             return;
         }
         let own = state.deleting.contains_key(id);
-        retire_deleted(state, revision, id);
+        let retired = retire_deleted(state, revision, id);
+        let deleted_ids: HashSet<String> = retired
+            .iter()
+            .chain(state.deleted.iter())
+            .cloned()
+            .collect();
+        let gone = |candidate: &str| deleted_ids.contains(candidate);
         if own
             && state.notice.as_deref().is_some_and(|notice| {
-                notice == "Deleting Session…" || notice.starts_with("Deletion unconfirmed")
+                notice == "Deleting Session…"
+                    || notice == "Retrying deletion with the original command…"
+                    || notice.starts_with("Deletion unconfirmed")
             })
         {
-            state.notice = Some("Session deleted.".into());
+            state.notice =
+                Some(
+                    if state.deleting.values().any(|pending| {
+                        matches!(pending.status, ui::DeletionStatus::Unconfirmed { .. })
+                    }) {
+                        "Session deleted. Other deletions remain unconfirmed."
+                    } else {
+                        "Session deleted."
+                    }
+                    .into(),
+                );
         }
-        let gone = |id: &str| state.deleted.iter().any(|key| key == id);
         if state
             .companion
             .as_ref()
             .is_some_and(|data| gone(&data.owner.session))
         {
             state.companion = None;
+            clear_companion_reads = true;
         }
-        for key in &state.deleted {
+        for key in &retired {
             lock(&view.live_overlay).clear_session(key);
         }
+        dropped_drafts = view
+            .outbox
+            .iter()
+            .filter(|entry| gone(&entry.draft.ids.session_id))
+            .map(|entry| entry.draft.ids.message_id.clone())
+            .collect();
         view.outbox
             .retain(|entry| !gone(&entry.draft.ids.session_id));
+        if view
+            .history
+            .as_ref()
+            .is_some_and(|(_, _, session, _)| gone(session))
+            && let Some((_, _, _, job)) = view.history.take()
+        {
+            job.abort();
+        }
         if view.selected.as_deref().is_some_and(gone) {
             view.selected = None;
             view.scenario_epoch
@@ -13437,6 +14027,18 @@ fn finish_deleting(view: &mut View, snapshot: &Snapshot, revision: Revision, id:
             );
         }
     });
+    if clear_companion_reads {
+        for slot in &mut view.companion_reads {
+            if let Some((_, job)) = slot.take() {
+                job.abort();
+            }
+        }
+    }
+    if let Some(store) = &view.unsent {
+        for message_id in &dropped_drafts {
+            let _ = store.forget(message_id);
+        }
+    }
 }
 
 fn check_deleted(
@@ -13447,23 +14049,29 @@ fn check_deleted(
 ) {
     let workspace = workspace.clone();
     jobs.spawn(async move {
-        let mut removed = None;
-        for delay in [0, 500, 2000, 8000, 16000] {
+        let mut probe = workspace::DeletionProbe::Unknown;
+        let mut attempts = 0u8;
+        for delay in DELETE_PROBE_DELAYS_MS {
             if delay > 0 {
                 crate::runtime::sleep(Duration::from_millis(delay)).await;
             }
             if workspace.revision() != Some(revision) {
                 break;
             }
-            removed = workspace.session_removed(revision, &session_id).await;
-            if removed.is_some() {
+            attempts = attempts.saturating_add(1);
+            probe = workspace.session_removed(revision, &session_id).await;
+            if matches!(
+                probe,
+                workspace::DeletionProbe::Removed | workspace::DeletionProbe::ArchivedRemoved
+            ) {
                 break;
             }
         }
         Job::EndedSession {
             revision,
             session_id,
-            removed,
+            probe,
+            attempts,
         }
     });
 }
@@ -35099,6 +35707,131 @@ mod live_voice_tests {
             ["ses_archived", "ses_removed"]
         );
         assert!(!can_remove_listed(&state, 7, "ses_active"));
+    }
+
+    #[test]
+    fn deletion_convergence_covers_identity_transitive_filtering_restore_order_and_capacity() {
+        let make_row = |id: &str, parent: Option<&str>| ui::SessionRow {
+            id: id.into(),
+            title: id.into(),
+            directory: Some("/work".into()),
+            parent_id: parent.map(str::to_owned),
+            origin: None,
+            activity: 10,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: parent.is_none(),
+            status_known: true,
+            running: false,
+            waiting: false,
+        };
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 9,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_root".into());
+        state.sessions = ui::Read::Ready(ui::AtRevision {
+            revision: 9,
+            value: ui::SessionPage {
+                items: vec![
+                    make_row("ses_keep", None),
+                    make_row("ses_root", None),
+                    make_row("ses_child", Some("ses_root")),
+                ],
+                next: None,
+            },
+        });
+        assert!(begin_deleting_with_command(
+            &mut state,
+            9,
+            "ses_root",
+            Some("remove_orig".into()),
+        ));
+        assert!(!begin_deleting_with_command(
+            &mut state,
+            9,
+            "ses_child",
+            Some("remove_child".into()),
+        ));
+        assert_eq!(
+            state.deleting["ses_root"].command_id.as_deref(),
+            Some("remove_orig")
+        );
+        assert!(state.deleting["ses_root"].reopen_on_restore);
+
+        mark_deleting_reconciling(
+            &mut state,
+            9,
+            "ses_root",
+            None,
+            "Not confirmed: lost reply.".into(),
+        );
+        assert_eq!(
+            state.deleting["ses_root"].command_id.as_deref(),
+            Some("remove_orig")
+        );
+        assert_eq!(
+            state.deleting["ses_root"].status,
+            ui::DeletionStatus::Reconciling
+        );
+
+        let mut late_nested = vec![
+            make_row("ses_keep", None),
+            make_row("ses_grandchild", Some("ses_mid")),
+            make_row("ses_mid", Some("ses_root")),
+            make_row("ses_fork", None),
+        ];
+        filter_retired(&state, &mut late_nested);
+        assert_eq!(
+            late_nested
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ses_keep", "ses_fork"]
+        );
+
+        assert!(restore_deleting(&mut state, 9, "ses_root"));
+        let ui::Read::Ready(restored_page) = &state.sessions else {
+            panic!("expected sessions page");
+        };
+        assert_eq!(
+            restored_page
+                .value
+                .items
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ses_keep", "ses_root", "ses_child"]
+        );
+
+        state.scenarios_session = "ses_root".into();
+        state.meshes_session = "ses_root".into();
+        state.sessions_boundary = Some((9, "ses_root".into()));
+        state.session_action.uncertain = Some("ses_root".into());
+        let retired = retire_deleted(&mut state, 9, "ses_root");
+        assert!(retired.contains("ses_root"));
+        assert!(retired.contains("ses_child"));
+        assert!(state.scenarios_session.is_empty());
+        assert!(state.meshes_session.is_empty());
+        assert!(state.sessions_boundary.is_none());
+        assert!(state.session_action.uncertain.is_none());
+
+        for i in 0..MAX_PENDING_DELETIONS {
+            assert!(begin_deleting(&mut state, 9, &format!("ses_cap_{i}")));
+        }
+        assert!(!begin_deleting(&mut state, 9, "ses_cap_overflow"));
+        assert_eq!(state.deleting.len(), MAX_PENDING_DELETIONS);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("64 Session deletions"))
+        );
+        restore_deleting(&mut state, 9, "ses_cap_0");
+        assert!(begin_deleting(&mut state, 9, "ses_cap_overflow"));
     }
 }
 

@@ -70,6 +70,14 @@ impl ProviderContext {
         if info.provider_id.is_retired_route() {
             return Err(Error::ProviderRetired);
         }
+        if info.provider_id.0.as_str() == Some(auth::grok::INTEGRATION)
+            && !selected.is_some_and(|profile| {
+                profile.integration_id().as_str() == Some(auth::grok::INTEGRATION)
+                    && super::super::catalog::credential_matches_model(info, profile)
+            })
+        {
+            return Err(Error::ProfileUnavailable);
+        }
         if info.package.as_ref().and_then(|value| value.as_str())
             == Some(auth::claude::sdk::PACKAGE)
         {
@@ -99,6 +107,9 @@ impl ProviderContext {
             return Err(Error::UnsupportedPackage);
         }
         super::check_grok_access(info, value)?;
+        if info.provider_id.0.as_str() == Some(auth::grok::INTEGRATION) {
+            return route::from_catalog_model(info, value);
+        }
         let mut configured = info.clone();
         let mut settings = info
             .settings

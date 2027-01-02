@@ -11,6 +11,23 @@ describe("catalogKey", () => {
 })
 
 describe("modelDisplayLabel", () => {
+  test("native Grok refreshes only stale display names without rewriting the selection", () => {
+    for (const [id, expected] of [
+      ["grok-4.7", "Grok 4.7"],
+      ["grok-4.20", "Grok 4.20"],
+      ["grok-4.20-multi-agent-0309", "Grok 4.20 Multi-Agent 0309"],
+      ["grok-build-0.1", "Grok Build 0.1"],
+      ["grok-code-fast-2", "grok-code-fast-2"],
+    ] as const) {
+      const selection = Object.freeze({ providerID: "grok", id, variant: "medium" })
+      expect(modelDisplayLabel(selection)).toBe(expected)
+      for (const name of ["", id, "Grok/" + id, "grok/" + id, "My alias"]) {
+        const models = [{ ...selection, name, variants: [] }]
+        expect(modelDisplayLabel(selection, { ...emptyCatalog, models })).toBe(name === "My alias" ? name : expected)
+      }
+    }
+  })
+
   test("names the model the way the TUI header does", () => {
     const models = [{ providerID: "openai", id: "gpt-6-sol", name: "GPT-6 Sol", variants: ["low", "high"] }]
     expect(modelDisplayLabel({ providerID: "openai", id: "gpt-6-sol", variant: "high" }, { ...emptyCatalog, models })).toBe("openai/GPT-6 Sol")

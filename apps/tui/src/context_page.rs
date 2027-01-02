@@ -802,7 +802,7 @@ fn window(shown: &Shown, points: &[Point], back: usize) -> Window {
         .and_then(|(read, input)| {
             let write = tokens["cache"]["write"].as_u64()?;
             let eligible = input.checked_add(read)?.checked_add(write)?;
-            (eligible > 0).then(|| read as f64 / eligible as f64)
+            (eligible > 0).then_some(read as f64 / eligible as f64)
         });
     Window {
         used: total,

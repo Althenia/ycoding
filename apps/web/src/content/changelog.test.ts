@@ -6,7 +6,7 @@ const tags = ["Added", "Changed", "Fixed"] as const
 describe("release entries", () => {
   test("lists the current releases newest first", async () => {
     const versions = RELEASES.map((entry) => entry.version)
-    expect(versions).toEqual(["0.5.0-alpha.9", "0.5.0-alpha.8", "0.5.0-alpha.7", "0.5.0-alpha.6", "0.5.0-alpha.5", "0.5.0-alpha.4", "0.5.0-alpha.3", "0.5.0-alpha.2", "0.5.0-alpha.1", "0.4.3-alpha.3", "0.4.3-alpha.2", "0.4.3-alpha.1", "0.4.6", "0.4.5", "0.4.4", "0.4.3", "0.4.2", "0.4.1", "0.4.0", "0.3.9", "0.3.8", "0.3.7", "0.3.6", "0.3.5", "0.3.4", "0.3.3", "0.3.2", "0.3.1", "0.3.0", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"])
+    expect(versions).toEqual(["0.5.0-beta.1", "0.5.0-alpha.9", "0.5.0-alpha.8", "0.5.0-alpha.7", "0.5.0-alpha.6", "0.5.0-alpha.5", "0.5.0-alpha.4", "0.5.0-alpha.3", "0.5.0-alpha.2", "0.5.0-alpha.1", "0.4.3-alpha.3", "0.4.3-alpha.2", "0.4.3-alpha.1", "0.4.6", "0.4.5", "0.4.4", "0.4.3", "0.4.2", "0.4.1", "0.4.0", "0.3.9", "0.3.8", "0.3.7", "0.3.6", "0.3.5", "0.3.4", "0.3.3", "0.3.2", "0.3.1", "0.3.0", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"])
     expect(releaseYears(RELEASES)).toEqual(["2027", "2026"])
     const directory = new URL("../../../../docs/releases/", import.meta.url)
     const notes = Array.from(new Bun.Glob("v*.md").scanSync(Bun.fileURLToPath(directory)))
@@ -33,7 +33,8 @@ describe("release entries", () => {
   })
 
   test("counts the changes by category", () => {
-    const throughAlpha8 = RELEASES.filter((entry) => entry.version !== "0.5.0-alpha.9")
+    const throughAlpha9 = RELEASES.filter((entry) => entry.version !== "0.5.0-beta.1")
+    const throughAlpha8 = throughAlpha9.filter((entry) => entry.version !== "0.5.0-alpha.9")
     const throughAlpha7 = throughAlpha8.filter((entry) => entry.version !== "0.5.0-alpha.8")
     const throughAlpha6 = throughAlpha7.filter((entry) => entry.version !== "0.5.0-alpha.7")
     const throughAlpha5 = throughAlpha6.filter((entry) => entry.version !== "0.5.0-alpha.6")
@@ -48,10 +49,12 @@ describe("release entries", () => {
     expect(changeTagCounts(throughAlpha6)).toEqual({ Added: 118, Changed: 248, Fixed: 276 })
     expect(changeTagCounts(throughAlpha7)).toEqual({ Added: 120, Changed: 255, Fixed: 280 })
     expect(changeTagCounts(throughAlpha8)).toEqual({ Added: 123, Changed: 257, Fixed: 284 })
-    expect(changeTagCounts(RELEASES)).toEqual({ Added: 124, Changed: 258, Fixed: 288 })
+    expect(changeTagCounts(throughAlpha9)).toEqual({ Added: 124, Changed: 258, Fixed: 288 })
+    expect(changeTagCounts(RELEASES)).toEqual({ Added: 126, Changed: 259, Fixed: 292 })
   })
 
   test.each([
+    { version: "0.5.0-beta.1", date: "2027-01-02", terms: ["Grok 4.7", "Desktop", "xAI", "ycoding update --version 0.5.0-beta.1"] },
     { version: "0.5.0-alpha.9", date: "2027-01-02", terms: ["Grok 4.7", "subscription-only", "Desktop", "microphone", "ycoding update --version 0.5.0-alpha.9"] },
     { version: "0.5.0-alpha.8", date: "2027-01-01", terms: ["Grok 4.7", "xhigh", "Antigravity ACP", "model.list", "ycoding update --version 0.5.0-alpha.8"] },
     { version: "0.5.0-alpha.7", date: "2027-01-01", terms: ["Team & shells", "Keep task", "full pane width", "Dock icon", "Antigravity ACP", "Interaction", "ycoding update --version 0.5.0-alpha.7"] },

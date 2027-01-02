@@ -816,7 +816,7 @@ test.each(["0.1.0", "0.4.3-alpha.1", "0.4.3-alpha.4", "0.4.3-alpha.30", "0.4.3-a
   expect(result.stderr.toString()).toContain(`YCoding ${release} has no Linux build. Linux x64 releases start at 0.4.3-alpha.2`)
 })
 
-test.each(["0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.9"])("%s selects only Apple Silicon without changing adjacent releases", (version) => {
+test.each(["0.5.0-alpha.1", "0.5.0-alpha.2", "0.5.0-alpha.3", "0.5.0-alpha.4", "0.5.0-alpha.5", "0.5.0-alpha.6", "0.5.0-alpha.7", "0.5.0-alpha.8", "0.5.0-alpha.9", "0.5.0-beta.1"])("%s selects only Apple Silicon without changing adjacent releases", (version) => {
   expect(releaseArchives(version)).toEqual([`ycoding-${version}-darwin-arm64.tar.gz`, `YCoding-Desktop-v${version}-darwin-arm64.zip`])
   expect(execute(import.meta.dir, ["executable", "darwin-arm64", version]).stdout.toString()).toBe("ycoding-native\n")
   for (const target of ["darwin-x64", "linux-x64", "windows-x64"]) {

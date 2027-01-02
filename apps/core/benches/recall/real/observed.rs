@@ -419,9 +419,9 @@ pub(super) fn wire(
     report["wire"]["labelled_delivery"] = json!({
         "references":reference_count,"relevant_references":relevant_references,
         "relevant_estimated_tokens":relevant_tokens,"irrelevant_estimated_tokens":tokens-relevant_tokens,
-        "relevant_references_per_token":(tokens>0).then(||relevant_references as f64 / tokens as f64),
-        "tokens_per_relevant_reference":(relevant_references>0).then(||tokens as f64 / relevant_references as f64),
-        "irrelevant_token_share":(tokens>0).then(||(tokens-relevant_tokens) as f64 / tokens as f64)
+        "relevant_references_per_token":(tokens>0).then_some(relevant_references as f64 / tokens as f64),
+        "tokens_per_relevant_reference":(relevant_references>0).then_some(tokens as f64 / relevant_references as f64),
+        "irrelevant_token_share":(tokens>0).then_some((tokens-relevant_tokens) as f64 / tokens as f64)
     });
     Ok(rows)
 }

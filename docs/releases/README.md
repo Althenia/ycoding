@@ -32,6 +32,8 @@ Build the [Apple Silicon alpha.8 prerelease](./v0.5.0-alpha.8.md) locally with `
 
 For the [Apple Silicon alpha.9 candidate](./v0.5.0-alpha.9.md), set `YCODING_VERSION=0.5.0-alpha.9` and `YCODING_CHANNEL=latest`. Keep the default runtime features. Use `bun script/local-macos.ts --verify "$staged"` to check an unsigned inspection directory. A Discord-enabled build requires the pinned darwin-arm64 helper beside both runtimes. An inspection directory is not a signed archive, and a successful helper check does not establish permission to join a room.
 
+The [Apple Silicon beta.1 prerelease](./v0.5.0-beta.1.md) uses the full tag workflow. Publish both Mac archives, notices and their shared checksum manifest as a prerelease without changing GitHub Latest. Use the tagged installer for upgrades from alpha.1 through alpha.8.
+
 The first stable release can become GitHub Latest without a previous release. The release body includes a comparison link only when a previous combined release exists. Set the repository variable `YCODING_WEB_DEPLOY` to `true` to deploy the verified Web build after publication.
 
 Manual runs select `full` (default) or `web` and never publish or deploy. A manual full run builds and verifies both native archives and finalizes their shared manifest. A manual Web run verifies and uploads the Web build. Pass `version` without a leading `v` to select a shared note. Otherwise a manual run uses the version from its `v<version>` tag ref or, on a branch, the highest version-sorted shared note. Select an alpha explicitly rather than relying on numeric order. The shared note must be nonempty for either manual target.

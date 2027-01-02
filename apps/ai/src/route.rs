@@ -585,7 +585,10 @@ pub struct Executor {
     pub request_timeout: Option<Duration>,
     pub read_timeout: Option<Duration>,
 }
-async fn timeout_send<F: Future>(duration: Duration, future: F) -> Result<F::Output, ()> {
+pub(crate) async fn timeout_send<F: Future>(
+    duration: Duration,
+    future: F,
+) -> Result<F::Output, ()> {
     let mut timer = compio::runtime::spawn(compio::time::sleep(duration));
     let mut future = std::pin::pin!(future);
     std::future::poll_fn(|cx| {
@@ -852,7 +855,14 @@ impl Executor {
             }
             Transport::Http(Framing::Sse) => self.stream_sse(prepared, parser, textual).await,
             Transport::WebSocket(transport) => {
-                let connection = match transport.open(&prepared, self.observer.clone()).await {
+                let connection = match transport
+                    .open_with_timeout(
+                        &prepared,
+                        self.observer.clone(),
+                        self.request_timeout.or(self.read_timeout),
+                    )
+                    .await
+                {
                     Ok(connection) => connection,
                     Err(error)
                         if transport.http_fallback
@@ -864,7 +874,10 @@ impl Executor {
                     Err(error) => return Err(error),
                 };
                 Ok(EventStream {
-                    transport: StreamTransport::WebSocket(connection),
+                    transport: StreamTransport::WebSocket {
+                        connection,
+                        read_timeout: self.read_timeout,
+                    },
                     parser,
                     frames: VecDeque::new(),
                     events: VecDeque::new(),
@@ -967,7 +980,10 @@ enum StreamTransport {
         status: u16,
         read_timeout: Option<Duration>,
     },
-    WebSocket(websocket::Connection),
+    WebSocket {
+        connection: websocket::Connection,
+        read_timeout: Option<Duration>,
+    },
     Language(LanguageParts),
 }
 pub struct EventStream {
@@ -984,7 +1000,7 @@ pub struct EventStream {
 impl EventStream {
     pub fn transport_name(&self) -> &'static str {
         match self.transport {
-            StreamTransport::WebSocket(_) => "websocket-json",
+            StreamTransport::WebSocket { .. } => "websocket-json",
             StreamTransport::Http { .. } => "http-sse",
             StreamTransport::Language(_) => "language",
             StreamTransport::Buffered => "buffered",
@@ -1131,8 +1147,21 @@ impl EventStream {
                         continue;
                     }
                 }
-                StreamTransport::WebSocket(connection) => {
-                    if let Some(frame) = connection.next().await? {
+                StreamTransport::WebSocket {
+                    connection,
+                    read_timeout,
+                } => {
+                    let next = match *read_timeout {
+                        Some(limit) => match timeout_send(limit, connection.next()).await {
+                            Ok(item) => item,
+                            Err(()) => Err(Error::transport(
+                                "Provider WebSocket response read timed out",
+                                "ETIMEDOUT",
+                            )),
+                        },
+                        None => connection.next().await,
+                    }?;
+                    if let Some(frame) = next {
                         self.frames.push_back(
                             parse_json(&frame)
                                 .map(Frame::Json)

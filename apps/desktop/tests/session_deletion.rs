@@ -8,6 +8,162 @@ use ycoding_desktop::{Workspace, WorkspaceError, application::SessionChange};
 
 const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
 
+#[cfg(unix)]
+#[compio::test]
+#[ignore = "requires YCODING_TEST_BIN_DIR with the locally built runtime and TUI"]
+async fn native_deletion_reconnects_to_a_disposable_runtime_and_preserves_the_fork() {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::fs::DirBuilderExt,
+        path::PathBuf,
+        process::{Child, Command, Stdio},
+    };
+    use ycoding_desktop::client::{Cancellation, ClientFactory, Endpoint, NativeClientFactory};
+
+    struct Private(PathBuf, Option<Child>);
+    impl Drop for Private {
+        fn drop(&mut self) {
+            if let Some(mut server) = self.1.take() {
+                drop(server.stdin.take());
+                let _ = server.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let bin = PathBuf::from(std::env::var_os("YCODING_TEST_BIN_DIR").unwrap());
+    assert!(bin.is_absolute());
+    let mut bytes = [0; 32];
+    SystemRandom::new().fill(&mut bytes).unwrap();
+    let password = bytes.iter().fold(String::new(), |mut text, b| {
+        use std::fmt::Write;
+        write!(text, "{b:02x}").unwrap();
+        text
+    });
+    let home = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("desktop-delete-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&home)
+        .unwrap();
+    let mut private = Private(home.clone(), None);
+    let command = |name: &str| {
+        let mut cmd = Command::new(bin.join(name));
+        cmd.env_clear()
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("CFFIXED_USER_HOME", &home)
+            .env("TMPDIR", &home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("YCODING_PASSWORD", &password)
+            .env("YCODING_DISABLE_MODELS_FETCH", "true")
+            .env("YCODING_DISABLE_AUTOUPDATE", "true")
+            .env("YCODING_DISABLE_UPDATE_CHECK", "true")
+            .env("YCODING_CONFIG_PROJECT_DISABLE", "true");
+        cmd
+    };
+    let runtime = || command("ycoding-runtime");
+    let paths = runtime().arg("--paths").output().unwrap();
+    assert!(paths.status.success());
+    let paths: serde_json::Value = serde_json::from_slice(&paths.stdout).unwrap();
+    for key in ["config", "data", "state", "cache"] {
+        assert!(
+            PathBuf::from(paths[key].as_str().unwrap()).starts_with(home.canonicalize().unwrap())
+        );
+    }
+    let workspace = Workspace::default().with_deletion_journal(&home.join("preferences.json"));
+    let journal = home.join("pending-deletions.json");
+    let mut pair = None;
+    for revision in 1..=2 {
+        let server = private.1.insert(
+            runtime()
+                .args(["serve", "--stdio", "--port", "0", "--hostname", "127.0.0.1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(server.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let origin = ready["url"].as_str().unwrap();
+        assert!(origin.starts_with("http://127.0.0.1:"));
+        let endpoint = Endpoint::Explicit {
+            origin: origin.parse().unwrap(),
+            password: Some(password.clone()),
+        };
+        let connection = NativeClientFactory::new()
+            .acquire(&endpoint, Cancellation::default())
+            .await
+            .unwrap();
+        assert_eq!(connection.health.pid, server.id());
+        workspace
+            .connect(revision, connection.client.clone())
+            .unwrap();
+        if revision == 1 {
+            let result = command("ycoding-tui")
+                .args(["api", "session.create", "--server", origin])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            let row: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            let id = row["data"]["id"].as_str().unwrap();
+            let fork = workspace
+                .manage_session(revision, id, SessionChange::Fork(None))
+                .await
+                .unwrap()
+                .value
+                .unwrap();
+            assert_ne!(id, fork.id);
+            workspace
+                .manage_session(revision, id, SessionChange::RemoveFromWorkspace)
+                .await
+                .unwrap();
+            assert!(workspace.session(id).await.unwrap().value.removed.is_some());
+            workspace
+                .manage_session(revision, id, SessionChange::Unarchive)
+                .await
+                .unwrap();
+            assert!(workspace.session(id).await.unwrap().value.removed.is_none());
+            assert!(!journal.exists());
+            std::fs::create_dir(&journal).unwrap();
+            assert!(matches!(
+                workspace
+                    .manage_session(revision, id, SessionChange::Delete)
+                    .await,
+                Err(WorkspaceError::NotSent(_))
+            ));
+            assert_eq!(workspace.session(id).await.unwrap().value.id, id);
+            std::fs::remove_dir(&journal).unwrap();
+            workspace
+                .manage_session(revision, id, SessionChange::Delete)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&journal).unwrap(), b"[]");
+            pair = Some((id.to_owned(), fork.id));
+        }
+        let (id, fork) = pair.as_ref().unwrap();
+        assert!(matches!(
+            workspace.session(id).await,
+            Err(WorkspaceError::SessionRemoved)
+        ));
+        assert_eq!(&workspace.session(fork).await.unwrap().value.id, fork);
+        workspace.disconnect();
+        connection.client.close().await.unwrap();
+        drop(server.stdin.take());
+        assert!(server.wait().unwrap().success());
+        private.1.take();
+    }
+}
+
 #[compio::test]
 async fn an_accepted_delete_sends_exactly_one_remove_for_that_session() {
     let client =

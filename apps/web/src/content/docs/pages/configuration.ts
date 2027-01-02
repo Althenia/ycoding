@@ -716,7 +716,7 @@ Report concrete defects with file and symbol evidence.`,
           },
           {
             kind: "paragraph",
-            text: "Grok uses `Subscription (OAuth)`. This build cannot confirm YCoding registration and subscription-only billing, so sign-in and inference are unavailable. For existing profiles, `ycoding api model.list` shows discovered models and supported variants. A listing for `grok-4.7` with `low`, `medium`, `high` or `xhigh` does not establish access.",
+            text: "Grok uses `Subscription (OAuth)` with xAI's device authorization flow. Access and subscription billing are governed by provider authorization; `ycoding api model.list` shows discovered models and supported variants, and a listing for `grok-4.7` with `low`, `medium`, `high` or `xhigh` does not establish account entitlement or pricing.",
           },
         ],
       },

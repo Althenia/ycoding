@@ -280,7 +280,13 @@ impl Comparison {
                             .revision
                             .as_str()
                             .is_some_and(|revision| info["revision"] == revision)
-                            && info["asOf"].as_i64() == Some(report.as_of.get())
+                            && (info["asOf"].as_i64() == Some(report.as_of.get())
+                                || info["asOf"].as_f64().is_some_and(|n| {
+                                    n.is_finite()
+                                        && n.fract() == 0.0
+                                        && n.abs() <= 9_007_199_254_740_991.0
+                                        && n as i64 == report.as_of.get()
+                                }))
                     })
                     .ok_or("No matching feature report for this dashboard update.")
             }

@@ -3,11 +3,14 @@
 #import <CoreAudio/CATapDescription.h>
 #import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
+#import <errno.h>
+#import <pthread.h>
 #import <stdatomic.h>
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#import <time.h>
 #import <unistd.h>
 
 enum {
@@ -304,4 +307,298 @@ void yc_meeting_audio_stop(void *handle) {
     @autoreleasepool {
         cleanup_audio((YCMeetingAudio *)handle);
     }
+}
+
+enum {
+    YC_OUT_SAMPLE_RATE = 24000,
+    YC_OUT_BUF_SAMPLES = 960,
+    YC_OUT_BUF_BYTES = YC_OUT_BUF_SAMPLES * sizeof(int16_t),
+    YC_OUT_NUM_BUFFERS = 4,
+    YC_OUT_WAIT_NS = 20000000,
+};
+
+typedef struct {
+    AudioQueueRef queue;
+    AudioQueueBufferRef buffers[YC_OUT_NUM_BUFFERS];
+    bool buffer_free[YC_OUT_NUM_BUFFERS];
+    size_t in_flight;
+    bool started;
+    bool cancelled;
+    bool failed;
+    // Lock order: api_mutex -> mutex. AudioQueue callback acquires only mutex.
+    pthread_mutex_t api_mutex;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+} YCMeetingOutput;
+
+static void meeting_output_wait_timeout(struct timespec *deadline) {
+    clock_gettime(CLOCK_REALTIME, deadline);
+    deadline->tv_nsec += YC_OUT_WAIT_NS;
+    if (deadline->tv_nsec >= 1000000000L) {
+        deadline->tv_sec += 1;
+        deadline->tv_nsec -= 1000000000L;
+    }
+}
+
+static void meeting_output_callback(
+    void *user_data,
+    AudioQueueRef __unused queue,
+    AudioQueueBufferRef buffer
+) {
+    YCMeetingOutput *output = (YCMeetingOutput *)user_data;
+    if (!output || !buffer) {
+        return;
+    }
+    pthread_mutex_lock(&output->mutex);
+    for (int i = 0; i < YC_OUT_NUM_BUFFERS; ++i) {
+        if (output->buffers[i] == buffer) {
+            if (!output->buffer_free[i]) {
+                output->buffer_free[i] = true;
+                if (output->in_flight > 0) {
+                    output->in_flight -= 1;
+                }
+            }
+            break;
+        }
+    }
+    pthread_cond_broadcast(&output->cond);
+    pthread_mutex_unlock(&output->mutex);
+}
+
+void *yc_meeting_output_open(char *err_buf, size_t err_cap) {
+    YCMeetingOutput *output = (YCMeetingOutput *)calloc(1, sizeof(YCMeetingOutput));
+    if (!output) {
+        write_err(err_buf, err_cap, "Out of memory allocating private meeting audio output");
+        return NULL;
+    }
+    if (pthread_mutex_init(&output->api_mutex, NULL) != 0) {
+        free(output);
+        write_err(err_buf, err_cap, "Unable to initialize private audio API mutex");
+        return NULL;
+    }
+    if (pthread_mutex_init(&output->mutex, NULL) != 0) {
+        pthread_mutex_destroy(&output->api_mutex);
+        free(output);
+        write_err(err_buf, err_cap, "Unable to initialize private audio state mutex");
+        return NULL;
+    }
+    if (pthread_cond_init(&output->cond, NULL) != 0) {
+        pthread_mutex_destroy(&output->mutex);
+        pthread_mutex_destroy(&output->api_mutex);
+        free(output);
+        write_err(err_buf, err_cap, "Unable to initialize private audio condition variable");
+        return NULL;
+    }
+
+    AudioStreamBasicDescription format = {0};
+    format.mSampleRate = (Float64)YC_OUT_SAMPLE_RATE;
+    format.mFormatID = kAudioFormatLinearPCM;
+    format.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+    format.mBytesPerPacket = sizeof(int16_t);
+    format.mFramesPerPacket = 1;
+    format.mBytesPerFrame = sizeof(int16_t);
+    format.mChannelsPerFrame = 1;
+    format.mBitsPerChannel = 16;
+
+    OSStatus status = AudioQueueNewOutput(
+        &format,
+        meeting_output_callback,
+        output,
+        NULL,
+        NULL,
+        0,
+        &output->queue
+    );
+    if (status != noErr || output->queue == NULL) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "Unable to open private meeting audio output (OSStatus %d)", (int)status);
+        write_err(err_buf, err_cap, msg);
+        pthread_cond_destroy(&output->cond);
+        pthread_mutex_destroy(&output->mutex);
+        pthread_mutex_destroy(&output->api_mutex);
+        free(output);
+        return NULL;
+    }
+
+    for (int i = 0; i < YC_OUT_NUM_BUFFERS; ++i) {
+        status = AudioQueueAllocateBuffer(output->queue, YC_OUT_BUF_BYTES, &output->buffers[i]);
+        if (status != noErr || output->buffers[i] == NULL) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "Unable to allocate private audio output buffer (OSStatus %d)", (int)status);
+            write_err(err_buf, err_cap, msg);
+            AudioQueueDispose(output->queue, true);
+            pthread_cond_destroy(&output->cond);
+            pthread_mutex_destroy(&output->mutex);
+            pthread_mutex_destroy(&output->api_mutex);
+            free(output);
+            return NULL;
+        }
+        output->buffer_free[i] = true;
+    }
+    return output;
+}
+
+int yc_meeting_output_write(
+    void *handle,
+    const int16_t *samples,
+    size_t count,
+    char *err_buf,
+    size_t err_cap
+) {
+    YCMeetingOutput *output = (YCMeetingOutput *)handle;
+    if (!output || !samples || count == 0 || count > YC_OUT_BUF_SAMPLES) {
+        write_err(err_buf, err_cap, "Invalid private audio output buffer");
+        return 2;
+    }
+    int slot = -1;
+    pthread_mutex_lock(&output->mutex);
+    for (int i = 0; i < YC_OUT_NUM_BUFFERS; ++i) {
+        if (output->buffer_free[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0 && !output->cancelled && !output->failed) {
+        struct timespec deadline;
+        meeting_output_wait_timeout(&deadline);
+        (void)pthread_cond_timedwait(&output->cond, &output->mutex, &deadline);
+        for (int i = 0; i < YC_OUT_NUM_BUFFERS; ++i) {
+            if (output->buffer_free[i]) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (output->cancelled) {
+        pthread_mutex_unlock(&output->mutex);
+        return 1;
+    }
+    if (output->failed) {
+        pthread_mutex_unlock(&output->mutex);
+        write_err(err_buf, err_cap, "Private meeting audio output stopped after a device error");
+        return 2;
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&output->mutex);
+        return 3;
+    }
+    output->buffer_free[slot] = false;
+    output->in_flight += 1;
+    AudioQueueBufferRef buffer = output->buffers[slot];
+    pthread_mutex_unlock(&output->mutex);
+
+    size_t byte_count = count * sizeof(int16_t);
+    memcpy(buffer->mAudioData, samples, byte_count);
+    buffer->mAudioDataByteSize = (UInt32)byte_count;
+
+    pthread_mutex_lock(&output->api_mutex);
+    pthread_mutex_lock(&output->mutex);
+    bool cancelled = output->cancelled;
+    bool failed = output->failed;
+    if (cancelled || failed) {
+        output->buffer_free[slot] = true;
+        if (output->in_flight > 0) {
+            output->in_flight -= 1;
+        }
+        pthread_cond_broadcast(&output->cond);
+        pthread_mutex_unlock(&output->mutex);
+        pthread_mutex_unlock(&output->api_mutex);
+        if (!cancelled) {
+            write_err(err_buf, err_cap, "Private meeting audio output stopped after a device error");
+        }
+        return cancelled ? 1 : 2;
+    }
+    bool need_start = !output->started;
+    pthread_mutex_unlock(&output->mutex);
+
+    OSStatus status = AudioQueueEnqueueBuffer(output->queue, buffer, 0, NULL);
+    if (status == noErr && need_start) {
+        status = AudioQueueStart(output->queue, NULL);
+        if (status == noErr) {
+            pthread_mutex_lock(&output->mutex);
+            output->started = true;
+            pthread_mutex_unlock(&output->mutex);
+        }
+    }
+    if (status != noErr) {
+        pthread_mutex_lock(&output->mutex);
+        output->buffer_free[slot] = true;
+        if (output->in_flight > 0) {
+            output->in_flight -= 1;
+        }
+        output->failed = true;
+        pthread_cond_broadcast(&output->cond);
+        pthread_mutex_unlock(&output->mutex);
+        pthread_mutex_unlock(&output->api_mutex);
+        char msg[192];
+        snprintf(msg, sizeof(msg), "Private meeting audio output failed (OSStatus %d)", (int)status);
+        write_err(err_buf, err_cap, msg);
+        return 2;
+    }
+    pthread_mutex_unlock(&output->api_mutex);
+    return 0;
+}
+
+int yc_meeting_output_finish(void *handle, char *err_buf, size_t err_cap) {
+    YCMeetingOutput *output = (YCMeetingOutput *)handle;
+    if (!output) {
+        return 0;
+    }
+    pthread_mutex_lock(&output->mutex);
+    if (output->in_flight > 0 && !output->cancelled && !output->failed) {
+        struct timespec deadline;
+        meeting_output_wait_timeout(&deadline);
+        (void)pthread_cond_timedwait(&output->cond, &output->mutex, &deadline);
+    }
+    if (output->cancelled) {
+        pthread_mutex_unlock(&output->mutex);
+        return 1;
+    }
+    if (output->failed) {
+        pthread_mutex_unlock(&output->mutex);
+        write_err(err_buf, err_cap, "Private meeting audio output stopped after a device error");
+        return 2;
+    }
+    bool drained = output->in_flight == 0;
+    pthread_mutex_unlock(&output->mutex);
+    return drained ? 0 : 3;
+}
+
+void yc_meeting_output_cancel(void *handle) {
+    YCMeetingOutput *output = (YCMeetingOutput *)handle;
+    if (!output) {
+        return;
+    }
+    pthread_mutex_lock(&output->mutex);
+    output->cancelled = true;
+    pthread_cond_broadcast(&output->cond);
+    pthread_mutex_unlock(&output->mutex);
+
+    pthread_mutex_lock(&output->api_mutex);
+    if (output->queue != NULL) {
+        AudioQueueStop(output->queue, true);
+        AudioQueueReset(output->queue);
+    }
+    pthread_mutex_unlock(&output->api_mutex);
+}
+
+void yc_meeting_output_close(void *handle) {
+    YCMeetingOutput *output = (YCMeetingOutput *)handle;
+    if (!output) {
+        return;
+    }
+    pthread_mutex_lock(&output->mutex);
+    output->cancelled = true;
+    pthread_cond_broadcast(&output->cond);
+    pthread_mutex_unlock(&output->mutex);
+
+    if (output->queue != NULL) {
+        AudioQueueStop(output->queue, true);
+        AudioQueueDispose(output->queue, true);
+        output->queue = NULL;
+    }
+    pthread_cond_destroy(&output->cond);
+    pthread_mutex_destroy(&output->mutex);
+    pthread_mutex_destroy(&output->api_mutex);
+    free(output);
 }

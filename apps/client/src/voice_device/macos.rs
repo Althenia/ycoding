@@ -39,6 +39,8 @@ unsafe extern "C" {
     fn yc_voice_open_live(issue: *mut i32) -> *mut c_void;
     fn yc_voice_open_output() -> *mut c_void;
     fn yc_voice_running(handle: *mut c_void) -> bool;
+    fn yc_voice_route_changed(handle: *mut c_void) -> bool;
+    fn yc_voice_retire(handle: *mut c_void);
     fn yc_voice_mute(handle: *mut c_void, muted: bool);
     fn yc_voice_read(handle: *mut c_void, samples: *mut i16) -> bool;
     fn yc_voice_played(handle: *mut c_void) -> u64;
@@ -128,6 +130,21 @@ impl Drop for Audio {
 }
 
 impl Device for Audio {
+    fn route_changed(&self) -> bool {
+        unsafe { yc_voice_route_changed(self.0.as_ptr()) }
+    }
+
+    fn recover_route(&mut self, muted: bool) -> Result<(), String> {
+        unsafe { yc_voice_retire(self.0.as_ptr()) };
+        if !microphone_granted() {
+            return Err(MICROPHONE_REQUIRED.into());
+        }
+        let mut next = Self::open()?;
+        next.mute(muted);
+        *self = next;
+        Ok(())
+    }
+
     fn mute(&mut self, muted: bool) {
         unsafe { yc_voice_mute(self.0.as_ptr(), muted) };
     }

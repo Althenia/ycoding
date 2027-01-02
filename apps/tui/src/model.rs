@@ -757,6 +757,9 @@ fn context_window(model: &Value, profile: Option<&str>) -> String {
         None => None,
     };
     let Some(limit) = limit else {
+        if model["providerID"] == "grok" && model["id"] == "grok-4.7" {
+            return "500K catalog · limit unknown".into();
+        }
         return "Context window not provided".into();
     };
     for (unit, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
@@ -948,7 +951,7 @@ pub(crate) async fn catalog_reads(
     for model in &mut models {
         if model["providerID"] == "grok"
             && let Some(id) = field(model, "id")
-            && field(model, "name").is_none_or(|name| name.is_empty() || name == id)
+            && field(model, "name").is_none_or(|name| crate::chrome::grok_name_is_stale(name, id))
         {
             model["name"] = Value::String(ycoding_schema::model::grok_display_name(id));
         }
@@ -1047,27 +1050,33 @@ fn catalog_rows(
     let mut catalog = families
         .iter()
         .map(|(&(provider, id), &(_, model))| {
-            (
-                provider,
-                id,
-                display_name(model, models).unwrap_or(id),
-                model,
-            )
+            let raw_name = display_name(model, models).unwrap_or(id);
+            let name = if provider == "grok" && crate::chrome::grok_name_is_stale(raw_name, id) {
+                std::borrow::Cow::Owned(ycoding_schema::model::grok_display_name(id))
+            } else {
+                std::borrow::Cow::Borrowed(raw_name)
+            };
+            (provider, id, name, model)
         })
         .collect::<Vec<_>>();
     let mut names = std::collections::HashMap::new();
-    for &(provider, _, name, _) in &catalog {
-        *names.entry((provider, name)).or_insert(0) += 1;
+    for (provider, _, name, _) in &catalog {
+        *names
+            .entry(((*provider).to_owned(), name.as_ref().to_owned()))
+            .or_insert(0) += 1;
     }
-    let model_title = |provider, id, name: &str| {
-        if names.get(&(provider, name)).is_some_and(|count| *count > 1) {
+    let model_title = |provider: &str, id: &str, name: &str| {
+        if names
+            .get(&(provider.to_owned(), name.to_owned()))
+            .is_some_and(|count| *count > 1)
+        {
             format!("{name} · {id}")
         } else {
             name.to_owned()
         }
     };
     catalog.sort_by(
-        |&(a_provider, a_id, a_name, a), &(b_provider, b_id, b_name, b)| {
+        |(a_provider, a_id, a_name, a), (b_provider, b_id, b_name, b)| {
             let released = |model: &Value| {
                 model["time"]["released"]
                     .as_f64()
@@ -1078,7 +1087,7 @@ fn catalog_rows(
                 .cmp(&provider_name(providers, b_provider))
                 .then_with(|| a_provider.cmp(b_provider))
                 .then_with(|| released(b).total_cmp(&released(a)))
-                .then_with(|| a_name.cmp(b_name))
+                .then_with(|| a_name.as_ref().cmp(b_name.as_ref()))
                 .then_with(|| a_id.cmp(b_id))
         },
     );
@@ -1102,7 +1111,14 @@ fn catalog_rows(
                     continue;
                 }
                 let model = families[&(provider, id)].1;
-                let title = model_title(provider, id, display_name(model, models).unwrap_or(id));
+                let raw_name = display_name(model, models).unwrap_or(id);
+                let normalized =
+                    if provider == "grok" && crate::chrome::grok_name_is_stale(raw_name, id) {
+                        std::borrow::Cow::Owned(ycoding_schema::model::grok_display_name(id))
+                    } else {
+                        std::borrow::Cow::Borrowed(raw_name)
+                    };
+                let title = model_title(provider, id, &normalized);
                 let display = provider_name(providers, provider);
                 let mut row = if category == "Favorites" && provider != "grok" {
                     OptionRow::new(format!("{display}/{title}"), Pick::Model(model.clone()))
@@ -1122,7 +1138,7 @@ fn catalog_rows(
             continue;
         }
         let name = provider_name(providers, provider);
-        let title = model_title(provider, id, model_name);
+        let title = model_title(provider, id, &model_name);
         let mut row = OptionRow::new(
             if searching || provider == "grok" {
                 title.clone()
@@ -2077,6 +2093,11 @@ mod tests {
             record["name"].as_str()
         );
         assert_eq!(selection["id"], "grok-4.7");
+        assert_eq!(
+            context_window(&selection, None),
+            "500K catalog · limit unknown"
+        );
+        assert!(selection.get("limit").is_none());
     }
 
     #[test]
@@ -2102,6 +2123,29 @@ mod tests {
                 levels
             );
         }
+    }
+
+    #[test]
+    fn grok_catalog_rows_refresh_stale_names_and_preserve_aliases() {
+        let stale_models = [
+            json!({"providerID":"grok","id":"grok-4.7","name":"Grok/grok-4.7","enabled":true}),
+            json!({"providerID":"grok","id":"grok-4.20","name":"grok/grok-4.20","enabled":true}),
+            json!({"providerID":"grok","id":"grok-build-0.1","name":"grok-build-0.1","enabled":true}),
+            json!({"providerID":"grok","id":"grok-4.6","name":"Team Grok","enabled":true}),
+        ];
+        let rows = options(&stale_models, &Stage::List, "", None, &[]);
+        let title_for = |id: &str| {
+            rows.iter()
+                .find(|row| matches!(&row.pick, Pick::Model(m) if m["id"] == id))
+                .map(|row| (row.title.as_str(), row.description.as_deref()))
+        };
+        assert_eq!(title_for("grok-4.7"), Some(("Grok 4.7", Some("Grok"))));
+        assert_eq!(title_for("grok-4.20"), Some(("Grok 4.20", Some("Grok"))));
+        assert_eq!(
+            title_for("grok-build-0.1"),
+            Some(("Grok Build 0.1", Some("Grok")))
+        );
+        assert_eq!(title_for("grok-4.6"), Some(("Team Grok", Some("Grok"))));
     }
 
     #[test]

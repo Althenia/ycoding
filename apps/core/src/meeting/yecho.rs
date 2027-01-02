@@ -4,12 +4,13 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use playback::{PlaybackStats, PrivateAudioSink, SystemVoice};
+pub use playback::{PlaybackStats, PrivateAudioSink, SystemVoice, default_private_audio_sink};
 pub use policy::{
     Audience, ConsentGrant, ConsentScope, ParticipationMode, RouteRequest, ScopeGrant, SurfaceMode,
     ValidatedRoute, allows_auto_rejoin, validate_route, wrap_untrusted_room_text,
 };
 pub use state::{CallRecord, PersistedState, StoredOutcome, StoredSegment};
+pub use yecho_sdk::Error;
 
 use crate::meeting::store::{MeetingDatabase, now as now_rfc3339, to_store};
 use crate::meeting::transcription::live_key;
@@ -24,15 +25,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use ycoding_store::meeting as records;
 use yecho_sdk::{
-    Cancellation, Capabilities, Credentials, Ending, Engine, Error, EventKind, Host, OUTPUT_HZ,
-    Options, Outcome, PrivateAudio, RecapConsent, Result, RoomClaim, Secret, Segment, Snapshot,
-    State, Target, discord, meet, now_ms,
+    Cancellation, Capabilities, Credentials, Ending, Engine, EventKind, Host, OUTPUT_HZ, Options,
+    Outcome, PrivateAudio, RecapConsent, Result, RoomClaim, Secret, Segment, Snapshot, State,
+    Target, discord, meet, now_ms,
 };
 
 const ATTENDEE_TOKEN_FILE_NAME: &str = "attendee.token";
 const EVENT_BATCH_LIMIT: usize = 128;
 const MAX_SYSTEM_VOICE_SAMPLES: usize = OUTPUT_HZ as usize * 120;
 const DISCORD_NODE: &str = if cfg!(windows) { "node.exe" } else { "node" };
+pub const INITIAL_MEDIA_OWNER: &str = "host";
 
 #[derive(Clone)]
 pub struct CallBinding {
@@ -154,6 +156,44 @@ impl Default for MediaState {
     }
 }
 
+impl MediaState {
+    fn with_initial(
+        audio_sink: Option<Arc<dyn PrivateAudioSink>>,
+        system_voice: Option<Arc<dyn SystemVoice>>,
+    ) -> Self {
+        let has_media = audio_sink.is_some() || system_voice.is_some();
+        Self {
+            next_token: u64::from(has_media),
+            token: u64::from(has_media),
+            owner: has_media.then(|| INITIAL_MEDIA_OWNER.to_owned()),
+            audio_sink,
+            system_voice,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn clear_matching(
+        &mut self,
+        token: u64,
+        expected_owner: Option<&str>,
+    ) -> (bool, Option<Arc<dyn PrivateAudioSink>>) {
+        if token == 0 || self.token != token {
+            return (false, None);
+        }
+        if let Some(expected) = expected_owner
+            && self.owner.as_deref() != Some(expected)
+        {
+            return (false, None);
+        }
+        self.cancelled.store(true, Ordering::Release);
+        self.owner = None;
+        self.system_voice = None;
+        self.token = 0;
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        (true, self.audio_sink.take())
+    }
+}
+
 struct RouteConfigState {
     meet_configured: bool,
     discord_configured: bool,
@@ -164,12 +204,39 @@ struct RouteConfigState {
 
 pub struct MediaLease {
     host: Weak<Inner>,
+    owner: String,
     token: u64,
     cancelled: Arc<AtomicBool>,
     released: bool,
 }
 
 impl MediaLease {
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn token(&self) -> u64 {
+        self.token
+    }
+
+    pub fn is_active(&self) -> bool {
+        if self.released || self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(inner) = self.host.upgrade() else {
+            return false;
+        };
+        let media = lock(&inner.media);
+        !inner.shutdown.load(Ordering::Acquire)
+            && !media.cancelled.load(Ordering::Acquire)
+            && media.token == self.token
+            && media.owner.as_deref() == Some(self.owner.as_str())
+    }
+
+    fn same_host(&self, host: &YechoHost) -> bool {
+        std::ptr::eq(self.host.as_ptr(), Arc::as_ptr(&host.inner))
+    }
+
     pub fn release(mut self) {
         self.release_in_place();
     }
@@ -183,17 +250,7 @@ impl MediaLease {
         let Some(inner) = self.host.upgrade() else {
             return;
         };
-        let sink = {
-            let mut media = lock(&inner.media);
-            if media.token != self.token {
-                return;
-            }
-            media.owner = None;
-            media.system_voice = None;
-            media.token = 0;
-            media.cancelled = Arc::new(AtomicBool::new(false));
-            media.audio_sink.take()
-        };
+        let (_, sink) = lock(&inner.media).clear_matching(self.token, Some(self.owner.as_str()));
         if let Some(sink) = sink {
             sink.cancel();
         }
@@ -203,6 +260,150 @@ impl MediaLease {
 impl Drop for MediaLease {
     fn drop(&mut self) {
         self.release_in_place();
+    }
+}
+
+#[derive(Default)]
+pub struct PrivateMediaSlot {
+    lease: Mutex<Option<MediaLease>>,
+}
+
+impl PrivateMediaSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn activate_if_current(
+        &self,
+        host: &YechoHost,
+        owner: &str,
+        audio_sink: Option<Arc<dyn PrivateAudioSink>>,
+        system_voice: Option<Arc<dyn SystemVoice>>,
+        is_current: impl Fn() -> bool,
+    ) -> Result<u64> {
+        {
+            let slot = lock(&self.lease);
+            if !is_current() {
+                return Err(Error::new(
+                    "shutdown",
+                    "Meeting voice service is not active for private media binding.",
+                ));
+            }
+            if slot
+                .as_ref()
+                .is_some_and(|current| !current.same_host(host) && current.is_active())
+            {
+                return Err(Error::new(
+                    "media_host_mismatch",
+                    "Release the existing private media binding before switching hosts.",
+                ));
+            }
+        }
+        let lease = host.register_private_media(owner, audio_sink, system_voice)?;
+        let token = lease.token();
+        let (result, to_release) = {
+            let mut slot = lock(&self.lease);
+            if !is_current() {
+                (
+                    Err(Error::new(
+                        "shutdown",
+                        "Meeting voice service stopped before private media binding completed.",
+                    )),
+                    Some(lease),
+                )
+            } else if slot
+                .as_ref()
+                .is_some_and(|current| !current.same_host(host) && current.is_active())
+            {
+                (
+                    Err(Error::new(
+                        "media_host_mismatch",
+                        "Release the existing private media binding before switching hosts.",
+                    )),
+                    Some(lease),
+                )
+            } else if slot
+                .as_ref()
+                .is_some_and(|current| current.same_host(host) && current.token() >= token)
+            {
+                (
+                    Err(Error::new(
+                        "media_superseded",
+                        "A newer private media binding replaced this activation.",
+                    )),
+                    Some(lease),
+                )
+            } else {
+                (Ok(token), slot.replace(lease))
+            }
+        };
+        if let Some(stale) = to_release {
+            stale.release();
+        }
+        result
+    }
+
+    pub fn disconnect(&self, owner: &str, token: u64) -> bool {
+        let Some(owner) = valid_media_owner(owner) else {
+            return false;
+        };
+        if token == 0 {
+            return false;
+        }
+        let removed = {
+            let mut slot = lock(&self.lease);
+            if slot
+                .as_ref()
+                .is_some_and(|lease| lease.owner() == owner && lease.token() == token)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        match removed {
+            Some(lease) => {
+                lease.release();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn disconnect_owner(&self, owner: &str) -> bool {
+        let Some(owner) = valid_media_owner(owner) else {
+            return false;
+        };
+        let removed = {
+            let mut slot = lock(&self.lease);
+            if slot.as_ref().is_some_and(|lease| lease.owner() == owner) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        match removed {
+            Some(lease) => {
+                lease.release();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn release_with(&self, clear_owner_state: impl FnOnce()) -> bool {
+        let removed = {
+            let mut slot = lock(&self.lease);
+            clear_owner_state();
+            slot.take()
+        };
+        match removed {
+            Some(lease) => {
+                lease.release();
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -240,6 +441,12 @@ fn opaque_credential_error() -> Error {
 
 fn valid_secret_value(raw: &str) -> bool {
     (1..=4096).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn valid_media_owner(owner: &str) -> Option<&str> {
+    let owner = owner.trim();
+    (!owner.is_empty() && owner.len() <= 128 && !owner.chars().any(char::is_control))
+        .then_some(owner)
 }
 
 impl Inner {
@@ -547,6 +754,9 @@ impl Host for Inner {
         }
         let pcm = synth.synthesize(voice, text, cancel)?;
         cancel.check()?;
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(Error::new("shutdown", "The voice engine has shut down."));
+        }
         if lease_cancelled.load(Ordering::Acquire) {
             return Err(Error::new(
                 "host_unavailable",
@@ -835,11 +1045,7 @@ impl YechoHost {
             directory,
             database,
             credentials,
-            media: Mutex::new(MediaState {
-                audio_sink,
-                system_voice,
-                ..MediaState::default()
-            }),
+            media: Mutex::new(MediaState::with_initial(audio_sink, system_voice)),
             route_config: Mutex::new(RouteConfigState {
                 meet_configured,
                 discord_configured,
@@ -891,13 +1097,12 @@ impl YechoHost {
         if self.inner.shutdown.load(Ordering::Acquire) {
             return Err(Error::new("shutdown", "The voice engine has shut down."));
         }
-        let owner = owner.trim();
-        if owner.is_empty() || owner.len() > 128 || owner.chars().any(char::is_control) {
-            return Err(Error::new(
+        let owner = valid_media_owner(owner).ok_or_else(|| {
+            Error::new(
                 "media_owner",
                 "Select a valid client owner identifier before registering private audio.",
-            ));
-        }
+            )
+        })?;
         if audio_sink.is_none() && system_voice.is_none() {
             return Err(Error::new(
                 "media_empty",
@@ -917,15 +1122,16 @@ impl YechoHost {
                     "Another client already owns private Meeting audio output.",
                 ));
             }
+            let token = media.next_token.checked_add(1).ok_or_else(|| {
+                Error::new(
+                    "media_exhausted",
+                    "Private Meeting audio lease space is exhausted.",
+                )
+            })?;
             media.cancelled.store(true, Ordering::Release);
-            let previous_sink = media.audio_sink.take().filter(|prev| {
-                audio_sink
-                    .as_ref()
-                    .is_none_or(|next| !Arc::ptr_eq(prev, next))
-            });
-            media.next_token = media.next_token.wrapping_add(1).max(1);
-            let token = media.next_token;
+            let previous_sink = media.audio_sink.take();
             let cancelled = Arc::new(AtomicBool::new(false));
+            media.next_token = token;
             media.token = token;
             media.owner = Some(owner.to_owned());
             media.audio_sink = audio_sink;
@@ -938,10 +1144,25 @@ impl YechoHost {
         }
         Ok(MediaLease {
             host: Arc::downgrade(&self.inner),
+            owner: owner.to_owned(),
             token,
             cancelled,
             released: false,
         })
+    }
+
+    pub fn release_private_media(&self, owner: &str, token: u64) -> bool {
+        let Some(owner) = valid_media_owner(owner) else {
+            return false;
+        };
+        if token == 0 {
+            return false;
+        }
+        let (released, sink) = lock(&self.inner.media).clear_matching(token, Some(owner));
+        if let Some(sink) = sink {
+            sink.cancel();
+        }
+        released
     }
 
     pub fn has_active_call(&self) -> bool {

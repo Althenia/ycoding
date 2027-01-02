@@ -423,7 +423,7 @@ pub(super) fn usable(size: (usize, usize)) -> bool {
 }
 
 fn model_name(model: &serde_json::Value) -> Option<String> {
-    let mut text = format!("{}/{}", field(model, "providerID")?, field(model, "id")?);
+    let mut text = crate::chrome::model_id_label(field(model, "providerID")?, field(model, "id")?);
     for key in ["profile", "variant"] {
         if let Some(name) = field(model, key).filter(|s| label(s)) {
             text.push_str(" · ");

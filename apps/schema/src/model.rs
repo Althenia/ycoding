@@ -28,7 +28,17 @@ pub type Id = LosslessString;
 pub type VariantId = LosslessString;
 pub type Family = LosslessString;
 
+pub fn grok_name_is_stale(name: &str, id: &str) -> bool {
+    name.is_empty()
+        || name == id
+        || name.strip_prefix("grok/") == Some(id)
+        || name.strip_prefix("Grok/") == Some(id)
+}
+
 pub fn grok_display_name(id: &str) -> String {
+    if id == "grok-build-0.1" {
+        return "Grok Build 0.1".to_owned();
+    }
     let Some(rest) = id.strip_prefix("grok-") else {
         return id.to_owned();
     };
@@ -41,7 +51,8 @@ pub fn grok_display_name(id: &str) -> String {
         return id.to_owned();
     }
     let mut label = format!("Grok {version}");
-    for part in suffix.split_terminator('-') {
+    let mut parts = suffix.split_terminator('-').peekable();
+    while let Some(part) = parts.next() {
         let word = match part {
             "fast" => "Fast",
             "mini" => "Mini",
@@ -49,10 +60,9 @@ pub fn grok_display_name(id: &str) -> String {
             "beta" => "Beta",
             "reasoning" => "Reasoning",
             "non" => "Non",
-            "multi" => "Multi",
-            "agent" if label.ends_with(" Multi") => {
-                label.push_str("-Agent");
-                continue;
+            "multi" if parts.peek() == Some(&"agent") => {
+                parts.next();
+                "Multi-Agent"
             }
             date if matches!(date.len(), 2 | 4 | 8) && date.bytes().all(|b| b.is_ascii_digit()) => {
                 date
@@ -425,5 +435,38 @@ impl DomainEncode for Default {
         };
         object.insert("selection".into(), self.selection.encode());
         JsonValue::Object(object)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grok_display_name;
+
+    #[test]
+    fn grok_display_name_matches_catalog_and_parity_rules() {
+        for (id, expected) in [
+            ("grok-4.7", "Grok 4.7"),
+            ("grok-4.20", "Grok 4.20"),
+            ("grok-4.20-multi-agent", "Grok 4.20 Multi-Agent"),
+            ("grok-4.20-multi-agent-0309", "Grok 4.20 Multi-Agent 0309"),
+            ("grok-4.7-0709", "Grok 4.7 0709"),
+            (
+                "grok-4.20-0309-non-reasoning",
+                "Grok 4.20 0309 Non Reasoning",
+            ),
+            ("grok-4.20-beta-20260101", "Grok 4.20 Beta 20260101"),
+            ("grok-build-0.1", "Grok Build 0.1"),
+            ("grok-4.20-multi", "grok-4.20-multi"),
+            ("grok-4.20-agent", "grok-4.20-agent"),
+            ("grok-code-fast-2", "grok-code-fast-2"),
+            ("x-ai/grok-4.7", "x-ai/grok-4.7"),
+            ("grok-4.7-", "grok-4.7-"),
+            ("grok-4..7", "grok-4..7"),
+            ("grok-4.", "grok-4."),
+            ("grok-", "grok-"),
+            ("grok-4.7--fast", "grok-4.7--fast"),
+        ] {
+            assert_eq!(grok_display_name(id), expected, "{id}");
+        }
     }
 }

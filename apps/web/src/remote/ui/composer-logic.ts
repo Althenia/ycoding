@@ -179,7 +179,8 @@ export function nextMessageModel(
 }
 
 export function autoModelLabel(models: readonly ModelOption[], using: ModelRefView | undefined): string {
-  const name = models.find((item) => item.providerID === using?.providerID && item.id === using?.id)?.name ?? using?.id
+  const option = models.find((item) => item.providerID === using?.providerID && item.id === using?.id)
+  const name = using?.providerID === "grok" ? footerModelName(using, option) : option?.name ?? using?.id
   return name === undefined ? "Auto" : `Auto · ${name}`
 }
 

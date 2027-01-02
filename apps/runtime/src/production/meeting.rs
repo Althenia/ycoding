@@ -17,6 +17,7 @@ use ycoding_core::{
         service::{MeetingService, ServiceOptions, saved_config},
         store::{CaptureMeeting, MeetingDatabase},
         transcription::create_live_provider,
+        yecho::{Error as YechoError, PrivateMediaSlot, default_private_audio_sink},
     },
     platform::{git, project_identity},
     resources::{
@@ -87,6 +88,7 @@ pub(crate) struct LocationMeeting {
     configuration: Arc<Configuration>,
     meeting: Mutex<MeetingSettings>,
     started: Mutex<Option<StartedHandles>>,
+    private_media: PrivateMediaSlot,
     history: Arc<async_lock::Mutex<()>>,
 }
 
@@ -197,6 +199,7 @@ impl Meetings {
                 configuration: target.configuration.clone(),
                 meeting: Mutex::new(target.meeting.clone()),
                 started: Mutex::new(None),
+                private_media: PrivateMediaSlot::new(),
                 history: Arc::default(),
             }),
         };
@@ -253,16 +256,6 @@ impl Meetings {
         .await
         {
             Ok(meeting) => {
-                *meeting
-                    .handle
-                    .started
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(StartedHandles {
-                    participant: meeting.participant.clone(),
-                    database: meeting.service.runtime().database().clone(),
-                    runtime: meeting.service.runtime().clone(),
-                    view_url: meeting.service.view_url(),
-                });
                 let attached = meeting.attached();
                 entries.insert(key, Entry::Started(meeting));
                 Some(attached)
@@ -278,15 +271,20 @@ impl Meetings {
         let entries = self.inner.entries.lock().await.take().unwrap_or_default();
         let mut failure = None;
         for entry in entries.into_values() {
-            let Entry::Started(meeting) = entry else {
-                continue;
-            };
-            if meeting.participant.shutdown().await.is_err() {
-                failure.get_or_insert_with(|| unavailable("Meeting participant shutdown"));
-            }
-            if let Err(error) = meeting.service.shutdown().await {
-                tracing::error!(%error, "Meeting runtime shutdown failed");
-                failure.get_or_insert_with(|| unavailable("Meeting runtime shutdown"));
+            match entry {
+                Entry::Pending(pending) => {
+                    pending.handle.clear_started();
+                }
+                Entry::Started(meeting) => {
+                    meeting.handle.clear_started();
+                    if meeting.participant.shutdown().await.is_err() {
+                        failure.get_or_insert_with(|| unavailable("Meeting participant shutdown"));
+                    }
+                    if let Err(error) = meeting.service.shutdown().await {
+                        tracing::error!(%error, "Meeting runtime shutdown failed");
+                        failure.get_or_insert_with(|| unavailable("Meeting runtime shutdown"));
+                    }
+                }
             }
         }
         failure.map_or(Ok(()), Err)
@@ -304,7 +302,68 @@ impl Meeting {
     }
 }
 
+pub(crate) fn local_media_owner(connection_id: &str) -> Option<String> {
+    let trimmed = connection_id.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let candidate = format!("local:{trimmed}");
+    if candidate.len() <= 128 {
+        Some(candidate)
+    } else {
+        let digest = ycoding_core::session::prompt_cache::sha256(trimmed);
+        Some(format!("local-sha:{}", &digest[..32]))
+    }
+}
+
 impl LocationMeeting {
+    pub(crate) fn activate_private_media(&self, owner: &str) -> Result<Option<u64>, YechoError> {
+        let Some(sink) = default_private_audio_sink() else {
+            return Ok(None);
+        };
+        let host = self
+            .started
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(|started| started.runtime.yecho().cloned())
+            .ok_or_else(|| {
+                YechoError::new(
+                    "shutdown",
+                    "Meeting voice service is not active for private media binding.",
+                )
+            })?;
+        let token =
+            self.private_media
+                .activate_if_current(&host, owner, Some(sink), None, || {
+                    self.started
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .as_ref()
+                        .and_then(|started| started.runtime.yecho())
+                        .is_some_and(|current| Arc::ptr_eq(current, &host))
+                })?;
+        Ok(Some(token))
+    }
+
+    pub(crate) fn release_private_media(&self, owner: &str, token: u64) -> bool {
+        self.private_media.disconnect(owner, token)
+    }
+
+    pub(crate) fn release_private_media_owner(&self, owner: &str) -> bool {
+        self.private_media.disconnect_owner(owner)
+    }
+
+    fn clear_started(&self) {
+        self.private_media.release_with(|| {
+            let _ = self
+                .started
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+        });
+    }
+
     pub fn coordinator(&self) -> Option<Arc<Coordinator>> {
         self.started
             .lock()
@@ -467,15 +526,6 @@ impl LocationMeeting {
         )
         .await?;
         let participant = meeting.participant.clone();
-        *self
-            .started
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(StartedHandles {
-            participant: participant.clone(),
-            database: meeting.service.runtime().database().clone(),
-            runtime: meeting.service.runtime().clone(),
-            view_url: meeting.service.view_url(),
-        });
         entries.insert(self.key.clone(), Entry::Started(meeting));
         Ok(participant)
     }

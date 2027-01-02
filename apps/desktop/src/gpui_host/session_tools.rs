@@ -2310,9 +2310,9 @@ impl Desktop {
             None if policy.is_some() => ("NO GOAL", "Set a goal for this Session".to_owned()),
             None => ("GOAL", "Goal not read yet".to_owned()),
         };
-        let can_update = update.clone().is_some_and(&allowed);
-        let can_complete = complete.clone().is_some_and(&allowed);
-        let can_clear = clear.clone().is_some_and(&allowed);
+        let can_update = update.clone().is_some_and(allowed);
+        let can_complete = complete.clone().is_some_and(allowed);
+        let can_clear = clear.clone().is_some_and(allowed);
         let completes = self.current_companion_completes_goal();
         column()
             .gap(px(14.))

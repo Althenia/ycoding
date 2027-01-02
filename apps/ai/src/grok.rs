@@ -58,16 +58,26 @@ impl Config {
 }
 
 pub fn model(id: impl Into<LosslessString>, config: Config) -> Model {
+    let mut route = responses_route(config.websocket);
+    if let Some(url) = config.base_url {
+        route.endpoint.base_url = url;
+    }
+    route.auth = Auth::bearer(config.credential);
+    let mut model = route.model(id);
+    model.defaults = config.defaults;
+    model
+}
+
+fn responses_route(websocket: bool) -> Route {
     let mut route = Route::openai_responses();
-    route.id = if config.websocket {
+    route.id = if websocket {
         WEBSOCKET_ROUTE_ID
     } else {
         ROUTE_ID
     }
     .into();
-    route.endpoint.base_url = config.base_url.unwrap_or_else(|| BASE_URL.into());
+    route.endpoint.base_url = BASE_URL.into();
     route.protocol = Arc::new(GrokResponses);
-    route.auth = Auth::bearer(config.credential);
     route.defaults.provider_options = Some(json::object([(
         "openai",
         json::object([
@@ -75,14 +85,53 @@ pub fn model(id: impl Into<LosslessString>, config: Config) -> Model {
             ("include", JsonValue::Array(vec![s(ENCRYPTED_REASONING)])),
         ]),
     )]));
-    if config.websocket {
+    if websocket {
         let mut transport = JsonTransport::new(openai_responses::websocket_message);
         transport.http_fallback = true;
         route.transport = Transport::WebSocket(Arc::new(transport));
     }
-    let mut model = route.model(id);
-    model.defaults = config.defaults;
-    model
+    route
+}
+
+#[test]
+fn grok_production_request_serializes_before_authorization_or_dispatch() {
+    for websocket in [false, true] {
+        let route = responses_route(websocket);
+        let mut request = Request::new(route.model("grok-4.7"));
+        request.generation.max_tokens = Some(1024.0);
+        request.provider_options =
+            Some(ycoding_schema::parse_json(r#"{"openai":{"reasoningEffort":"medium"}}"#).unwrap());
+        let prepared = route.prepare(&request).unwrap();
+        assert_eq!(prepared.url.as_str(), "https://api.x.ai/v1/responses");
+        assert!(!prepared.headers.contains_key("authorization"));
+        let wire = if websocket {
+            openai_responses::websocket_message(&prepared.wire_body).unwrap()
+        } else {
+            ycoding_schema::parse_json(&prepared.encoded_body).unwrap()
+        };
+        let body: serde_json::Value = serde_json::from_str(&stringify_json(&wire)).unwrap();
+        assert_eq!(body["model"], "grok-4.7");
+        assert_eq!(body["max_output_tokens"], 1024);
+        assert_eq!(body["reasoning"]["effort"], "medium");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["include"][0], ENCRYPTED_REASONING);
+        assert!(body.get("previous_response_id").is_none());
+        if websocket {
+            assert_eq!(body["type"], "response.create");
+            assert!(body.get("stream").is_none());
+        } else {
+            assert_eq!(body["stream"], true);
+        }
+        for overlay in [
+            r#"{"include":[]}"#,
+            r#"{"store":true}"#,
+            r#"{"context_management":[]}"#,
+            r#"{"max_output_tokens":2048}"#,
+        ] {
+            request.http.body = Some(ycoding_schema::parse_json(overlay).unwrap());
+            assert!(route.prepare(&request).is_err(), "{overlay}");
+        }
+    }
 }
 
 struct GrokResponses;
@@ -120,8 +169,18 @@ impl Protocol for GrokResponses {
         json::set(&mut body, "include", JsonValue::Array(include));
         Ok(body)
     }
-    fn wire_body(&self, _request: &Request, body: JsonValue) -> Result<JsonValue, Error> {
+    fn wire_body(&self, request: &Request, body: JsonValue) -> Result<JsonValue, Error> {
+        if request.http.body.is_some() && self.lower(request)? != body {
+            return Err(Error::invalid("Grok Responses fields cannot be overridden"));
+        }
         if get(&body, "store") != Some(&JsonValue::Bool(false))
+            || !get(&body, "include")
+                .and_then(json::array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|value| json::text(value) == Some(ENCRYPTED_REASONING))
+                })
             || get(&body, "previous_response_id").is_some()
         {
             return Err(Error::invalid("Grok requires stateless Responses"));
@@ -131,6 +190,8 @@ impl Protocol for GrokResponses {
     fn parser(&self, request: &Request) -> Box<dyn StreamParser> {
         Box::new(GrokParser {
             inner: OpenAIResponses.parser(request),
+            response_id: None,
+            sequence: None,
             model: None,
             output_ids: BTreeMap::new(),
         })
@@ -146,12 +207,22 @@ impl Protocol for GrokResponses {
         for (_, header) in crate::openai_options::SCOPE_HEADERS {
             headers.remove(header);
         }
+        for header in [
+            "openai-beta",
+            "chatgpt-account-id",
+            "originator",
+            "x-api-key",
+        ] {
+            headers.remove(header);
+        }
         Ok(headers)
     }
 }
 
 struct GrokParser {
     inner: Box<dyn StreamParser>,
+    response_id: Option<LosslessString>,
+    sequence: Option<usize>,
     model: Option<JsonValue>,
     output_ids: BTreeMap<usize, LosslessString>,
 }
@@ -203,11 +274,22 @@ fn normalize_error(event: &JsonValue) -> JsonValue {
         json::set(&mut normalized, "message", s(message));
     }
     if let Some(usage) = get(event, "response").and_then(|response| get(response, "usage")) {
-        json::set(
-            &mut normalized,
-            "response",
-            json::object([("usage", usage.clone())]),
-        );
+        let usage = match usage {
+            JsonValue::Object(fields) => {
+                let mut fields = fields.clone();
+                normalize_usage(&mut fields);
+                Some(JsonValue::Object(fields))
+            }
+            JsonValue::Null => Some(JsonValue::Null),
+            _ => None,
+        };
+        if let Some(usage) = usage {
+            json::set(
+                &mut normalized,
+                "response",
+                json::object([("usage", usage)]),
+            );
+        }
     }
     normalized
 }
@@ -398,6 +480,13 @@ fn tolerant_item(item: &JsonValue) -> JsonValue {
     item
 }
 impl GrokParser {
+    fn check_item(&mut self, index: usize, id: &LosslessString) -> Result<(), Error> {
+        if id.is_empty() || self.output_ids.entry(index).or_insert_with(|| id.clone()) != id {
+            return Err(Error::output("Grok output item identity changed"));
+        }
+        Ok(())
+    }
+
     fn annotate(&self, mut events: Vec<Event>) -> Vec<Event> {
         let Some(model) = &self.model else {
             return events;
@@ -415,6 +504,30 @@ impl GrokParser {
 }
 impl StreamParser for GrokParser {
     fn push(&mut self, event: &JsonValue) -> Result<Vec<Event>, Error> {
+        if let Some(sequence) = get(event, "sequence_number") {
+            let number = crate::openai_options::safe_integer(Some(sequence))
+                .ok_or_else(|| Error::output("Invalid Grok event sequence"))?;
+            if self.sequence.is_some_and(|previous| previous >= number) {
+                return Err(Error::output("Out-of-order Grok event"));
+            }
+            self.sequence = Some(number);
+        }
+        for value in [
+            get(event, "response_id"),
+            get(event, "response").and_then(|response| get(response, "id")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Some(id) = json::string(value).filter(|id| !id.is_empty()) else {
+                return Err(Error::output("Grok response identity is invalid"));
+            };
+            if self.response_id.get_or_insert_with(|| id.clone()) != id {
+                return Err(Error::output(
+                    "Grok response identity changed during streaming",
+                ));
+            }
+        }
         if let Some(model @ JsonValue::String(_)) =
             get(event, "response").and_then(|response| get(response, "model"))
         {
@@ -423,21 +536,27 @@ impl StreamParser for GrokParser {
         let mut frame = tolerant(event);
         if let Some(index) = crate::openai_options::safe_integer(get(&frame, "output_index")) {
             let kind = get(event, "type").and_then(json::text).unwrap_or_default();
-            if kind == "response.output_item.added" {
+            if matches!(
+                kind,
+                "response.output_item.added" | "response.output_item.done"
+            ) {
                 if let Some(id) = get(&frame, "item")
                     .and_then(|item| get(item, "id"))
                     .and_then(json::string)
-                    .filter(|id| !id.is_empty())
                 {
-                    self.output_ids.insert(index, id.clone());
+                    self.check_item(index, id)?;
                 }
-            } else if (kind.starts_with("response.reasoning_")
+            } else if kind.starts_with("response.reasoning_")
                 || kind.starts_with("response.output_text.")
                 || kind.starts_with("response.refusal.")
-                || kind.starts_with("response.content_part."))
-                && let Some(id) = self.output_ids.get(&index)
+                || kind.starts_with("response.content_part.")
+                || kind.starts_with("response.function_call_arguments.")
             {
-                json::set(&mut frame, "item_id", s(id.clone()));
+                if let Some(id) = get(&frame, "item_id").and_then(json::string) {
+                    self.check_item(index, id)?;
+                } else if let Some(id) = self.output_ids.get(&index) {
+                    json::set(&mut frame, "item_id", s(id.clone()));
+                }
             }
         }
         let events = self.inner.push(&frame)?;

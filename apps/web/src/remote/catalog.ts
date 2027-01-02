@@ -25,7 +25,7 @@ export type ModelOption = {
 }
 
 export function modelDisplayName(models: readonly ModelOption[], option: ModelOption): string {
-  if (option.providerID === "grok" && option.name === option.id) return grokDisplayName(option.id)
+  if (option.providerID === "grok" && ["", option.id, "Grok/" + option.id, "grok/" + option.id].includes(option.name)) return grokDisplayName(option.id)
   const baseID = option.speed?.base
   if (baseID === undefined) return option.name
   const base = models.find((item) => item.providerID === option.providerID && item.id === baseID && !item.speed)
