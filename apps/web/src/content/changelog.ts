@@ -36,8 +36,148 @@ export const RELEASES: readonly ReleaseEntry[] = [
         text: "Desktop remembers pending deletions after a restart.",
       },
       {
+        tag: "Added",
+        text: "Connect an eligible Grok subscription by device code and choose low, medium, high or xhigh effort for Grok 4.7.",
+      },
+      {
+        tag: "Added",
+        text: "Use F2 or Ctrl+P to find screens, then F3 through F6 for Chat, Board, Timeline and Meetings.",
+      },
+      {
+        tag: "Added",
+        text: "Search commands with Ctrl+X then / without replacing your draft.",
+      },
+      {
+        tag: "Added",
+        text: "Open Team & shells to inspect commands, steer running agents and review finished agents before removing them.",
+      },
+      {
+        tag: "Added",
+        text: "Choose terminal alerts and Mac notification sounds for input, completion and failure.",
+      },
+      {
+        tag: "Added",
+        text: "Explore Desktop with Guided tour, read earlier messages with Page Up and return with Jump to live.",
+      },
+      {
+        tag: "Added",
+        text: "Search, copy and export older messages after a conversation summary.",
+      },
+      {
+        tag: "Added",
+        text: "Review feature activity, request counts and verified outcomes in Usage.",
+      },
+      {
+        tag: "Added",
+        text: "Inspect saved steps, tool calls and results directly in the terminal.",
+      },
+      {
+        tag: "Added",
+        text: "Reopen and rename meetings, ask private questions and compare Thai and English transcript passages with code.",
+      },
+      {
+        tag: "Added",
+        text: "Import YMinutes recordings and preview cited audio clips and frames.",
+      },
+      {
+        tag: "Added",
+        text: "Review acceptance criteria, draft a linked Session and compare its changes and tests with the original finding.",
+      },
+      {
+        tag: "Added",
+        text: "Use Steer current turn in GPT-Live Voice Chat or the floating microphone to correct a running task.",
+      },
+      {
+        tag: "Added",
+        text: "Open supported Mac apps in the background with Interaction.",
+      },
+      {
+        tag: "Added",
+        text: "Load an MCP skill by server and URI, and answer forms in the calling Session.",
+      },
+      {
+        tag: "Added",
+        text: "Eligible subscriptions can generate images and videos and reopen saved results.",
+      },
+      {
+        tag: "Added",
+        text: "Inspect Harness² trial evidence and revert revisions from the command line.",
+      },
+      {
         tag: "Changed",
         text: "Grok subscription sign-in now requests a device code from xAI, which decides whether to grant access.",
+      },
+      {
+        tag: "Changed",
+        text: "Antigravity ACP uses the local agy sign-in instead of separate Antigravity OAuth.",
+      },
+      {
+        tag: "Changed",
+        text: "The model.list API reports variants for each connected profile.",
+      },
+      {
+        tag: "Changed",
+        text: "The terminal warns when a Grok response is delayed.",
+      },
+      {
+        tag: "Changed",
+        text: "Remove from workspace and Archive are reversible; Delete permanently removes a Session and its descendants.",
+      },
+      {
+        tag: "Changed",
+        text: "To roll back, restore your previous programs and their matching pre-upgrade backup together.",
+      },
+      {
+        tag: "Changed",
+        text: "Never open the upgraded store with older programs.",
+      },
+      {
+        tag: "Changed",
+        text: "Escape dismisses the active overlay before interrupting work; Ctrl+X then Q quits the terminal.",
+      },
+      {
+        tag: "Changed",
+        text: "Terminal Chat uses the full pane width and shows separate counts for agents, commands and pending decisions.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop groups active Sessions and pending decisions by workspace.",
+      },
+      {
+        tag: "Changed",
+        text: "Meeting corrections preserve the original transcript and flag affected findings for review.",
+      },
+      {
+        tag: "Changed",
+        text: "Interaction stays in the background until needed and distinguishes available actions from read-only text.",
+      },
+      {
+        tag: "Changed",
+        text: "Approve all applies to matching commands in the Session family, subject to current deny rules.",
+      },
+      {
+        tag: "Changed",
+        text: "Cue & Recall explains which passages it selected or omitted.",
+      },
+      {
+        tag: "Changed",
+        text: "Harness² learning is off by default and does not promote lessons automatically.",
+      },
+      {
+        tag: "Changed",
+        text: "Optional answer checks and suggestions use the configured helper model and count toward its usage.",
+      },
+      {
+        tag: "Changed",
+        text: "YCoding negotiates MCP 2026-07-28 while retaining support for older servers.",
+      },
+      {
+        tag: "Fixed",
+        text: "Grok sign-in shows the verification link and code when xAI directs you to its accounts page.",
+      },
+      {
+        tag: "Fixed",
+        text: "Grok sign-in distinguishes connection failures, HTTP errors, incomplete replies and untrusted links.",
       },
       {
         tag: "Fixed",
@@ -54,6 +194,78 @@ export const RELEASES: readonly ReleaseEntry[] = [
       {
         tag: "Fixed",
         text: "Desktop refuses incomplete release listings instead of offering an older update.",
+      },
+      {
+        tag: "Fixed",
+        text: "Project updates preserve earlier provider messages and reasoning so later steps can reuse the same prompt prefix.",
+      },
+      {
+        tag: "Fixed",
+        text: "Grok handles numeric strings and changing reasoning item IDs without treating validation errors as malformed replies.",
+      },
+      {
+        tag: "Fixed",
+        text: "The picker keeps the highlighted provider when models refresh.",
+      },
+      {
+        tag: "Fixed",
+        text: "Queued messages, drafts, pending answers and reading positions survive reconnects more reliably.",
+      },
+      {
+        tag: "Fixed",
+        text: "Retrying a deletion after losing the reply targets only the original Session family.",
+      },
+      {
+        tag: "Fixed",
+        text: "Long previews keep final answers separate from tool output and private reasoning.",
+      },
+      {
+        tag: "Fixed",
+        text: "Undo and Copy last follow conversation order, and quoted tool calls remain text.",
+      },
+      {
+        tag: "Fixed",
+        text: "Session history searches reuse matching results and report when a reading limit stopped the search.",
+      },
+      {
+        tag: "Fixed",
+        text: "Changes includes finished subagents and excludes stopped or failed runs.",
+      },
+      {
+        tag: "Fixed",
+        text: "Missing prices and cache counts are distinguished from measured zeroes, including after retries.",
+      },
+      {
+        tag: "Fixed",
+        text: "Usage reports show loading instead of premature zeroes and find the busiest hour across the selected period.",
+      },
+      {
+        tag: "Fixed",
+        text: "Interaction stops late confirmations after cancellation and no longer mistakes every window prompt for a takeover.",
+      },
+      {
+        tag: "Fixed",
+        text: "Voice checks microphone access again and reports an unavailable speaker instead of silently switching devices.",
+      },
+      {
+        tag: "Fixed",
+        text: "A late voice correction cannot affect your next task.",
+      },
+      {
+        tag: "Fixed",
+        text: "Meeting retries preserve transcripts, and repeated handoffs reopen the linked Session instead of duplicating work.",
+      },
+      {
+        tag: "Fixed",
+        text: "Subagents no longer stop after one hour unless you set that deadline.",
+      },
+      {
+        tag: "Fixed",
+        text: "Connector calls stop before sending arguments when you revoke access.",
+      },
+      {
+        tag: "Fixed",
+        text: "Recall restores matching entries without duplicates and handles exact tags and short follow-ups.",
       },
     ],
   },

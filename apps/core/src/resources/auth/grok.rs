@@ -16,7 +16,10 @@ pub const ISSUER: &str = "https://auth.x.ai";
 const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
-const REFERRER: &str = "ycoding";
+// Port of the OpenCode xAI device method. App.useragent uses the embedding
+// app's name and version, and defaults the channel to "unknown".
+const REFERRER: &str = "opencode";
+const OAUTH_AGENT: &str = concat!("opencode/unknown/", env!("CARGO_PKG_VERSION"), "/ycoding");
 const TIMEOUT: Duration = Duration::from_secs(30);
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSIENT_LIMIT: u32 = 3;
@@ -60,24 +63,83 @@ async fn shared_client_does_not_establish_subscription_coverage() {
         "https://auth.x.ai/oauth2/revoke"
     );
     assert!(!request.headers().contains_key("authorization"));
+    assert!(!request.headers().contains_key("referer"));
+    assert!(
+        request
+            .body()
+            .as_bytes()
+            .unwrap()
+            .ends_with(b"&referrer=opencode")
+    );
     assert_eq!(request.headers()["accept"], "application/json");
     assert_eq!(
         request.headers()["content-type"],
         "application/x-www-form-urlencoded"
     );
-    assert!(
-        request.headers()["user-agent"]
-            .to_str()
-            .unwrap()
-            .starts_with("ycoding/")
+    assert_eq!(
+        request.headers()["user-agent"],
+        concat!("opencode/unknown/", env!("CARGO_PKG_VERSION"), "/ycoding")
     );
     let fields =
         url::form_urlencoded::parse(request.body().as_bytes().unwrap()).collect::<Vec<_>>();
     assert_eq!(fields.len(), 3);
-    assert_eq!(fields[0], ("client_id".into(), CLIENT_ID.into()));
-    assert_eq!(fields[1], ("scope".into(), SCOPE.into()));
-    assert_eq!(fields[2], ("referrer".into(), "ycoding".into()));
+    assert_eq!(
+        fields[0],
+        (
+            "client_id".into(),
+            "b1a00492-073a-47ea-816f-4c329264a828".into()
+        )
+    );
+    assert_eq!(
+        fields[1],
+        (
+            "scope".into(),
+            "openid profile email offline_access grok-cli:access api:access".into()
+        )
+    );
+    assert_eq!(fields[2], ("referrer".into(), "opencode".into()));
     assert!(!valid_grant(None));
+}
+
+#[compio::test]
+async fn xai_account_page_is_for_the_browser_only() {
+    let client = Client::production();
+    let page = "https://accounts.x.ai/oauth2/device";
+    assert_eq!(client.verification_url(page).unwrap(), page);
+    for valid in [
+        "https://auth.x.ai/verify",
+        "https://accounts.x.ai/oauth2/device?prompt=login",
+    ] {
+        assert_eq!(client.verification_url(valid).as_deref(), Ok(valid));
+    }
+    assert!(
+        client
+            .verification_url("https://accounts.x.ai/oauth2/device/")
+            .is_ok()
+    );
+    assert!(client.build_form(&Url::parse(page).unwrap(), &[]).is_err());
+    for endpoint in ["/oauth2/token", "/oauth2/device/code", "/oauth2/revoke"] {
+        let foreign = Url::parse(&format!("https://accounts.x.ai{endpoint}")).unwrap();
+        assert!(client.build_form(&foreign, &[]).is_err());
+    }
+    for bad in [
+        "https://accounts.x.ai.invalid/oauth2/device",
+        "https://accounts.x.ai:444/oauth2/device",
+        "http://accounts.x.ai/oauth2/device",
+        "https://accounts.x.ai/oauth2/token",
+        "https://user@accounts.x.ai/oauth2/device",
+        "https://accounts.x.ai/oauth2/device#fragment",
+        "https://@accounts.x.ai/oauth2/device",
+        "https://accounts.x.ai/other/../oauth2/device",
+        "https://auth.x.ai:444/verify",
+        "https://accounts.x.ai/oauth2/device/extra",
+        "https://accounts.x.ai/oauth2/device\n",
+    ] {
+        assert!(matches!(
+            client.verification_url(bad),
+            Err(Error::GrokDeviceLink)
+        ));
+    }
 }
 
 #[derive(Clone)]
@@ -124,8 +186,8 @@ pub fn register(draft: &mut Draft, client: Client) -> Result<(), Error> {
                 let device = client.start(now()?).await?;
                 let url = device.url.clone();
                 let instructions = format!(
-                    "Open {url} on any device and enter code: {}",
-                    device.user_code
+                    "Open {} on any device.\nEnter code: {}",
+                    device.verification_uri, device.user_code
                 );
                 let expires = device.expires;
                 Ok(Authorization::automatic(
@@ -173,7 +235,7 @@ impl Client {
         }
         Ok(Self {
             issuer,
-            user_agent: format!("ycoding/{}", env!("CARGO_PKG_VERSION")),
+            user_agent: OAUTH_AGENT.to_owned(),
             http: crate::exec::HttpClient::no_redirect(),
         })
     }
@@ -349,56 +411,74 @@ impl Client {
         })
     }
 
+    // Only browser navigation may cross from the issuer to the accounts site.
+    // Keep all device-code, token, refresh and revoke POSTs pinned in build_form.
+    fn verification_url(&self, raw: &str) -> Result<String, Error> {
+        let url = Url::parse(raw).map_err(|_| Error::GrokDeviceLink)?;
+        let rest = raw.strip_prefix("https://").ok_or(Error::GrokDeviceLink)?;
+        let location = rest.split(['?', '#']).next().unwrap_or_default();
+        let (authority, path) = location.split_once('/').unwrap_or((location, ""));
+        let accounts_page = url.host_str() == Some("accounts.x.ai")
+            && url.port().is_none()
+            && matches!(path, "oauth2/device" | "oauth2/device/");
+        if url.scheme() != "https"
+            || !(url.origin() == self.issuer.origin() || accounts_page)
+            || authority.is_empty()
+            || authority.contains(['@', '\\'])
+            || url.fragment().is_some()
+            || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(Error::GrokDeviceLink);
+        }
+        Ok(url.into())
+    }
+
     pub async fn start(&self, now: i64) -> Result<Device, Error> {
         let endpoints = self.discover(TIMEOUT).await?;
-        let request = self.device_request(&endpoints.device)?;
+        let request = self
+            .device_request(&endpoints.device)
+            .map_err(|_| Error::GrokDeviceTransport)?;
         let body = match self.exchange(request, TIMEOUT).await {
             Reply::Status(status, Some(body), _) if status.is_success() => body,
-            Reply::Status(status, body, _) => {
-                return Err(super::classify_token_error(status, body.as_ref()));
+            Reply::Status(status, _, _) if status.is_success() => {
+                return Err(Error::GrokDeviceResponse);
             }
-            Reply::Unreachable => return Err(Error::UnknownOutcome),
+            Reply::Status(status, _, _) => return Err(Error::GrokDeviceHttp(status.as_u16())),
+            Reply::Unreachable => return Err(Error::GrokDeviceTransport),
         };
         let text = |field: &str| {
             body.get(field)
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
         };
-        let verification = |field: &str| -> Result<Option<String>, Error> {
-            let Some(value) = body.get(field) else {
-                return Ok(None);
-            };
-            let url = value
-                .as_str()
-                .and_then(|value| Url::parse(value).ok())
-                .filter(|url| {
-                    url.scheme() == "https"
-                        && (self.issuer.scheme() == "http" || url.origin() == self.issuer.origin())
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && url.fragment().is_none()
-                })
-                .ok_or(Error::Rejected)?;
-            Ok(Some(url.into()))
-        };
-        let device_code = text("device_code").ok_or(Error::Rejected)?;
-        let user_code = text("user_code").ok_or(Error::Rejected)?;
-        let uri = verification("verification_uri")?.ok_or(Error::Rejected)?;
-        let complete = verification("verification_uri_complete")?;
+        let device_code = text("device_code")
+            .filter(|code| usable_token(code))
+            .ok_or(Error::GrokDeviceResponse)?;
+        let user_code = text("user_code")
+            .filter(|code| !code.trim().is_empty() && *code != device_code)
+            .ok_or(Error::GrokDeviceResponse)?;
+        let uri = self.verification_url(text("verification_uri").ok_or(Error::GrokDeviceLink)?)?;
+        let complete = body
+            .get("verification_uri_complete")
+            .map(|v| self.verification_url(v.as_str().ok_or(Error::GrokDeviceLink)?))
+            .transpose()?;
         let expires_in = match body.get("expires_in") {
-            None => 600,
-            Some(value) => positive_seconds(value).ok_or(Error::Rejected)?.min(1800),
+            None => 300,
+            Some(value) => positive_seconds(value)
+                .ok_or(Error::GrokDeviceResponse)?
+                .min(1800),
         };
         let interval = match body.get("interval") {
             None | Some(Value::Null) => 5,
-            Some(value) => positive_seconds(value).ok_or(Error::Rejected)?,
+            Some(value) => positive_seconds(value).ok_or(Error::GrokDeviceResponse)?,
         };
         Ok(Device {
             client: self.clone(),
             token: endpoints.token,
             device_code: device_code.into(),
             user_code: user_code.into(),
-            url: complete.unwrap_or(uri),
+            url: complete.unwrap_or_else(|| uri.clone()),
+            verification_uri: uri,
             expires: now.saturating_add(expires_in.saturating_mul(1000)),
             interval: interval.saturating_add(3).saturating_mul(1000),
         })
@@ -464,6 +544,7 @@ pub struct Device {
     token: Url,
     device_code: String,
     user_code: String,
+    verification_uri: String,
     url: String,
     expires: i64,
     interval: i64,
@@ -484,31 +565,42 @@ impl Device {
     async fn poll(&self) -> Result<Secret, Error> {
         let mut interval = self.interval;
         let mut transient = 0;
-        let mut retry_after = Duration::ZERO;
+        let mut retry_after = None;
         loop {
-            crate::exec::sleep(Duration::from_millis(interval as u64).max(retry_after)).await;
-            retry_after = Duration::ZERO;
+            if let Some(hint) = retry_after {
+                crate::exec::sleep(Duration::from_millis(interval as u64).max(hint)).await;
+            } else {
+                crate::exec::yield_now().await;
+            }
+            if now()? >= self.expires {
+                return Err(Error::Expired);
+            }
+            retry_after = Some(Duration::ZERO);
             let reply = self
                 .client
                 .form(
                     &self.token,
                     &[
                         ("grant_type", DEVICE_GRANT),
-                        ("device_code", &self.device_code),
                         ("client_id", CLIENT_ID),
+                        ("device_code", &self.device_code),
                     ],
                     TIMEOUT,
                 )
                 .await;
             let (status, body) = match reply {
                 Reply::Status(status, Some(body), _) if status.is_success() => {
-                    return tokens(&body, None, now()?);
+                    let received = now()?;
+                    if received >= self.expires {
+                        return Err(Error::Expired);
+                    }
+                    return tokens(&body, None, received);
                 }
                 Reply::Status(status, _, _) if status.is_success() => {
                     return Err(Error::UnknownOutcome);
                 }
                 Reply::Status(status, body, hint) => {
-                    retry_after = hint;
+                    retry_after = Some(hint);
                     (status, body)
                 }
                 Reply::Unreachable => {
@@ -552,6 +644,59 @@ fn positive_seconds(value: &Value) -> Option<i64> {
     (seconds.fract() == 0.0 && (1.0..=1e9).contains(&seconds)).then_some(seconds as i64)
 }
 
+#[test]
+fn expiry_hints_only_shorten_the_schedule_and_never_revive_stale_grants() {
+    let now = 1_800_000_000_000;
+    let lifetime = Value::from(600);
+    assert_eq!(token_expiry(None, None, now), Ok(now + 3_600_000));
+    assert_eq!(token_expiry(Some(&lifetime), None, now), Ok(now + 600_000));
+    let soon = Value::from(now / 1000 + 360);
+    let later = Value::from(now / 1000 + 7200);
+    assert_eq!(token_expiry(None, Some(&soon), now), Ok(now + 360_000));
+    assert_eq!(
+        token_expiry(Some(&lifetime), Some(&later), now),
+        Ok(now + 600_000)
+    );
+    assert_eq!(token_expiry(None, Some(&later), now), Ok(now + 3_600_000));
+    for invalid in [
+        Value::Null,
+        Value::from(0),
+        Value::from(-1),
+        Value::from(1.5),
+        Value::from("invalid"),
+    ] {
+        assert!(token_expiry(Some(&invalid), Some(&soon), now).is_err());
+        assert!(token_expiry(None, Some(&invalid), now).is_err());
+    }
+    for stale in [now / 1000 - 1, now / 1000] {
+        assert_eq!(
+            token_expiry(Some(&lifetime), Some(&stale.into()), now),
+            Err(Error::Expired)
+        );
+    }
+}
+
+fn token_expiry(lifetime: Option<&Value>, hint: Option<&Value>, now: i64) -> Result<i64, Error> {
+    let seconds = match lifetime {
+        Some(value) => positive_seconds(value).ok_or(Error::UnknownOutcome)?,
+        None => 3600,
+    };
+    let deadline = now
+        .checked_add(seconds * 1000)
+        .ok_or(Error::UnknownOutcome)?;
+    let Some(hint) = hint else {
+        return Ok(deadline);
+    };
+    let expires = hint
+        .as_i64()
+        .and_then(|value| value.checked_mul(1000))
+        .ok_or(Error::UnknownOutcome)?;
+    if expires <= now {
+        return Err(Error::Expired);
+    }
+    Ok(deadline.min(expires))
+}
+
 fn tokens(body: &Value, current: Option<&str>, now: i64) -> Result<Secret, Error> {
     if let Some(scope) = body.get("scope") {
         let granted = scope.as_str().ok_or(Error::Rejected)?;
@@ -568,7 +713,9 @@ fn tokens(body: &Value, current: Option<&str>, now: i64) -> Result<Secret, Error
             .and_then(Value::as_str)
             .filter(|value| usable_token(value))
     };
-    if !text("token_type").is_some_and(|kind| kind.eq_ignore_ascii_case("bearer")) {
+    if body.get("token_type").is_some()
+        && !text("token_type").is_some_and(|kind| kind.eq_ignore_ascii_case("bearer"))
+    {
         return Err(Error::Rejected);
     }
     let access = text("access_token").ok_or(Error::UnknownOutcome)?;
@@ -577,15 +724,11 @@ fn tokens(body: &Value, current: Option<&str>, now: i64) -> Result<Secret, Error
         Some(_) => text("refresh_token"),
     }
     .ok_or(Error::UnknownOutcome)?;
-    let expires_in = body
-        .get("expires_in")
-        .and_then(positive_seconds)
-        .ok_or(Error::UnknownOutcome)?;
-    oauth_secret(
-        METHOD,
-        access,
-        refresh,
-        now.saturating_add(expires_in.saturating_mul(1000)),
-        None,
-    )
+    let claims = super::jwt(access);
+    let expires = token_expiry(
+        body.get("expires_in"),
+        claims.as_ref().and_then(|value| value.get("exp")),
+        now,
+    )?;
+    oauth_secret(METHOD, access, refresh, expires, None)
 }

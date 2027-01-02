@@ -1670,7 +1670,7 @@ only within their provider. See the
 
 ### Grok subscription
 
-YCoding uses the same public device client ID as OpenCode, with YCoding's own referrer and User-Agent. xAI decides whether to grant access. Neither the client ID nor a model listing proves subscription coverage or pricing.
+YCoding uses OpenCode's public xAI device client ID, scope, `referrer=opencode` form field and OAuth User-Agent format. The embedding app name is `ycoding` and the version is the local core package version. xAI decides whether to grant access. Neither the client ID nor a model listing proves subscription coverage or pricing.
 
 The `grok` provider connects a Grok subscription with one method, **Subscription (OAuth)**
 (`subscription`), which works from a remote client. It needs no configuration, reads no
@@ -1679,13 +1679,18 @@ provider stays retired; Grok does not import its credentials.
 
 Sign-in uses the RFC 8628 device flow at the pinned issuer `https://auth.x.ai`. YCoding posts to
 `/oauth2/device/code` and exchanges codes and refresh tokens at `/oauth2/token` without preliminary discovery.
-The initiating dialog shows the complete HTTPS verification link if available, or the verification
-URL and user code. Polling waits the provider interval (default 5 seconds) plus 3 seconds, adds
-5 seconds on `slow_down` and respects longer retry hints. It ends on denial, cancellation or expiry
-(default 10 minutes, maximum 30 minutes) and
-settles as an unknown outcome after three consecutive network, `429` or `5xx` failures. The token
-response must be a Bearer token with a refresh token and `expires_in`. Cancelling stops polling; a
-cancelled attempt never stores a profile. Refresh uses the stored refresh token and keeps it when
+Only the browser link may also point to `https://accounts.x.ai/oauth2/device`. The initiating dialog
+uses the complete link when available and shows the base URL and short user code for manual entry.
+A failed start distinguishes transport, HTTP status, invalid device data and missing or untrusted links.
+The first poll yields to cancellation without waiting a full interval. Later polls wait the provider
+interval (default 5 seconds) plus 3 seconds, add 5 seconds on `slow_down` and respect longer retry hints.
+Polling ends on denial, cancellation or expiry (default 5 minutes, maximum 30 minutes). Three consecutive
+network, `429` or `5xx` failures settle as an unknown outcome.
+
+Sign-in requires access and refresh tokens. An omitted token type implies Bearer; an explicit type
+must be Bearer. An explicit `expires_in` must be valid. If omitted, the refresh schedule defaults to
+one hour. An access token's `exp` hint can shorten that schedule, never grant access or extend it.
+Cancelling stops polling without storing a profile. Refresh retains the stored refresh token when
 the provider does not rotate it.
 
 Models are discovered per profile with the profile's bearer token from

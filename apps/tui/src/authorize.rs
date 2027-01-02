@@ -1456,6 +1456,46 @@ mod tests {
     }
 
     #[test]
+    fn grok_manual_entry_is_visible_beside_the_browser_link() {
+        let base = "https://accounts.x.ai/oauth2/device";
+        let link = format!("{base}?user_code=TEST-ONLY");
+        for instructions in [
+            format!("Open {base} on any device and enter code: TEST-ONLY"),
+            format!("Open {base} on any device.\nEnter code: TEST-ONLY"),
+        ] {
+            for size in [(80, 24), (110, 50)] {
+                let panel = account_panel(
+                    "Grok",
+                    Some(&link),
+                    Some(&instructions),
+                    "Waiting for authorization...",
+                    &[("c", "copy")],
+                    size,
+                );
+                let text = panel
+                    .lines
+                    .iter()
+                    .map(|line| line.text.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(text.contains(&link));
+                assert!(text.contains(&format!("Open {base} on any device")));
+                assert!(text.contains("code: TEST-ONLY"));
+                if instructions.contains('\n') {
+                    assert!(
+                        panel
+                            .lines
+                            .iter()
+                            .any(|line| line.text.trim() == "Enter code: TEST-ONLY")
+                    );
+                }
+                assert!(text.contains("c copy"));
+                assert_eq!(code(&instructions).as_deref(), Some("TEST-ONLY"));
+            }
+        }
+    }
+
+    #[test]
     fn oauth_waiting_panel_stays_centered_with_its_actions_visible() {
         let attempt = Auto {
             attempt: auto(),

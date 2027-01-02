@@ -11,6 +11,40 @@ use ycoding_protocol::v5;
 #[cfg(test)]
 mod account_skills_tests;
 
+#[test]
+fn grok_start_errors_preserve_only_the_safe_stage_on_the_wire() {
+    let descriptor = ycoding_protocol::OPERATIONS
+        .iter()
+        .find(|d| d.diagnostic_name == "integration.oauth.connect")
+        .unwrap();
+    for (cause, expected) in [
+        (
+            Error::GrokDeviceLink,
+            "Grok sign-in stopped because the verification link was missing or untrusted.",
+        ),
+        (
+            Error::GrokDeviceResponse,
+            "Grok sign-in received an incomplete or invalid device response.",
+        ),
+        (
+            Error::GrokDeviceTransport,
+            "Grok sign-in could not read a response from the xAI device endpoint.",
+        ),
+        (
+            Error::GrokDeviceHttp(403),
+            "Grok sign-in failed at the xAI device endpoint (HTTP 403).",
+        ),
+        (Error::Rejected, "Authentication failed"),
+    ] {
+        let payload = authorization(cause).payload(descriptor);
+        assert!(descriptor.error_types.contains(&payload.type_name));
+        let error =
+            ycoding_protocol::decode_strict::<v5::InvalidRequestError>(&payload.payload).unwrap();
+        assert_eq!(error.kind, Some(convert::text("integration_authorization")));
+        assert_eq!(error.message, convert::text(expected));
+    }
+}
+
 pub fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     dispatcher.handle("integration.list", list)?;
     dispatcher.handle("integration.get", get)?;
@@ -258,7 +292,11 @@ fn authorization(error: Error) -> Failure {
             message: error.to_string(),
             kind: "claude-cli",
         },
-        Error::ProviderRetired => Failure::InvalidRequest {
+        Error::GrokDeviceLink
+        | Error::GrokDeviceResponse
+        | Error::GrokDeviceTransport
+        | Error::GrokDeviceHttp(_)
+        | Error::ProviderRetired => Failure::InvalidRequest {
             message: error.to_string(),
             kind: "integration_authorization",
         },

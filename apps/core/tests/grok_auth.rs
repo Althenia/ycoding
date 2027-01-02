@@ -78,7 +78,14 @@ impl Stub {
                 assert_eq!(parts.next(), Some(expected.method), "{line}");
                 assert_eq!(parts.next(), Some(expected.path), "{line}");
                 let lower = headers.to_ascii_lowercase();
-                assert!(lower.contains("user-agent: ycoding/"), "{headers}");
+                let agent = if !expected.path.starts_with("/v1/") {
+                    concat!("opencode/unknown/", env!("CARGO_PKG_VERSION"), "/ycoding")
+                } else {
+                    concat!("ycoding/", env!("CARGO_PKG_VERSION"))
+                };
+                assert!(lower.lines().any(|line| {
+                    line.trim() == format!("user-agent: {}", agent.to_ascii_lowercase())
+                }));
                 if expected.path.starts_with("/v1/") {
                     assert!(
                         lower.contains("authorization: bearer fixture-access\r\n")
@@ -94,16 +101,15 @@ impl Stub {
                         lower.contains("content-type: application/x-www-form-urlencoded"),
                         "{headers}"
                     );
-                    let mut form = url::form_urlencoded::parse(body.as_bytes())
+                    assert!(!lower.contains("referer:"));
+                    let form = url::form_urlencoded::parse(body.as_bytes())
                         .map(|(name, value)| (name.into_owned(), value.into_owned()))
                         .collect::<Vec<_>>();
-                    form.sort();
-                    let mut wanted = expected
+                    let wanted = expected
                         .form
                         .iter()
                         .map(|(name, value)| ((*name).to_owned(), value.clone()))
                         .collect::<Vec<_>>();
-                    wanted.sort();
                     assert_eq!(form, wanted, "{line}");
                 }
                 match expected.reply {
@@ -195,7 +201,7 @@ fn device_request(reply: Reply) -> Expect {
         &[
             ("client_id", CLIENT_ID),
             ("scope", SCOPE),
-            ("referrer", "ycoding"),
+            ("referrer", "opencode"),
         ],
         reply,
     )
@@ -206,8 +212,8 @@ fn authorization(interval: u64, expires_in: u64) -> Reply {
         serde_json::json!({
             "device_code": "fixture-device-code",
             "user_code": "ABCD-EFGH",
-            "verification_uri": "https://accounts.example.test/device",
-            "verification_uri_complete": "https://accounts.example.test/device?user_code=ABCD-EFGH",
+            "verification_uri": "https://accounts.x.ai/oauth2/device",
+            "verification_uri_complete": "https://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH",
             "expires_in": expires_in,
             "interval": interval,
         }),
@@ -219,8 +225,8 @@ fn poll(reply: Reply) -> Expect {
         "/oauth2/token",
         &[
             ("grant_type", DEVICE_GRANT),
-            ("device_code", "fixture-device-code"),
             ("client_id", CLIENT_ID),
+            ("device_code", "fixture-device-code"),
         ],
         reply,
     )
@@ -318,21 +324,30 @@ async fn discovery_rejects_mismatched_issuers_foreign_endpoints_and_missing_gran
 async fn device_start_requires_https_verification_and_bounds_optional_expiry() {
     let replies = [
         serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"http://accounts.example.test/device","expires_in":600}),
-        serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.example.test/device","verification_uri_complete":"javascript:alert(1)","expires_in":600}),
-        serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.example.test/device","expires_in":0}),
-        serde_json::json!({"user_code":"U","verification_uri":"https://accounts.example.test/device","expires_in":600}),
-        serde_json::json!({"device_code":"d","verification_uri":"https://accounts.example.test/device","expires_in":600}),
-        serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.example.test/device","expires_in":600,"interval":0}),
+        serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.x.ai/oauth2/device","verification_uri_complete":"javascript:alert(1)","expires_in":600}),
+        serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.x.ai/oauth2/device","expires_in":0}),
+        serde_json::json!({"user_code":"U","verification_uri":"https://accounts.x.ai/oauth2/device","expires_in":600}),
+        serde_json::json!({"device_code":"d","verification_uri":"https://accounts.x.ai/oauth2/device","expires_in":600}),
+        serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.x.ai/oauth2/device","expires_in":600,"interval":0}),
     ];
-    for reply in replies {
+    let reasons = [
+        Error::GrokDeviceLink,
+        Error::GrokDeviceLink,
+        Error::GrokDeviceResponse,
+        Error::GrokDeviceResponse,
+        Error::GrokDeviceResponse,
+        Error::GrokDeviceResponse,
+    ];
+    assert_eq!(replies.len(), reasons.len());
+    for (reply, reason) in replies.into_iter().zip(reasons) {
         let stub = Stub::new(|issuer| vec![discovery(issuer), device_request(json(200, reply))]);
-        assert_eq!(stub.client().start(0).await.unwrap_err(), Error::Rejected);
+        assert_eq!(stub.client().start(0).await.unwrap_err(), reason);
         stub.finish();
     }
     let stub = Stub::new(|issuer| {
         let reply = json(
             200,
-            serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.example.test/device"}),
+            serde_json::json!({"device_code":"d","user_code":"U","verification_uri":"https://accounts.x.ai/oauth2/device"}),
         );
         vec![discovery(issuer), device_request(reply)]
     });
@@ -345,7 +360,10 @@ async fn device_start_requires_https_verification_and_bounds_optional_expiry() {
             device_request(error(400, "invalid_client")),
         ]
     });
-    assert_eq!(stub.client().start(0).await.unwrap_err(), Error::Rejected);
+    assert_eq!(
+        stub.client().start(0).await.unwrap_err(),
+        Error::GrokDeviceHttp(400)
+    );
     stub.finish();
 }
 
@@ -364,7 +382,8 @@ async fn device_polling_waits_through_pending_and_slow_down_then_stores_bearer_t
     let started = Instant::now();
     let secret = device.wait().await.unwrap();
     let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_secs(17), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_secs(13), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(17), "{elapsed:?}");
     let value = oauth(&secret);
     assert_eq!(value.method_id.as_lossless().as_str(), Some(METHOD));
     assert_eq!(value.access.as_str(), Some("fixture-access"));
@@ -419,7 +438,13 @@ async fn device_polling_stops_on_denial_expiry_and_repeated_transient_failures()
     let device = stub.client().start(now()).await.unwrap();
     assert!(device.wait().await.is_ok());
     stub.finish();
-    let stub = Stub::new(|issuer| vec![discovery(issuer), device_request(authorization(5, 1))]);
+    let stub = Stub::new(|issuer| {
+        vec![
+            discovery(issuer),
+            device_request(authorization(5, 1)),
+            poll(error(400, "authorization_pending")),
+        ]
+    });
     let device = stub.client().start(now()).await.unwrap();
     let started = Instant::now();
     assert_eq!(device.wait().await.unwrap_err(), Error::Expired);
@@ -428,18 +453,18 @@ async fn device_polling_stops_on_denial_expiry_and_repeated_transient_failures()
 }
 
 #[compio::test]
-async fn issued_tokens_must_be_bearer_with_refresh_token_and_expiry() {
+async fn issued_tokens_reject_invalid_type_lifetime_and_missing_credentials() {
     for (body, wanted) in [
         (
             serde_json::json!({"access_token":"a","token_type":"mac","refresh_token":"r","expires_in":60}),
             Error::Rejected,
         ),
         (
-            serde_json::json!({"access_token":"a","refresh_token":"r","expires_in":60}),
+            serde_json::json!({"access_token":"a","refresh_token":"r","expires_in":60,"token_type":null}),
             Error::Rejected,
         ),
         (
-            serde_json::json!({"access_token":"a","token_type":"bearer","refresh_token":"r"}),
+            serde_json::json!({"access_token":"a","token_type":"bearer","refresh_token":"r","expires_in":0}),
             Error::UnknownOutcome,
         ),
         (
@@ -702,12 +727,13 @@ async fn a_cancelled_sign_in_stops_polling_and_never_stores_a_profile() {
         .unwrap();
     assert_eq!(
         attempt.url.as_str(),
-        Some("https://accounts.example.test/device?user_code=ABCD-EFGH")
+        Some("https://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH")
     );
-    assert!(attempt
-        .instructions
-        .as_str()
-        .is_some_and(|text| text.contains("ABCD-EFGH") && !text.contains("fixture-device-code")));
+    assert!(attempt.instructions.as_str().is_some_and(|text| {
+        text.contains("ABCD-EFGH")
+            && !text.contains("fixture-device-code")
+            && !text.contains("?user_code=")
+    }));
     fixture
         .registry
         .cancel(&"grok".into(), &attempt.attempt_id)

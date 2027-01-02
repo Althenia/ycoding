@@ -50,11 +50,11 @@ describe("release entries", () => {
     expect(changeTagCounts(throughAlpha7)).toEqual({ Added: 120, Changed: 255, Fixed: 280 })
     expect(changeTagCounts(throughAlpha8)).toEqual({ Added: 123, Changed: 257, Fixed: 284 })
     expect(changeTagCounts(throughAlpha9)).toEqual({ Added: 124, Changed: 258, Fixed: 288 })
-    expect(changeTagCounts(RELEASES)).toEqual({ Added: 126, Changed: 259, Fixed: 292 })
+    expect(changeTagCounts(RELEASES)).toEqual({ Added: 143, Changed: 275, Fixed: 312 })
   })
 
   test.each([
-    { version: "0.5.0-beta.1", date: "2027-01-02", terms: ["Grok 4.7", "Desktop", "xAI", "ycoding update --version 0.5.0-beta.1"] },
+    { version: "0.5.0-beta.1", date: "2027-01-02", terms: ["Grok 4.7", "Desktop", "xAI", "verification link and code", "ycoding update --version 0.5.0-beta.1"] },
     { version: "0.5.0-alpha.9", date: "2027-01-02", terms: ["Grok 4.7", "subscription-only", "Desktop", "microphone", "ycoding update --version 0.5.0-alpha.9"] },
     { version: "0.5.0-alpha.8", date: "2027-01-01", terms: ["Grok 4.7", "xhigh", "Antigravity ACP", "model.list", "ycoding update --version 0.5.0-alpha.8"] },
     { version: "0.5.0-alpha.7", date: "2027-01-01", terms: ["Team & shells", "Keep task", "full pane width", "Dock icon", "Antigravity ACP", "Interaction", "ycoding update --version 0.5.0-alpha.7"] },
