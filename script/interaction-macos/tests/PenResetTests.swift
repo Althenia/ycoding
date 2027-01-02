@@ -63,7 +63,15 @@ struct PenResetTests {
 
     @MainActor
     static func main() async {
-        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else { exit(77) }
+        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else {
+            LocalMacTest.requireConsole()
+            return await run()
+        }
+        await run()
+    }
+
+    @MainActor
+    private static func run() async {
         setvbuf(stdout, nil, _IOLBF, 0)
         _ = NSApplication.shared.setActivationPolicy(.accessory)
         var failures = 0

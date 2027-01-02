@@ -53,10 +53,42 @@ test("native control runners require isolation before starting work", () => {
   }
 })
 
+const fixtureSuites = ["InteractionWindows", "LiveControl", "Overlay", "PenReset", "PillMemory", "Pill", "WindowSafety", "ServiceWiring"]
+
 test("window and capture programs fail closed at entry", () => {
-  const cases = ["PillMemory", "InteractionWindows", "LiveControl", "Overlay", "PenReset", "ServiceWiring", "Pill", "WindowSafety"]
-  for (const file of [...cases.map((name) => `interaction-macos/tests/${name}Tests.swift`), "live-control-e2e/record-window.swift"]) {
+  for (const file of [...fixtureSuites.map((name) => `interaction-macos/tests/${name}Tests.swift`), "live-control-e2e/record-window.swift"]) {
     expect(source(file).split(/static func main\(\)[^{]*\{/)[1]?.trimStart())
       .toStartWith('guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else')
+  }
+})
+
+test("only the eight fixture suites accept the explicit local Mac argument before running the same assertions", () => {
+  expect(source("interaction-macos/test-local.sh")).toContain(`suites='${fixtureSuites.join(" ")}'`)
+  for (const name of fixtureSuites) {
+    const body = source(`interaction-macos/tests/${name}Tests.swift`).split(/static func main\(\)[^{]*\{/)[1]?.split("private static func run")[0]
+    expect(body).toMatch(/else \{\s+LocalMacTest.requireConsole\(\)\s+return ((?:try )?(?:await )?run\(\))\s+\}\s+\1\s+\}/)
+  }
+  const gate = source("interaction-macos/LocalMacTest.swift")
+  expect(gate).toContain('CommandLine.arguments.dropFirst().elementsEqual(["--local-mac"])')
+  for (const key of ["CI", "SSH_CONNECTION", "PILL_RENDER_DIR", "YCODING_OVERLAY_RENDER_DIR", "LIVE_CONTROL_EVENTS"]) {
+    expect(gate).toContain(`environment["${key}"] == nil`)
+  }
+  expect(gate).toContain("WindowHost.awake()")
+  expect(gate).toContain("exit(77)")
+  expect(source("live-control-e2e/record-window.swift")).not.toContain("LocalMacTest")
+  expect(source("build-interaction-macos.ts")).not.toContain("LocalMacTest.swift")
+})
+
+test("local Mac runner refuses implicit, ambiguous, CI and capture invocations before building", async () => {
+  const runner = path.join(import.meta.dir, "interaction-macos/test-local.sh")
+  const local = ["--local-mac"]
+  const env = { PATH: "/usr/bin:/bin", TMPDIR: "/dev/null" }
+  for (const args of [[], ["--other"], [...local, "--covered-ax"], [...local, ...local]]) {
+    const result = Bun.spawn(["/bin/sh", runner, ...args], { env, stderr: "pipe" })
+    expect(await result.exited).toBe(77)
+  }
+  for (const name of ["CI", "SSH_CONNECTION", "SSH_TTY", "YCODING_TEST_ISOLATED_MACOS", "PILL_RENDER_DIR", "YCODING_OVERLAY_RENDER_DIR", "LIVE_CONTROL_EVENTS"]) {
+    const result = Bun.spawn(["/bin/sh", runner, ...local], { env: { ...env, [name]: "1" }, stderr: "pipe" })
+    expect(await result.exited).toBe(77)
   }
 })

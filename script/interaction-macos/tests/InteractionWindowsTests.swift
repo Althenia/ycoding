@@ -28,7 +28,15 @@ private final class Interruption: NSObject {
 struct InteractionWindowsTests {
     @MainActor
     static func main() throws {
-        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else { exit(77) }
+        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else {
+            LocalMacTest.requireConsole()
+            return try run()
+        }
+        try run()
+    }
+
+    @MainActor
+    private static func run() throws {
         var failures = 0
         func check(_ condition: Bool, _ message: String) {
             if !condition { failures += 1; print(message) }
@@ -145,8 +153,8 @@ struct InteractionWindowsTests {
         if CommandLine.arguments.dropFirst().elementsEqual(["--covered-ax"]) {
             do { try coveredAX(check) }
             catch { check(false, "FAIL: unexpected covered AX result: \(error)") }
-        } else if CommandLine.arguments.count != 1 {
-            check(false, "Usage: InteractionWindowsTests [--covered-ax]")
+        } else if CommandLine.arguments.count != 1 && !LocalMacTest.requested {
+            check(false, "Usage: InteractionWindowsTests [--local-mac | --covered-ax]")
         }
         if failures > 0 { exit(1) }
     }

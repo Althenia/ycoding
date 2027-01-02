@@ -138,7 +138,15 @@ func ended(_ pid: pid_t) -> Bool {
 struct ServiceWiringTests {
     @MainActor
     static func main() {
-        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else { exit(77) }
+        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else {
+            LocalMacTest.requireConsole()
+            return run()
+        }
+        run()
+    }
+
+    @MainActor
+    private static func run() {
         setvbuf(stdout, nil, _IOLBF, 0)
         Thread.detachNewThread {
             Thread.sleep(forTimeInterval: 120)
@@ -208,6 +216,13 @@ struct ServiceWiringTests {
             unavailable("set YCODING_LIVE_TESTAPPS to the directory script/live-control-testapp/build.sh produced")
         }
         let configuration = NSWorkspace.OpenConfiguration()
+        if LocalMacTest.requested {
+            let expected = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("fixtures")
+            guard URL(fileURLWithPath: directory).standardizedFileURL.path == expected.standardizedFileURL.path else {
+                unavailable("local mode requires the fixtures directory beside ServiceWiringTests")
+            }
+            configuration.arguments = ["--local-mac"]
+        }
         configuration.activates = false
         configuration.createsNewApplicationInstance = true
         func drive(_ operation: @escaping @MainActor () async -> Void) {

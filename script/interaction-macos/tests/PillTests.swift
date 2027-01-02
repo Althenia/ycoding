@@ -118,7 +118,15 @@ final class Memory {
 struct PillTests {
     @MainActor
     static func main() async {
-        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else { exit(77) }
+        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else {
+            LocalMacTest.requireConsole()
+            return await run()
+        }
+        await run()
+    }
+
+    @MainActor
+    private static func run() async {
         setvbuf(stdout, nil, _IOLBF, 0)
         Thread.detachNewThread {
             Thread.sleep(forTimeInterval: 120)

@@ -37,7 +37,7 @@ It does not own the workflows that call these scripts (`.github/workflows`), rel
 
 ## Rules
 
-- The macOS helper, window, live-control and capture test launchers require an independently isolated Mac test session with `YCODING_TEST_ISOLATED_MACOS=1`. The variable does not provide isolation. Use `bun test --cwd script ./native-isolation.test.ts` to verify entry guards without starting those programs.
+- The macOS helper, window, live-control and capture test launchers require an independently isolated Mac test session with `YCODING_TEST_ISOLATED_MACOS=1`. The variable does not provide isolation. The eight Swift fixture suites listed below also support an explicit local Mac run on the owner's unlocked console with their approval. This exception does not cover recording, the optional covered AX scenario, Desktop scenes, Python integrations or end-to-end runners. Use `bun test --cwd script ./native-isolation.test.ts` to verify entry guards without starting those programs.
 
 - Every script is a plain file run by path from the repository root. Resolve paths from `import.meta.dir` or the script's own directory, export functions for tests, and keep the entry behind `import.meta.main` (see `chrome-extension.ts`, `build-web-assets.ts`). Shell scripts start with `set -eu` (`-o pipefail` in Bash).
 - `install.sh` and `ycoding.schema.json` are published URLs. Treat a change as a public-contract change, and extend `install.test.ts` or `build-web-assets.test.ts`. `install.sh` also ships inside `ycoding`, so a change needs the `ycoding update` cases in `apps/tui/tests/operator_peer.rs`. `build-web-assets.ts` copies `ycoding.schema.json` verbatim; no generator for it exists in this checkout.
@@ -60,6 +60,8 @@ It does not own the workflows that call these scripts (`.github/workflows`), rel
 4. Never edit `NOTICE` between its generated markers by hand; run `bun script/rust-notices.ts`.
 
 ## Checks
+
+For an approved run directly on a Mac, use `sh script/interaction-macos/test-local.sh --local-mac`. This builds and runs InteractionWindows, LiveControl, Overlay, PenReset, PillMemory, Pill, WindowSafety and ServiceWiring one at a time on the active desktop. Floating windows and drawing surfaces can appear. Leave the console idle during the run. No isolated-session marker is set. The local argument is per invocation, not a saved preference. The local path rejects CI, SSH, render exports and event recording. It does not grant Accessibility access. ServiceWiring uses the freshly built synthetic BuildSettings app and reports unavailable separately from a failure. Exit 77 indicates a refused launch, 2 an unmet runtime prerequisite, 1 failure and 0 all passed. Include `interaction-macos/LocalMacTest.swift` with the Swift helper sources for these tests only, never in the shipped helper.
 
 ```sh
 bun test --cwd script ./<name>.test.ts

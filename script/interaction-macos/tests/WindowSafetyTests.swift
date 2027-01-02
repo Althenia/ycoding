@@ -5,7 +5,15 @@ import Foundation
 @main
 struct WindowSafetyTests {
     static func main() async throws {
-        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else { exit(77) }
+        guard ProcessInfo.processInfo.environment["YCODING_TEST_ISOLATED_MACOS"] == "1" else {
+            LocalMacTest.requireConsole()
+            return try await run()
+        }
+        try await run()
+    }
+
+    @MainActor
+    private static func run() async throws {
         var failures = 0
         func check(_ condition: Bool, _ message: String) {
             if !condition { failures += 1; print(message) }
