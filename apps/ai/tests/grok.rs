@@ -715,3 +715,38 @@ fn websocket_message_strips_stream_stream_options_background_and_type() {
         assert!(frame.get(key).is_none());
     }
 }
+
+#[test]
+fn grok_schema_contract_classifies_grpc_schema_validation_without_remapping_other_errors() {
+    for frame in [
+        r#"{"error":{"type":"api_error","message":"gRPC error: Invalid request content: Schema validation failed: standard_violation"}}"#,
+        r#"{"type":"error","error":{"code":"api_error","message":"gRPC error: Invalid request content: Schema validation failed"}}"#,
+        r#"{"type":"response.failed","response":{"error":{"type":"api_error","message":"gRPC error: Invalid request content: Schema validation failed"}}}"#,
+    ] {
+        let error = grok_parser().push(&parse_json(frame).unwrap()).unwrap_err();
+        assert_eq!(error.reason, Reason::InvalidRequest, "{frame}");
+        assert!(
+            error.message.contains("Schema validation failed"),
+            "{frame}"
+        );
+    }
+
+    // Generic gRPC errors and authentication refusals are never remapped to InvalidRequest
+    for (frame, expected) in [
+        (
+            r#"{"error":{"type":"api_error","message":"gRPC error: Internal server error"}}"#,
+            Reason::ProviderInternal,
+        ),
+        (
+            r#"{"error":{"code":401,"type":"api_error","message":"gRPC error: Invalid request content: Schema validation failed"}}"#,
+            Reason::Authentication,
+        ),
+        (
+            r#"{"type":"error","status_code":403,"error":{"type":"api_error","message":"gRPC error: Invalid request content: Schema validation failed"}}"#,
+            Reason::Authentication,
+        ),
+    ] {
+        let error = grok_parser().push(&parse_json(frame).unwrap()).unwrap_err();
+        assert_eq!(error.reason, expected, "{frame}");
+    }
+}

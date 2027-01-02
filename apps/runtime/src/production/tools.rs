@@ -481,4 +481,91 @@ mod interaction_tests {
         assert!(!tools.contains("browser"));
         locations.close().unwrap();
     }
+
+    #[compio::test]
+    async fn grok_schema_contract_production_catalog_prepares_cleanly_on_both_transports() {
+        use super::{Arc, LeafPolicy, Tool, registry};
+        let fixture = super::super::tests::fixture_with("{}", "{}", Default::default(), false);
+        let locations = fixture.locations();
+        let services = fixture.services(&locations);
+        let tools = &services.production.as_ref().unwrap().tools;
+        let _goal_registration = tools
+            .register(
+                vec![(
+                    "goal".to_owned(),
+                    Arc::new(ycoding_core::tools::builtin::goal::Goal {
+                        jobs: Default::default(),
+                        active: Arc::new(Vec::new),
+                        autonomy: ycoding_core::session::autonomy::Service::new(fixture.client()),
+                        sessions: ycoding_core::session::store::Service::new(fixture.client()),
+                        policy: Arc::new(LeafPolicy {
+                            permissions: services.permissions.clone(),
+                            guardrails: services.guardrails.clone(),
+                        }),
+                    }) as Arc<dyn Tool>,
+                )],
+                registry::Options::direct(),
+            )
+            .expect("register goal tool");
+        let materialized = tools.materialize(&[]);
+        assert!(
+            materialized
+                .definitions
+                .iter()
+                .any(|tool| tool.name.as_str() == Some("goal")),
+            "production catalog must include goal"
+        );
+        assert!(
+            materialized
+                .definitions
+                .iter()
+                .any(|tool| tool.name.as_str() == Some("interaction")),
+            "production catalog must include interaction"
+        );
+        #[cfg(feature = "subscription-media")]
+        assert!(
+            materialized
+                .definitions
+                .iter()
+                .any(|tool| tool.name.as_str() == Some("video_gen")),
+            "subscription-media catalog must include video_gen"
+        );
+
+        let mut transport_tools = Vec::new();
+        for websocket in [false, true] {
+            let route = ycoding_core::ycoding_ai::grok::responses_route(websocket);
+            let mut request = ycoding_core::ycoding_ai::llm::Request::new(route.model("grok-4.7"));
+            request.messages = vec![ycoding_core::ycoding_ai::llm::Message::user("ping")];
+            request.provider_options = Some(
+                ycoding_core::ycoding_schema::parse_json(r#"{"openai":{"reasoningEffort":"low"}}"#)
+                    .unwrap(),
+            );
+            request.tools = materialized.definitions.clone();
+
+            let prepared = route.prepare(&request).unwrap();
+            assert!(!prepared.headers.contains_key("authorization"));
+            let wire = if websocket {
+                ycoding_core::ycoding_ai::openai_responses::websocket_message(&prepared.wire_body)
+                    .unwrap()
+            } else {
+                ycoding_core::ycoding_schema::parse_json(&prepared.encoded_body).unwrap()
+            };
+            let violations = ycoding_core::ycoding_ai::grok_schema::audit_request_body(&wire);
+            assert!(
+                violations.is_empty(),
+                "websocket={websocket} violations={violations:?}"
+            );
+            let ycoding_core::ycoding_schema::JsonValue::Object(body) = &wire else {
+                panic!("wire body must be an object");
+            };
+            let tools_value = body.get(&"tools".into()).expect("tools field");
+            let ycoding_core::ycoding_schema::JsonValue::Array(emitted) = tools_value else {
+                panic!("tools must be an array");
+            };
+            assert_eq!(emitted.len(), materialized.definitions.len());
+            transport_tools.push(ycoding_core::ycoding_schema::stringify_json(tools_value));
+        }
+        assert_eq!(transport_tools[0], transport_tools[1]);
+        locations.close().unwrap();
+    }
 }

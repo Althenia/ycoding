@@ -12,6 +12,7 @@ mod gemini_schema;
 pub mod google;
 pub mod google_images;
 pub mod grok;
+pub mod grok_schema;
 pub mod image;
 pub mod image_providers;
 mod json;

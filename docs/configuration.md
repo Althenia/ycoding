@@ -1710,7 +1710,10 @@ Requests use the xAI Responses API at `https://api.x.ai/v1` with the OAuth acces
 `response.create`. Only when that upgrade fails before anything is sent (connection failure or
 HTTP `404`, `405`, `426` or `501`) does the Step use `POST /v1/responses` with SSE; `401`, `403` and
 `429` are reported as provider errors. Set `settings.transport` to `"http"` on the `grok` provider or
-model to always use SSE. See [provider efficiency](./provider-efficiency.md) for the wire body.
+model to always use SSE. Outgoing function-tool parameter schemas are projected for xAI compatibility
+without mutating canonical tool definitions or weakening local validation, and provider schema-validation
+refusals end the Step without automatic retries or fallback. See [provider efficiency](./provider-efficiency.md)
+for the wire body.
 
 Removing a Grok profile deletes it locally first, then revokes its refresh token at the pinned
 `https://auth.x.ai/oauth2/revoke` endpoint with a five-second deadline. `credential.remove` reports `{ revocation: "revoked" }` when the provider

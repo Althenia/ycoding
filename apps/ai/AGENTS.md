@@ -16,7 +16,7 @@ Core resolves the model, credential and account and drives the Step loop (`apps/
 | `src/route.rs`, `src/llm.rs`, `src/tool.rs` | `Route`, `Protocol`, `Executor` (per-core thread-local `cyper::Client` via `Executor::default_http()`), request and event types, tool descriptors. |
 | `src/providers.rs`, `src/auth.rs` | Provider configs and explicit authentication handles. |
 | `src/openai_responses.rs`, `openai_chat.rs`, `openai_codex.rs` | OpenAI Responses, Chat and the Codex subscription backend. |
-| `src/grok.rs` | Grok subscription route over stateless xAI Responses: bearer auth, documented wire fields only, WebSocket with SSE fallback before send. |
+| `src/grok.rs`, `src/grok_schema.rs` | Grok subscription route over stateless xAI Responses: bearer auth, documented wire fields only, WebSocket with SSE fallback before send, and Grok-only outgoing tool-schema projection and final-boundary audit. |
 | `src/codex_images.rs` | ChatGPT subscription Images requests, ordered inline references, bounded responses and failure categories. Keep this separate from the API-key adapter and Responses tool results. |
 | `src/anthropic.rs`, `src/claude_code.rs` | Anthropic Messages and the Claude Code identity. |
 | `src/gemini*.rs`, `src/google*.rs` | Gemini and Google Images routes. |

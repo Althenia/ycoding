@@ -173,6 +173,10 @@ export const RELEASES: readonly ReleaseEntry[] = [
       },
       {
         tag: "Fixed",
+        text: "Grok adapts tool parameter schemas for xAI compatibility without weakening local tool validation.",
+      },
+      {
+        tag: "Fixed",
         text: "Grok sign-in shows the verification link and code when xAI directs you to its accounts page.",
       },
       {

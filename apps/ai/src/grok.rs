@@ -68,7 +68,7 @@ pub fn model(id: impl Into<LosslessString>, config: Config) -> Model {
     model
 }
 
-fn responses_route(websocket: bool) -> Route {
+pub fn responses_route(websocket: bool) -> Route {
     let mut route = Route::openai_responses();
     route.id = if websocket {
         WEBSOCKET_ROUTE_ID
@@ -167,6 +167,8 @@ impl Protocol for GrokResponses {
             include.push(s(ENCRYPTED_REASONING));
         }
         json::set(&mut body, "include", JsonValue::Array(include));
+        crate::grok_schema::project_request_body(&mut body)?;
+        crate::grok_schema::validate_request_body(&body)?;
         Ok(body)
     }
     fn wire_body(&self, request: &Request, body: JsonValue) -> Result<JsonValue, Error> {
@@ -185,6 +187,7 @@ impl Protocol for GrokResponses {
         {
             return Err(Error::invalid("Grok requires stateless Responses"));
         }
+        crate::grok_schema::validate_request_body(&body)?;
         Ok(body)
     }
     fn parser(&self, request: &Request) -> Box<dyn StreamParser> {
@@ -258,8 +261,9 @@ fn normalize_error(event: &JsonValue) -> JsonValue {
             .and_then(json::text)
             .filter(|kind| *kind != "error" && (*kind != "api_error" || status.is_none()))
     });
-    if code == Some("api_error")
-        && message.is_some_and(|text| text.starts_with("Request validation error:"))
+    if matches!(code, None | Some("api_error"))
+        && (status.is_none() || status == Some(400.0))
+        && message.is_some_and(is_schema_or_request_validation_message)
     {
         code = Some("invalid_request_error");
     }
@@ -292,6 +296,11 @@ fn normalize_error(event: &JsonValue) -> JsonValue {
         }
     }
     normalized
+}
+
+fn is_schema_or_request_validation_message(text: &str) -> bool {
+    text.starts_with("Request validation error:")
+        || text.contains("Invalid request content: Schema validation failed")
 }
 
 fn normalize_arguments(value: &mut JsonValue) {

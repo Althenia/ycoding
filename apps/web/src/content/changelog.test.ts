@@ -50,7 +50,7 @@ describe("release entries", () => {
     expect(changeTagCounts(throughAlpha7)).toEqual({ Added: 120, Changed: 255, Fixed: 280 })
     expect(changeTagCounts(throughAlpha8)).toEqual({ Added: 123, Changed: 257, Fixed: 284 })
     expect(changeTagCounts(throughAlpha9)).toEqual({ Added: 124, Changed: 258, Fixed: 288 })
-    expect(changeTagCounts(RELEASES)).toEqual({ Added: 143, Changed: 275, Fixed: 312 })
+    expect(changeTagCounts(RELEASES)).toEqual({ Added: 143, Changed: 275, Fixed: 313 })
   })
 
   test.each([

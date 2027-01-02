@@ -58,7 +58,7 @@ Codex HTTP supports strict JSON assessments in `text.format`. Codex WebSocket do
 
 OpenAI ChatGPT OAuth requests use the Codex backend, where OpenAI performs inference and YCoding runs tools.[^arch-doc]
 
-Grok uses native device OAuth with the public xAI client shared with OpenCode. YCoding identifies itself and checks the selected subscription grant. xAI controls authorization. A model listing supplies names, explicit capabilities and reported limits, not billing authorization. The stateless Responses adapter supports one pre-send WebSocket-to-SSE fallback and no automatic model switching or stream replay.[^runtime-doc][^config-doc]
+Grok uses native device OAuth with the public xAI client shared with OpenCode. YCoding identifies itself and checks the selected subscription grant. xAI controls authorization. A model listing supplies names, explicit capabilities and reported limits, not billing authorization. The stateless Responses adapter projects outgoing function-tool parameter schemas for xAI compatibility while keeping canonical definitions and local validation authoritative, and supports one pre-send WebSocket-to-SSE fallback with no automatic model switching or stream replay.[^runtime-doc][^config-doc]
 
 `model.list` reports reasoning variants for each connected Grok profile. `grok-4.7`, `grok-4.6`, `grok-4.5` and `grok-4.20-multi-agent` offer `low`, `medium`, `high` and `xhigh`. `grok-4.3` also accepts `none`. An explicit selection sets `reasoning.effort`; omission leaves the choice to xAI.[^config-doc][^efficiency-doc]
 
