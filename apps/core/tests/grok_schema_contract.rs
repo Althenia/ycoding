@@ -25,7 +25,7 @@ fn builtin_input_tools() -> Vec<ToolDefinition> {
         paths.len()
     );
 
-    paths
+    let mut tools: Vec<ToolDefinition> = paths
         .into_iter()
         .map(|path| {
             let raw = fs::read_to_string(&path).expect("read tool json");
@@ -68,7 +68,10 @@ fn builtin_input_tools() -> Vec<ToolDefinition> {
                 native: None,
             }
         })
-        .collect()
+        .collect();
+    tools.push(ycoding_core::tools::builtin::skill::SkillTool::tool_definition("skill"));
+    tools.push(ycoding_core::tools::builtin::worktree::Worktree::tool_definition("worktree"));
+    tools
 }
 
 #[test]
@@ -76,6 +79,9 @@ fn grok_schema_contract_repairs_all_builtin_schemas_across_both_transports() {
     let tools = builtin_input_tools();
     assert!(tools.iter().any(|t| t.name.as_str() == Some("goal")));
     assert!(tools.iter().any(|t| t.name.as_str() == Some("video_gen")));
+    assert!(tools.iter().any(|t| t.name.as_str() == Some("skill")));
+    assert!(tools.iter().any(|t| t.name.as_str() == Some("worktree")));
+    assert!(tools.iter().any(|t| t.name.as_str() == Some("memory")));
 
     let original_snapshots: Vec<(String, String)> = tools
         .iter()
@@ -88,6 +94,7 @@ fn grok_schema_contract_repairs_all_builtin_schemas_across_both_transports() {
         .collect();
 
     // 1. Baseline reproduction: OpenAI Responses retains the exact 19 false-property violations
+    // plus top-level oneOf/discriminator on memory, skill, and worktree.
     let openai = Route::openai_responses();
     let mut baseline_req = Request::new(openai.model("gpt-5.5"));
     baseline_req.messages = vec![Message::user("ping")];
@@ -105,6 +112,21 @@ fn grok_schema_contract_repairs_all_builtin_schemas_across_both_transports() {
         .filter(|v| v.tool_name.as_deref() == Some("video_gen"))
         .map(|v| v.pointer.as_str())
         .collect();
+    let skill_reasons: Vec<&str> = baseline_violations
+        .iter()
+        .filter(|v| v.tool_name.as_deref() == Some("skill"))
+        .map(|v| v.reason)
+        .collect();
+    let worktree_reasons: Vec<&str> = baseline_violations
+        .iter()
+        .filter(|v| v.tool_name.as_deref() == Some("worktree"))
+        .map(|v| v.reason)
+        .collect();
+    let memory_reasons: Vec<&str> = baseline_violations
+        .iter()
+        .filter(|v| v.tool_name.as_deref() == Some("memory"))
+        .map(|v| v.reason)
+        .collect();
     assert_eq!(
         goal_pointers,
         vec![
@@ -120,9 +142,15 @@ fn grok_schema_contract_repairs_all_builtin_schemas_across_both_transports() {
         14,
         "video_pointers={video_pointers:?}"
     );
+    assert_eq!(skill_reasons, vec!["top_level_one_of"]);
+    assert_eq!(
+        worktree_reasons,
+        vec!["top_level_one_of", "top_level_discriminator"]
+    );
+    assert_eq!(memory_reasons, vec!["top_level_one_of"]);
     assert_eq!(
         baseline_violations.len(),
-        19,
+        23,
         "unexpected baseline violations: {baseline_violations:?}"
     );
 

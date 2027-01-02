@@ -116,7 +116,203 @@ pub(crate) fn project_tool_parameters(
     if ycoding_schema::stringify_json(schema).len() > MAX_BYTES {
         return Err(ctx.fail("", "schema_byte_limit_exceeded"));
     }
-    project_schema_node(schema, "", 0, &mut ctx)
+    let flattened = flatten_top_level_union(schema, &ctx)?;
+    project_schema_node(&flattened, "", 0, &mut ctx)
+}
+
+fn merge_string_enum_variants(values: &[JsonValue]) -> Option<JsonValue> {
+    let mut enum_values: Vec<JsonValue> = Vec::new();
+    for variant in values {
+        let JsonValue::Object(map) = variant else {
+            return None;
+        };
+        let mut has_literal = false;
+        for (key, val) in map.iter() {
+            match key.as_str() {
+                Some("type") => {
+                    if json::text(val) != Some("string") {
+                        return None;
+                    }
+                }
+                Some("const") => {
+                    if !matches!(val, JsonValue::String(_)) {
+                        return None;
+                    }
+                    has_literal = true;
+                    if !enum_values.contains(val) {
+                        enum_values.push(val.clone());
+                    }
+                }
+                Some("enum") => {
+                    let JsonValue::Array(items) = val else {
+                        return None;
+                    };
+                    if items.is_empty() || !items.iter().all(|v| matches!(v, JsonValue::String(_)))
+                    {
+                        return None;
+                    }
+                    has_literal = true;
+                    for item in items {
+                        if !enum_values.contains(item) {
+                            enum_values.push(item.clone());
+                        }
+                    }
+                }
+                Some("description") => {}
+                _ => return None,
+            }
+        }
+        if !has_literal {
+            return None;
+        }
+    }
+    if enum_values.is_empty() {
+        return None;
+    }
+    Some(json::object([
+        ("type", s("string")),
+        ("enum", JsonValue::Array(enum_values)),
+    ]))
+}
+
+fn merge_property_variants(mut values: Vec<JsonValue>) -> JsonValue {
+    if values.len() == 1 {
+        values.remove(0)
+    } else if let Some(merged) = merge_string_enum_variants(&values) {
+        merged
+    } else {
+        json::object([("anyOf", JsonValue::Array(values))])
+    }
+}
+
+fn flatten_top_level_union(
+    schema: &JsonValue,
+    ctx: &ProjectContext<'_>,
+) -> Result<JsonValue, Error> {
+    let JsonValue::Object(fields) = schema else {
+        return Ok(schema.clone());
+    };
+    let has_one_of = fields.get(&"oneOf".into()).is_some();
+    let has_any_of = fields.get(&"anyOf".into()).is_some();
+    let has_discriminator = fields.get(&"discriminator".into()).is_some();
+    if !has_one_of && !has_any_of && !has_discriminator {
+        return Ok(schema.clone());
+    }
+
+    let mut groups: Vec<&[JsonValue]> = Vec::new();
+    for (keyword, pointer, non_array_reason) in [
+        ("oneOf", "/oneOf", "non_array_one_of"),
+        ("anyOf", "/anyOf", "non_array_any_of"),
+    ] {
+        if let Some(value) = fields.get(&keyword.into()) {
+            let JsonValue::Array(items) = value else {
+                return Err(ctx.fail(pointer, non_array_reason));
+            };
+            if items.is_empty() {
+                return Err(ctx.fail(pointer, "empty_combinator_or_tuple"));
+            }
+            for (index, item) in items.iter().enumerate() {
+                let JsonValue::Object(branch) = item else {
+                    return Err(ctx.fail(&format!("{pointer}/{index}"), "non_object_union_branch"));
+                };
+                if let Some(ty) = branch.get(&"type".into())
+                    && json::text(ty) != Some("object")
+                {
+                    return Err(ctx.fail(
+                        &format!("{pointer}/{index}/type"),
+                        "non_object_union_branch",
+                    ));
+                }
+            }
+            groups.push(items.as_slice());
+        }
+    }
+
+    let mut out = JsonObject::new();
+    for (key, value) in fields.iter() {
+        if matches!(key.as_str(), Some("oneOf" | "anyOf" | "discriminator")) {
+            continue;
+        }
+        out.insert(key.clone(), value.clone());
+    }
+    out.insert("type".into(), s("object"));
+
+    let mut properties: Vec<(LosslessString, Vec<JsonValue>)> = Vec::new();
+    let had_root_properties = match out.get(&"properties".into()) {
+        Some(JsonValue::Object(root_props)) => {
+            for (name, prop_schema) in root_props.iter() {
+                properties.push((name.clone(), vec![prop_schema.clone()]));
+            }
+            true
+        }
+        _ => false,
+    };
+
+    let mut required: Vec<JsonValue> = match out.get(&"required".into()) {
+        Some(JsonValue::Array(req)) => req.clone(),
+        _ => Vec::new(),
+    };
+
+    let mut all_branches_disallow_additional = !groups.is_empty();
+    for branches in &groups {
+        for branch in *branches {
+            let JsonValue::Object(branch_fields) = branch else {
+                continue;
+            };
+            if branch_fields.get(&"additionalProperties".into()) != Some(&JsonValue::Bool(false)) {
+                all_branches_disallow_additional = false;
+            }
+            if let Some(JsonValue::Object(branch_props)) = branch_fields.get(&"properties".into()) {
+                for (prop_name, prop_schema) in branch_props.iter() {
+                    if let Some((_, existing)) =
+                        properties.iter_mut().find(|(name, _)| name == prop_name)
+                    {
+                        let needle = ycoding_schema::stringify_json(prop_schema);
+                        if !existing
+                            .iter()
+                            .any(|prior| ycoding_schema::stringify_json(prior) == needle)
+                        {
+                            existing.push(prop_schema.clone());
+                        }
+                    } else {
+                        properties.push((prop_name.clone(), vec![prop_schema.clone()]));
+                    }
+                }
+            }
+        }
+        if let Some(first_required) = branches
+            .first()
+            .and_then(|branch| get(branch, "required"))
+            .and_then(json::array)
+        {
+            for req_name in first_required {
+                if branches.iter().all(|branch| {
+                    get(branch, "required")
+                        .and_then(json::array)
+                        .is_some_and(|req| req.contains(req_name))
+                }) && !required.contains(req_name)
+                {
+                    required.push(req_name.clone());
+                }
+            }
+        }
+    }
+
+    if !properties.is_empty() || had_root_properties {
+        let mut merged = JsonObject::new();
+        for (name, values) in properties {
+            merged.insert(name, merge_property_variants(values));
+        }
+        out.insert("properties".into(), JsonValue::Object(merged));
+    }
+    if !required.is_empty() {
+        out.insert("required".into(), JsonValue::Array(required));
+    }
+    if out.get(&"additionalProperties".into()).is_none() && all_branches_disallow_additional {
+        out.insert("additionalProperties".into(), JsonValue::Bool(false));
+    }
+
+    Ok(JsonValue::Object(out))
 }
 
 fn build_forbidden_exclusion(forbidden: &[LosslessString]) -> JsonValue {
@@ -406,6 +602,15 @@ fn audit_schema_root(
             _ => {
                 ctx.record("/type".into(), "non_object_or_nullable_tool_root");
             }
+        }
+        if fields.get(&"oneOf".into()).is_some() {
+            ctx.record("/oneOf".into(), "top_level_one_of");
+        }
+        if fields.get(&"anyOf".into()).is_some() {
+            ctx.record("/anyOf".into(), "top_level_any_of");
+        }
+        if fields.get(&"discriminator".into()).is_some() {
+            ctx.record("/discriminator".into(), "top_level_discriminator");
         }
     }
     audit_schema_node(root, "", 0, &mut ctx);
@@ -928,5 +1133,112 @@ mod tests {
         let pair = &body["tools"][0]["parameters"]["properties"]["pair"];
         assert_eq!(pair["prefixItems"].as_array().unwrap().len(), 2);
         assert_eq!(pair["items"], false);
+    }
+
+    #[test]
+    fn grok_schema_contract_flattens_top_level_one_of_and_discriminator() {
+        let route = grok::responses_route(false);
+        let skill_schema = parse_json(
+            r#"{
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "server": {"type": "string", "minLength": 1},
+                    "uri": {"type": "string", "minLength": 1},
+                    "resource": {"type": "string"}
+                },
+                "oneOf": [
+                    {"required": ["id"], "not": {"anyOf": [{"required": ["server"]}, {"required": ["uri"]}]}},
+                    {"required": ["server", "uri"], "not": {"required": ["id"]}}
+                ],
+                "additionalProperties": false
+            }"#,
+        )
+        .unwrap();
+        let worktree_schema = parse_json(
+            r#"{
+                "oneOf": [
+                    {"type": "object", "properties": {"action": {"type": "string", "const": "list"}}, "required": ["action"], "additionalProperties": false},
+                    {"type": "object", "properties": {"action": {"type": "string", "const": "create"}, "name": {"type": "string"}}, "required": ["action", "name"], "additionalProperties": false}
+                ],
+                "discriminator": {"propertyName": "action"}
+            }"#,
+        )
+        .unwrap();
+        let mut req = Request::new(route.model("grok-4.7"));
+        req.tools = vec![
+            ToolDefinition {
+                name: "skill".into(),
+                description: "Load a skill".into(),
+                input_schema: skill_schema,
+                output_schema: None,
+                cache: None,
+                metadata: None,
+                native: None,
+            },
+            ToolDefinition {
+                name: "worktree".into(),
+                description: "Manage worktrees".into(),
+                input_schema: worktree_schema,
+                output_schema: None,
+                cache: None,
+                metadata: None,
+                native: None,
+            },
+        ];
+        let prepared = route.prepare(&req).unwrap();
+        let wire = parse_json(&prepared.encoded_body).unwrap();
+        let violations = audit_request_body(&wire);
+        assert!(violations.is_empty(), "violations={violations:?}");
+
+        let body: serde_json::Value = serde_json::from_str(&prepared.encoded_body).unwrap();
+        let skill_params = &body["tools"][0]["parameters"];
+        assert_eq!(skill_params["type"], "object");
+        assert!(skill_params.get("oneOf").is_none());
+        assert!(skill_params["properties"].get("id").is_some());
+        assert!(skill_params["properties"].get("server").is_some());
+        assert!(skill_params["properties"].get("uri").is_some());
+        assert!(skill_params["properties"].get("resource").is_some());
+        assert_eq!(skill_params["additionalProperties"], false);
+
+        let worktree_params = &body["tools"][1]["parameters"];
+        assert_eq!(worktree_params["type"], "object");
+        assert!(worktree_params.get("oneOf").is_none());
+        assert!(worktree_params.get("discriminator").is_none());
+        assert_eq!(
+            worktree_params["properties"]["action"],
+            serde_json::json!({"type": "string", "enum": ["list", "create"]})
+        );
+        assert_eq!(
+            worktree_params["properties"]["name"],
+            serde_json::json!({"type": "string"})
+        );
+        assert_eq!(worktree_params["required"], serde_json::json!(["action"]));
+        assert_eq!(worktree_params["additionalProperties"], false);
+
+        // Independent auditor flags unprojected top-level oneOf and discriminator
+        let raw_body = parse_json(
+            r#"{
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "worktree",
+                        "parameters": {
+                            "type": "object",
+                            "oneOf": [{"type": "object", "properties": {"action": {"const": "list"}}}],
+                            "discriminator": {"propertyName": "action"}
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let raw_violations = audit_request_body(&raw_body);
+        let reasons: Vec<&str> = raw_violations.iter().map(|v| v.reason).collect();
+        assert!(reasons.contains(&"top_level_one_of"), "reasons={reasons:?}");
+        assert!(
+            reasons.contains(&"top_level_discriminator"),
+            "reasons={reasons:?}"
+        );
     }
 }

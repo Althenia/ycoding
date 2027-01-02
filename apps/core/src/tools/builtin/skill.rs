@@ -50,11 +50,8 @@ pub struct SkillTool {
     pub policy: Arc<LeafPolicy>,
 }
 
-impl Tool for SkillTool {
-    fn external_support(&self) -> crate::tools::registry::ExternalSupport {
-        crate::tools::registry::ExternalSupport::Unsupported
-    }
-    fn definition(&self, name: &str) -> ToolDefinition {
+impl SkillTool {
+    pub fn tool_definition(name: &str) -> ToolDefinition {
         ToolDefinition {
             name: name.into(),
             description: DESCRIPTION.into(),
@@ -64,6 +61,15 @@ impl Tool for SkillTool {
             metadata: None,
             native: None,
         }
+    }
+}
+
+impl Tool for SkillTool {
+    fn external_support(&self) -> crate::tools::registry::ExternalSupport {
+        crate::tools::registry::ExternalSupport::Unsupported
+    }
+    fn definition(&self, name: &str) -> ToolDefinition {
+        Self::tool_definition(name)
     }
     fn permission(&self) -> Option<&str> {
         Some("skill")

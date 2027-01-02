@@ -19,11 +19,8 @@ pub struct Worktree {
     pub policy: Arc<LeafPolicy>,
 }
 
-impl Tool for Worktree {
-    fn external_support(&self) -> crate::tools::registry::ExternalSupport {
-        crate::tools::registry::ExternalSupport::Session
-    }
-    fn definition(&self, name: &str) -> ToolDefinition {
+impl Worktree {
+    pub fn tool_definition(name: &str) -> ToolDefinition {
         ToolDefinition {
             name: name.into(),
             description: "List worktrees for the current Git repository or create a managed worktree on a named branch. Creation does not switch the current Session's Location. A later Session can use the returned path.".into(),
@@ -33,6 +30,15 @@ impl Tool for Worktree {
             metadata: None,
             native: None,
         }
+    }
+}
+
+impl Tool for Worktree {
+    fn external_support(&self) -> crate::tools::registry::ExternalSupport {
+        crate::tools::registry::ExternalSupport::Session
+    }
+    fn definition(&self, name: &str) -> ToolDefinition {
+        Self::tool_definition(name)
     }
 
     fn permission(&self) -> Option<&str> {

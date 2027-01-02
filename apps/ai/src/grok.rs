@@ -134,6 +134,19 @@ fn grok_production_request_serializes_before_authorization_or_dispatch() {
     }
 }
 
+#[test]
+fn grok_normalizes_invalid_client_tool_schema_grpc_error() {
+    let event = ycoding_schema::parse_json(
+        r#"{"type":"error","error":{"type":"api_error","message":"gRPC error: Failed to start sampling: [invalid_client_tool_schema] skill: tool parameter root must be an object type (root schema is an anyOf/oneOf union with a non-object branch)"}}"#,
+    )
+    .unwrap();
+    let normalized = normalize_error(&event);
+    assert_eq!(
+        get(&normalized, "code").and_then(json::text),
+        Some("invalid_request_error")
+    );
+}
+
 struct GrokResponses;
 fn stateless(request: &Request) -> Request {
     let mut request = request.clone();
@@ -301,6 +314,7 @@ fn normalize_error(event: &JsonValue) -> JsonValue {
 fn is_schema_or_request_validation_message(text: &str) -> bool {
     text.starts_with("Request validation error:")
         || text.contains("Invalid request content: Schema validation failed")
+        || text.contains("[invalid_client_tool_schema]")
 }
 
 fn normalize_arguments(value: &mut JsonValue) {
